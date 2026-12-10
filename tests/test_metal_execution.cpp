@@ -728,10 +728,13 @@ void run_metal_fixture_test(const std::filesystem::path& file_path,
 
 int main() {
     if (!udf::backends::is_metal_device_available()) {
-        // Verify unavailable Metal context fails cleanly without crashing.
         auto m_sess = udf::backends::create_metal_execution_session();
+#if defined(__APPLE__)
         assert(m_sess != nullptr);
         assert(m_sess->backend_name() == "metal");
+#else
+        assert(m_sess == nullptr);
+#endif
         std::cout << "[SKIP] test_metal_execution (MTLCreateSystemDefaultDevice unavailable in current context)\n";
         return 0;
     }
