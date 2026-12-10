@@ -1,0 +1,362 @@
+#include "udf/core/forward_graph.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace udf::core {
+
+Status MvpEngine::initialize(const ModelConfig& cfg,
+                             const ModelWeightHandles& weights,
+                             IKernelExecutor* executor,
+                             std::uint32_t max_batch_tokens,
+                             std::uint32_t max_seqs,
+                             std::uint32_t max_seq_len) {
+    if (auto st = validate_model_config(cfg); !st.ok()) {
+        return st;
+    }
+    if (!executor || weights.layers.size() != cfg.num_hidden_layers) {
+        return Status::InvalidArgument("Executor and layer weight count must match ModelConfig");
+    }
+
+    const std::size_t elem_bytes = executor->activation_elem_bytes();
+    auto sp_res = ActivationScratchpadPlan::build(cfg, max_batch_tokens, max_seqs, elem_bytes);
+    if (!sp_res.ok()) {
+        return sp_res.status();
+    }
+    auto kv_res = PagedKvPoolPlan::build(cfg, max_seq_len, max_seqs, 0, elem_bytes);
+    if (!kv_res.ok()) {
+        return kv_res.status();
+    }
+
+    cfg_ = cfg;
+    weights_ = weights;
+    executor_ = executor;
+    scratch_plan_ = sp_res.value();
+    kv_plan_ = kv_res.value();
+
+    if (auto st = kv_allocator_.initialize(kv_plan_); !st.ok()) {
+        return st;
+    }
+
+    scratch_storage_.assign(scratch_plan_.total_bytes, 0);
+    const std::size_t kv_half_bytes = kv_plan_.total_kv_bytes / 2;
+    kv_cache_k_.assign(kv_half_bytes, 0);
+    kv_cache_v_.assign(kv_half_bytes, 0);
+    rng_states_.assign(max_seqs, 42);
+
+    gen_history_.reserve(max_seq_len + 16);
+    gen_positions_.reserve(max_batch_tokens);
+    gen_seq_slots_.reserve(max_batch_tokens);
+
+    initialized_ = true;
+    return Status::Ok();
+}
+
+Status MvpEngine::step(const StepBatchInput& input,
+                       const SamplingParams& sampling,
+                       StepBatchOutput& output) {
+    if (!initialized_) {
+        return Status::InvalidArgument("MvpEngine is not initialized");
+    }
+    if (input.num_tokens == 0 || input.num_tokens > scratch_plan_.max_tokens ||
+        input.num_seqs == 0 || input.num_seqs > scratch_plan_.max_seqs ||
+        !input.token_ids || !input.positions || !input.token_seq_slots ||
+        !input.last_token_indices || !input.active_seq_slots || !output.sampled_token_ids) {
+        return Status::InvalidArgument("Invalid StepBatchInput or StepBatchOutput");
+    }
+
+    // Update KV block capacity and current sequence lengths without allocating heap memory.
+    for (std::uint32_t t = 0; t < input.num_tokens; ++t) {
+        const std::uint32_t slot = static_cast<std::uint32_t>(input.token_seq_slots[t]);
+        const std::uint32_t pos = static_cast<std::uint32_t>(input.positions[t]);
+        if (auto st = kv_allocator_.ensure_capacity(slot, pos + 1); !st.ok()) {
+            return st;
+        }
+        if (pos + 1 > kv_allocator_.seq_len(slot)) {
+            kv_allocator_.set_seq_len(slot, pos + 1);
+        }
+    }
+
+    void* hidden = scratch_ptr(scratch_plan_.hidden_state);
+    void* residual = scratch_ptr(scratch_plan_.residual);
+    void* norm_out = scratch_ptr(scratch_plan_.norm_out);
+
+    if (auto st = executor_->embedding_lookup(
+            weights_.embed_tokens, input.token_ids, hidden, input.num_tokens, cfg_.hidden_size);
+        !st.ok()) {
+        return st;
+    }
+
+    const std::size_t elem_b = scratch_plan_.elem_bytes;
+    std::memcpy(residual, hidden,
+                static_cast<std::size_t>(input.num_tokens) * cfg_.hidden_size * elem_b);
+
+    void* q_buf = scratch_ptr(scratch_plan_.q_buf);
+    void* k_buf = scratch_ptr(scratch_plan_.k_buf);
+    void* v_buf = scratch_ptr(scratch_plan_.v_buf);
+    void* attn_out = scratch_ptr(scratch_plan_.attn_out);
+    void* o_proj_out = scratch_ptr(scratch_plan_.o_proj_out);
+
+    for (std::uint32_t layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
+        const auto& lw = weights_.layers[layer];
+
+        // 1. Input LayerNorm (residual already holds current hidden state).
+        if (auto st = executor_->rmsnorm_residual(
+                residual, nullptr, lw.input_layernorm_w, norm_out, cfg_.rms_norm_eps,
+                input.num_tokens, cfg_.hidden_size);
+            !st.ok()) {
+            return st;
+        }
+
+        // 2. Q / K / V projections.
+        if (auto st = executor_->linear_quant(norm_out, lw.q_proj, q_buf, input.num_tokens);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = executor_->linear_quant(norm_out, lw.k_proj, k_buf, input.num_tokens);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = executor_->linear_quant(norm_out, lw.v_proj, v_buf, input.num_tokens);
+            !st.ok()) {
+            return st;
+        }
+
+        std::uint8_t* layer_k_cache = kv_cache_k_.data() + layer * kv_plan_.k_or_v_layer_bytes;
+        std::uint8_t* layer_v_cache = kv_cache_v_.data() + layer * kv_plan_.k_or_v_layer_bytes;
+
+        // 3. Fused QK-Norm (if enabled) + RoPE + Paged KV Append.
+        if (auto st = executor_->qk_norm_rope_and_append_kv(
+                q_buf, k_buf, v_buf, lw.q_norm_w, lw.k_norm_w, layer_k_cache, layer_v_cache,
+                kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
+                input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq(),
+                cfg_.rope_theta, cfg_.rms_norm_eps);
+            !st.ok()) {
+            return st;
+        }
+
+        // 4. Paged causal Attention + O_proj.
+        if (auto st = executor_->paged_attention(
+                q_buf, layer_k_cache, layer_v_cache, kv_allocator_.block_table_data(),
+                kv_allocator_.seq_lens_data(), input.positions, input.token_seq_slots, attn_out,
+                input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq());
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = executor_->linear_quant(attn_out, lw.o_proj, o_proj_out, input.num_tokens);
+            !st.ok()) {
+            return st;
+        }
+
+        // 5. Fused Post-Attention Residual Add + RMSNorm.
+        if (auto st = executor_->rmsnorm_residual(
+                o_proj_out, residual, lw.post_attn_layernorm_w, norm_out, cfg_.rms_norm_eps,
+                input.num_tokens, cfg_.hidden_size);
+            !st.ok()) {
+            return st;
+        }
+
+        // 6. Dense MLP or Sparse MoE (aliases Interval A scratchpad safely).
+        if (cfg_.arch == ModelArchKind::Dense) {
+            void* gate_buf = scratch_ptr(scratch_plan_.mlp_gate);
+            void* up_buf = scratch_ptr(scratch_plan_.mlp_up);
+            void* swiglu_buf = scratch_ptr(scratch_plan_.mlp_swiglu);
+            void* down_buf = scratch_ptr(scratch_plan_.mlp_down);
+
+            if (auto st = executor_->linear_quant(norm_out, lw.gate_proj, gate_buf, input.num_tokens);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = executor_->linear_quant(norm_out, lw.up_proj, up_buf, input.num_tokens);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = executor_->swiglu(
+                    gate_buf, up_buf, swiglu_buf, input.num_tokens, cfg_.intermediate_size);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = executor_->linear_quant(
+                    swiglu_buf, lw.down_proj, down_buf, input.num_tokens);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = executor_->add_residual(
+                    down_buf, residual, input.num_tokens * cfg_.hidden_size);
+                !st.ok()) {
+                return st;
+            }
+        } else {
+            auto* router_logits = scratch_ptr<float>(scratch_plan_.moe_router_logits);
+            auto* topk_ids = scratch_ptr<std::int32_t>(scratch_plan_.moe_topk_ids);
+            auto* topk_weights = scratch_ptr<float>(scratch_plan_.moe_topk_weights);
+            void* exp_gate = scratch_ptr(scratch_plan_.moe_expert_gate);
+            void* exp_up = scratch_ptr(scratch_plan_.moe_expert_up);
+            void* exp_out = scratch_ptr(scratch_plan_.moe_expert_out);
+            void* moe_accum = scratch_ptr(scratch_plan_.moe_accum);
+
+            (void)router_logits;
+            if (auto st = executor_->moe_router_topk(
+                    norm_out, lw.moe_router_w, topk_ids, topk_weights, input.num_tokens,
+                    cfg_.hidden_size, cfg_.num_experts, cfg_.num_experts_per_tok,
+                    cfg_.norm_topk_prob);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = executor_->moe_grouped_forward_and_combine(
+                    norm_out, lw.experts, topk_ids, topk_weights, exp_gate, exp_up, exp_out,
+                    moe_accum, input.num_tokens, cfg_.hidden_size, cfg_.moe_intermediate_size,
+                    cfg_.num_experts_per_tok);
+                !st.ok()) {
+                return st;
+            }
+            if (cfg_.shared_expert_intermediate_size > 0 &&
+                lw.shared_expert.gate_proj.impl != nullptr) {
+                void* sh_gate = scratch_ptr(scratch_plan_.moe_shared_gate);
+                void* sh_up = scratch_ptr(scratch_plan_.moe_shared_up);
+                void* sh_out = scratch_ptr(scratch_plan_.moe_shared_out);
+                if (auto st = executor_->moe_shared_expert_add(
+                        norm_out, lw.shared_expert, lw.shared_expert_gate_w, sh_gate, sh_up,
+                        sh_out, moe_accum, input.num_tokens, cfg_.hidden_size,
+                        cfg_.shared_expert_intermediate_size);
+                    !st.ok()) {
+                    return st;
+                }
+            }
+            if (auto st = executor_->add_residual(
+                    moe_accum, residual, input.num_tokens * cfg_.hidden_size);
+                !st.ok()) {
+                return st;
+            }
+        }
+    }
+
+    // 7. Gather last token hidden per active sequence -> Final RMSNorm -> LM Head -> Sample.
+    void* last_hidden = scratch_ptr(scratch_plan_.last_hidden);
+    if (auto st = executor_->gather_rows(
+            residual, input.last_token_indices, last_hidden, input.num_seqs, cfg_.hidden_size);
+        !st.ok()) {
+        return st;
+    }
+    if (auto st = executor_->rmsnorm_residual(
+            last_hidden, nullptr, weights_.final_norm_w, last_hidden, cfg_.rms_norm_eps,
+            input.num_seqs, cfg_.hidden_size);
+        !st.ok()) {
+        return st;
+    }
+
+    auto* logits = scratch_ptr<float>(scratch_plan_.lm_logits);
+    if (auto st = executor_->lm_head_logits(
+            last_hidden, weights_.lm_head_w, logits, input.num_seqs, cfg_.hidden_size,
+            cfg_.vocab_size);
+        !st.ok()) {
+        return st;
+    }
+
+    for (std::uint32_t s = 0; s < input.num_seqs; ++s) {
+        if (rng_states_[input.active_seq_slots[s]] == 42 && sampling.seed != 42) {
+            rng_states_[input.active_seq_slots[s]] = sampling.seed;
+        }
+    }
+
+    if (auto st = executor_->sample_batch(
+            logits, input.num_seqs, cfg_.vocab_size, input.history_ptrs, input.history_lens,
+            sampling, rng_states_.data(), output.sampled_token_ids);
+        !st.ok()) {
+        return st;
+    }
+    output.num_seqs = input.num_seqs;
+    return Status::Ok();
+}
+
+Result<std::vector<std::int32_t>> MvpEngine::generate_tokens(
+    const std::vector<std::int32_t>& prompt_tokens,
+    std::uint32_t max_new_tokens,
+    const SamplingParams& sampling,
+    std::int32_t eos_token_id) {
+    if (!initialized_ || prompt_tokens.empty()) {
+        return Status::InvalidArgument("Engine uninitialized or empty prompt");
+    }
+    kv_allocator_.free_sequence(0);
+    rng_states_[0] = sampling.seed;
+
+    gen_history_ = prompt_tokens;
+    std::vector<std::int32_t> generated;
+    generated.reserve(max_new_tokens);
+
+    // Prefill phase.
+    const std::uint32_t prompt_len = static_cast<std::uint32_t>(prompt_tokens.size());
+    if (prompt_len > scratch_plan_.max_tokens) {
+        return Status::InvalidArgument("Prompt exceeds max_batch_tokens");
+    }
+    gen_positions_.resize(prompt_len);
+    gen_seq_slots_.assign(prompt_len, 0);
+    for (std::uint32_t i = 0; i < prompt_len; ++i) {
+        gen_positions_[i] = static_cast<std::int32_t>(i);
+    }
+
+    const std::int32_t last_idx = static_cast<std::int32_t>(prompt_len - 1);
+    const std::int32_t seq_slot = 0;
+    const std::int32_t* hist_ptr = gen_history_.data();
+    const std::uint32_t hist_len = prompt_len;
+    std::int32_t next_tok = 0;
+
+    StepBatchInput in;
+    in.token_ids = prompt_tokens.data();
+    in.positions = gen_positions_.data();
+    in.token_seq_slots = gen_seq_slots_.data();
+    in.num_tokens = prompt_len;
+    in.last_token_indices = &last_idx;
+    in.active_seq_slots = &seq_slot;
+    in.num_seqs = 1;
+    in.history_ptrs = &hist_ptr;
+    in.history_lens = &hist_len;
+
+    StepBatchOutput out{&next_tok, 1};
+    if (auto st = step(in, sampling, out); !st.ok()) {
+        return st;
+    }
+
+    if (max_new_tokens == 0) {
+        return generated;
+    }
+    generated.push_back(next_tok);
+    if (eos_token_id >= 0 && next_tok == eos_token_id) {
+        return generated;
+    }
+
+    // Autoregressive Decode loop.
+    for (std::uint32_t step_i = 1; step_i < max_new_tokens; ++step_i) {
+        const std::int32_t pos = static_cast<std::int32_t>(gen_history_.size());
+        gen_history_.push_back(next_tok);
+
+        const std::int32_t zero_idx = 0;
+        const std::int32_t* h_ptr = gen_history_.data();
+        const std::uint32_t h_len = static_cast<std::uint32_t>(gen_history_.size());
+
+        StepBatchInput dec_in;
+        dec_in.token_ids = &next_tok;
+        dec_in.positions = &pos;
+        dec_in.token_seq_slots = &seq_slot;
+        dec_in.num_tokens = 1;
+        dec_in.last_token_indices = &zero_idx;
+        dec_in.active_seq_slots = &seq_slot;
+        dec_in.num_seqs = 1;
+        dec_in.history_ptrs = &h_ptr;
+        dec_in.history_lens = &h_len;
+
+        StepBatchOutput dec_out{&next_tok, 1};
+        if (auto st = step(dec_in, sampling, dec_out); !st.ok()) {
+            return st;
+        }
+        generated.push_back(next_tok);
+        if (eos_token_id >= 0 && next_tok == eos_token_id) {
+            break;
+        }
+    }
+    return generated;
+}
+
+} // namespace udf::core

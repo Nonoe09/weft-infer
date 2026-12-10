@@ -1,0 +1,268 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "udf/core/model_config.hpp"
+#include "udf/core/paged_kv_layout.hpp"
+#include "udf/core/sampler.hpp"
+#include "udf/core/scratchpad.hpp"
+#include "udf/core/status.hpp"
+
+namespace udf::core {
+
+/// Opaque device-side linear projection handle (backed by CPU W4A8 or GPU Marlin/Metal).
+struct QuantLinearHandle {
+    const void* impl = nullptr;
+    std::uint32_t in_features = 0;
+    std::uint32_t out_features = 0;
+    bool has_bias = false;
+};
+
+/// Opaque device buffer reference passed between core graph planner and backend kernels.
+struct DeviceSlice {
+    void* ptr = nullptr;
+    std::size_t byte_size = 0;
+};
+
+struct ExpertWeightsHandles {
+    QuantLinearHandle gate_proj;
+    QuantLinearHandle up_proj;
+    QuantLinearHandle down_proj;
+};
+
+struct LayerWeightHandles {
+    DeviceSlice input_layernorm_w;        // [hidden_size] float/f16
+    QuantLinearHandle q_proj;
+    QuantLinearHandle k_proj;
+    QuantLinearHandle v_proj;
+    DeviceSlice q_norm_w;                 // Optional (Qwen3 QK-Norm): [head_dim]
+    DeviceSlice k_norm_w;                 // Optional (Qwen3 QK-Norm): [head_dim]
+    QuantLinearHandle o_proj;
+    DeviceSlice post_attn_layernorm_w;    // [hidden_size]
+
+    // Dense MLP weights (used when arch == Dense).
+    QuantLinearHandle gate_proj;
+    QuantLinearHandle up_proj;
+    QuantLinearHandle down_proj;
+
+    // Sparse MoE weights (used when arch == SparseMoE).
+    DeviceSlice moe_router_w;             // [num_experts, hidden_size] float
+    std::vector<ExpertWeightsHandles> experts;
+    ExpertWeightsHandles shared_expert;   // Optional (Qwen1.5-MoE)
+    DeviceSlice shared_expert_gate_w;     // Optional [hidden_size] float
+};
+
+struct ModelWeightHandles {
+    DeviceSlice embed_tokens;             // [vocab_size, hidden_size] float/f16
+    std::vector<LayerWeightHandles> layers;
+    DeviceSlice final_norm_w;             // [hidden_size]
+    DeviceSlice lm_head_w;                // [vocab_size, hidden_size] float/f16
+};
+
+/// Strictly token_id-based batch input (zero string/tokenizer coupling inside core/).
+struct StepBatchInput {
+    const std::int32_t* token_ids = nullptr;          // [num_tokens]
+    const std::int32_t* positions = nullptr;          // [num_tokens]
+    const std::int32_t* token_seq_slots = nullptr;    // [num_tokens]
+    std::uint32_t num_tokens = 0;
+
+    const std::int32_t* last_token_indices = nullptr; // [num_seqs]
+    const std::int32_t* active_seq_slots = nullptr;   // [num_seqs]
+    std::uint32_t num_seqs = 0;
+
+    // Optional history pointer per active sequence for repetition penalty.
+    const std::int32_t* const* history_ptrs = nullptr;
+    const std::uint32_t* history_lens = nullptr;
+};
+
+struct StepBatchOutput {
+    std::int32_t* sampled_token_ids = nullptr; // [num_seqs]
+    std::uint32_t num_seqs = 0;
+};
+
+/// Backend-agnostic kernel execution interface implemented by CPU/CUDA/Metal sessions.
+class IKernelExecutor {
+public:
+    virtual ~IKernelExecutor() = default;
+
+    [[nodiscard]] virtual std::size_t activation_elem_bytes() const noexcept = 0;
+
+    virtual Status embedding_lookup(const DeviceSlice& embed_table,
+                                    const std::int32_t* token_ids,
+                                    void* out_hidden,
+                                    std::uint32_t num_tokens,
+                                    std::uint32_t hidden_size) = 0;
+
+    virtual Status rmsnorm_residual(const void* x,
+                                    void* residual_io,
+                                    const DeviceSlice& weight,
+                                    void* out,
+                                    float eps,
+                                    std::uint32_t rows,
+                                    std::uint32_t hidden_size) = 0;
+
+    virtual Status linear_quant(const void* x,
+                                const QuantLinearHandle& weight,
+                                void* out,
+                                std::uint32_t batch_rows) = 0;
+
+    virtual Status qk_norm_rope_and_append_kv(
+        void* q_buf,
+        void* k_buf,
+        const void* v_buf,
+        const DeviceSlice& q_norm_w,
+        const DeviceSlice& k_norm_w,
+        void* kv_cache_k,
+        void* kv_cache_v,
+        const std::int32_t* block_table,
+        const std::int32_t* positions,
+        const std::int32_t* token_seq_slots,
+        std::uint32_t num_tokens,
+        std::uint32_t num_q_heads,
+        std::uint32_t num_kv_heads,
+        std::uint32_t head_dim,
+        std::uint32_t block_size,
+        std::uint32_t max_blocks_per_seq,
+        float rope_theta,
+        float rms_eps) = 0;
+
+    virtual Status paged_attention(const void* q_buf,
+                                   const void* kv_cache_k,
+                                   const void* kv_cache_v,
+                                   const std::int32_t* block_table,
+                                   const std::int32_t* seq_lens,
+                                   const std::int32_t* positions,
+                                   const std::int32_t* token_seq_slots,
+                                   void* attn_out,
+                                   std::uint32_t num_tokens,
+                                   std::uint32_t num_q_heads,
+                                   std::uint32_t num_kv_heads,
+                                   std::uint32_t head_dim,
+                                   std::uint32_t block_size,
+                                   std::uint32_t max_blocks_per_seq) = 0;
+
+    virtual Status swiglu(const void* gate,
+                          const void* up,
+                          void* out,
+                          std::uint32_t rows,
+                          std::uint32_t inter_dim) = 0;
+
+    virtual Status add_residual(const void* addend,
+                                void* accum_io,
+                                std::uint32_t count) = 0;
+
+    virtual Status moe_router_topk(const void* hidden,
+                                   const DeviceSlice& router_w,
+                                   std::int32_t* topk_ids_out,
+                                   float* topk_weights_out,
+                                   std::uint32_t num_tokens,
+                                   std::uint32_t hidden_size,
+                                   std::uint32_t num_experts,
+                                   std::uint32_t top_k,
+                                   bool norm_topk_prob) = 0;
+
+    virtual Status moe_grouped_forward_and_combine(
+        const void* hidden,
+        const std::vector<ExpertWeightsHandles>& experts,
+        const std::int32_t* topk_ids,
+        const float* topk_weights,
+        void* expert_gate_scratch,
+        void* expert_up_scratch,
+        void* expert_out_scratch,
+        void* out_accum,
+        std::uint32_t num_tokens,
+        std::uint32_t hidden_size,
+        std::uint32_t moe_inter_size,
+        std::uint32_t top_k) = 0;
+
+    virtual Status moe_shared_expert_add(
+        const void* hidden,
+        const ExpertWeightsHandles& shared_expert,
+        const DeviceSlice& shared_expert_gate_w,
+        void* shared_gate_scratch,
+        void* shared_up_scratch,
+        void* shared_out_scratch,
+        void* accum_io,
+        std::uint32_t num_tokens,
+        std::uint32_t hidden_size,
+        std::uint32_t shared_inter_size) = 0;
+
+    virtual Status gather_rows(const void* src,
+                               const std::int32_t* row_indices,
+                               void* dst,
+                               std::uint32_t num_rows,
+                               std::uint32_t row_elems) = 0;
+
+    virtual Status lm_head_logits(const void* hidden,
+                                  const DeviceSlice& lm_head_w,
+                                  float* logits_out,
+                                  std::uint32_t num_seqs,
+                                  std::uint32_t hidden_size,
+                                  std::uint32_t vocab_size) = 0;
+
+    virtual Status sample_batch(const float* logits,
+                                std::uint32_t num_seqs,
+                                std::uint32_t vocab_size,
+                                const std::int32_t* const* history_ptrs,
+                                const std::uint32_t* history_lens,
+                                const SamplingParams& params,
+                                std::uint64_t* rng_states,
+                                std::int32_t* sampled_ids_out) = 0;
+};
+
+/// Pure C++20 single-node MVP forward execution engine (zero dynamic allocations in step()).
+class MvpEngine {
+public:
+    Status initialize(const ModelConfig& cfg,
+                      const ModelWeightHandles& weights,
+                      IKernelExecutor* executor,
+                      std::uint32_t max_batch_tokens,
+                      std::uint32_t max_seqs,
+                      std::uint32_t max_seq_len);
+
+    /// Executes one Prefill or Decode step with zero heap allocations.
+    Status step(const StepBatchInput& input,
+                const SamplingParams& sampling,
+                StepBatchOutput& output);
+
+    /// Runs full prefill + autoregressive decode loop for sequence slot 0.
+    Result<std::vector<std::int32_t>> generate_tokens(
+        const std::vector<std::int32_t>& prompt_tokens,
+        std::uint32_t max_new_tokens,
+        const SamplingParams& sampling,
+        std::int32_t eos_token_id = -1);
+
+    [[nodiscard]] const ActivationScratchpadPlan& scratchpad_plan() const noexcept {
+        return scratch_plan_;
+    }
+    [[nodiscard]] const PagedKvPoolPlan& kv_plan() const noexcept { return kv_plan_; }
+
+private:
+    template <typename T = std::uint8_t>
+    [[nodiscard]] T* scratch_ptr(std::size_t offset) noexcept {
+        return reinterpret_cast<T*>(scratch_storage_.data() + offset);
+    }
+
+    ModelConfig cfg_;
+    ModelWeightHandles weights_;
+    IKernelExecutor* executor_ = nullptr;
+
+    ActivationScratchpadPlan scratch_plan_;
+    PagedKvPoolPlan kv_plan_;
+    PagedKvBlockAllocator kv_allocator_;
+
+    std::vector<std::uint8_t> scratch_storage_;
+    std::vector<std::uint8_t> kv_cache_k_;
+    std::vector<std::uint8_t> kv_cache_v_;
+    std::vector<std::uint64_t> rng_states_;
+
+    // Pre-allocated scratch buffers for generate_tokens convenience loop.
+    std::vector<std::int32_t> gen_history_;
+    std::vector<std::int32_t> gen_positions_;
+    std::vector<std::int32_t> gen_seq_slots_;
+    bool initialized_ = false;
+};
+
+} // namespace udf::core

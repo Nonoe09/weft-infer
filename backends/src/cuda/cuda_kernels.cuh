@@ -1,0 +1,219 @@
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace udf::backends::cuda_kernels {
+
+struct CudaQuantLinearParams {
+    std::uint32_t in_features;
+    std::uint32_t out_features;
+    std::uint32_t group_size;
+    std::uint32_t num_groups;
+    std::uint32_t batch_rows;
+    std::uint32_t asymmetric;
+    std::uint32_t has_bias;
+    std::uint32_t k_packs;
+};
+
+struct CudaFusedMultiLinearParams {
+    std::uint32_t in_features;
+    std::uint32_t total_out_features;
+    std::uint32_t q_out_features;
+    std::uint32_t k_out_features; // For Gate+Up, set k_out_features = total_out - q_out, v_out = 0
+    std::uint32_t group_size;
+    std::uint32_t num_groups;
+    std::uint32_t batch_rows;
+    std::uint32_t asymmetric;
+    std::uint32_t has_bias;
+    std::uint32_t k_packs;
+};
+
+struct CudaMoeQuantLinearParams {
+    std::uint32_t in_features;
+    std::uint32_t out_features;
+    std::uint32_t group_size;
+    std::uint32_t num_groups;
+    std::uint32_t total_slots; // num_tokens * top_k
+    std::uint32_t top_k;
+    std::uint32_t asymmetric;
+    std::uint32_t has_bias;
+    std::uint32_t k_packs;
+    std::uint32_t x_per_slot; // 0 = token-indexed (gate/up), 1 = slot-indexed (down)
+    std::uint32_t w_stride_words;
+    std::uint32_t sz_stride_elems;
+};
+
+struct CudaSampleCandidate {
+    float val;
+    std::int32_t idx;
+};
+
+struct CudaSampleDynamicMeta {
+    std::uint32_t is_greedy;
+    std::uint32_t top_k;
+    std::uint32_t num_stages;
+    std::uint32_t vocab_size;
+    float inv_temp;
+    float top_p;
+    float rep_penalty;
+    std::uint32_t pad0;
+};
+
+void launch_embed_tokens_f16(const void* embed_table_f16,
+                             const std::int32_t* token_ids,
+                             void* hidden_out_f16,
+                             std::uint32_t num_tokens,
+                             std::uint32_t hidden_size,
+                             std::uint32_t vocab_size,
+                             cudaStream_t stream);
+
+void launch_rmsnorm_residual_f16(const void* x_f16,
+                                 void* residual_f16,
+                                 const float* norm_w_f32,
+                                 void* out_f16,
+                                 std::uint32_t rows,
+                                 std::uint32_t hidden_size,
+                                 float eps,
+                                 std::uint32_t mode,
+                                 cudaStream_t stream);
+
+void launch_linear_w4a16(const std::uint32_t* w_u32,
+                         const void* scales_f16,
+                         const std::uint8_t* qzeros_u8,
+                         const float* bias_f32,
+                         const void* x_f16,
+                         void* y_f16,
+                         const CudaQuantLinearParams& p,
+                         cudaStream_t stream);
+
+void launch_linear_w4a16_fused_multi(const std::uint32_t* w_u32,
+                                     const void* scales_f16,
+                                     const std::uint8_t* qzeros_u8,
+                                     const float* bias_f32,
+                                     const void* x_f16,
+                                     void* y0_f16,
+                                     void* y1_f16,
+                                     void* y2_f16, // nullptr for 2-way Gate+Up
+                                     const CudaFusedMultiLinearParams& p,
+                                     cudaStream_t stream);
+
+void launch_qk_norm_rope_and_append_kv_f16(void* q_f16,
+                                           void* k_f16,
+                                           const void* v_f16,
+                                           const float* q_norm_w_f32,
+                                           const float* k_norm_w_f32,
+                                           void* kv_k_f16,
+                                           void* kv_v_f16,
+                                           const std::int32_t* positions,
+                                           const std::int32_t* token_seq_slots,
+                                           const std::int32_t* block_table,
+                                           std::uint32_t num_tokens,
+                                           std::uint32_t num_q_heads,
+                                           std::uint32_t num_kv_heads,
+                                           std::uint32_t head_dim,
+                                           std::uint32_t block_size,
+                                           std::uint32_t max_blocks_per_seq,
+                                           bool has_q_norm,
+                                           bool has_k_norm,
+                                           float rope_theta,
+                                           float rms_eps,
+                                           cudaStream_t stream);
+
+void launch_paged_attention_f16(const void* q_f16,
+                                const void* kv_k_f16,
+                                const void* kv_v_f16,
+                                const std::int32_t* block_table,
+                                const std::int32_t* seq_lens,
+                                const std::int32_t* positions,
+                                const std::int32_t* token_seq_slots,
+                                void* out_f16,
+                                std::uint32_t num_tokens,
+                                std::uint32_t num_q_heads,
+                                std::uint32_t num_kv_heads,
+                                std::uint32_t head_dim,
+                                std::uint32_t block_size,
+                                std::uint32_t max_blocks_per_seq,
+                                float inv_sqrt_d,
+                                cudaStream_t stream);
+
+void launch_swiglu_f16(const void* gate_f16,
+                       const void* up_f16,
+                       void* out_f16,
+                       std::uint32_t count,
+                       cudaStream_t stream);
+
+void launch_add_residual_f16(const void* addend_f16,
+                             void* accum_io_f16,
+                             std::uint32_t count,
+                             cudaStream_t stream);
+
+void launch_gather_rows_f16(const void* src_f16,
+                            const std::int32_t* row_indices,
+                            void* dst_f16,
+                            std::uint32_t num_rows,
+                            std::uint32_t row_elems,
+                            cudaStream_t stream);
+
+void launch_moe_router_topk_f32(const void* hidden_f16,
+                                const float* router_w_f32,
+                                std::int32_t* topk_ids_out,
+                                float* topk_weights_out,
+                                std::uint32_t num_tokens,
+                                std::uint32_t hidden_size,
+                                std::uint32_t num_experts,
+                                std::uint32_t top_k,
+                                bool norm_topk_prob,
+                                cudaStream_t stream);
+
+void launch_moe_linear_indirect_w4a16(const std::uint32_t* w_u32,
+                                      const void* scales_f16,
+                                      const std::uint8_t* qzeros_u8,
+                                      const float* bias_f32,
+                                      const void* x_f16,
+                                      const std::int32_t* topk_ids,
+                                      void* y_f16,
+                                      const CudaMoeQuantLinearParams& p,
+                                      cudaStream_t stream);
+
+void launch_moe_weighted_reduce_f16(const void* expert_out_f16,
+                                    const float* topk_weights,
+                                    void* accum_out_f16,
+                                    std::uint32_t num_tokens,
+                                    std::uint32_t hidden_size,
+                                    std::uint32_t top_k,
+                                    cudaStream_t stream);
+
+void launch_moe_shared_gate_combine_f16(const void* hidden_f16,
+                                        const float* gate_w_f32,
+                                        const void* shared_out_f16,
+                                        void* accum_io_f16,
+                                        std::uint32_t num_tokens,
+                                        std::uint32_t hidden_size,
+                                        bool has_gate,
+                                        cudaStream_t stream);
+
+void launch_lm_head_fp16(const void* lm_head_w_f16,
+                         const void* hidden_f16,
+                         float* logits_out_f32,
+                         std::uint32_t vocab_size,
+                         std::uint32_t hidden_size,
+                         std::uint32_t num_seqs,
+                         cudaStream_t stream);
+
+void launch_sample_unified_f32(float* logits_f32,
+                               const CudaSampleDynamicMeta* dyn_meta,
+                               const std::int32_t* rep_histories,
+                               const std::uint32_t* rep_history_lens,
+                               std::uint32_t rep_history_stride,
+                               CudaSampleCandidate* partials,
+                               std::int32_t* out_tokens,
+                               std::uint64_t* rng_states,
+                               std::uint32_t num_seqs,
+                               std::uint32_t vocab_size,
+                               std::uint32_t max_stages,
+                               cudaStream_t stream);
+
+} // namespace udf::backends::cuda_kernels

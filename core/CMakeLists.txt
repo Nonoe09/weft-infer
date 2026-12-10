@@ -1,0 +1,22 @@
+add_library(udf_core STATIC
+    src/forward_graph.cpp
+    src/hf_model_loader.cpp
+    src/json_writer.cpp
+    src/paged_kv_layout.cpp
+    src/profile_schema.cpp
+    src/roofline.cpp
+    src/safetensors.cpp
+    src/sampler.cpp
+    src/scratchpad.cpp
+    src/tokenizer.cpp
+)
+
+add_library(udf::core ALIAS udf_core)
+
+target_include_directories(udf_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+target_compile_features(udf_core PUBLIC cxx_std_20)
+udf_apply_strict_warnings(udf_core)

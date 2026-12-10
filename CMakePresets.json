@@ -1,0 +1,68 @@
+{
+  "version": 4,
+  "configurePresets": [
+    {
+      "name": "linux-release",
+      "displayName": "Linux CPU + io_uring Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UDF_ENABLE_CUDA": "AUTO",
+        "UDF_ENABLE_IO_URING": "AUTO"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-cuda-release",
+      "displayName": "Linux CUDA + io_uring Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-cuda-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UDF_ENABLE_CUDA": "ON",
+        "UDF_ENABLE_IO_URING": "AUTO"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "macos-metal-release",
+      "displayName": "macOS Apple Silicon / Metal Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/macos-metal-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UDF_ENABLE_METAL": "ON",
+        "UDF_ENABLE_CUDA": "OFF"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "windows-msvc-release",
+      "displayName": "Windows MSVC CUDA/CPU Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-msvc-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UDF_ENABLE_CUDA": "AUTO"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    }
+  ]
+}

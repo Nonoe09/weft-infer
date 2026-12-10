@@ -1,0 +1,14 @@
+build/
+cmake-build-*/
+out/
+models/
+.DS_Store
+*.o
+*.a
+*.so
+*.dylib
+*.safetensors
+profile*.json
+*.tmp
+.vscode/
+.idea/

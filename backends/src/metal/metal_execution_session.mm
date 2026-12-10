@@ -1,0 +1,2198 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "metal_kernels_embedded.hpp"
+#include "udf/backends/execution_context.hpp"
+#include "udf/core/paged_kv_layout.hpp"
+#include "udf/core/safetensors.hpp"
+#include "udf/core/scratchpad.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace udf::backends {
+
+namespace {
+
+// Must mirror backends/src/metal/metal_kernels.metal constant structs byte-for-byte.
+struct EmbedParams {
+    std::uint32_t num_tokens;
+    std::uint32_t hidden_size;
+    std::uint32_t vocab_size;
+    std::uint32_t pad0;
+};
+
+struct RmsNormParams {
+    std::uint32_t rows;
+    std::uint32_t hidden_size;
+    float eps;
+    std::uint32_t mode;
+};
+
+struct QuantLinearParams {
+    std::uint32_t in_features;
+    std::uint32_t out_features;
+    std::uint32_t group_size;
+    std::uint32_t num_groups;
+    std::uint32_t batch_rows;
+    std::uint32_t asymmetric;
+    std::uint32_t has_bias;
+    std::uint32_t k_packs;
+};
+
+struct MoeQuantLinearParams {
+    std::uint32_t in_features;
+    std::uint32_t out_features;
+    std::uint32_t group_size;
+    std::uint32_t num_groups;
+    std::uint32_t total_slots;
+    std::uint32_t top_k;
+    std::uint32_t asymmetric;
+    std::uint32_t has_bias;
+    std::uint32_t k_packs;
+    std::uint32_t x_per_slot;
+    std::uint32_t w_stride_words;
+    std::uint32_t sz_stride_elems;
+};
+
+struct QkNormRopeParams {
+    std::uint32_t num_tokens;
+    std::uint32_t num_q_heads;
+    std::uint32_t num_kv_heads;
+    std::uint32_t head_dim;
+    std::uint32_t block_size;
+    std::uint32_t max_blocks_per_seq;
+    std::uint32_t has_q_norm;
+    std::uint32_t has_k_norm;
+    float rope_theta;
+    float rms_eps;
+};
+
+struct PagedAttnParams {
+    std::uint32_t num_tokens;
+    std::uint32_t num_q_heads;
+    std::uint32_t num_kv_heads;
+    std::uint32_t head_dim;
+    std::uint32_t block_size;
+    std::uint32_t max_blocks_per_seq;
+    float inv_sqrt_d;
+    std::uint32_t pad0;
+};
+
+struct ElementwiseParams {
+    std::uint32_t count;
+    std::uint32_t hidden_size;
+    std::uint32_t top_k;
+    std::uint32_t num_experts;
+    std::uint32_t norm_topk_prob;
+    std::uint32_t pad0;
+    std::uint32_t pad1;
+    std::uint32_t pad2;
+};
+
+struct LmHeadParams {
+    std::uint32_t vocab_size;
+    std::uint32_t hidden_size;
+    std::uint32_t num_seqs;
+    std::uint32_t pad0;
+};
+
+struct SampleCandidate {
+    float val;
+    std::int32_t idx;
+};
+
+struct SampleParams {
+    std::uint32_t vocab_size;
+    std::uint32_t num_stages;
+    std::uint32_t top_k;
+    std::uint32_t seq_idx;
+    float inv_temp;
+    float top_p;
+    float rep_penalty;
+    std::uint32_t history_len;
+};
+
+std::uint16_t f32_to_fp16(float v) noexcept {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000U);
+    const std::int32_t exp = static_cast<std::int32_t>((bits >> 23) & 0xFFU) - 127;
+    const std::uint32_t mant = bits & 0x007FFFFFU;
+    if (exp == 128) {
+        return static_cast<std::uint16_t>(sign | 0x7C00U | (mant ? 1U : 0U));
+    }
+    if (exp > 15) {
+        return static_cast<std::uint16_t>(sign | 0x7BFFU);
+    }
+    if (exp < -24) {
+        return sign;
+    }
+    if (exp < -14) {
+        const std::uint32_t m = mant | 0x00800000U;
+        const std::uint32_t shift = static_cast<std::uint32_t>(-14 - exp + 13);
+        return static_cast<std::uint16_t>(sign | (m >> shift));
+    }
+    const std::uint16_t h_exp = static_cast<std::uint16_t>((exp + 15) << 10);
+    const std::uint16_t h_mant = static_cast<std::uint16_t>((mant + 0x00001000U) >> 13);
+    return static_cast<std::uint16_t>(sign | h_exp | (h_mant & 0x03FFU));
+}
+
+float fp16_to_f32(std::uint16_t h) noexcept {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1FU;
+    const std::uint32_t mant = h & 0x03FFU;
+    std::uint32_t f_bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            f_bits = sign;
+        } else {
+            std::uint32_t m = mant;
+            std::int32_t e = -14;
+            while ((m & 0x0400U) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFU;
+            f_bits = sign | (static_cast<std::uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        f_bits = sign | 0x7F800000U | (mant << 13);
+    } else {
+        f_bits = sign | ((exp + 112U) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f_bits, sizeof(out));
+    return out;
+}
+
+float bf16_to_f32(std::uint16_t b) noexcept {
+    const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+bool read_text_small(const std::string& path, std::string& out) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    ifs.seekg(0, std::ios::end);
+    const auto sz = ifs.tellg();
+    if (sz <= 0 || sz > 16 * 1024 * 1024) {
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<std::size_t>(sz));
+    ifs.read(out.data(), sz);
+    return static_cast<bool>(ifs);
+}
+
+std::uint64_t parse_u64_json_field(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const std::size_t pos = json.find(needle);
+    if (pos == std::string_view::npos) {
+        return 0;
+    }
+    std::size_t cur = json.find(':', pos + needle.size());
+    if (cur == std::string_view::npos) {
+        return 0;
+    }
+    ++cur;
+    while (cur < json.size() && std::isspace(static_cast<unsigned char>(json[cur]))) {
+        ++cur;
+    }
+    if (cur >= json.size() || !std::isdigit(static_cast<unsigned char>(json[cur]))) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(
+        std::strtoull(std::string(json.substr(cur, 24)).c_str(), nullptr, 10));
+}
+
+std::uint64_t resolve_wired_budget_bytes(id<MTLDevice> dev, const std::string& profile_path) {
+    const std::uint64_t phys_ram =
+        static_cast<std::uint64_t>(NSProcessInfo.processInfo.physicalMemory);
+    const std::uint64_t rec_ws = dev ? static_cast<std::uint64_t>(dev.recommendedMaxWorkingSetSize) : 0;
+    const std::uint64_t safe_fallback = (phys_ram * 67ULL) / 100ULL;
+    const std::uint64_t hard_cap = (phys_ram * 85ULL) / 100ULL;
+    std::uint64_t hw_limit = (rec_ws > 0) ? std::min(rec_ws, hard_cap) : safe_fallback;
+
+    std::string txt;
+    bool loaded = false;
+    if (!profile_path.empty()) {
+        loaded = read_text_small(profile_path, txt);
+    } else {
+        if (const char* env_p = std::getenv("UDF_PROFILE_PATH"); env_p && env_p[0] != '\0') {
+            loaded = read_text_small(env_p, txt);
+        }
+        if (!loaded) loaded = read_text_small("profile.json", txt);
+        if (!loaded) loaded = read_text_small("build/profile.json", txt);
+    }
+    if (loaded) {
+        const std::uint64_t prof_limit = parse_u64_json_field(txt, "unified_wired_limit_bytes");
+        if (prof_limit > 0) {
+            hw_limit = std::min(hw_limit, prof_limit);
+        }
+    }
+    return hw_limit;
+}
+
+core::Status unpack_gptq_qzeros_to_rowmajor(const std::int32_t* qzeros,
+                                            std::uint32_t num_groups,
+                                            std::uint32_t out_features,
+                                            std::uint8_t* dst_qzeros,
+                                            std::size_t dst_row_stride_elems) {
+    if (!qzeros || !dst_qzeros || (out_features % 8) != 0 || dst_row_stride_elems < num_groups) {
+        return core::Status::InvalidArgument("Invalid GPTQ qzeros dimensions");
+    }
+    const std::uint32_t n_packs = out_features / 8;
+    for (std::uint32_t g = 0; g < num_groups; ++g) {
+        for (std::uint32_t nb = 0; nb < n_packs; ++nb) {
+            const std::uint32_t word =
+                static_cast<std::uint32_t>(qzeros[static_cast<std::size_t>(g) * n_packs + nb]);
+            for (std::uint32_t c = 0; c < 8; ++c) {
+                const std::uint8_t zp =
+                    static_cast<std::uint8_t>(((word >> (c * 4U)) & 0x0FU) + 1U);
+                const std::uint32_t row = nb * 8 + c;
+                dst_qzeros[static_cast<std::size_t>(row) * dst_row_stride_elems + g] = zp;
+            }
+        }
+    }
+    return core::Status::Ok();
+}
+
+std::size_t align_up(std::size_t v, std::size_t a) noexcept {
+    return ((v + a - 1) / a) * a;
+}
+
+struct MetalQuantLinearWeight {
+    std::uint32_t in_features = 0;
+    std::uint32_t out_features = 0;
+    std::uint32_t group_size = 128;
+    core::QuantZeroMode zero_mode = core::QuantZeroMode::Symmetric8;
+    bool has_bias = false;
+
+    id<MTLBuffer> w_u32 = nil;
+    NSUInteger w_off = 0;
+    id<MTLBuffer> scales_f16 = nil;
+    NSUInteger scales_off = 0;
+    id<MTLBuffer> qzeros_u8 = nil;
+    NSUInteger qzeros_off = 0;
+    id<MTLBuffer> bias_f32 = nil;
+    NSUInteger bias_off = 0;
+
+    // Populated for expert projections so MoE grouped forward can dispatch indirectly in 1 call.
+    std::uint32_t w_stride_words = 0;
+    std::uint32_t sz_stride_elems = 0;
+};
+
+struct MetalBufferRef {
+    id<MTLBuffer> buf = nil;
+    NSUInteger offset = 0;
+    NSUInteger length = 0;
+};
+
+struct StepMetaLayout {
+    NSUInteger token_ids_off = 0;
+    NSUInteger positions_off = 0;
+    NSUInteger token_seq_slots_off = 0;
+    NSUInteger last_token_indices_off = 0;
+    NSUInteger block_table_off = 0;
+    NSUInteger seq_lens_off = 0;
+    NSUInteger out_tokens_off = 0;
+    NSUInteger rng_states_off = 0;
+    NSUInteger rep_history_off = 0;
+    NSUInteger rep_history_cap_ints = 0;
+    NSUInteger total_bytes = 0;
+};
+
+class MetalExecutionSession final : public IExecutionSession {
+public:
+    explicit MetalExecutionSession(const MetalSessionOptions& opts) : opts_(opts) {
+        @autoreleasepool {
+            dev_ = MTLCreateSystemDefaultDevice();
+            if (!dev_) {
+                init_error_ = "Metal device unavailable in current context";
+                return;
+            }
+            wired_budget_bytes_ = resolve_wired_budget_bytes(dev_, opts_.profile_path);
+            queue_ = [dev_ newCommandQueue];
+            if (!queue_) {
+                init_error_ = "Failed to create MTLCommandQueue";
+                return;
+            }
+            NSError* err = nil;
+            NSString* src = [NSString stringWithUTF8String:detail::kMetalKernelsSource];
+            lib_ = [dev_ newLibraryWithSource:src options:nil error:&err];
+            if (!lib_) {
+                init_error_ = "Failed to compile Metal kernels";
+                if (err) {
+                    init_error_ += std::string(": ") + err.localizedDescription.UTF8String;
+                }
+                return;
+            }
+
+            auto make_pso = [&](NSString* fn_name,
+                                __strong id<MTLComputePipelineState>& out_pso) -> bool {
+                id<MTLFunction> fn = [lib_ newFunctionWithName:fn_name];
+                if (!fn) {
+                    init_error_ =
+                        std::string("Missing Metal kernel function: ") + fn_name.UTF8String;
+                    return false;
+                }
+                NSError* pso_err = nil;
+                out_pso = [dev_ newComputePipelineStateWithFunction:fn error:&pso_err];
+                if (!out_pso) {
+                    init_error_ = std::string("Pipeline build failed for ") + fn_name.UTF8String;
+                    if (pso_err) {
+                        init_error_ += std::string(": ") + pso_err.localizedDescription.UTF8String;
+                    }
+                    return false;
+                }
+                return true;
+            };
+
+            const bool ok =
+                make_pso(@"udf_embed_tokens_f16", pso_embed_tokens_) &&
+                make_pso(@"udf_rmsnorm_residual_f16", pso_rmsnorm_residual_) &&
+                make_pso(@"udf_linear_w4a16_decode_m1", pso_linear_w4a16_m1_) &&
+                make_pso(@"udf_linear_w4a16_decode_mb", pso_linear_w4a16_mb_) &&
+                make_pso(@"udf_linear_w4a16_prefill", pso_linear_w4a16_prefill_) &&
+                make_pso(@"udf_qk_norm_rope_append_kv_f16", pso_qk_norm_rope_append_kv_) &&
+                make_pso(@"udf_paged_attention_f16", pso_paged_attention_) &&
+                make_pso(@"udf_swiglu_f16", pso_swiglu_) &&
+                make_pso(@"udf_add_residual_f16", pso_add_residual_) &&
+                make_pso(@"udf_gather_rows_f16", pso_gather_rows_) &&
+                make_pso(@"udf_moe_router_topk_f16", pso_moe_router_topk_) &&
+                make_pso(@"udf_moe_linear_indirect_f16", pso_moe_linear_indirect_) &&
+                make_pso(@"udf_moe_weighted_reduce_f16", pso_moe_weighted_reduce_) &&
+                make_pso(@"udf_moe_shared_gate_combine_f16", pso_moe_shared_gate_combine_) &&
+                make_pso(@"udf_lm_head_fp16_metal", pso_lm_head_) &&
+                make_pso(@"udf_apply_rep_penalty_f32", pso_apply_rep_penalty_) &&
+                make_pso(@"udf_sample_greedy_stage1_f32", pso_sample_greedy_s1_) &&
+                make_pso(@"udf_sample_greedy_stage2_f32", pso_sample_greedy_s2_) &&
+                make_pso(@"udf_sample_topk_stage1_f32", pso_sample_topk_s1_) &&
+                make_pso(@"udf_sample_topk_topp_stage2_f32", pso_sample_topk_topp_s2_);
+            if (!ok) {
+                return;
+            }
+            dummy_buf_ = [dev_ newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        }
+    }
+
+    ~MetalExecutionSession() override { abort_active_command_buffer(); }
+
+    std::string backend_name() const override { return "metal"; }
+    std::uint64_t wired_budget_bytes() const noexcept override { return wired_budget_bytes_; }
+    std::uint64_t allocated_device_bytes() const noexcept override { return allocated_bytes_; }
+    std::size_t activation_elem_bytes() const noexcept override { return sizeof(std::uint16_t); }
+
+    core::Status load_from_safetensors(const core::ModelConfig& cfg,
+                                       const core::SafetensorsWeightLoader& loader,
+                                       std::uint32_t max_batch_tokens) override {
+        if (!dev_) {
+            return core::Status::NotSupported(init_error_);
+        }
+        if (!init_error_.empty()) {
+            return core::Status::InternalError(init_error_);
+        }
+        if (auto st = core::validate_model_config(cfg); !st.ok()) {
+            return st;
+        }
+
+        abort_active_command_buffer();
+        reset_allocations();
+
+        struct LoaderGuard {
+            const core::SafetensorsWeightLoader*& slot;
+            ~LoaderGuard() { slot = nullptr; }
+        } loader_guard{active_loader_};
+        active_loader_ = &loader;
+
+        cfg_ = cfg;
+        handles_ = core::ModelWeightHandles{};
+        handles_.layers.resize(cfg.num_hidden_layers);
+        stats_ = WeightMemoryStats{};
+
+        const std::uint32_t max_seqs = std::max<std::uint32_t>(2U, opts_.max_seqs);
+        const std::uint32_t max_seq_len = std::max<std::uint32_t>(
+            max_batch_tokens + 16U, std::max<std::uint32_t>(128U, opts_.max_seq_len));
+
+        // 1. Pre-plan scratchpad, KV pool, and step metadata shared Metal buffers.
+        auto sp_res = core::ActivationScratchpadPlan::build(
+            cfg, std::max<std::uint32_t>(1U, max_batch_tokens), max_seqs, sizeof(std::uint16_t));
+        if (!sp_res.ok()) {
+            return sp_res.status();
+        }
+        scratch_plan_ = sp_res.value();
+
+        auto kv_res =
+            core::PagedKvPoolPlan::build(cfg, max_seq_len, max_seqs, 0, sizeof(std::uint16_t));
+        if (!kv_res.ok()) {
+            return kv_res.status();
+        }
+        kv_plan_ = kv_res.value();
+
+        @autoreleasepool {
+            scratch_buf_ = alloc_shared_buffer(scratch_plan_.total_bytes);
+            if (!scratch_buf_) {
+                return core::Status::NotSupported("Scratchpad exceeds unified_wired_limit_bytes");
+            }
+            const std::size_t kv_half_bytes = kv_plan_.total_kv_bytes / 2;
+            kv_k_buf_ = alloc_shared_buffer(kv_half_bytes);
+            kv_v_buf_ = alloc_shared_buffer(kv_half_bytes);
+            if (!kv_k_buf_ || !kv_v_buf_) {
+                return core::Status::NotSupported("KV cache exceeds unified_wired_limit_bytes");
+            }
+
+            // Build fixed-offset metadata buffer for integer indices, block_table, RNG, history.
+            NSUInteger cur = 0;
+            meta_layout_ = StepMetaLayout{};
+            auto alloc_meta = [&](std::size_t bytes) -> NSUInteger {
+                const NSUInteger off = static_cast<NSUInteger>(align_up(cur, 256));
+                cur = off + static_cast<NSUInteger>(std::max<std::size_t>(bytes, 16));
+                return off;
+            };
+            meta_layout_.token_ids_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+            meta_layout_.positions_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+            meta_layout_.token_seq_slots_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+            meta_layout_.last_token_indices_off = alloc_meta(max_seqs * sizeof(std::int32_t));
+            meta_layout_.block_table_off =
+                alloc_meta(static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq *
+                           sizeof(std::int32_t));
+            meta_layout_.seq_lens_off = alloc_meta(max_seqs * sizeof(std::int32_t));
+            meta_layout_.out_tokens_off = alloc_meta(max_seqs * sizeof(std::int32_t));
+            meta_layout_.rng_states_off = alloc_meta(max_seqs * sizeof(std::uint64_t));
+            meta_layout_.rep_history_cap_ints = static_cast<NSUInteger>(max_seq_len + 64U);
+            meta_layout_.rep_history_off =
+                alloc_meta(meta_layout_.rep_history_cap_ints * sizeof(std::int32_t));
+            meta_layout_.total_bytes = static_cast<NSUInteger>(align_up(cur, 256));
+
+            step_meta_buf_ = alloc_shared_buffer(meta_layout_.total_bytes);
+            // Worst-case Stage-1 sample reduction buffer: 64 TGs * 128 top-k * sizeof(SampleCandidate).
+            sample_stage_buf_ = alloc_shared_buffer(64ULL * 128ULL * sizeof(SampleCandidate));
+            if (!step_meta_buf_ || !sample_stage_buf_) {
+                return core::Status::NotSupported("Metal step metadata exceeds wired budget");
+            }
+
+            // 2. Load embeddings & tied LM head as unified FP16 shared MTLBuffer.
+            if (auto st = load_fp16_slice(loader, "model.embed_tokens.weight", handles_.embed_tokens);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = load_f32_slice("model.norm.weight", handles_.final_norm_w);
+                !st.ok()) {
+                return st;
+            }
+            if (!cfg.tie_word_embeddings && loader.find_tensor("lm_head.weight") != nullptr) {
+                if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w);
+                    !st.ok()) {
+                    return st;
+                }
+            } else {
+                handles_.lm_head_w = handles_.embed_tokens;
+            }
+
+            stats_.active_decode_weight_bytes =
+                static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
+                handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
+
+            const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
+            const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+
+            for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+                const std::string lp = "model.layers." + std::to_string(l);
+                auto& lw = handles_.layers[l];
+                std::uint64_t b_q = 0, b_k = 0, b_v = 0, b_o = 0;
+
+                if (auto st = load_f32_slice(lp + ".input_layernorm.weight", lw.input_layernorm_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = load_quant_linear(
+                        lp + ".self_attn.q_proj", cfg.hidden_size, q_dim, cfg.use_qkv_bias,
+                        lw.q_proj, b_q);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = load_quant_linear(
+                        lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim, cfg.use_qkv_bias,
+                        lw.k_proj, b_k);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = load_quant_linear(
+                        lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim, cfg.use_qkv_bias,
+                        lw.v_proj, b_v);
+                    !st.ok()) {
+                    return st;
+                }
+                if (cfg.use_qk_norm) {
+                    if (auto st =
+                            load_f32_slice(lp + ".self_attn.q_norm.weight", lw.q_norm_w);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st =
+                            load_f32_slice(lp + ".self_attn.k_norm.weight", lw.k_norm_w);
+                        !st.ok()) {
+                        return st;
+                    }
+                }
+                if (auto st = load_quant_linear(
+                        lp + ".self_attn.o_proj", q_dim, cfg.hidden_size, false, lw.o_proj, b_o);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = load_f32_slice(
+                        lp + ".post_attention_layernorm.weight", lw.post_attn_layernorm_w);
+                    !st.ok()) {
+                    return st;
+                }
+
+                stats_.active_decode_weight_bytes +=
+                    lw.input_layernorm_w.byte_size + lw.post_attn_layernorm_w.byte_size +
+                    lw.q_norm_w.byte_size + lw.k_norm_w.byte_size + b_q + b_k + b_v + b_o;
+
+                if (cfg.arch == core::ModelArchKind::Dense) {
+                    std::uint64_t b_g = 0, b_u = 0, b_d = 0;
+                    if (auto st = load_quant_linear(
+                            lp + ".mlp.gate_proj", cfg.hidden_size, cfg.intermediate_size, false,
+                            lw.gate_proj, b_g);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = load_quant_linear(
+                            lp + ".mlp.up_proj", cfg.hidden_size, cfg.intermediate_size, false,
+                            lw.up_proj, b_u);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = load_quant_linear(
+                            lp + ".mlp.down_proj", cfg.intermediate_size, cfg.hidden_size, false,
+                            lw.down_proj, b_d);
+                        !st.ok()) {
+                        return st;
+                    }
+                    stats_.active_decode_weight_bytes += b_g + b_u + b_d;
+                } else {
+                    if (auto st = load_f32_slice(lp + ".mlp.gate.weight", lw.moe_router_w);
+                        !st.ok()) {
+                        return st;
+                    }
+                    stats_.active_decode_weight_bytes += lw.moe_router_w.byte_size;
+
+                    std::uint64_t ex_active = 0;
+                    if (auto st = load_moe_experts_layer(lp, l, lw.experts, ex_active); !st.ok()) {
+                        return st;
+                    }
+                    stats_.active_decode_weight_bytes +=
+                        static_cast<std::uint64_t>(cfg.num_experts_per_tok) * ex_active;
+
+                    if (cfg.shared_expert_intermediate_size > 0) {
+                        std::uint64_t sg = 0, su = 0, sd = 0;
+                        const std::string sp = lp + ".mlp.shared_expert";
+                        if (auto st = load_quant_linear(
+                                sp + ".gate_proj", cfg.hidden_size,
+                                cfg.shared_expert_intermediate_size, false,
+                                lw.shared_expert.gate_proj, sg);
+                            !st.ok()) {
+                            return st;
+                        }
+                        if (auto st = load_quant_linear(
+                                sp + ".up_proj", cfg.hidden_size,
+                                cfg.shared_expert_intermediate_size, false,
+                                lw.shared_expert.up_proj, su);
+                            !st.ok()) {
+                            return st;
+                        }
+                        if (auto st = load_quant_linear(
+                                sp + ".down_proj", cfg.shared_expert_intermediate_size,
+                                cfg.hidden_size, false, lw.shared_expert.down_proj, sd);
+                            !st.ok()) {
+                            return st;
+                        }
+                        stats_.active_decode_weight_bytes += sg + su + sd;
+                        if (loader.find_tensor(lp + ".mlp.shared_expert_gate.weight") != nullptr) {
+                            if (auto st = load_f32_slice(lp + ".mlp.shared_expert_gate.weight",
+                                                         lw.shared_expert_gate_w);
+                                !st.ok()) {
+                                return st;
+                            }
+                            stats_.active_decode_weight_bytes += lw.shared_expert_gate_w.byte_size;
+                        }
+                    }
+                }
+            }
+        }
+        return core::Status::Ok();
+    }
+
+    const core::ModelWeightHandles& model_weights() const noexcept override { return handles_; }
+    WeightMemoryStats weight_stats() const noexcept override { return stats_; }
+
+    core::Status copy_last_step_logits(float* dst, std::size_t num_floats) const override {
+        if (!dst || !scratch_buf_ || num_floats == 0 ||
+            last_lm_logits_floats_ < num_floats ||
+            last_lm_logits_off_ + num_floats * sizeof(float) > scratch_buf_.length) {
+            return core::Status::InvalidArgument("No valid Metal logits snapshot available");
+        }
+        const auto* src = reinterpret_cast<const std::uint8_t*>(scratch_buf_.contents) +
+                          last_lm_logits_off_;
+        std::memcpy(dst, src, num_floats * sizeof(float));
+        return core::Status::Ok();
+    }
+
+    // -------------------------------------------------------------------------
+    // IKernelExecutor Step Pipeline (Single CommandBuffer + Single Encoder)
+    // -------------------------------------------------------------------------
+    core::Status embedding_lookup(const core::DeviceSlice& embed_table,
+                                  const std::int32_t* token_ids,
+                                  void* out_hidden,
+                                  std::uint32_t num_tokens,
+                                  std::uint32_t hidden_size) override {
+        if (!dev_ || !scratch_buf_) {
+            return core::Status::NotSupported("MetalExecutionSession not initialized");
+        }
+        if (num_tokens > scratch_plan_.max_tokens) {
+            return core::Status::InvalidArgument("num_tokens exceeds Metal scratchpad capacity");
+        }
+        const auto embed_ref = lookup_device_slice(embed_table);
+        if (!embed_ref.buf) {
+            return core::Status::InvalidArgument("Unknown embed_tokens DeviceSlice");
+        }
+
+        abort_active_command_buffer();
+        host_scratch_base_ = static_cast<const std::uint8_t*>(out_hidden);
+        step_active_ = true;
+        pending_embed_residual_mirror_ = true;
+        cur_layer_idx_ = 0;
+        kv_meta_copied_this_step_ = false;
+
+        std::memcpy(
+            reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents) + meta_layout_.token_ids_off,
+            token_ids, static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+
+        @autoreleasepool {
+            active_cmd_ = [queue_ commandBufferWithUnretainedReferences];
+            if (!active_cmd_) {
+                step_active_ = false;
+                return core::Status::InternalError("Failed to create MTLCommandBuffer");
+            }
+            active_enc_ =
+                [active_cmd_ computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            if (!active_enc_) {
+                active_cmd_ = nil;
+                step_active_ = false;
+                return core::Status::InternalError("Failed to create MTLComputeCommandEncoder");
+            }
+        }
+        hazard_tracker_.reset();
+
+        const BufferSpan reads[1] = {{kBufStepMeta, meta_layout_.token_ids_off,
+                                      static_cast<NSUInteger>(num_tokens) * sizeof(std::int32_t)}};
+        const BufferSpan writes[1] = {{kBufScratch, 0,
+                                       static_cast<NSUInteger>(num_tokens) * hidden_size *
+                                           sizeof(std::uint16_t)}};
+        sync_and_record(active_enc_, reads, 1, writes, 1);
+
+        EmbedParams p{num_tokens, hidden_size, cfg_.vocab_size, 0};
+        [active_enc_ setComputePipelineState:pso_embed_tokens_];
+        [active_enc_ setBuffer:embed_ref.buf offset:embed_ref.offset atIndex:0];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_ids_off atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:0 atIndex:2];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:3];
+        const NSUInteger tg_x = std::min<NSUInteger>(256, pso_embed_tokens_.maxTotalThreadsPerThreadgroup);
+        [active_enc_ dispatchThreads:MTLSizeMake(hidden_size, num_tokens, 1)
+               threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status rmsnorm_residual(const void* x_ptr,
+                                  void* residual_io_ptr,
+                                  const core::DeviceSlice& weight,
+                                  void* out_ptr,
+                                  float eps,
+                                  std::uint32_t rows,
+                                  std::uint32_t hidden_size) override {
+        const auto norm_ref = lookup_device_slice(weight);
+        if (!norm_ref.buf) {
+            return abort_with(core::Status::InvalidArgument("Unknown norm weight DeviceSlice"));
+        }
+
+        NSUInteger x_off = 0, res_off = 0, out_off = 0;
+        if (!resolve_scratch_offset(out_ptr, out_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds scratch out_ptr"));
+        }
+
+        RmsNormParams p{rows, hidden_size, eps, 0U};
+        if (residual_io_ptr != nullptr) {
+            if (!resolve_scratch_offset(x_ptr, x_off) ||
+                !resolve_scratch_offset(residual_io_ptr, res_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds rmsnorm ptr"));
+            }
+            p.mode = 1U;
+        } else if (pending_embed_residual_mirror_) {
+            // MvpEngine mirrors hidden_state (offset 0) -> residual on CPU right before layer 0.
+            // Fusing mirror into layer 0's first RMSNorm preserves single-CommandBuffer execution.
+            if (!resolve_scratch_offset(x_ptr, res_off)) {
+                return abort_with(core::Status::InvalidArgument("Invalid residual target ptr"));
+            }
+            x_off = 0;
+            p.mode = 2U;
+            pending_embed_residual_mirror_ = false;
+        } else {
+            if (!resolve_scratch_offset(x_ptr, x_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds rmsnorm x_ptr"));
+            }
+            res_off = x_off;
+            p.mode = 0U;
+        }
+
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone rmsnorm outside MvpEngine::step");
+        }
+
+        const NSUInteger vec_bytes =
+            static_cast<NSUInteger>(rows) * hidden_size * sizeof(std::uint16_t);
+        const BufferSpan reads[2] = {{kBufScratch, x_off, vec_bytes},
+                                     {kBufScratch, res_off, vec_bytes}};
+        const BufferSpan writes[2] = {{kBufScratch, out_off, vec_bytes},
+                                      {kBufScratch, res_off, vec_bytes}};
+        sync_and_record(active_enc_, reads, (p.mode == 1U) ? 2U : 1U, writes,
+                        (p.mode == 0U) ? 1U : 2U);
+
+        [active_enc_ setComputePipelineState:pso_rmsnorm_residual_];
+        [active_enc_ setBuffer:scratch_buf_ offset:x_off atIndex:0];
+        [active_enc_ setBuffer:scratch_buf_ offset:res_off atIndex:1];
+        [active_enc_ setBuffer:norm_ref.buf offset:norm_ref.offset atIndex:2];
+        [active_enc_ setBuffer:scratch_buf_ offset:out_off atIndex:3];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:4];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status linear_quant(const void* x_ptr,
+                              const core::QuantLinearHandle& weight,
+                              void* out_ptr,
+                              std::uint32_t batch_rows) override {
+        const auto* mw = static_cast<const MetalQuantLinearWeight*>(weight.impl);
+        if (!mw) {
+            return abort_with(core::Status::InvalidArgument("Null MetalQuantLinearWeight handle"));
+        }
+
+        const bool asym = (mw->zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+        QuantLinearParams p{
+            mw->in_features,
+            mw->out_features,
+            mw->group_size,
+            mw->in_features / mw->group_size,
+            batch_rows,
+            asym ? 1U : 0U,
+            mw->has_bias ? 1U : 0U,
+            mw->in_features / 8U,
+        };
+
+        auto encode_linear = [&](id<MTLComputeCommandEncoder> enc,
+                                 id<MTLBuffer> x_buf, NSUInteger x_off,
+                                 id<MTLBuffer> y_buf, NSUInteger y_off) {
+            if (batch_rows == 1) {
+                [enc setComputePipelineState:pso_linear_w4a16_m1_];
+                [enc setBuffer:mw->w_u32 offset:mw->w_off atIndex:0];
+                [enc setBuffer:mw->scales_f16 offset:mw->scales_off atIndex:1];
+                [enc setBuffer:(mw->qzeros_u8 ? mw->qzeros_u8 : dummy_buf_)
+                        offset:mw->qzeros_off
+                       atIndex:2];
+                [enc setBuffer:(mw->bias_f32 ? mw->bias_f32 : dummy_buf_)
+                        offset:mw->bias_off
+                       atIndex:3];
+                [enc setBuffer:x_buf offset:x_off atIndex:4];
+                [enc setBuffer:y_buf offset:y_off atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                const NSUInteger tgs = (mw->out_features + 15U) / 16U;
+                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (batch_rows <= 8) {
+                [enc setComputePipelineState:pso_linear_w4a16_mb_];
+                [enc setBuffer:mw->w_u32 offset:mw->w_off atIndex:0];
+                [enc setBuffer:mw->scales_f16 offset:mw->scales_off atIndex:1];
+                [enc setBuffer:(mw->qzeros_u8 ? mw->qzeros_u8 : dummy_buf_)
+                        offset:mw->qzeros_off
+                       atIndex:2];
+                [enc setBuffer:(mw->bias_f32 ? mw->bias_f32 : dummy_buf_)
+                        offset:mw->bias_off
+                       atIndex:3];
+                [enc setBuffer:x_buf offset:x_off atIndex:4];
+                [enc setBuffer:y_buf offset:y_off atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                const NSUInteger tgs = (mw->out_features + 7U) / 8U;
+                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_linear_w4a16_prefill_];
+                [enc setBuffer:mw->w_u32 offset:mw->w_off atIndex:0];
+                [enc setBuffer:mw->scales_f16 offset:mw->scales_off atIndex:1];
+                [enc setBuffer:(mw->qzeros_u8 ? mw->qzeros_u8 : dummy_buf_)
+                        offset:mw->qzeros_off
+                       atIndex:2];
+                [enc setBuffer:(mw->bias_f32 ? mw->bias_f32 : dummy_buf_)
+                        offset:mw->bias_off
+                       atIndex:3];
+                [enc setBuffer:x_buf offset:x_off atIndex:4];
+                [enc setBuffer:y_buf offset:y_off atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                const NSUInteger tx = (mw->out_features + 15U) / 16U;
+                const NSUInteger ty = (batch_rows + 15U) / 16U;
+                [enc dispatchThreadgroups:MTLSizeMake(tx, ty, 1)
+                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            }
+        };
+
+        if (step_active_) {
+            NSUInteger x_off = 0, out_off = 0;
+            if (!resolve_scratch_offset(x_ptr, x_off) || !resolve_scratch_offset(out_ptr, out_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds linear_quant ptr"));
+            }
+            const BufferSpan reads[1] = {
+                {kBufScratch, x_off,
+                 static_cast<NSUInteger>(batch_rows) * mw->in_features * sizeof(std::uint16_t)}};
+            const BufferSpan writes[1] = {
+                {kBufScratch, out_off,
+                 static_cast<NSUInteger>(batch_rows) * mw->out_features * sizeof(std::uint16_t)}};
+            sync_and_record(active_enc_, reads, 1, writes, 1);
+            encode_linear(active_enc_, scratch_buf_, x_off, scratch_buf_, out_off);
+            return core::Status::Ok();
+        }
+
+        // Standalone synchronous fallback (expects FP16 x / out buffers for unit testing).
+        @autoreleasepool {
+            const std::size_t in_bytes =
+                static_cast<std::size_t>(batch_rows) * mw->in_features * sizeof(std::uint16_t);
+            const std::size_t out_bytes =
+                static_cast<std::size_t>(batch_rows) * mw->out_features * sizeof(std::uint16_t);
+            id<MTLBuffer> xb = [dev_ newBufferWithLength:in_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> yb = [dev_ newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
+            std::memcpy(xb.contents, x_ptr, in_bytes);
+            id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            encode_linear(enc, xb, 0, yb, 0);
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            std::memcpy(out_ptr, yb.contents, out_bytes);
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status qk_norm_rope_and_append_kv(void* q_buf_ptr,
+                                            void* k_buf_ptr,
+                                            const void* v_buf_ptr,
+                                            const core::DeviceSlice& q_norm_w,
+                                            const core::DeviceSlice& k_norm_w,
+                                            void* kv_cache_k_ptr,
+                                            void* kv_cache_v_ptr,
+                                            const std::int32_t* block_table,
+                                            const std::int32_t* positions,
+                                            const std::int32_t* token_seq_slots,
+                                            std::uint32_t num_tokens,
+                                            std::uint32_t num_q_heads,
+                                            std::uint32_t num_kv_heads,
+                                            std::uint32_t head_dim,
+                                            std::uint32_t block_size,
+                                            std::uint32_t max_blocks_per_seq,
+                                            float rope_theta,
+                                            float rms_eps) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone qk_norm_rope outside step");
+        }
+        NSUInteger q_off = 0, k_off = 0, v_off = 0;
+        if (!resolve_scratch_offset(q_buf_ptr, q_off) ||
+            !resolve_scratch_offset(k_buf_ptr, k_off) ||
+            !resolve_scratch_offset(v_buf_ptr, v_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds q/k/v scratch ptr"));
+        }
+
+        if (cur_layer_idx_ == 0) {
+            host_kv_k_base_ = static_cast<const std::uint8_t*>(kv_cache_k_ptr);
+            host_kv_v_base_ = static_cast<const std::uint8_t*>(kv_cache_v_ptr);
+            host_kv_latched_ = true;
+        }
+        NSUInteger kv_k_off = 0, kv_v_off = 0;
+        if (!resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
+            return abort_with(core::Status::InvalidArgument("KV cache offset exceeds Metal pool"));
+        }
+
+        if (!kv_meta_copied_this_step_) {
+            if (max_blocks_per_seq > kv_plan_.max_blocks_per_seq) {
+                return abort_with(core::Status::InvalidArgument(
+                    "MvpEngine max_blocks_per_seq exceeds MetalSessionOptions::max_seq_len"));
+            }
+            std::uint32_t max_slot = 0;
+            for (std::uint32_t t = 0; t < num_tokens; ++t) {
+                if (token_seq_slots[t] < 0 ||
+                    static_cast<std::uint32_t>(token_seq_slots[t]) >= kv_plan_.max_seqs) {
+                    return abort_with(core::Status::InvalidArgument("seq_slot out of Metal bounds"));
+                }
+                max_slot = std::max(max_slot, static_cast<std::uint32_t>(token_seq_slots[t]));
+            }
+            auto* meta_base = reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents);
+            std::memcpy(meta_base + meta_layout_.positions_off, positions,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            std::memcpy(meta_base + meta_layout_.token_seq_slots_off, token_seq_slots,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            std::memcpy(meta_base + meta_layout_.block_table_off, block_table,
+                        static_cast<std::size_t>(max_slot + 1U) * max_blocks_per_seq *
+                            sizeof(std::int32_t));
+            kv_max_seq_slots_this_step_ = max_slot + 1U;
+            kv_meta_copied_this_step_ = true;
+        }
+
+        const auto qn_ref = q_norm_w.ptr ? lookup_device_slice(q_norm_w) : MetalBufferRef{};
+        const auto kn_ref = k_norm_w.ptr ? lookup_device_slice(k_norm_w) : MetalBufferRef{};
+        QkNormRopeParams p{
+            num_tokens,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            max_blocks_per_seq,
+            (qn_ref.buf != nil) ? 1U : 0U,
+            (kn_ref.buf != nil) ? 1U : 0U,
+            rope_theta,
+            rms_eps,
+        };
+
+        const NSUInteger q_bytes =
+            static_cast<NSUInteger>(num_tokens) * num_q_heads * head_dim * sizeof(std::uint16_t);
+        const NSUInteger kv_token_bytes =
+            static_cast<NSUInteger>(num_tokens) * num_kv_heads * head_dim * sizeof(std::uint16_t);
+        const BufferSpan reads[3] = {
+            {kBufScratch, q_off, q_bytes},
+            {kBufScratch, k_off, kv_token_bytes},
+            {kBufScratch, v_off, kv_token_bytes},
+        };
+        const BufferSpan writes[4] = {
+            {kBufScratch, q_off, q_bytes},
+            {kBufScratch, k_off, kv_token_bytes},
+            {kBufKvK, kv_k_off, 1},
+            {kBufKvV, kv_v_off, 1},
+        };
+        sync_and_record(active_enc_, reads, 3, writes, 4);
+
+        [active_enc_ setComputePipelineState:pso_qk_norm_rope_append_kv_];
+        [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:0];
+        [active_enc_ setBuffer:scratch_buf_ offset:k_off atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:v_off atIndex:2];
+        [active_enc_ setBuffer:(qn_ref.buf ? qn_ref.buf : dummy_buf_) offset:qn_ref.offset atIndex:3];
+        [active_enc_ setBuffer:(kn_ref.buf ? kn_ref.buf : dummy_buf_) offset:kn_ref.offset atIndex:4];
+        [active_enc_ setBuffer:kv_k_buf_ offset:kv_k_off atIndex:5];
+        [active_enc_ setBuffer:kv_v_buf_ offset:kv_v_off atIndex:6];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_off atIndex:7];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_seq_slots_off atIndex:8];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.block_table_off atIndex:9];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:10];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(num_q_heads + num_kv_heads, num_tokens, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status paged_attention(const void* q_buf_ptr,
+                                 const void* kv_cache_k_ptr,
+                                 const void* kv_cache_v_ptr,
+                                 const std::int32_t* /*block_table*/,
+                                 const std::int32_t* seq_lens,
+                                 const std::int32_t* /*positions*/,
+                                 const std::int32_t* /*token_seq_slots*/,
+                                 void* attn_out_ptr,
+                                 std::uint32_t num_tokens,
+                                 std::uint32_t num_q_heads,
+                                 std::uint32_t num_kv_heads,
+                                 std::uint32_t head_dim,
+                                 std::uint32_t block_size,
+                                 std::uint32_t max_blocks_per_seq) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone paged_attention outside step");
+        }
+        NSUInteger q_off = 0, out_off = 0, kv_k_off = 0, kv_v_off = 0;
+        if (!resolve_scratch_offset(q_buf_ptr, q_off) ||
+            !resolve_scratch_offset(attn_out_ptr, out_off) ||
+            !resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds paged_attention ptr"));
+        }
+
+        if (cur_layer_idx_ == 0) {
+            std::memcpy(
+                reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents) +
+                    meta_layout_.seq_lens_off,
+                seq_lens, static_cast<std::size_t>(kv_max_seq_slots_this_step_) * sizeof(std::int32_t));
+        }
+
+        PagedAttnParams p{
+            num_tokens,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            max_blocks_per_seq,
+            1.0f / std::sqrt(static_cast<float>(head_dim)),
+            0U,
+        };
+
+        const NSUInteger q_bytes =
+            static_cast<NSUInteger>(num_tokens) * num_q_heads * head_dim * sizeof(std::uint16_t);
+        const BufferSpan reads[3] = {
+            {kBufScratch, q_off, q_bytes},
+            {kBufKvK, kv_k_off, 1},
+            {kBufKvV, kv_v_off, 1},
+        };
+        const BufferSpan writes[1] = {{kBufScratch, out_off, q_bytes}};
+        sync_and_record(active_enc_, reads, 3, writes, 1);
+
+        [active_enc_ setComputePipelineState:pso_paged_attention_];
+        [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:0];
+        [active_enc_ setBuffer:kv_k_buf_ offset:kv_k_off atIndex:1];
+        [active_enc_ setBuffer:kv_v_buf_ offset:kv_v_off atIndex:2];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.block_table_off atIndex:3];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.seq_lens_off atIndex:4];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_off atIndex:5];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_seq_slots_off atIndex:6];
+        [active_enc_ setBuffer:scratch_buf_ offset:out_off atIndex:7];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:8];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(num_q_heads, num_tokens, 1)
+                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        ++cur_layer_idx_;
+        return core::Status::Ok();
+    }
+
+    core::Status swiglu(const void* gate_ptr,
+                        const void* up_ptr,
+                        void* out_ptr,
+                        std::uint32_t rows,
+                        std::uint32_t inter_dim) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone swiglu outside step");
+        }
+        NSUInteger g_off = 0, u_off = 0, o_off = 0;
+        if (!resolve_scratch_offset(gate_ptr, g_off) || !resolve_scratch_offset(up_ptr, u_off) ||
+            !resolve_scratch_offset(out_ptr, o_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds swiglu ptr"));
+        }
+        const std::uint32_t count = rows * inter_dim;
+        const NSUInteger bytes = static_cast<NSUInteger>(count) * sizeof(std::uint16_t);
+        const BufferSpan reads[2] = {{kBufScratch, g_off, bytes}, {kBufScratch, u_off, bytes}};
+        const BufferSpan writes[1] = {{kBufScratch, o_off, bytes}};
+        sync_and_record(active_enc_, reads, 2, writes, 1);
+
+        ElementwiseParams p{count, 0, 0, 0, 0, 0, 0, 0};
+        [active_enc_ setComputePipelineState:pso_swiglu_];
+        [active_enc_ setBuffer:scratch_buf_ offset:g_off atIndex:0];
+        [active_enc_ setBuffer:scratch_buf_ offset:u_off atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:o_off atIndex:2];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:3];
+        const NSUInteger tg = std::min<NSUInteger>(256, pso_swiglu_.maxTotalThreadsPerThreadgroup);
+        [active_enc_ dispatchThreads:MTLSizeMake(count, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status add_residual(const void* addend_ptr,
+                              void* accum_io_ptr,
+                              std::uint32_t count) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone add_residual outside step");
+        }
+        NSUInteger add_off = 0, acc_off = 0;
+        if (!resolve_scratch_offset(addend_ptr, add_off) ||
+            !resolve_scratch_offset(accum_io_ptr, acc_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds add_residual ptr"));
+        }
+        const NSUInteger bytes = static_cast<NSUInteger>(count) * sizeof(std::uint16_t);
+        const BufferSpan reads[2] = {{kBufScratch, add_off, bytes}, {kBufScratch, acc_off, bytes}};
+        const BufferSpan writes[1] = {{kBufScratch, acc_off, bytes}};
+        sync_and_record(active_enc_, reads, 2, writes, 1);
+
+        ElementwiseParams p{count, 0, 0, 0, 0, 0, 0, 0};
+        [active_enc_ setComputePipelineState:pso_add_residual_];
+        [active_enc_ setBuffer:scratch_buf_ offset:add_off atIndex:0];
+        [active_enc_ setBuffer:scratch_buf_ offset:acc_off atIndex:1];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:2];
+        const NSUInteger tg =
+            std::min<NSUInteger>(256, pso_add_residual_.maxTotalThreadsPerThreadgroup);
+        [active_enc_ dispatchThreads:MTLSizeMake(count, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status moe_router_topk(const void* hidden_ptr,
+                                   const core::DeviceSlice& router_w,
+                                   std::int32_t* topk_ids_out,
+                                   float* topk_weights_out,
+                                   std::uint32_t num_tokens,
+                                   std::uint32_t hidden_size,
+                                   std::uint32_t num_experts,
+                                   std::uint32_t top_k,
+                                   bool norm_topk_prob) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone moe_router_topk outside step");
+        }
+        if (num_experts > 256) {
+            return abort_with(core::Status::NotSupported("Metal MoE router supports <= 256 experts"));
+        }
+        const auto rw_ref = lookup_device_slice(router_w);
+        NSUInteger h_off = 0, ids_off = 0, w_off = 0;
+        if (!rw_ref.buf || !resolve_scratch_offset(hidden_ptr, h_off) ||
+            !resolve_scratch_offset(topk_ids_out, ids_off) ||
+            !resolve_scratch_offset(topk_weights_out, w_off)) {
+            return abort_with(core::Status::InvalidArgument("Invalid moe_router_topk buffers"));
+        }
+        const BufferSpan reads[1] = {
+            {kBufScratch, h_off,
+             static_cast<NSUInteger>(num_tokens) * hidden_size * sizeof(std::uint16_t)}};
+        const BufferSpan writes[2] = {
+            {kBufScratch, ids_off,
+             static_cast<NSUInteger>(num_tokens) * top_k * sizeof(std::int32_t)},
+            {kBufScratch, w_off, static_cast<NSUInteger>(num_tokens) * top_k * sizeof(float)},
+        };
+        sync_and_record(active_enc_, reads, 1, writes, 2);
+
+        ElementwiseParams p{
+            num_tokens, hidden_size, top_k, num_experts, norm_topk_prob ? 1U : 0U, 0, 0, 0};
+        [active_enc_ setComputePipelineState:pso_moe_router_topk_];
+        [active_enc_ setBuffer:scratch_buf_ offset:h_off atIndex:0];
+        [active_enc_ setBuffer:rw_ref.buf offset:rw_ref.offset atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:ids_off atIndex:2];
+        [active_enc_ setBuffer:scratch_buf_ offset:w_off atIndex:3];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:4];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(num_tokens, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status moe_grouped_forward_and_combine(
+        const void* hidden_ptr,
+        const std::vector<core::ExpertWeightsHandles>& experts,
+        const std::int32_t* topk_ids,
+        const float* topk_weights,
+        void* expert_gate_scratch,
+        void* expert_up_scratch,
+        void* expert_out_scratch,
+        void* out_accum,
+        std::uint32_t num_tokens,
+        std::uint32_t hidden_size,
+        std::uint32_t moe_inter_size,
+        std::uint32_t top_k) override {
+        if (!step_active_ || experts.empty()) {
+            return abort_with(core::Status::InvalidArgument("Invalid MoE grouped forward state"));
+        }
+        NSUInteger h_off = 0, ids_off = 0, tw_off = 0, eg_off = 0, eu_off = 0, eo_off = 0,
+                   acc_off = 0;
+        if (!resolve_scratch_offset(hidden_ptr, h_off) ||
+            !resolve_scratch_offset(topk_ids, ids_off) ||
+            !resolve_scratch_offset(topk_weights, tw_off) ||
+            !resolve_scratch_offset(expert_gate_scratch, eg_off) ||
+            !resolve_scratch_offset(expert_up_scratch, eu_off) ||
+            !resolve_scratch_offset(expert_out_scratch, eo_off) ||
+            !resolve_scratch_offset(out_accum, acc_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds MoE scratch ptr"));
+        }
+
+        const auto* gw0 = static_cast<const MetalQuantLinearWeight*>(experts[0].gate_proj.impl);
+        const auto* uw0 = static_cast<const MetalQuantLinearWeight*>(experts[0].up_proj.impl);
+        const auto* dw0 = static_cast<const MetalQuantLinearWeight*>(experts[0].down_proj.impl);
+        if (!gw0 || !uw0 || !dw0) {
+            return abort_with(core::Status::InvalidArgument("Null MoE expert Metal handle"));
+        }
+
+        const std::uint32_t total_slots = num_tokens * top_k;
+        auto encode_moe_proj = [&](const MetalQuantLinearWeight* mw, NSUInteger x_off,
+                                   NSUInteger y_off, std::uint32_t x_per_slot) {
+            const bool asym = (mw->zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+            MoeQuantLinearParams mp{
+                mw->in_features,
+                mw->out_features,
+                mw->group_size,
+                mw->in_features / mw->group_size,
+                total_slots,
+                top_k,
+                asym ? 1U : 0U,
+                mw->has_bias ? 1U : 0U,
+                mw->in_features / 8U,
+                x_per_slot,
+                mw->w_stride_words,
+                mw->sz_stride_elems,
+            };
+            const std::uint32_t x_rows = (x_per_slot != 0U) ? total_slots : num_tokens;
+            const BufferSpan reads[2] = {
+                {kBufScratch, x_off,
+                 static_cast<NSUInteger>(x_rows) * mw->in_features * sizeof(std::uint16_t)},
+                {kBufScratch, ids_off,
+                 static_cast<NSUInteger>(total_slots) * sizeof(std::int32_t)},
+            };
+            const BufferSpan writes[1] = {
+                {kBufScratch, y_off,
+                 static_cast<NSUInteger>(total_slots) * mw->out_features * sizeof(std::uint16_t)},
+            };
+            sync_and_record(active_enc_, reads, 2, writes, 1);
+            [active_enc_ setComputePipelineState:pso_moe_linear_indirect_];
+            [active_enc_ setBuffer:mw->w_u32 offset:0 atIndex:0];
+            [active_enc_ setBuffer:mw->scales_f16 offset:0 atIndex:1];
+            [active_enc_ setBuffer:(mw->qzeros_u8 ? mw->qzeros_u8 : dummy_buf_) offset:0 atIndex:2];
+            [active_enc_ setBuffer:(mw->bias_f32 ? mw->bias_f32 : dummy_buf_) offset:0 atIndex:3];
+            [active_enc_ setBuffer:scratch_buf_ offset:x_off atIndex:4];
+            [active_enc_ setBuffer:scratch_buf_ offset:ids_off atIndex:5];
+            [active_enc_ setBuffer:scratch_buf_ offset:y_off atIndex:6];
+            [active_enc_ setBytes:&mp length:sizeof(mp) atIndex:7];
+            [active_enc_ dispatchThreadgroups:MTLSizeMake((mw->out_features + 3U) / 4U, total_slots, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        // 1. gate_proj + up_proj indirectly indexed via topk_ids on GPU.
+        encode_moe_proj(gw0, h_off, eg_off, 0U);
+        encode_moe_proj(uw0, h_off, eu_off, 0U);
+
+        // 2. SwiGLU across [total_slots, moe_inter_size].
+        if (auto st = swiglu(expert_gate_scratch, expert_up_scratch, expert_gate_scratch,
+                             total_slots, moe_inter_size);
+            !st.ok()) {
+            return st;
+        }
+
+        // 3. down_proj indirectly indexed via topk_ids -> expert_out_scratch.
+        encode_moe_proj(dw0, eg_off, eo_off, 1U);
+
+        // 4. Weighted expert combine -> out_accum.
+        const BufferSpan reduce_reads[2] = {
+            {kBufScratch, eo_off,
+             static_cast<NSUInteger>(total_slots) * hidden_size * sizeof(std::uint16_t)},
+            {kBufScratch, tw_off, static_cast<NSUInteger>(total_slots) * sizeof(float)},
+        };
+        const BufferSpan reduce_writes[1] = {
+            {kBufScratch, acc_off,
+             static_cast<NSUInteger>(num_tokens) * hidden_size * sizeof(std::uint16_t)},
+        };
+        sync_and_record(active_enc_, reduce_reads, 2, reduce_writes, 1);
+
+        ElementwiseParams rp{num_tokens, hidden_size, top_k, 0, 0, 0, 0, 0};
+        [active_enc_ setComputePipelineState:pso_moe_weighted_reduce_];
+        [active_enc_ setBuffer:scratch_buf_ offset:eo_off atIndex:0];
+        [active_enc_ setBuffer:scratch_buf_ offset:tw_off atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:acc_off atIndex:2];
+        [active_enc_ setBytes:&rp length:sizeof(rp) atIndex:3];
+        const NSUInteger tg =
+            std::min<NSUInteger>(256, pso_moe_weighted_reduce_.maxTotalThreadsPerThreadgroup);
+        [active_enc_ dispatchThreads:MTLSizeMake(hidden_size, num_tokens, 1)
+               threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status moe_shared_expert_add(const void* hidden_ptr,
+                                       const core::ExpertWeightsHandles& shared_expert,
+                                       const core::DeviceSlice& shared_expert_gate_w,
+                                       void* shared_gate_scratch,
+                                       void* shared_up_scratch,
+                                       void* shared_out_scratch,
+                                       void* accum_io_ptr,
+                                       std::uint32_t num_tokens,
+                                       std::uint32_t hidden_size,
+                                       std::uint32_t shared_inter_size) override {
+        if (auto st = linear_quant(
+                hidden_ptr, shared_expert.gate_proj, shared_gate_scratch, num_tokens);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = linear_quant(
+                hidden_ptr, shared_expert.up_proj, shared_up_scratch, num_tokens);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = swiglu(shared_gate_scratch, shared_up_scratch, shared_gate_scratch,
+                             num_tokens, shared_inter_size);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = linear_quant(
+                shared_gate_scratch, shared_expert.down_proj, shared_out_scratch, num_tokens);
+            !st.ok()) {
+            return st;
+        }
+
+        NSUInteger h_off = 0, so_off = 0, acc_off = 0;
+        if (!resolve_scratch_offset(hidden_ptr, h_off) ||
+            !resolve_scratch_offset(shared_out_scratch, so_off) ||
+            !resolve_scratch_offset(accum_io_ptr, acc_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds shared_expert ptr"));
+        }
+        const auto gw_ref =
+            shared_expert_gate_w.ptr ? lookup_device_slice(shared_expert_gate_w) : MetalBufferRef{};
+        const NSUInteger h_bytes =
+            static_cast<NSUInteger>(num_tokens) * hidden_size * sizeof(std::uint16_t);
+        const BufferSpan reads[3] = {{kBufScratch, h_off, h_bytes},
+                                     {kBufScratch, so_off, h_bytes},
+                                     {kBufScratch, acc_off, h_bytes}};
+        const BufferSpan writes[1] = {{kBufScratch, acc_off, h_bytes}};
+        sync_and_record(active_enc_, reads, 3, writes, 1);
+
+        ElementwiseParams p{
+            num_tokens, hidden_size, 0, 0, (gw_ref.buf != nil) ? 1U : 0U, 0, 0, 0};
+        [active_enc_ setComputePipelineState:pso_moe_shared_gate_combine_];
+        [active_enc_ setBuffer:scratch_buf_ offset:h_off atIndex:0];
+        [active_enc_ setBuffer:(gw_ref.buf ? gw_ref.buf : dummy_buf_) offset:gw_ref.offset atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:so_off atIndex:2];
+        [active_enc_ setBuffer:scratch_buf_ offset:acc_off atIndex:3];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:4];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(num_tokens, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status gather_rows(const void* src_ptr,
+                             const std::int32_t* row_indices,
+                             void* dst_ptr,
+                             std::uint32_t num_rows,
+                             std::uint32_t row_elems) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone gather_rows outside step");
+        }
+        NSUInteger src_off = 0, dst_off = 0;
+        if (!resolve_scratch_offset(src_ptr, src_off) ||
+            !resolve_scratch_offset(dst_ptr, dst_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds gather_rows ptr"));
+        }
+        if (num_rows > opts_.max_seqs && num_rows * sizeof(std::int32_t) > 256U) {
+            return abort_with(core::Status::InvalidArgument("gather_rows exceeds meta capacity"));
+        }
+        std::memcpy(reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents) +
+                        meta_layout_.last_token_indices_off,
+                    row_indices, static_cast<std::size_t>(num_rows) * sizeof(std::int32_t));
+        const BufferSpan reads[2] = {
+            {kBufScratch, src_off, scratch_buf_.length - src_off},
+            {kBufStepMeta, meta_layout_.last_token_indices_off,
+             static_cast<NSUInteger>(num_rows) * sizeof(std::int32_t)},
+        };
+        const BufferSpan writes[1] = {
+            {kBufScratch, dst_off,
+             static_cast<NSUInteger>(num_rows) * row_elems * sizeof(std::uint16_t)},
+        };
+        sync_and_record(active_enc_, reads, 2, writes, 1);
+
+        ElementwiseParams p{num_rows, row_elems, 0, 0, 0, 0, 0, 0};
+        [active_enc_ setComputePipelineState:pso_gather_rows_];
+        [active_enc_ setBuffer:scratch_buf_ offset:src_off atIndex:0];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.last_token_indices_off atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:dst_off atIndex:2];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:3];
+        const NSUInteger tg =
+            std::min<NSUInteger>(256, pso_gather_rows_.maxTotalThreadsPerThreadgroup);
+        [active_enc_ dispatchThreads:MTLSizeMake(row_elems, num_rows, 1)
+               threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status lm_head_logits(const void* hidden_ptr,
+                                const core::DeviceSlice& lm_head_w,
+                                float* logits_out,
+                                std::uint32_t num_seqs,
+                                std::uint32_t hidden_size,
+                                std::uint32_t vocab_size) override {
+        const auto lm_ref = lookup_device_slice(lm_head_w);
+        if (!lm_ref.buf) {
+            return abort_with(core::Status::InvalidArgument("Unknown lm_head DeviceSlice"));
+        }
+        LmHeadParams p{vocab_size, hidden_size, num_seqs, 0};
+
+        if (step_active_) {
+            NSUInteger h_off = 0, out_off = 0;
+            if (!resolve_scratch_offset(hidden_ptr, h_off) ||
+                !resolve_scratch_offset(logits_out, out_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds lm_head ptr"));
+            }
+            last_lm_logits_off_ = out_off;
+            last_lm_logits_floats_ = static_cast<std::size_t>(num_seqs) * vocab_size;
+            const BufferSpan reads[1] = {
+                {kBufScratch, h_off,
+                 static_cast<NSUInteger>(num_seqs) * hidden_size * sizeof(std::uint16_t)}};
+            const BufferSpan writes[1] = {
+                {kBufScratch, out_off,
+                 static_cast<NSUInteger>(num_seqs) * vocab_size * sizeof(float)}};
+            sync_and_record(active_enc_, reads, 1, writes, 1);
+            [active_enc_ setComputePipelineState:pso_lm_head_];
+            [active_enc_ setBuffer:lm_ref.buf offset:lm_ref.offset atIndex:0];
+            [active_enc_ setBuffer:scratch_buf_ offset:h_off atIndex:1];
+            [active_enc_ setBuffer:scratch_buf_ offset:out_off atIndex:2];
+            [active_enc_ setBytes:&p length:sizeof(p) atIndex:3];
+            [active_enc_ dispatchThreadgroups:MTLSizeMake((vocab_size + 15U) / 16U, num_seqs, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return core::Status::Ok();
+        }
+
+        // Standalone synchronous fallback (expects FP16 hidden, outputs FP32 logits).
+        @autoreleasepool {
+            const std::size_t in_b =
+                static_cast<std::size_t>(num_seqs) * hidden_size * sizeof(std::uint16_t);
+            const std::size_t out_b =
+                static_cast<std::size_t>(num_seqs) * vocab_size * sizeof(float);
+            id<MTLBuffer> hb = [dev_ newBufferWithLength:in_b options:MTLResourceStorageModeShared];
+            id<MTLBuffer> lb = [dev_ newBufferWithLength:out_b options:MTLResourceStorageModeShared];
+            std::memcpy(hb.contents, hidden_ptr, in_b);
+            id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pso_lm_head_];
+            [enc setBuffer:lm_ref.buf offset:lm_ref.offset atIndex:0];
+            [enc setBuffer:hb offset:0 atIndex:1];
+            [enc setBuffer:lb offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((vocab_size + 15U) / 16U, num_seqs, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            std::memcpy(logits_out, lb.contents, out_b);
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status sample_batch(const float* logits,
+                              std::uint32_t num_seqs,
+                              std::uint32_t vocab_size,
+                              const std::int32_t* const* history_ptrs,
+                              const std::uint32_t* history_lens,
+                              const core::SamplingParams& params,
+                              std::uint64_t* rng_states,
+                              std::int32_t* sampled_ids_out) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone sample_batch outside step");
+        }
+        NSUInteger logits_off = 0;
+        if (!resolve_scratch_offset(logits, logits_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds logits ptr"));
+        }
+
+        auto* meta_base = reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents);
+        std::memcpy(meta_base + meta_layout_.rng_states_off, rng_states,
+                    static_cast<std::size_t>(num_seqs) * sizeof(std::uint64_t));
+
+        for (std::uint32_t s = 0; s < num_seqs; ++s) {
+            const NSUInteger seq_logits_off =
+                logits_off + static_cast<NSUInteger>(s) * vocab_size * sizeof(float);
+            const NSUInteger seq_logits_bytes =
+                static_cast<NSUInteger>(vocab_size) * sizeof(float);
+
+            if (params.repetition_penalty != 1.0f && history_ptrs && history_ptrs[s] &&
+                history_lens && history_lens[s] > 0) {
+                const std::uint32_t hlen = std::min<std::uint32_t>(
+                    history_lens[s], static_cast<std::uint32_t>(meta_layout_.rep_history_cap_ints));
+                std::memcpy(meta_base + meta_layout_.rep_history_off, history_ptrs[s],
+                            static_cast<std::size_t>(hlen) * sizeof(std::int32_t));
+                const BufferSpan rep_rw[1] = {{kBufScratch, seq_logits_off, seq_logits_bytes}};
+                sync_and_record(active_enc_, rep_rw, 1, rep_rw, 1);
+                SampleParams rp{
+                    vocab_size, 1U, 1U, s, 1.0f, 1.0f, params.repetition_penalty, hlen};
+                [active_enc_ setComputePipelineState:pso_apply_rep_penalty_];
+                [active_enc_ setBuffer:scratch_buf_ offset:logits_off atIndex:0];
+                [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.rep_history_off atIndex:1];
+                [active_enc_ setBytes:&rp length:sizeof(rp) atIndex:2];
+                [active_enc_ dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            }
+
+            if (params.temperature <= 0.0f) {
+                const std::uint32_t stages =
+                    std::clamp<std::uint32_t>((vocab_size + 255U) / 256U, 1U, 256U);
+                SampleParams sp{vocab_size, stages, 1U, s, 0.0f, 1.0f, 1.0f, 0U};
+
+                const BufferSpan s1_r[1] = {{kBufScratch, seq_logits_off, seq_logits_bytes}};
+                const BufferSpan s1_w[1] = {{kBufSampleStage, 0, sample_stage_buf_.length}};
+                sync_and_record(active_enc_, s1_r, 1, s1_w, 1);
+                [active_enc_ setComputePipelineState:pso_sample_greedy_s1_];
+                [active_enc_ setBuffer:scratch_buf_ offset:logits_off atIndex:0];
+                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:1];
+                [active_enc_ setBytes:&sp length:sizeof(sp) atIndex:2];
+                [active_enc_ dispatchThreadgroups:MTLSizeMake(stages, 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                const BufferSpan s2_r[1] = {{kBufSampleStage, 0, sample_stage_buf_.length}};
+                const BufferSpan s2_w[1] = {
+                    {kBufStepMeta,
+                     meta_layout_.out_tokens_off + static_cast<NSUInteger>(s) * sizeof(std::int32_t),
+                     sizeof(std::int32_t)}};
+                sync_and_record(active_enc_, s2_r, 1, s2_w, 1);
+                [active_enc_ setComputePipelineState:pso_sample_greedy_s2_];
+                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:0];
+                [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.out_tokens_off atIndex:1];
+                [active_enc_ setBytes:&sp length:sizeof(sp) atIndex:2];
+                [active_enc_ dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                const std::uint32_t k_eff = std::min<std::uint32_t>(
+                    vocab_size,
+                    (params.top_k == 0 || params.top_k > 128U) ? 128U : params.top_k);
+                const std::uint32_t stages =
+                    std::clamp<std::uint32_t>(vocab_size / 256U, 1U, 64U);
+                SampleParams sp{
+                    vocab_size, stages, k_eff, s, 1.0f / params.temperature, params.top_p, 1.0f, 0U};
+
+                const BufferSpan s1_r[1] = {{kBufScratch, seq_logits_off, seq_logits_bytes}};
+                const BufferSpan s1_w[1] = {{kBufSampleStage, 0, sample_stage_buf_.length}};
+                sync_and_record(active_enc_, s1_r, 1, s1_w, 1);
+                [active_enc_ setComputePipelineState:pso_sample_topk_s1_];
+                [active_enc_ setBuffer:scratch_buf_ offset:logits_off atIndex:0];
+                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:1];
+                [active_enc_ setBytes:&sp length:sizeof(sp) atIndex:2];
+                [active_enc_ dispatchThreadgroups:MTLSizeMake(stages, 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                const BufferSpan s2_r[2] = {
+                    {kBufSampleStage, 0, sample_stage_buf_.length},
+                    {kBufStepMeta,
+                     meta_layout_.rng_states_off + static_cast<NSUInteger>(s) * sizeof(std::uint64_t),
+                     sizeof(std::uint64_t)}};
+                const BufferSpan s2_w[2] = {
+                    {kBufStepMeta,
+                     meta_layout_.out_tokens_off + static_cast<NSUInteger>(s) * sizeof(std::int32_t),
+                     sizeof(std::int32_t)},
+                    {kBufStepMeta,
+                     meta_layout_.rng_states_off + static_cast<NSUInteger>(s) * sizeof(std::uint64_t),
+                     sizeof(std::uint64_t)}};
+                sync_and_record(active_enc_, s2_r, 2, s2_w, 2);
+                [active_enc_ setComputePipelineState:pso_sample_topk_topp_s2_];
+                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:0];
+                [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.out_tokens_off atIndex:1];
+                [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.rng_states_off atIndex:2];
+                [active_enc_ setBytes:&sp length:sizeof(sp) atIndex:3];
+                [active_enc_ dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+
+        // Single commit + wait for the entire model step + sampling!
+        core::Status final_st = core::Status::Ok();
+        @autoreleasepool {
+            [active_enc_ endEncoding];
+            [active_cmd_ commit];
+            [active_cmd_ waitUntilCompleted];
+            if (active_cmd_.status != MTLCommandBufferStatusCompleted) {
+                std::string msg = "Metal command buffer failed";
+                if (active_cmd_.error) {
+                    msg += std::string(": ") + active_cmd_.error.localizedDescription.UTF8String;
+                }
+                final_st = core::Status::InternalError(msg);
+            }
+            active_enc_ = nil;
+            active_cmd_ = nil;
+        }
+        step_active_ = false;
+        if (!final_st.ok()) {
+            return final_st;
+        }
+
+        // Read back ONLY B * 4 bytes token_ids (+ updated rng_states) from unified shared buffer.
+        std::memcpy(sampled_ids_out, meta_base + meta_layout_.out_tokens_off,
+                    static_cast<std::size_t>(num_seqs) * sizeof(std::int32_t));
+        std::memcpy(rng_states, meta_base + meta_layout_.rng_states_off,
+                    static_cast<std::size_t>(num_seqs) * sizeof(std::uint64_t));
+        return core::Status::Ok();
+    }
+
+private:
+    id<MTLBuffer> alloc_shared_buffer(std::size_t bytes) {
+        const std::size_t alloc_sz = std::max<std::size_t>(16, align_up(bytes, 16));
+        if (allocated_bytes_ + alloc_sz > wired_budget_bytes_) {
+            return nil;
+        }
+        id<MTLBuffer> buf = [dev_ newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+        if (!buf) {
+            return nil;
+        }
+        allocated_bytes_ += alloc_sz;
+        owned_buffers_.push_back(buf);
+        return buf;
+    }
+
+    core::Status load_f32_slice(const std::string& name,
+                                core::DeviceSlice& out_slice) {
+        core::LogicalTensorDescriptor desc;
+        auto view_res = active_loader_->tensor_view(name, &desc);
+        if (!view_res.ok()) {
+            return view_res.status();
+        }
+        std::size_t elems = 1;
+        for (auto d : desc.shape) elems *= static_cast<std::size_t>(d);
+        id<MTLBuffer> buf = alloc_shared_buffer(elems * sizeof(float));
+        if (!buf) {
+            return core::Status::NotSupported("Metal weight allocation exceeds wired budget: " + name);
+        }
+        auto* dst = static_cast<float*>(buf.contents);
+        const std::uint8_t* raw = view_res.value();
+        if (desc.source_format == core::SourceQuantFormat::SafetensorsFp32) {
+            std::memcpy(dst, raw, elems * sizeof(float));
+        } else if (desc.source_format == core::SourceQuantFormat::SafetensorsFp16) {
+            const auto* s16 = reinterpret_cast<const std::uint16_t*>(raw);
+            for (std::size_t i = 0; i < elems; ++i) dst[i] = fp16_to_f32(s16[i]);
+        } else if (desc.source_format == core::SourceQuantFormat::SafetensorsBf16) {
+            const auto* s16 = reinterpret_cast<const std::uint16_t*>(raw);
+            for (std::size_t i = 0; i < elems; ++i) dst[i] = bf16_to_f32(s16[i]);
+        } else {
+            return core::Status::InvalidArgument("Unsupported float tensor dtype for " + name);
+        }
+        active_loader_->release_shard_pages(desc.shard_index, desc.byte_offset, desc.byte_size);
+
+        out_slice.ptr = dst;
+        out_slice.byte_size = elems * sizeof(float);
+        stats_.total_resident_weight_bytes += out_slice.byte_size;
+        slice_map_[out_slice.ptr] = MetalBufferRef{buf, 0, out_slice.byte_size};
+        return core::Status::Ok();
+    }
+
+    core::Status load_fp16_slice(const core::SafetensorsWeightLoader& loader,
+                                 const std::string& name,
+                                 core::DeviceSlice& out_slice) {
+        core::LogicalTensorDescriptor desc;
+        auto view_res = loader.tensor_view(name, &desc);
+        if (!view_res.ok()) {
+            return view_res.status();
+        }
+        std::size_t elems = 1;
+        for (auto d : desc.shape) elems *= static_cast<std::size_t>(d);
+        id<MTLBuffer> buf = alloc_shared_buffer(elems * sizeof(std::uint16_t));
+        if (!buf) {
+            return core::Status::NotSupported("Metal FP16 allocation exceeds wired budget: " + name);
+        }
+        auto* dst = static_cast<std::uint16_t*>(buf.contents);
+        const std::uint8_t* raw = view_res.value();
+        if (desc.source_format == core::SourceQuantFormat::SafetensorsFp16) {
+            std::memcpy(dst, raw, elems * sizeof(std::uint16_t));
+        } else if (desc.source_format == core::SourceQuantFormat::SafetensorsFp32) {
+            const auto* s32 = reinterpret_cast<const float*>(raw);
+            for (std::size_t i = 0; i < elems; ++i) dst[i] = f32_to_fp16(s32[i]);
+        } else if (desc.source_format == core::SourceQuantFormat::SafetensorsBf16) {
+            const auto* s16 = reinterpret_cast<const std::uint16_t*>(raw);
+            for (std::size_t i = 0; i < elems; ++i) dst[i] = f32_to_fp16(bf16_to_f32(s16[i]));
+        } else {
+            return core::Status::InvalidArgument("Unsupported FP16 tensor dtype for " + name);
+        }
+        loader.release_shard_pages(desc.shard_index, desc.byte_offset, desc.byte_size);
+
+        out_slice.ptr = dst;
+        out_slice.byte_size = elems * sizeof(std::uint16_t);
+        stats_.total_resident_weight_bytes += out_slice.byte_size;
+        slice_map_[out_slice.ptr] = MetalBufferRef{buf, 0, out_slice.byte_size};
+        return core::Status::Ok();
+    }
+
+    core::Status unpack_quant_into(const core::SafetensorsWeightLoader& loader,
+                                   const std::string& prefix,
+                                   std::uint32_t in_f,
+                                   std::uint32_t out_f,
+                                   std::uint32_t group_size,
+                                   bool opt_bias,
+                                   std::uint8_t* dst_w,
+                                   std::uint16_t* dst_scales,
+                                   std::uint8_t* dst_qzeros,
+                                   float* dst_bias,
+                                   core::QuantZeroMode& out_mode,
+                                   bool& out_has_bias) {
+        core::LogicalTensorDescriptor qw_desc, sc_desc;
+        auto qw_res = loader.tensor_view(prefix + ".qweight", &qw_desc);
+        if (!qw_res.ok()) return qw_res.status();
+        auto sc_res = loader.tensor_view(prefix + ".scales", &sc_desc);
+        if (!sc_res.ok()) return sc_res.status();
+
+        const std::uint32_t num_groups = in_f / group_size;
+        const std::size_t w_stride = in_f / 2U;
+        out_mode = qw_desc.zero_mode;
+
+        const auto* qw_i32 = reinterpret_cast<const std::int32_t*>(qw_res.value());
+        if (qw_desc.source_format == core::SourceQuantFormat::SafetensorsAwqInt4G128) {
+            if (auto st = core::unpack_awq_int32_to_rowmajor_int4(qw_i32, in_f, out_f, dst_w, w_stride);
+                !st.ok()) {
+                return st;
+            }
+        } else if (qw_desc.source_format == core::SourceQuantFormat::SafetensorsGptqInt4G128) {
+            if (auto st = core::unpack_gptq_int32_to_rowmajor_int4(qw_i32, in_f, out_f, dst_w, w_stride);
+                !st.ok()) {
+                return st;
+            }
+        } else {
+            return core::Status::InvalidArgument("Unsupported qweight format for " + prefix);
+        }
+
+        if (sc_desc.source_format == core::SourceQuantFormat::SafetensorsFp16) {
+            const auto* sc_f16 = reinterpret_cast<const std::uint16_t*>(sc_res.value());
+            if (auto st = core::transpose_scales_f16_to_rowmajor(
+                    sc_f16, num_groups, out_f, dst_scales, num_groups);
+                !st.ok()) {
+                return st;
+            }
+        } else if (sc_desc.source_format == core::SourceQuantFormat::SafetensorsFp32) {
+            const auto* sc_f32 = reinterpret_cast<const float*>(sc_res.value());
+            tmp_f16_.resize(static_cast<std::size_t>(num_groups) * out_f);
+            for (std::size_t i = 0; i < tmp_f16_.size(); ++i) tmp_f16_[i] = f32_to_fp16(sc_f32[i]);
+            if (auto st = core::transpose_scales_f16_to_rowmajor(
+                    tmp_f16_.data(), num_groups, out_f, dst_scales, num_groups);
+                !st.ok()) {
+                return st;
+            }
+        } else {
+            return core::Status::InvalidArgument("Unsupported scales format for " + prefix);
+        }
+
+        if (out_mode == core::QuantZeroMode::AsymmetricPerGroup && dst_qzeros) {
+            core::LogicalTensorDescriptor qz_desc;
+            auto qz_res = loader.tensor_view(prefix + ".qzeros", &qz_desc);
+            if (!qz_res.ok()) return qz_res.status();
+            const auto* qz_i32 = reinterpret_cast<const std::int32_t*>(qz_res.value());
+            if (qw_desc.source_format == core::SourceQuantFormat::SafetensorsAwqInt4G128) {
+                if (auto st = core::unpack_awq_qzeros_to_rowmajor(
+                        qz_i32, num_groups, out_f, dst_qzeros, num_groups);
+                    !st.ok()) {
+                    return st;
+                }
+            } else {
+                if (auto st = unpack_gptq_qzeros_to_rowmajor(
+                        qz_i32, num_groups, out_f, dst_qzeros, num_groups);
+                    !st.ok()) {
+                    return st;
+                }
+            }
+        }
+
+        out_has_bias = false;
+        if (opt_bias && dst_bias && loader.find_tensor(prefix + ".bias") != nullptr) {
+            core::LogicalTensorDescriptor b_desc;
+            auto b_res = loader.tensor_view(prefix + ".bias", &b_desc);
+            if (!b_res.ok()) return b_res.status();
+            const std::uint8_t* raw = b_res.value();
+            if (b_desc.source_format == core::SourceQuantFormat::SafetensorsFp32) {
+                std::memcpy(dst_bias, raw, static_cast<std::size_t>(out_f) * sizeof(float));
+            } else if (b_desc.source_format == core::SourceQuantFormat::SafetensorsFp16) {
+                const auto* b16 = reinterpret_cast<const std::uint16_t*>(raw);
+                for (std::uint32_t i = 0; i < out_f; ++i) dst_bias[i] = fp16_to_f32(b16[i]);
+            } else if (b_desc.source_format == core::SourceQuantFormat::SafetensorsBf16) {
+                const auto* b16 = reinterpret_cast<const std::uint16_t*>(raw);
+                for (std::uint32_t i = 0; i < out_f; ++i) dst_bias[i] = bf16_to_f32(b16[i]);
+            }
+            out_has_bias = true;
+        }
+
+        if (loader.find_tensor(prefix + ".g_idx") != nullptr) {
+            auto gidx_res = loader.tensor_view(prefix + ".g_idx");
+            if (!gidx_res.ok()) return gidx_res.status();
+            const auto* gidx = reinterpret_cast<const std::int32_t*>(gidx_res.value());
+            for (std::uint32_t k = 0; k < in_f; ++k) {
+                if (gidx[k] != static_cast<std::int32_t>(k / group_size)) {
+                    return core::Status::NotSupported(
+                        "Non-identity GPTQ g_idx (desc_act=true) unsupported: " + prefix);
+                }
+            }
+        }
+
+        loader.release_shard_pages(qw_desc.shard_index, qw_desc.byte_offset, qw_desc.byte_size);
+        return core::Status::Ok();
+    }
+
+    core::Status load_quant_linear(const std::string& prefix,
+                                   std::uint32_t in_f,
+                                   std::uint32_t out_f,
+                                   bool opt_bias,
+                                   core::QuantLinearHandle& out_handle,
+                                   std::uint64_t& out_bytes) {
+        const std::uint32_t num_groups = in_f / cfg_.group_size;
+        const std::size_t w_bytes = static_cast<std::size_t>(out_f) * (in_f / 2U);
+        const std::size_t sc_bytes = static_cast<std::size_t>(out_f) * num_groups * sizeof(std::uint16_t);
+        const bool asym = (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+        const std::size_t qz_bytes = asym ? static_cast<std::size_t>(out_f) * num_groups : 0U;
+
+        auto mw = std::make_unique<MetalQuantLinearWeight>();
+        mw->in_features = in_f;
+        mw->out_features = out_f;
+        mw->group_size = cfg_.group_size;
+        mw->w_u32 = alloc_shared_buffer(w_bytes);
+        mw->scales_f16 = alloc_shared_buffer(sc_bytes);
+        if (!mw->w_u32 || !mw->scales_f16) {
+            return core::Status::NotSupported("Quant linear exceeds wired budget: " + prefix);
+        }
+        if (asym) {
+            mw->qzeros_u8 = alloc_shared_buffer(qz_bytes);
+            if (!mw->qzeros_u8) {
+                return core::Status::NotSupported("Quant qzeros exceeds wired budget: " + prefix);
+            }
+        }
+        const bool bias_present =
+            opt_bias && loader_has_tensor(*active_loader_, prefix + ".bias");
+        if (bias_present) {
+            mw->bias_f32 = alloc_shared_buffer(static_cast<std::size_t>(out_f) * sizeof(float));
+            if (!mw->bias_f32) {
+                return core::Status::NotSupported("Quant bias exceeds wired budget: " + prefix);
+            }
+        }
+
+        core::QuantZeroMode mode = cfg_.quant_zero_mode;
+        bool has_bias = false;
+        if (auto st = unpack_quant_into(
+                *active_loader_, prefix, in_f, out_f, cfg_.group_size, opt_bias,
+                static_cast<std::uint8_t*>(mw->w_u32.contents),
+                static_cast<std::uint16_t*>(mw->scales_f16.contents),
+                mw->qzeros_u8 ? static_cast<std::uint8_t*>(mw->qzeros_u8.contents) : nullptr,
+                mw->bias_f32 ? static_cast<float*>(mw->bias_f32.contents) : nullptr,
+                mode, has_bias);
+            !st.ok()) {
+            return st;
+        }
+        mw->zero_mode = mode;
+        mw->has_bias = has_bias;
+
+        out_bytes = w_bytes + sc_bytes + qz_bytes + (has_bias ? out_f * sizeof(float) : 0ULL);
+        stats_.total_resident_weight_bytes += out_bytes;
+        out_handle.impl = mw.get();
+        out_handle.in_features = in_f;
+        out_handle.out_features = out_f;
+        out_handle.has_bias = has_bias;
+        quant_weights_.push_back(std::move(mw));
+        return core::Status::Ok();
+    }
+
+    static bool loader_has_tensor(const core::SafetensorsWeightLoader& loader,
+                                  const std::string& name) {
+        return loader.find_tensor(name) != nullptr;
+    }
+
+    core::Status load_moe_experts_layer(const std::string& lp,
+                                        std::uint32_t /*layer_idx*/,
+                                        std::vector<core::ExpertWeightsHandles>& out_experts,
+                                        std::uint64_t& out_per_expert_bytes) {
+        const std::uint32_t E = cfg_.num_experts;
+        const std::uint32_t H = cfg_.hidden_size;
+        const std::uint32_t I = cfg_.moe_intermediate_size;
+        const std::uint32_t gs = cfg_.group_size;
+        const bool asym = (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+
+        auto load_pack = [&](const std::string& proj_name,
+                             std::uint32_t in_f,
+                             std::uint32_t out_f,
+                             std::vector<core::QuantLinearHandle*> targets,
+                             std::uint64_t& per_expert_bytes) -> core::Status {
+            const std::uint32_t ng = in_f / gs;
+            const std::size_t one_w_bytes = static_cast<std::size_t>(out_f) * (in_f / 2U);
+            const std::size_t one_sz_elems = static_cast<std::size_t>(out_f) * ng;
+            const std::size_t one_s_bytes = one_sz_elems * sizeof(std::uint16_t);
+            const std::size_t one_z_bytes = asym ? one_sz_elems : 0U;
+
+            id<MTLBuffer> w_all = alloc_shared_buffer(one_w_bytes * E);
+            id<MTLBuffer> s_all = alloc_shared_buffer(one_s_bytes * E);
+            id<MTLBuffer> z_all = asym ? alloc_shared_buffer(one_z_bytes * E) : nil;
+            if (!w_all || !s_all || (asym && !z_all)) {
+                return core::Status::NotSupported("MoE expert pack exceeds wired budget");
+            }
+
+            per_expert_bytes = one_w_bytes + one_s_bytes + one_z_bytes;
+            stats_.total_resident_weight_bytes += per_expert_bytes * E;
+
+            for (std::uint32_t e = 0; e < E; ++e) {
+                const std::string prefix = lp + ".mlp.experts." + std::to_string(e) + "." + proj_name;
+                core::QuantZeroMode mode = cfg_.quant_zero_mode;
+                bool has_bias = false;
+                if (auto st = unpack_quant_into(
+                        *active_loader_, prefix, in_f, out_f, gs, false,
+                        static_cast<std::uint8_t*>(w_all.contents) + e * one_w_bytes,
+                        static_cast<std::uint16_t*>(s_all.contents) + e * one_sz_elems,
+                        z_all ? (static_cast<std::uint8_t*>(z_all.contents) + e * one_sz_elems)
+                              : nullptr,
+                        nullptr, mode, has_bias);
+                    !st.ok()) {
+                    return st;
+                }
+                auto mw = std::make_unique<MetalQuantLinearWeight>();
+                mw->in_features = in_f;
+                mw->out_features = out_f;
+                mw->group_size = gs;
+                mw->zero_mode = mode;
+                mw->has_bias = false;
+                mw->w_u32 = w_all;
+                mw->w_off = static_cast<NSUInteger>(e * one_w_bytes);
+                mw->scales_f16 = s_all;
+                mw->scales_off = static_cast<NSUInteger>(e * one_s_bytes);
+                mw->qzeros_u8 = z_all;
+                mw->qzeros_off = static_cast<NSUInteger>(e * one_z_bytes);
+                mw->w_stride_words = static_cast<std::uint32_t>(one_w_bytes / 4U);
+                mw->sz_stride_elems = static_cast<std::uint32_t>(one_sz_elems);
+
+                targets[e]->impl = mw.get();
+                targets[e]->in_features = in_f;
+                targets[e]->out_features = out_f;
+                targets[e]->has_bias = false;
+                quant_weights_.push_back(std::move(mw));
+            }
+            return core::Status::Ok();
+        };
+
+        out_experts.resize(E);
+        std::vector<core::QuantLinearHandle*> g_ptrs(E), u_ptrs(E), d_ptrs(E);
+        for (std::uint32_t e = 0; e < E; ++e) {
+            g_ptrs[e] = &out_experts[e].gate_proj;
+            u_ptrs[e] = &out_experts[e].up_proj;
+            d_ptrs[e] = &out_experts[e].down_proj;
+        }
+        std::uint64_t bg = 0, bu = 0, bd = 0;
+        if (auto st = load_pack("gate_proj", H, I, g_ptrs, bg); !st.ok()) return st;
+        if (auto st = load_pack("up_proj", H, I, u_ptrs, bu); !st.ok()) return st;
+        if (auto st = load_pack("down_proj", I, H, d_ptrs, bd); !st.ok()) return st;
+        out_per_expert_bytes = bg + bu + bd;
+        return core::Status::Ok();
+    }
+
+    MetalBufferRef lookup_device_slice(const core::DeviceSlice& s) const {
+        auto it = slice_map_.find(s.ptr);
+        if (it == slice_map_.end()) {
+            return {};
+        }
+        return it->second;
+    }
+
+    bool resolve_scratch_offset(const void* ptr, NSUInteger& out_off) const noexcept {
+        if (!step_active_ || !host_scratch_base_ || !ptr || !scratch_buf_) {
+            return false;
+        }
+        const auto* u8 = static_cast<const std::uint8_t*>(ptr);
+        if (u8 < host_scratch_base_) {
+            return false;
+        }
+        const std::size_t off = static_cast<std::size_t>(u8 - host_scratch_base_);
+        if (off >= scratch_buf_.length) {
+            return false;
+        }
+        out_off = static_cast<NSUInteger>(off);
+        return true;
+    }
+
+    bool resolve_kv_offsets(const void* k_ptr,
+                            const void* v_ptr,
+                            NSUInteger& out_k_off,
+                            NSUInteger& out_v_off) const noexcept {
+        if (!host_kv_latched_ || !kv_k_buf_ || !kv_v_buf_) {
+            return false;
+        }
+        const auto* ku8 = static_cast<const std::uint8_t*>(k_ptr);
+        const auto* vu8 = static_cast<const std::uint8_t*>(v_ptr);
+        if (ku8 < host_kv_k_base_ || vu8 < host_kv_v_base_) {
+            return false;
+        }
+        const std::size_t ko = static_cast<std::size_t>(ku8 - host_kv_k_base_);
+        const std::size_t vo = static_cast<std::size_t>(vu8 - host_kv_v_base_);
+        if (ko >= kv_k_buf_.length || vo >= kv_v_buf_.length) {
+            return false;
+        }
+        out_k_off = static_cast<NSUInteger>(ko);
+        out_v_off = static_cast<NSUInteger>(vo);
+        return true;
+    }
+
+    void reset_allocations() {
+        quant_weights_.clear();
+        slice_map_.clear();
+        owned_buffers_.clear();
+        scratch_buf_ = nil;
+        kv_k_buf_ = nil;
+        kv_v_buf_ = nil;
+        step_meta_buf_ = nil;
+        sample_stage_buf_ = nil;
+        allocated_bytes_ = 0;
+        host_kv_latched_ = false;
+        last_lm_logits_off_ = 0;
+        last_lm_logits_floats_ = 0;
+    }
+
+    void abort_active_command_buffer() {
+        @autoreleasepool {
+            if (active_enc_) {
+                [active_enc_ endEncoding];
+                active_enc_ = nil;
+            }
+            if (active_cmd_) {
+                active_cmd_ = nil;
+            }
+        }
+        hazard_tracker_.reset();
+        step_active_ = false;
+        pending_embed_residual_mirror_ = false;
+    }
+
+    struct BufferSpan {
+        std::uint8_t buf_id = 0;
+        NSUInteger offset = 0;
+        NSUInteger size = 0;
+    };
+
+    static constexpr std::uint8_t kBufScratch = 0;
+    static constexpr std::uint8_t kBufKvK = 1;
+    static constexpr std::uint8_t kBufKvV = 2;
+    static constexpr std::uint8_t kBufStepMeta = 3;
+    static constexpr std::uint8_t kBufSampleStage = 4;
+
+    struct HazardTracker {
+        static constexpr std::size_t kMaxSpans = 32;
+        std::array<BufferSpan, kMaxSpans> reads{};
+        std::array<BufferSpan, kMaxSpans> writes{};
+        std::size_t num_reads = 0;
+        std::size_t num_writes = 0;
+
+        void reset() noexcept {
+            num_reads = 0;
+            num_writes = 0;
+        }
+
+        static bool overlaps(const BufferSpan& a, const BufferSpan& b) noexcept {
+            if (a.buf_id != b.buf_id) {
+                return false;
+            }
+            const NSUInteger a_end = a.offset + a.size;
+            const NSUInteger b_end = b.offset + b.size;
+            return a.offset < b_end && b.offset < a_end;
+        }
+    };
+
+    void sync_and_record(id<MTLComputeCommandEncoder> enc,
+                         const BufferSpan* next_reads,
+                         std::size_t nr,
+                         const BufferSpan* next_writes,
+                         std::size_t nw) noexcept {
+        bool hazard = false;
+        if (hazard_tracker_.num_reads + nr > HazardTracker::kMaxSpans ||
+            hazard_tracker_.num_writes + nw > HazardTracker::kMaxSpans) {
+            hazard = true;
+        }
+        for (std::size_t i = 0; !hazard && i < nr; ++i) {
+            for (std::size_t j = 0; j < hazard_tracker_.num_writes; ++j) {
+                if (HazardTracker::overlaps(next_reads[i], hazard_tracker_.writes[j])) {
+                    hazard = true;
+                    break;
+                }
+            }
+        }
+        for (std::size_t i = 0; !hazard && i < nw; ++i) {
+            for (std::size_t j = 0; j < hazard_tracker_.num_writes; ++j) {
+                if (HazardTracker::overlaps(next_writes[i], hazard_tracker_.writes[j])) {
+                    hazard = true;
+                    break;
+                }
+            }
+            for (std::size_t j = 0; !hazard && j < hazard_tracker_.num_reads; ++j) {
+                if (HazardTracker::overlaps(next_writes[i], hazard_tracker_.reads[j])) {
+                    hazard = true;
+                    break;
+                }
+            }
+        }
+        if (hazard) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            hazard_tracker_.reset();
+        }
+        for (std::size_t i = 0; i < nr && hazard_tracker_.num_reads < HazardTracker::kMaxSpans;
+             ++i) {
+            hazard_tracker_.reads[hazard_tracker_.num_reads++] = next_reads[i];
+        }
+        for (std::size_t i = 0; i < nw && hazard_tracker_.num_writes < HazardTracker::kMaxSpans;
+             ++i) {
+            hazard_tracker_.writes[hazard_tracker_.num_writes++] = next_writes[i];
+        }
+    }
+
+    core::Status abort_with(const core::Status& st) {
+        abort_active_command_buffer();
+        return st;
+    }
+
+    MetalSessionOptions opts_;
+    std::string init_error_;
+    std::uint64_t wired_budget_bytes_ = 0;
+    std::uint64_t allocated_bytes_ = 0;
+
+    id<MTLDevice> dev_ = nil;
+    id<MTLCommandQueue> queue_ = nil;
+    id<MTLLibrary> lib_ = nil;
+    id<MTLBuffer> dummy_buf_ = nil;
+
+    id<MTLComputePipelineState> pso_embed_tokens_ = nil;
+    id<MTLComputePipelineState> pso_rmsnorm_residual_ = nil;
+    id<MTLComputePipelineState> pso_linear_w4a16_m1_ = nil;
+    id<MTLComputePipelineState> pso_linear_w4a16_mb_ = nil;
+    id<MTLComputePipelineState> pso_linear_w4a16_prefill_ = nil;
+    id<MTLComputePipelineState> pso_qk_norm_rope_append_kv_ = nil;
+    id<MTLComputePipelineState> pso_paged_attention_ = nil;
+    id<MTLComputePipelineState> pso_swiglu_ = nil;
+    id<MTLComputePipelineState> pso_add_residual_ = nil;
+    id<MTLComputePipelineState> pso_gather_rows_ = nil;
+    id<MTLComputePipelineState> pso_moe_router_topk_ = nil;
+    id<MTLComputePipelineState> pso_moe_linear_indirect_ = nil;
+    id<MTLComputePipelineState> pso_moe_weighted_reduce_ = nil;
+    id<MTLComputePipelineState> pso_moe_shared_gate_combine_ = nil;
+    id<MTLComputePipelineState> pso_lm_head_ = nil;
+    id<MTLComputePipelineState> pso_apply_rep_penalty_ = nil;
+    id<MTLComputePipelineState> pso_sample_greedy_s1_ = nil;
+    id<MTLComputePipelineState> pso_sample_greedy_s2_ = nil;
+    id<MTLComputePipelineState> pso_sample_topk_s1_ = nil;
+    id<MTLComputePipelineState> pso_sample_topk_topp_s2_ = nil;
+
+    core::ModelConfig cfg_;
+    core::ModelWeightHandles handles_;
+    WeightMemoryStats stats_;
+    core::ActivationScratchpadPlan scratch_plan_;
+    core::PagedKvPoolPlan kv_plan_;
+    StepMetaLayout meta_layout_;
+
+    std::vector<id<MTLBuffer>> owned_buffers_;
+    std::unordered_map<const void*, MetalBufferRef> slice_map_;
+    std::vector<std::unique_ptr<MetalQuantLinearWeight>> quant_weights_;
+    std::vector<std::uint16_t> tmp_f16_;
+
+    id<MTLBuffer> scratch_buf_ = nil;
+    id<MTLBuffer> kv_k_buf_ = nil;
+    id<MTLBuffer> kv_v_buf_ = nil;
+    id<MTLBuffer> step_meta_buf_ = nil;
+    id<MTLBuffer> sample_stage_buf_ = nil;
+
+    const core::SafetensorsWeightLoader* active_loader_ = nullptr;
+
+    id<MTLCommandBuffer> active_cmd_ = nil;
+    id<MTLComputeCommandEncoder> active_enc_ = nil;
+    const std::uint8_t* host_scratch_base_ = nullptr;
+    const std::uint8_t* host_kv_k_base_ = nullptr;
+    const std::uint8_t* host_kv_v_base_ = nullptr;
+    bool host_kv_latched_ = false;
+    bool step_active_ = false;
+    bool pending_embed_residual_mirror_ = false;
+    bool kv_meta_copied_this_step_ = false;
+    std::uint32_t cur_layer_idx_ = 0;
+    std::uint32_t kv_max_seq_slots_this_step_ = 0;
+    NSUInteger last_lm_logits_off_ = 0;
+    std::size_t last_lm_logits_floats_ = 0;
+    HazardTracker hazard_tracker_;
+};
+
+} // namespace
+
+bool is_metal_device_available() noexcept {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        return dev != nil;
+    }
+}
+
+std::unique_ptr<IExecutionSession> create_metal_execution_session(const MetalSessionOptions& opts) {
+    return std::make_unique<MetalExecutionSession>(opts);
+}
+
+} // namespace udf::backends

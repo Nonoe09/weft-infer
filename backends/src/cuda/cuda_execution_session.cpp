@@ -1,0 +1,2304 @@
+#include "cuda_kernels.cuh"
+#include "udf/backends/compute_backend.hpp"
+#include "udf/backends/execution_context.hpp"
+#include "udf/core/paged_kv_layout.hpp"
+#include "udf/core/safetensors.hpp"
+#include "udf/core/scratchpad.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace udf::backends {
+
+namespace {
+
+constexpr std::size_t align_up(std::size_t val, std::size_t align) noexcept {
+    return (val + align - 1ULL) & ~(align - 1ULL);
+}
+
+std::uint16_t f32_to_fp16(float f) noexcept {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const std::uint32_t sign = (bits >> 16) & 0x8000U;
+    std::int32_t exp = static_cast<std::int32_t>((bits >> 23) & 0xFFU) - 127 + 15;
+    std::uint32_t mant = bits & 0x7FFFFFU;
+    if (exp <= 0) {
+        if (exp < -10) {
+            return static_cast<std::uint16_t>(sign);
+        }
+        mant = (mant | 0x800000U) >> (1 - exp);
+        return static_cast<std::uint16_t>(sign | ((mant + 0x1000U) >> 13));
+    }
+    if (exp >= 31) {
+        return static_cast<std::uint16_t>(sign | 0x7C00U);
+    }
+    return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) |
+                                      ((mant + 0x1000U) >> 13));
+}
+
+float fp16_to_f32(std::uint16_t h) noexcept {
+    const std::uint32_t sign = (static_cast<std::uint32_t>(h & 0x8000U)) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1FU;
+    const std::uint32_t mant = h & 0x03FFU;
+    std::uint32_t f_bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            f_bits = sign;
+        } else {
+            std::uint32_t m = mant;
+            std::uint32_t e = 127 - 14;
+            while ((m & 0x0400U) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFU;
+            f_bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        f_bits = sign | 0x7F800000U | (mant << 13);
+    } else {
+        f_bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f_bits, sizeof(out));
+    return out;
+}
+
+float bf16_to_f32(std::uint16_t b) noexcept {
+    const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+core::Status unpack_gptq_qzeros_to_rowmajor(const std::int32_t* qzeros,
+                                            std::uint32_t num_groups,
+                                            std::uint32_t out_features,
+                                            std::uint8_t* dst_rowmajor,
+                                            std::size_t dst_row_stride_elems) {
+    if (!qzeros || !dst_rowmajor || (out_features % 8U) != 0U) {
+        return core::Status::InvalidArgument("Invalid GPTQ qzeros unpack arguments");
+    }
+    const std::uint32_t packed_cols = out_features / 8U;
+    for (std::uint32_t g = 0; g < num_groups; ++g) {
+        for (std::uint32_t n_blk = 0; n_blk < packed_cols; ++n_blk) {
+            const std::uint32_t word = static_cast<std::uint32_t>(qzeros[g * packed_cols + n_blk]);
+            for (std::uint32_t sub = 0; sub < 8U; ++sub) {
+                const std::uint32_t raw_z = (word >> (sub * 4U)) & 0x0FU;
+                const std::uint8_t z = static_cast<std::uint8_t>(std::min<std::uint32_t>(raw_z + 1U, 15U));
+                const std::uint32_t n = n_blk * 8U + sub;
+                dst_rowmajor[static_cast<std::size_t>(n) * dst_row_stride_elems + g] = z;
+            }
+        }
+    }
+    return core::Status::Ok();
+}
+
+std::string read_profile_text(const std::string& explicit_path) {
+    std::array<std::string, 3> candidates = {explicit_path, "profile.json", "build/profile.json"};
+    for (const auto& path : candidates) {
+        if (path.empty()) {
+            continue;
+        }
+        std::ifstream ifs(path);
+        if (!ifs) {
+            continue;
+        }
+        return std::string((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    }
+    return {};
+}
+
+std::uint64_t extract_cuda_working_set_from_profile(const std::string& json_text,
+                                                    std::uint32_t device_index) {
+    if (json_text.empty()) {
+        return 0;
+    }
+    // Find GPU section for "backend": "cuda" and matching "device_index".
+    std::size_t search_pos = 0;
+    while (search_pos < json_text.size()) {
+        const std::size_t b_pos = json_text.find("\"backend\"", search_pos);
+        if (b_pos == std::string::npos) {
+            break;
+        }
+        const std::size_t cuda_pos = json_text.find("\"cuda\"", b_pos);
+        if (cuda_pos == std::string::npos || cuda_pos - b_pos > 24) {
+            search_pos = b_pos + 9;
+            continue;
+        }
+        // Look backward for device_index within ~200 chars, forward for safe_working_set_bytes.
+        const std::size_t win_start = (b_pos > 160) ? (b_pos - 160) : 0;
+        const std::size_t win_end = std::min(json_text.size(), b_pos + 600);
+        const std::string_view win(json_text.data() + win_start, win_end - win_start);
+
+        auto parse_u64 = [&](const char* key) -> std::uint64_t {
+            const std::size_t kp = win.find(key);
+            if (kp == std::string_view::npos) {
+                return 0;
+            }
+            std::size_t cur = win.find(':', kp);
+            if (cur == std::string_view::npos) {
+                return 0;
+            }
+            ++cur;
+            while (cur < win.size() &&
+                   (win[cur] == ' ' || win[cur] == '\t' || win[cur] == '\n')) {
+                ++cur;
+            }
+            return static_cast<std::uint64_t>(
+                std::strtoull(std::string(win.substr(cur, 32)).c_str(), nullptr, 10));
+        };
+
+        const std::uint64_t idx = parse_u64("\"device_index\"");
+        if (idx == device_index) {
+            const std::uint64_t ws = parse_u64("\"safe_working_set_bytes\"");
+            if (ws > 0) {
+                return ws;
+            }
+        }
+        search_pos = cuda_pos + 6;
+    }
+    return 0;
+}
+
+bool is_decode_bucket(std::uint32_t tokens) noexcept {
+    return tokens == 1U || tokens == 2U || tokens == 4U || tokens == 8U;
+}
+
+// -----------------------------------------------------------------------------
+// 64 MiB Pinned Staging Ring (4 x 16 MiB) for Asynchronous H2D Weight Uploads
+// -----------------------------------------------------------------------------
+class PinnedStagingRing {
+public:
+    static constexpr std::size_t kSlotBytes = 16ULL * 1024ULL * 1024ULL;
+    static constexpr std::size_t kNumSlots = 4;
+    static constexpr std::size_t kTotalBytes = kSlotBytes * kNumSlots; // 64 MiB
+
+    PinnedStagingRing() = default;
+    ~PinnedStagingRing() { destroy(); }
+
+    PinnedStagingRing(const PinnedStagingRing&) = delete;
+    PinnedStagingRing& operator=(const PinnedStagingRing&) = delete;
+
+    core::Status init() {
+        if (base_ptr_) {
+            return core::Status::Ok();
+        }
+        if (cudaStreamCreateWithFlags(&upload_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            return core::Status::InternalError("Failed to create CUDA upload stream");
+        }
+        if (cudaHostAlloc(&base_ptr_, kTotalBytes, cudaHostAllocDefault) != cudaSuccess) {
+            destroy();
+            return core::Status::InternalError("Failed to allocate 64 MiB CUDA pinned staging ring");
+        }
+        for (std::size_t i = 0; i < kNumSlots; ++i) {
+            if (cudaEventCreateWithFlags(&events_[i], cudaEventDisableTiming) != cudaSuccess) {
+                destroy();
+                return core::Status::InternalError("Failed to create CUDA staging event");
+            }
+            event_armed_[i] = false;
+        }
+        next_slot_ = 0;
+        return core::Status::Ok();
+    }
+
+    void destroy() noexcept {
+        if (upload_stream_) {
+            cudaStreamSynchronize(upload_stream_);
+        }
+        for (std::size_t i = 0; i < kNumSlots; ++i) {
+            if (events_[i]) {
+                cudaEventDestroy(events_[i]);
+                events_[i] = nullptr;
+            }
+            event_armed_[i] = false;
+        }
+        if (base_ptr_) {
+            cudaFreeHost(base_ptr_);
+            base_ptr_ = nullptr;
+        }
+        if (upload_stream_) {
+            cudaStreamDestroy(upload_stream_);
+            upload_stream_ = nullptr;
+        }
+    }
+
+    std::uint8_t* acquire_slot(std::size_t needed_bytes) {
+        if (needed_bytes > kSlotBytes || !base_ptr_) {
+            return nullptr;
+        }
+        if (event_armed_[next_slot_]) {
+            cudaEventSynchronize(events_[next_slot_]);
+            event_armed_[next_slot_] = false;
+        }
+        return static_cast<std::uint8_t*>(base_ptr_) + next_slot_ * kSlotBytes;
+    }
+
+    core::Status submit_slot_async(void* d_dst, std::size_t bytes) {
+        if (bytes == 0) {
+            return core::Status::Ok();
+        }
+        if (bytes > kSlotBytes || !base_ptr_ || !upload_stream_) {
+            return core::Status::InvalidArgument("Invalid staging slot upload size");
+        }
+        const std::uint8_t* src =
+            static_cast<const std::uint8_t*>(base_ptr_) + next_slot_ * kSlotBytes;
+        if (cudaMemcpyAsync(d_dst, src, bytes, cudaMemcpyHostToDevice, upload_stream_) !=
+            cudaSuccess) {
+            return core::Status::InternalError("cudaMemcpyAsync H2D failed during weight upload");
+        }
+        if (cudaEventRecord(events_[next_slot_], upload_stream_) != cudaSuccess) {
+            return core::Status::InternalError("cudaEventRecord failed in staging ring");
+        }
+        event_armed_[next_slot_] = true;
+        next_slot_ = (next_slot_ + 1) % kNumSlots;
+        return core::Status::Ok();
+    }
+
+    core::Status upload_host_span_chunked(void* d_dst, const void* h_src, std::size_t total_bytes) {
+        const auto* src_u8 = static_cast<const std::uint8_t*>(h_src);
+        auto* dst_u8 = static_cast<std::uint8_t*>(d_dst);
+        std::size_t off = 0;
+        while (off < total_bytes) {
+            const std::size_t chunk = std::min(kSlotBytes, total_bytes - off);
+            std::uint8_t* slot = acquire_slot(chunk);
+            if (!slot) {
+                return core::Status::InternalError("Failed to acquire staging slot");
+            }
+            std::memcpy(slot, src_u8 + off, chunk);
+            if (auto st = submit_slot_async(dst_u8 + off, chunk); !st.ok()) {
+                return st;
+            }
+            off += chunk;
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status drain() const {
+        if (!upload_stream_) {
+            return core::Status::Ok();
+        }
+        if (cudaStreamSynchronize(upload_stream_) != cudaSuccess) {
+            return core::Status::InternalError("CUDA upload stream sync failed");
+        }
+        return core::Status::Ok();
+    }
+
+private:
+    void* base_ptr_ = nullptr;
+    cudaStream_t upload_stream_ = nullptr;
+    std::array<cudaEvent_t, kNumSlots> events_{};
+    std::array<bool, kNumSlots> event_armed_{};
+    std::size_t next_slot_ = 0;
+};
+
+struct CudaQuantLinearWeight {
+    std::uint32_t in_features = 0;
+    std::uint32_t out_features = 0;
+    std::uint32_t group_size = 128;
+    core::QuantZeroMode zero_mode = core::QuantZeroMode::Symmetric8;
+    bool has_bias = false;
+
+    std::uint32_t* d_w_u32 = nullptr;
+    std::uint16_t* d_scales_f16 = nullptr;
+    std::uint8_t* d_qzeros_u8 = nullptr;
+    float* d_bias_f32 = nullptr;
+
+    // Optional row-concatenation fusion metadata (set on head: q_proj or gate_proj).
+    const CudaQuantLinearWeight* fused_p1 = nullptr;
+    const CudaQuantLinearWeight* fused_p2 = nullptr;
+    std::uint32_t fused_total_out = 0;
+
+    // MoE contiguous expert array strides.
+    std::uint32_t w_stride_words = 0;
+    std::uint32_t sz_stride_elems = 0;
+};
+
+struct CudaMetaLayout {
+    std::size_t token_ids_off = 0;
+    std::size_t positions_off = 0;
+    std::size_t token_seq_slots_off = 0;
+    std::size_t last_token_indices_off = 0;
+    std::size_t block_table_off = 0;
+    std::size_t seq_lens_off = 0;
+    std::size_t out_tokens_off = 0;
+    std::size_t rng_states_off = 0;
+    std::size_t sample_dyn_off = 0;
+    std::size_t rep_history_lens_off = 0;
+    std::size_t rep_history_off = 0;
+    std::uint32_t rep_history_cap_ints = 0;
+    std::size_t total_bytes = 0;
+};
+
+} // namespace
+
+class CudaExecutionSession final : public IExecutionSession {
+public:
+    explicit CudaExecutionSession(const CudaSessionOptions& opts) : opts_(opts) {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0 ||
+            opts_.device_index >= static_cast<std::uint32_t>(count)) {
+            init_error_ = "No usable CUDA device available";
+            return;
+        }
+        if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess) {
+            init_error_ = "cudaSetDevice failed";
+            return;
+        }
+        if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            init_error_ = "Failed to create CUDA execution stream";
+            return;
+        }
+
+        const std::string prof_txt = read_profile_text(opts_.profile_path);
+        vram_budget_bytes_ =
+            extract_cuda_working_set_from_profile(prof_txt, opts_.device_index);
+
+        if (vram_budget_bytes_ == 0) {
+            auto backend = create_cuda_backend();
+            if (backend) {
+                auto devs = backend->discover_devices();
+                if (devs.ok() && opts_.device_index < devs.value().size()) {
+                    vram_budget_bytes_ = devs.value()[opts_.device_index].safe_working_set_bytes;
+                }
+            }
+        }
+        if (vram_budget_bytes_ == 0) {
+            std::size_t free_b = 0;
+            std::size_t total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const std::uint64_t reserve =
+                    std::min<std::uint64_t>(512ULL * 1024ULL * 1024ULL, total_b / 10ULL);
+                vram_budget_bytes_ =
+                    (free_b > reserve) ? (free_b - reserve) : (free_b * 85ULL) / 100ULL;
+            }
+        }
+        device_ready_ = true;
+    }
+
+    ~CudaExecutionSession() override { reset_allocations(); }
+
+    std::string backend_name() const override { return "cuda"; }
+    std::uint64_t wired_budget_bytes() const noexcept override { return vram_budget_bytes_; }
+    std::uint64_t allocated_device_bytes() const noexcept override { return allocated_vram_bytes_; }
+    std::uint64_t graph_replay_count() const noexcept override { return graph_replays_; }
+    std::size_t activation_elem_bytes() const noexcept override { return sizeof(std::uint16_t); }
+
+    core::Status load_from_safetensors(const core::ModelConfig& cfg,
+                                       const core::SafetensorsWeightLoader& loader,
+                                       std::uint32_t max_batch_tokens) override {
+        if (!device_ready_) {
+            return core::Status::NotSupported(init_error_.empty() ? "CUDA unavailable" : init_error_);
+        }
+        if (auto st = core::validate_model_config(cfg); !st.ok()) {
+            return st;
+        }
+        if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess) {
+            return core::Status::InternalError("cudaSetDevice failed");
+        }
+
+        reset_device_resources_only();
+        cfg_ = cfg;
+        active_loader_ = &loader;
+        stats_ = WeightMemoryStats{};
+        handles_ = core::ModelWeightHandles{};
+        handles_.layers.resize(cfg.num_hidden_layers);
+
+        if (auto st = staging_ring_.init(); !st.ok()) {
+            return st;
+        }
+
+        // 1. Pre-allocate activation scratchpad, Paged KV pools, step metadata, and sample buffer.
+        const std::uint32_t max_seqs = std::max<std::uint32_t>(1U, opts_.max_seqs);
+        const std::uint32_t max_seq_len =
+            std::max<std::uint32_t>(opts_.max_seq_len, max_batch_tokens + 64U);
+
+        auto sp_res = core::ActivationScratchpadPlan::build(
+            cfg_, max_batch_tokens, max_seqs, sizeof(std::uint16_t));
+        if (!sp_res.ok()) {
+            return sp_res.status();
+        }
+        scratch_plan_ = sp_res.value();
+
+        auto kv_res = core::PagedKvPoolPlan::build(
+            cfg_, max_seq_len, max_seqs, 0, sizeof(std::uint16_t));
+        if (!kv_res.ok()) {
+            return kv_res.status();
+        }
+        kv_plan_ = kv_res.value();
+
+        d_scratch_ = static_cast<std::uint8_t*>(alloc_device_bytes(scratch_plan_.total_bytes));
+        const std::size_t kv_half_bytes = kv_plan_.total_kv_bytes / 2ULL;
+        d_kv_k_ = static_cast<std::uint8_t*>(alloc_device_bytes(kv_half_bytes));
+        d_kv_v_ = static_cast<std::uint8_t*>(alloc_device_bytes(kv_half_bytes));
+        if (!d_scratch_ || !d_kv_k_ || !d_kv_v_) {
+            return core::Status::NotSupported(
+                "CUDA scratchpad + KV pool allocation exceeds safe_working_set_bytes");
+        }
+        cudaMemsetAsync(d_scratch_, 0, scratch_plan_.total_bytes, stream_);
+        cudaMemsetAsync(d_kv_k_, 0, kv_half_bytes, stream_);
+        cudaMemsetAsync(d_kv_v_, 0, kv_half_bytes, stream_);
+
+        std::size_t cur = 0;
+        auto alloc_meta = [&](std::size_t bytes) {
+            cur = align_up(cur, 256);
+            const std::size_t off = cur;
+            cur += bytes;
+            return off;
+        };
+        meta_layout_.token_ids_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+        meta_layout_.positions_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+        meta_layout_.token_seq_slots_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+        meta_layout_.last_token_indices_off = alloc_meta(max_seqs * sizeof(std::int32_t));
+        meta_layout_.block_table_off =
+            alloc_meta(static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq *
+                       sizeof(std::int32_t));
+        meta_layout_.seq_lens_off = alloc_meta(max_seqs * sizeof(std::int32_t));
+        meta_layout_.out_tokens_off = alloc_meta(max_seqs * sizeof(std::int32_t));
+        meta_layout_.rng_states_off = alloc_meta(max_seqs * sizeof(std::uint64_t));
+        meta_layout_.sample_dyn_off =
+            alloc_meta(sizeof(cuda_kernels::CudaSampleDynamicMeta));
+        meta_layout_.rep_history_lens_off = alloc_meta(max_seqs * sizeof(std::uint32_t));
+        meta_layout_.rep_history_cap_ints = max_seq_len + 64U;
+        meta_layout_.rep_history_off =
+            alloc_meta(static_cast<std::size_t>(max_seqs) * meta_layout_.rep_history_cap_ints *
+                       sizeof(std::int32_t));
+        meta_layout_.total_bytes = align_up(cur, 256);
+
+        if (cudaHostAlloc(&h_meta_pinned_, meta_layout_.total_bytes, cudaHostAllocDefault) !=
+            cudaSuccess) {
+            return core::Status::InternalError("Failed to allocate pinned step metadata");
+        }
+        std::memset(h_meta_pinned_, 0, meta_layout_.total_bytes);
+        d_meta_ = static_cast<std::uint8_t*>(alloc_device_bytes(meta_layout_.total_bytes));
+
+        const std::size_t partials_bytes =
+            static_cast<std::size_t>(max_seqs) * kMaxSampleStages * 128ULL *
+            sizeof(cuda_kernels::CudaSampleCandidate);
+        d_sample_partials_ = static_cast<cuda_kernels::CudaSampleCandidate*>(
+            alloc_device_bytes(partials_bytes));
+        if (!d_meta_ || !d_sample_partials_) {
+            return core::Status::NotSupported("CUDA metadata/sampling buffer exceeds VRAM budget");
+        }
+
+        // 2. Upload embeddings / tied lm_head and final norm via 64 MiB pinned staging ring.
+        if (auto st = load_fp16_slice(loader, "model.embed_tokens.weight", handles_.embed_tokens);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = load_f32_slice("model.norm.weight", handles_.final_norm_w); !st.ok()) {
+            return st;
+        }
+        if (!cfg.tie_word_embeddings && loader.find_tensor("lm_head.weight") != nullptr) {
+            if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w); !st.ok()) {
+                return st;
+            }
+        } else {
+            handles_.lm_head_w = handles_.embed_tokens;
+        }
+
+        stats_.active_decode_weight_bytes =
+            static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
+            handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
+
+        const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+
+        // 3. Upload layer weights with optional Q/K/V and Gate/Up row concatenation fusion.
+        for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string lp = "model.layers." + std::to_string(l);
+            auto& lw = handles_.layers[l];
+
+            if (auto st = load_f32_slice(lp + ".input_layernorm.weight", lw.input_layernorm_w);
+                !st.ok()) {
+                return st;
+            }
+
+            std::uint64_t b_qkv = 0;
+            if (auto st = load_qkv_projections(lp, cfg.hidden_size, q_dim, kv_dim,
+                                               cfg.use_qkv_bias, lw.q_proj, lw.k_proj, lw.v_proj,
+                                               b_qkv);
+                !st.ok()) {
+                return st;
+            }
+
+            if (cfg.use_qk_norm) {
+                if (auto st = load_f32_slice(lp + ".self_attn.q_norm.weight", lw.q_norm_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = load_f32_slice(lp + ".self_attn.k_norm.weight", lw.k_norm_w);
+                    !st.ok()) {
+                    return st;
+                }
+            }
+
+            std::uint64_t b_o = 0;
+            if (auto st = load_quant_linear(
+                    lp + ".self_attn.o_proj", q_dim, cfg.hidden_size, false, lw.o_proj, b_o);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = load_f32_slice(
+                    lp + ".post_attention_layernorm.weight", lw.post_attn_layernorm_w);
+                !st.ok()) {
+                return st;
+            }
+
+            stats_.active_decode_weight_bytes +=
+                lw.input_layernorm_w.byte_size + lw.post_attn_layernorm_w.byte_size +
+                lw.q_norm_w.byte_size + lw.k_norm_w.byte_size + b_qkv + b_o;
+
+            if (cfg.arch == core::ModelArchKind::Dense) {
+                std::uint64_t b_gu = 0;
+                std::uint64_t b_d = 0;
+                if (auto st = load_gate_up_projections(
+                        lp + ".mlp", cfg.hidden_size, cfg.intermediate_size, lw.gate_proj,
+                        lw.up_proj, b_gu);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = load_quant_linear(
+                        lp + ".mlp.down_proj", cfg.intermediate_size, cfg.hidden_size, false,
+                        lw.down_proj, b_d);
+                    !st.ok()) {
+                    return st;
+                }
+                stats_.active_decode_weight_bytes += b_gu + b_d;
+            } else {
+                if (auto st = load_f32_slice(lp + ".mlp.gate.weight", lw.moe_router_w); !st.ok()) {
+                    return st;
+                }
+                stats_.active_decode_weight_bytes += lw.moe_router_w.byte_size;
+
+                std::uint64_t ex_active = 0;
+                if (auto st = load_moe_experts_layer(lp, l, lw.experts, ex_active); !st.ok()) {
+                    return st;
+                }
+                stats_.active_decode_weight_bytes +=
+                    static_cast<std::uint64_t>(cfg.num_experts_per_tok) * ex_active;
+
+                if (cfg.shared_expert_intermediate_size > 0) {
+                    std::uint64_t sgu = 0;
+                    std::uint64_t sd = 0;
+                    const std::string sp = lp + ".mlp.shared_expert";
+                    if (auto st = load_gate_up_projections(
+                            sp, cfg.hidden_size, cfg.shared_expert_intermediate_size,
+                            lw.shared_expert.gate_proj, lw.shared_expert.up_proj, sgu);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = load_quant_linear(
+                            sp + ".down_proj", cfg.shared_expert_intermediate_size,
+                            cfg.hidden_size, false, lw.shared_expert.down_proj, sd);
+                        !st.ok()) {
+                        return st;
+                    }
+                    stats_.active_decode_weight_bytes += sgu + sd;
+                    if (loader.find_tensor(lp + ".mlp.shared_expert_gate.weight") != nullptr) {
+                        if (auto st = load_f32_slice(lp + ".mlp.shared_expert_gate.weight",
+                                                     lw.shared_expert_gate_w);
+                            !st.ok()) {
+                            return st;
+                        }
+                        stats_.active_decode_weight_bytes += lw.shared_expert_gate_w.byte_size;
+                    }
+                }
+            }
+        }
+
+        if (auto st = staging_ring_.drain(); !st.ok()) {
+            return st;
+        }
+        // Release upload staging temporary host scratch buffers, keep staging ring cleanly drained,
+        // or free ring if no longer needed (keep ring alive only if streaming later; here all weights loaded).
+        tmp_f16_.clear();
+        tmp_f16_.shrink_to_fit();
+        tmp_u8_.clear();
+        tmp_u8_.shrink_to_fit();
+        tmp_f32_.clear();
+        tmp_f32_.shrink_to_fit();
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            return core::Status::InternalError("CUDA init memset stream sync failed");
+        }
+        return core::Status::Ok();
+    }
+
+    const core::ModelWeightHandles& model_weights() const noexcept override { return handles_; }
+    WeightMemoryStats weight_stats() const noexcept override { return stats_; }
+
+    core::Status copy_last_step_logits(float* dst, std::size_t num_floats) const override {
+        if (!dst || !d_scratch_ || num_floats == 0 ||
+            last_lm_logits_floats_ < num_floats ||
+            last_lm_logits_off_ + num_floats * sizeof(float) > scratch_plan_.total_bytes) {
+            return core::Status::InvalidArgument("No valid CUDA logits snapshot available");
+        }
+        if (cudaMemcpy(dst, d_scratch_ + last_lm_logits_off_, num_floats * sizeof(float),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return core::Status::InternalError("cudaMemcpy D2H logits snapshot failed");
+        }
+        return core::Status::Ok();
+    }
+
+    // -------------------------------------------------------------------------
+    // IKernelExecutor Step Pipeline (Pinned Metadata + Fused Linear + Bucketed CUDA Graph)
+    // -------------------------------------------------------------------------
+    core::Status embedding_lookup(const core::DeviceSlice& embed_table,
+                                  const std::int32_t* token_ids,
+                                  void* out_hidden,
+                                  std::uint32_t num_tokens,
+                                  std::uint32_t hidden_size) override {
+        if (!device_ready_ || !d_scratch_) {
+            return core::Status::NotSupported("CudaExecutionSession not initialized");
+        }
+        if (num_tokens == 0 || num_tokens > scratch_plan_.max_tokens) {
+            return core::Status::InvalidArgument("num_tokens exceeds CUDA scratchpad capacity");
+        }
+        if (!embed_table.ptr) {
+            return core::Status::InvalidArgument("Null embed_tokens DeviceSlice");
+        }
+
+        abort_active_step();
+        host_scratch_base_ = static_cast<const std::uint8_t*>(out_hidden);
+        step_active_ = true;
+        step_num_tokens_ = num_tokens;
+        pending_embed_residual_mirror_ = true;
+        cur_layer_idx_ = 0;
+        kv_meta_copied_this_step_ = false;
+        host_kv_latched_ = false;
+        pending_fuse_.reset();
+
+        const std::size_t bytes = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
+        std::memcpy(meta_host_ptr(meta_layout_.token_ids_off), token_ids, bytes);
+
+        const bool graph_bucket = opts_.enable_cuda_graphs && is_decode_bucket(num_tokens);
+        if (graph_bucket && graph_body_[num_tokens] != nullptr) {
+            replaying_body_ = true;
+            body_bucket_ = num_tokens;
+            return core::Status::Ok();
+        }
+        if (graph_bucket) {
+            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                capturing_body_ = true;
+                body_bucket_ = num_tokens;
+            }
+        }
+
+        cudaMemcpyAsync(d_meta_ + meta_layout_.token_ids_off,
+                        meta_host_ptr(meta_layout_.token_ids_off), bytes,
+                        cudaMemcpyHostToDevice, stream_);
+        cuda_kernels::launch_embed_tokens_f16(
+            embed_table.ptr,
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_ids_off),
+            d_scratch_, num_tokens, hidden_size, cfg_.vocab_size, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status rmsnorm_residual(const void* x_ptr,
+                                    void* residual_io_ptr,
+                                    const core::DeviceSlice& weight,
+                                    void* out_ptr,
+                                    float eps,
+                                    std::uint32_t rows,
+                                    std::uint32_t hidden_size) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone rmsnorm outside MvpEngine::step");
+        }
+        if (replaying_body_ || replaying_head_) {
+            return core::Status::Ok();
+        }
+        flush_pending_fuse();
+
+        std::size_t out_off = 0;
+        if (!resolve_scratch_offset(out_ptr, out_off) || !weight.ptr) {
+            return abort_with(core::Status::InvalidArgument("Invalid CUDA rmsnorm arguments"));
+        }
+        std::size_t x_off = 0;
+        std::size_t res_off = 0;
+        std::uint32_t mode = 0U;
+        if (residual_io_ptr != nullptr) {
+            if (!resolve_scratch_offset(x_ptr, x_off) ||
+                !resolve_scratch_offset(residual_io_ptr, res_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds rmsnorm pointers"));
+            }
+            mode = 1U;
+        } else if (pending_embed_residual_mirror_) {
+            if (!resolve_scratch_offset(x_ptr, res_off)) {
+                return abort_with(core::Status::InvalidArgument("Invalid residual target ptr"));
+            }
+            x_off = 0;
+            mode = 2U;
+            pending_embed_residual_mirror_ = false;
+        } else {
+            if (!resolve_scratch_offset(x_ptr, x_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds rmsnorm x_ptr"));
+            }
+            res_off = x_off;
+            mode = 0U;
+        }
+
+        cuda_kernels::launch_rmsnorm_residual_f16(
+            d_scratch_ + x_off, d_scratch_ + res_off, static_cast<const float*>(weight.ptr),
+            d_scratch_ + out_off, rows, hidden_size, eps, mode, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status linear_quant(const void* x_ptr,
+                              const core::QuantLinearHandle& weight,
+                              void* out_ptr,
+                              std::uint32_t batch_rows) override {
+        const auto* cw = static_cast<const CudaQuantLinearWeight*>(weight.impl);
+        if (!cw) {
+            return abort_with(core::Status::InvalidArgument("Null CudaQuantLinearWeight handle"));
+        }
+
+        if (step_active_) {
+            if (replaying_body_ || replaying_head_) {
+                return core::Status::Ok();
+            }
+            std::size_t x_off = 0;
+            std::size_t out_off = 0;
+            if (!resolve_scratch_offset(x_ptr, x_off) || !resolve_scratch_offset(out_ptr, out_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds linear_quant ptr"));
+            }
+
+            // Try Q/K/V or Gate/Up row-concatenation fusion transparently.
+            if (pending_fuse_.active) {
+                if (pending_fuse_.x_off == x_off && pending_fuse_.batch_rows == batch_rows) {
+                    if (pending_fuse_.count == 1 && pending_fuse_.head->fused_p1 == cw) {
+                        pending_fuse_.y1_off = out_off;
+                        pending_fuse_.w1 = cw;
+                        pending_fuse_.count = 2;
+                        if (pending_fuse_.head->fused_p2 == nullptr) {
+                            // 2-way Gate+Up ready to dispatch as a single kernel!
+                            const auto* h = pending_fuse_.head;
+                            cuda_kernels::CudaFusedMultiLinearParams mp{
+                                h->in_features,
+                                h->fused_total_out,
+                                h->out_features,
+                                h->fused_p1->out_features,
+                                h->group_size,
+                                h->in_features / h->group_size,
+                                batch_rows,
+                                (h->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
+                                h->has_bias ? 1U : 0U,
+                                h->in_features / 8U,
+                            };
+                            cuda_kernels::launch_linear_w4a16_fused_multi(
+                                h->d_w_u32, h->d_scales_f16, h->d_qzeros_u8, h->d_bias_f32,
+                                d_scratch_ + x_off, d_scratch_ + pending_fuse_.y0_off,
+                                d_scratch_ + pending_fuse_.y1_off, nullptr, mp, stream_);
+                            pending_fuse_.reset();
+                        }
+                        return core::Status::Ok();
+                    }
+                    if (pending_fuse_.count == 2 && pending_fuse_.head->fused_p2 == cw) {
+                        // 3-way Q/K/V ready to dispatch as a single kernel!
+                        const auto* h = pending_fuse_.head;
+                        cuda_kernels::CudaFusedMultiLinearParams mp{
+                            h->in_features,
+                            h->fused_total_out,
+                            h->out_features,
+                            h->fused_p1->out_features,
+                            h->group_size,
+                            h->in_features / h->group_size,
+                            batch_rows,
+                            (h->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
+                            h->has_bias ? 1U : 0U,
+                            h->in_features / 8U,
+                        };
+                        cuda_kernels::launch_linear_w4a16_fused_multi(
+                            h->d_w_u32, h->d_scales_f16, h->d_qzeros_u8, h->d_bias_f32,
+                            d_scratch_ + x_off, d_scratch_ + pending_fuse_.y0_off,
+                            d_scratch_ + pending_fuse_.y1_off, d_scratch_ + out_off, mp, stream_);
+                        pending_fuse_.reset();
+                        return core::Status::Ok();
+                    }
+                }
+                flush_pending_fuse();
+            }
+
+            if (cw->fused_p1 != nullptr) {
+                pending_fuse_.active = true;
+                pending_fuse_.head = cw;
+                pending_fuse_.x_off = x_off;
+                pending_fuse_.y0_off = out_off;
+                pending_fuse_.batch_rows = batch_rows;
+                pending_fuse_.count = 1;
+                return core::Status::Ok();
+            }
+
+            launch_single_linear(cw, d_scratch_ + x_off, d_scratch_ + out_off, batch_rows, stream_);
+            return core::Status::Ok();
+        }
+
+        // Standalone synchronous fallback for unit tests (!step_active_, expects FP16 IO).
+        const std::size_t in_bytes =
+            static_cast<std::size_t>(batch_rows) * cw->in_features * sizeof(std::uint16_t);
+        const std::size_t out_bytes =
+            static_cast<std::size_t>(batch_rows) * cw->out_features * sizeof(std::uint16_t);
+        void* d_x = nullptr;
+        void* d_y = nullptr;
+        if (cudaMalloc(&d_x, in_bytes) != cudaSuccess ||
+            cudaMalloc(&d_y, out_bytes) != cudaSuccess) {
+            cudaFree(d_x);
+            cudaFree(d_y);
+            return core::Status::InternalError("Standalone CUDA linear_quant alloc failed");
+        }
+        cudaMemcpyAsync(d_x, x_ptr, in_bytes, cudaMemcpyHostToDevice, stream_);
+        launch_single_linear(cw, d_x, d_y, batch_rows, stream_);
+        cudaMemcpyAsync(out_ptr, d_y, out_bytes, cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        cudaFree(d_y);
+        cudaFree(d_x);
+        return core::Status::Ok();
+    }
+
+    core::Status qk_norm_rope_and_append_kv(void* q_buf_ptr,
+                                            void* k_buf_ptr,
+                                            const void* v_buf_ptr,
+                                            const core::DeviceSlice& q_norm_w,
+                                            const core::DeviceSlice& k_norm_w,
+                                            void* kv_cache_k_ptr,
+                                            void* kv_cache_v_ptr,
+                                            const std::int32_t* block_table,
+                                            const std::int32_t* positions,
+                                            const std::int32_t* token_seq_slots,
+                                            std::uint32_t num_tokens,
+                                            std::uint32_t num_q_heads,
+                                            std::uint32_t num_kv_heads,
+                                            std::uint32_t head_dim,
+                                            std::uint32_t block_size,
+                                            std::uint32_t max_blocks_per_seq,
+                                            float rope_theta,
+                                            float rms_eps) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone qk_norm_rope outside step");
+        }
+
+        if (!kv_meta_copied_this_step_) {
+            if (max_blocks_per_seq > kv_plan_.max_blocks_per_seq) {
+                return abort_with(core::Status::InvalidArgument(
+                    "MvpEngine max_blocks_per_seq exceeds CudaSessionOptions::max_seq_len"));
+            }
+            std::uint32_t max_slot = 0;
+            for (std::uint32_t t = 0; t < num_tokens; ++t) {
+                if (token_seq_slots[t] < 0 ||
+                    static_cast<std::uint32_t>(token_seq_slots[t]) >= kv_plan_.max_seqs) {
+                    return abort_with(core::Status::InvalidArgument("seq_slot out of CUDA bounds"));
+                }
+                max_slot = std::max(max_slot, static_cast<std::uint32_t>(token_seq_slots[t]));
+            }
+            const std::size_t pos_b = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
+            const std::size_t bt_b = static_cast<std::size_t>(max_slot + 1U) *
+                                     max_blocks_per_seq * sizeof(std::int32_t);
+            std::memcpy(meta_host_ptr(meta_layout_.positions_off), positions, pos_b);
+            std::memcpy(meta_host_ptr(meta_layout_.token_seq_slots_off), token_seq_slots, pos_b);
+            std::memcpy(meta_host_ptr(meta_layout_.block_table_off), block_table, bt_b);
+            if (!replaying_body_) {
+                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_off,
+                                meta_host_ptr(meta_layout_.positions_off), pos_b,
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.token_seq_slots_off,
+                                meta_host_ptr(meta_layout_.token_seq_slots_off), pos_b,
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.block_table_off,
+                                meta_host_ptr(meta_layout_.block_table_off), bt_b,
+                                cudaMemcpyHostToDevice, stream_);
+            }
+            kv_max_seq_slots_this_step_ = max_slot + 1U;
+            kv_meta_copied_this_step_ = true;
+        }
+
+        if (replaying_body_) {
+            return core::Status::Ok();
+        }
+        flush_pending_fuse();
+
+        std::size_t q_off = 0, k_off = 0, v_off = 0;
+        if (!resolve_scratch_offset(q_buf_ptr, q_off) ||
+            !resolve_scratch_offset(k_buf_ptr, k_off) ||
+            !resolve_scratch_offset(v_buf_ptr, v_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds q/k/v scratch ptr"));
+        }
+        if (cur_layer_idx_ == 0) {
+            host_kv_k_base_ = static_cast<const std::uint8_t*>(kv_cache_k_ptr);
+            host_kv_v_base_ = static_cast<const std::uint8_t*>(kv_cache_v_ptr);
+            host_kv_latched_ = true;
+        }
+        std::size_t kv_k_off = 0, kv_v_off = 0;
+        if (!resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
+            return abort_with(core::Status::InvalidArgument("KV cache offset exceeds CUDA pool"));
+        }
+
+        cuda_kernels::launch_qk_norm_rope_and_append_kv_f16(
+            d_scratch_ + q_off, d_scratch_ + k_off, d_scratch_ + v_off,
+            static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+            d_kv_k_ + kv_k_off, d_kv_v_ + kv_v_off,
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.block_table_off),
+            num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+            q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status paged_attention(const void* q_buf_ptr,
+                                 const void* kv_cache_k_ptr,
+                                 const void* kv_cache_v_ptr,
+                                 const std::int32_t* /*block_table*/,
+                                 const std::int32_t* seq_lens,
+                                 const std::int32_t* /*positions*/,
+                                 const std::int32_t* /*token_seq_slots*/,
+                                 void* attn_out_ptr,
+                                 std::uint32_t num_tokens,
+                                 std::uint32_t num_q_heads,
+                                 std::uint32_t num_kv_heads,
+                                 std::uint32_t head_dim,
+                                 std::uint32_t block_size,
+                                 std::uint32_t max_blocks_per_seq) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone paged_attention outside step");
+        }
+        if (head_dim > 256U) {
+            return abort_with(core::Status::NotSupported("CUDA paged attention supports head_dim <= 256"));
+        }
+        if (cur_layer_idx_ == 0) {
+            const std::size_t sl_b =
+                static_cast<std::size_t>(kv_max_seq_slots_this_step_) * sizeof(std::int32_t);
+            std::memcpy(meta_host_ptr(meta_layout_.seq_lens_off), seq_lens, sl_b);
+            if (!replaying_body_) {
+                cudaMemcpyAsync(d_meta_ + meta_layout_.seq_lens_off,
+                                meta_host_ptr(meta_layout_.seq_lens_off), sl_b,
+                                cudaMemcpyHostToDevice, stream_);
+            }
+        }
+        if (replaying_body_) {
+            ++cur_layer_idx_;
+            return core::Status::Ok();
+        }
+        flush_pending_fuse();
+
+        std::size_t q_off = 0, out_off = 0, kv_k_off = 0, kv_v_off = 0;
+        if (!resolve_scratch_offset(q_buf_ptr, q_off) ||
+            !resolve_scratch_offset(attn_out_ptr, out_off) ||
+            !resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds paged_attention ptr"));
+        }
+
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        cuda_kernels::launch_paged_attention_f16(
+            d_scratch_ + q_off, d_kv_k_ + kv_k_off, d_kv_v_ + kv_v_off,
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.block_table_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.seq_lens_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
+            d_scratch_ + out_off, num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
+            max_blocks_per_seq, inv_sqrt_d, stream_);
+        ++cur_layer_idx_;
+        return core::Status::Ok();
+    }
+
+    core::Status swiglu(const void* gate_ptr,
+                        const void* up_ptr,
+                        void* out_ptr,
+                        std::uint32_t rows,
+                        std::uint32_t inter_dim) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone swiglu outside step");
+        }
+        if (replaying_body_ || replaying_head_) {
+            return core::Status::Ok();
+        }
+        flush_pending_fuse();
+
+        std::size_t g_off = 0, u_off = 0, o_off = 0;
+        if (!resolve_scratch_offset(gate_ptr, g_off) || !resolve_scratch_offset(up_ptr, u_off) ||
+            !resolve_scratch_offset(out_ptr, o_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds swiglu ptr"));
+        }
+        cuda_kernels::launch_swiglu_f16(
+            d_scratch_ + g_off, d_scratch_ + u_off, d_scratch_ + o_off, rows * inter_dim, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status add_residual(const void* addend_ptr,
+                              void* accum_io_ptr,
+                              std::uint32_t count) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone add_residual outside step");
+        }
+        if (replaying_body_ || replaying_head_) {
+            return core::Status::Ok();
+        }
+        flush_pending_fuse();
+
+        std::size_t add_off = 0, acc_off = 0;
+        if (!resolve_scratch_offset(addend_ptr, add_off) ||
+            !resolve_scratch_offset(accum_io_ptr, acc_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds add_residual ptr"));
+        }
+        cuda_kernels::launch_add_residual_f16(
+            d_scratch_ + add_off, d_scratch_ + acc_off, count, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status moe_router_topk(const void* hidden_ptr,
+                                   const core::DeviceSlice& router_w,
+                                   std::int32_t* topk_ids_out,
+                                   float* topk_weights_out,
+                                   std::uint32_t num_tokens,
+                                   std::uint32_t hidden_size,
+                                   std::uint32_t num_experts,
+                                   std::uint32_t top_k,
+                                   bool norm_topk_prob) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone moe_router_topk outside step");
+        }
+        if (replaying_body_) {
+            return core::Status::Ok();
+        }
+        flush_pending_fuse();
+
+        if (num_experts > 256U) {
+            return abort_with(core::Status::NotSupported("CUDA MoE router supports <= 256 experts"));
+        }
+        std::size_t h_off = 0, ids_off = 0, w_off = 0;
+        if (!router_w.ptr || !resolve_scratch_offset(hidden_ptr, h_off) ||
+            !resolve_scratch_offset(topk_ids_out, ids_off) ||
+            !resolve_scratch_offset(topk_weights_out, w_off)) {
+            return abort_with(core::Status::InvalidArgument("Invalid moe_router_topk buffers"));
+        }
+        cuda_kernels::launch_moe_router_topk_f32(
+            d_scratch_ + h_off, static_cast<const float*>(router_w.ptr),
+            reinterpret_cast<std::int32_t*>(d_scratch_ + ids_off),
+            reinterpret_cast<float*>(d_scratch_ + w_off), num_tokens, hidden_size, num_experts,
+            top_k, norm_topk_prob, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status moe_grouped_forward_and_combine(
+        const void* hidden_ptr,
+        const std::vector<core::ExpertWeightsHandles>& experts,
+        const std::int32_t* topk_ids,
+        const float* topk_weights,
+        void* expert_gate_scratch,
+        void* expert_up_scratch,
+        void* expert_out_scratch,
+        void* out_accum,
+        std::uint32_t num_tokens,
+        std::uint32_t hidden_size,
+        std::uint32_t moe_inter_size,
+        std::uint32_t top_k) override {
+        if (!step_active_ || experts.empty()) {
+            return abort_with(core::Status::InvalidArgument("Invalid MoE grouped forward state"));
+        }
+        if (replaying_body_) {
+            return core::Status::Ok();
+        }
+        flush_pending_fuse();
+
+        std::size_t h_off = 0, ids_off = 0, tw_off = 0, eg_off = 0, eu_off = 0, eo_off = 0,
+                    acc_off = 0;
+        if (!resolve_scratch_offset(hidden_ptr, h_off) ||
+            !resolve_scratch_offset(topk_ids, ids_off) ||
+            !resolve_scratch_offset(topk_weights, tw_off) ||
+            !resolve_scratch_offset(expert_gate_scratch, eg_off) ||
+            !resolve_scratch_offset(expert_up_scratch, eu_off) ||
+            !resolve_scratch_offset(expert_out_scratch, eo_off) ||
+            !resolve_scratch_offset(out_accum, acc_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds MoE scratch ptr"));
+        }
+
+        const auto* gw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].gate_proj.impl);
+        const auto* uw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].up_proj.impl);
+        const auto* dw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].down_proj.impl);
+        if (!gw0 || !uw0 || !dw0) {
+            return abort_with(core::Status::InvalidArgument("Null MoE expert CUDA handle"));
+        }
+
+        const std::uint32_t total_slots = num_tokens * top_k;
+        auto encode_moe_proj = [&](const CudaQuantLinearWeight* cw, std::size_t x_off,
+                                   std::size_t y_off, std::uint32_t x_per_slot) {
+            cuda_kernels::CudaMoeQuantLinearParams mp{
+                cw->in_features,
+                cw->out_features,
+                cw->group_size,
+                cw->in_features / cw->group_size,
+                total_slots,
+                top_k,
+                (cw->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
+                cw->has_bias ? 1U : 0U,
+                cw->in_features / 8U,
+                x_per_slot,
+                cw->w_stride_words,
+                cw->sz_stride_elems,
+            };
+            cuda_kernels::launch_moe_linear_indirect_w4a16(
+                cw->d_w_u32, cw->d_scales_f16, cw->d_qzeros_u8, cw->d_bias_f32,
+                d_scratch_ + x_off, reinterpret_cast<const std::int32_t*>(d_scratch_ + ids_off),
+                d_scratch_ + y_off, mp, stream_);
+        };
+
+        // Fixed-grid GPU-indirect gate/up -> SwiGLU -> down -> weighted combine.
+        encode_moe_proj(gw0, h_off, eg_off, 0U);
+        encode_moe_proj(uw0, h_off, eu_off, 0U);
+        cuda_kernels::launch_swiglu_f16(
+            d_scratch_ + eg_off, d_scratch_ + eu_off, d_scratch_ + eg_off,
+            total_slots * moe_inter_size, stream_);
+        encode_moe_proj(dw0, eg_off, eo_off, 1U);
+        cuda_kernels::launch_moe_weighted_reduce_f16(
+            d_scratch_ + eo_off, reinterpret_cast<const float*>(d_scratch_ + tw_off),
+            d_scratch_ + acc_off, num_tokens, hidden_size, top_k, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status moe_shared_expert_add(const void* hidden_ptr,
+                                       const core::ExpertWeightsHandles& shared_expert,
+                                       const core::DeviceSlice& shared_expert_gate_w,
+                                       void* shared_gate_scratch,
+                                       void* shared_up_scratch,
+                                       void* shared_out_scratch,
+                                       void* accum_io_ptr,
+                                       std::uint32_t num_tokens,
+                                       std::uint32_t hidden_size,
+                                       std::uint32_t shared_inter_size) override {
+        if (replaying_body_) {
+            return core::Status::Ok();
+        }
+        if (auto st = linear_quant(
+                hidden_ptr, shared_expert.gate_proj, shared_gate_scratch, num_tokens);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = linear_quant(
+                hidden_ptr, shared_expert.up_proj, shared_up_scratch, num_tokens);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = swiglu(shared_gate_scratch, shared_up_scratch, shared_gate_scratch,
+                             num_tokens, shared_inter_size);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = linear_quant(
+                shared_gate_scratch, shared_expert.down_proj, shared_out_scratch, num_tokens);
+            !st.ok()) {
+            return st;
+        }
+
+        std::size_t h_off = 0, so_off = 0, acc_off = 0;
+        if (!resolve_scratch_offset(hidden_ptr, h_off) ||
+            !resolve_scratch_offset(shared_out_scratch, so_off) ||
+            !resolve_scratch_offset(accum_io_ptr, acc_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds shared_expert ptr"));
+        }
+        cuda_kernels::launch_moe_shared_gate_combine_f16(
+            d_scratch_ + h_off, static_cast<const float*>(shared_expert_gate_w.ptr),
+            d_scratch_ + so_off, d_scratch_ + acc_off, num_tokens, hidden_size,
+            shared_expert_gate_w.ptr != nullptr, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status gather_rows(const void* src_ptr,
+                             const std::int32_t* row_indices,
+                             void* dst_ptr,
+                             std::uint32_t num_rows,
+                             std::uint32_t row_elems) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone gather_rows outside step");
+        }
+        if (num_rows == 0 || num_rows > std::max<std::uint32_t>(1U, opts_.max_seqs)) {
+            return abort_with(core::Status::InvalidArgument("gather_rows num_rows out of bounds"));
+        }
+        flush_pending_fuse();
+        pending_embed_residual_mirror_ = false;
+
+        // Finalize Body CUDA Graph boundary before Head starts.
+        if (capturing_body_) {
+            cudaGraph_t raw_graph = nullptr;
+            if (cudaStreamEndCapture(stream_, &raw_graph) == cudaSuccess && raw_graph != nullptr) {
+                cudaGraphExec_t exec = nullptr;
+                if (cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0) == cudaSuccess) {
+                    graph_body_[body_bucket_] = exec;
+                    cudaGraphLaunch(exec, stream_);
+                }
+                cudaGraphDestroy(raw_graph);
+            }
+            capturing_body_ = false;
+        } else if (replaying_body_) {
+            replaying_body_ = false;
+            cudaGraphLaunch(graph_body_[body_bucket_], stream_);
+        }
+
+        const std::size_t idx_b = static_cast<std::size_t>(num_rows) * sizeof(std::int32_t);
+        std::memcpy(meta_host_ptr(meta_layout_.last_token_indices_off), row_indices, idx_b);
+
+        if (opts_.enable_cuda_graphs && is_decode_bucket(step_num_tokens_) &&
+            num_rows <= 8U) {
+            head_seqs_ = num_rows;
+            if (graph_head_[step_num_tokens_][num_rows] != nullptr) {
+                replaying_head_ = true;
+                return core::Status::Ok();
+            }
+            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                capturing_head_ = true;
+            }
+        }
+
+        std::size_t src_off = 0, dst_off = 0;
+        if (!resolve_scratch_offset(src_ptr, src_off) ||
+            !resolve_scratch_offset(dst_ptr, dst_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds gather_rows ptr"));
+        }
+        cudaMemcpyAsync(d_meta_ + meta_layout_.last_token_indices_off,
+                        meta_host_ptr(meta_layout_.last_token_indices_off), idx_b,
+                        cudaMemcpyHostToDevice, stream_);
+        cuda_kernels::launch_gather_rows_f16(
+            d_scratch_ + src_off,
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.last_token_indices_off),
+            d_scratch_ + dst_off, num_rows, row_elems, stream_);
+        return core::Status::Ok();
+    }
+
+    core::Status lm_head_logits(const void* hidden_ptr,
+                                const core::DeviceSlice& lm_head_w,
+                                float* logits_out,
+                                std::uint32_t num_seqs,
+                                std::uint32_t hidden_size,
+                                std::uint32_t vocab_size) override {
+        if (!lm_head_w.ptr) {
+            return abort_with(core::Status::InvalidArgument("Null lm_head DeviceSlice"));
+        }
+        if (step_active_) {
+            std::size_t h_off = 0, out_off = 0;
+            if (!resolve_scratch_offset(hidden_ptr, h_off) ||
+                !resolve_scratch_offset(logits_out, out_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds lm_head ptr"));
+            }
+            last_lm_logits_off_ = out_off;
+            last_lm_logits_floats_ = static_cast<std::size_t>(num_seqs) * vocab_size;
+            if (replaying_head_) {
+                return core::Status::Ok();
+            }
+            cuda_kernels::launch_lm_head_fp16(
+                lm_head_w.ptr, d_scratch_ + h_off,
+                reinterpret_cast<float*>(d_scratch_ + out_off), vocab_size, hidden_size,
+                num_seqs, stream_);
+            return core::Status::Ok();
+        }
+
+        // Standalone synchronous fallback (expects FP16 hidden, outputs FP32 logits).
+        const std::size_t in_b =
+            static_cast<std::size_t>(num_seqs) * hidden_size * sizeof(std::uint16_t);
+        const std::size_t out_b = static_cast<std::size_t>(num_seqs) * vocab_size * sizeof(float);
+        void* d_h = nullptr;
+        float* d_l = nullptr;
+        if (cudaMalloc(&d_h, in_b) != cudaSuccess || cudaMalloc(&d_l, out_b) != cudaSuccess) {
+            cudaFree(d_h);
+            cudaFree(d_l);
+            return core::Status::InternalError("Standalone CUDA lm_head alloc failed");
+        }
+        cudaMemcpyAsync(d_h, hidden_ptr, in_b, cudaMemcpyHostToDevice, stream_);
+        cuda_kernels::launch_lm_head_fp16(
+            lm_head_w.ptr, d_h, d_l, vocab_size, hidden_size, num_seqs, stream_);
+        cudaMemcpyAsync(logits_out, d_l, out_b, cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        cudaFree(d_l);
+        cudaFree(d_h);
+        return core::Status::Ok();
+    }
+
+    core::Status sample_batch(const float* logits,
+                              std::uint32_t num_seqs,
+                              std::uint32_t vocab_size,
+                              const std::int32_t* const* history_ptrs,
+                              const std::uint32_t* history_lens,
+                              const core::SamplingParams& params,
+                              std::uint64_t* rng_states,
+                              std::int32_t* sampled_ids_out) override {
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone sample_batch outside step");
+        }
+        std::size_t logits_off = 0;
+        if (!resolve_scratch_offset(logits, logits_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds logits ptr"));
+        }
+
+        const std::size_t rng_b = static_cast<std::size_t>(num_seqs) * sizeof(std::uint64_t);
+        std::memcpy(meta_host_ptr(meta_layout_.rng_states_off), rng_states, rng_b);
+
+        const std::uint32_t k_eff = std::min<std::uint32_t>(
+            vocab_size, (params.top_k == 0 || params.top_k > 128U) ? 128U : params.top_k);
+        const std::uint32_t stages = std::clamp<std::uint32_t>(
+            (vocab_size + 255U) / 256U, 1U, kMaxSampleStages);
+
+        cuda_kernels::CudaSampleDynamicMeta dyn{};
+        dyn.is_greedy = (params.temperature <= 0.0f) ? 1U : 0U;
+        dyn.top_k = k_eff;
+        dyn.num_stages = stages;
+        dyn.vocab_size = vocab_size;
+        dyn.inv_temp = (params.temperature > 0.0f) ? (1.0f / params.temperature) : 0.0f;
+        dyn.top_p = params.top_p;
+        dyn.rep_penalty = params.repetition_penalty;
+        std::memcpy(meta_host_ptr(meta_layout_.sample_dyn_off), &dyn, sizeof(dyn));
+
+        auto* h_rep_lens =
+            reinterpret_cast<std::uint32_t*>(meta_host_ptr(meta_layout_.rep_history_lens_off));
+        auto* h_rep_hist =
+            reinterpret_cast<std::int32_t*>(meta_host_ptr(meta_layout_.rep_history_off));
+        std::uint32_t max_hlen = 0;
+        for (std::uint32_t s = 0; s < num_seqs; ++s) {
+            std::uint32_t hlen = 0;
+            if (params.repetition_penalty != 1.0f && history_ptrs && history_ptrs[s] &&
+                history_lens && history_lens[s] > 0) {
+                hlen = std::min<std::uint32_t>(history_lens[s], meta_layout_.rep_history_cap_ints);
+                std::memcpy(
+                    h_rep_hist + static_cast<std::size_t>(s) * meta_layout_.rep_history_cap_ints,
+                    history_ptrs[s], static_cast<std::size_t>(hlen) * sizeof(std::int32_t));
+            }
+            h_rep_lens[s] = hlen;
+            max_hlen = std::max(max_hlen, hlen);
+        }
+
+        if (replaying_head_) {
+            replaying_head_ = false;
+            if (max_hlen > 0) {
+                const std::size_t hist_bytes =
+                    static_cast<std::size_t>(num_seqs) * meta_layout_.rep_history_cap_ints *
+                    sizeof(std::int32_t);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_off,
+                                meta_host_ptr(meta_layout_.rep_history_off), hist_bytes,
+                                cudaMemcpyHostToDevice, stream_);
+            }
+            cudaGraphLaunch(graph_head_[step_num_tokens_][head_seqs_], stream_);
+            ++graph_replays_;
+        } else {
+            cudaMemcpyAsync(d_meta_ + meta_layout_.rng_states_off,
+                            meta_host_ptr(meta_layout_.rng_states_off), rng_b,
+                            cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_meta_ + meta_layout_.sample_dyn_off,
+                            meta_host_ptr(meta_layout_.sample_dyn_off), sizeof(dyn),
+                            cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_lens_off,
+                            meta_host_ptr(meta_layout_.rep_history_lens_off),
+                            static_cast<std::size_t>(num_seqs) * sizeof(std::uint32_t),
+                            cudaMemcpyHostToDevice, stream_);
+            if (max_hlen > 0) {
+                const std::size_t hist_bytes =
+                    static_cast<std::size_t>(num_seqs) * meta_layout_.rep_history_cap_ints *
+                    sizeof(std::int32_t);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_off,
+                                meta_host_ptr(meta_layout_.rep_history_off), hist_bytes,
+                                cudaMemcpyHostToDevice, stream_);
+            }
+
+            cuda_kernels::launch_sample_unified_f32(
+                reinterpret_cast<float*>(d_scratch_ + logits_off),
+                reinterpret_cast<const cuda_kernels::CudaSampleDynamicMeta*>(
+                    d_meta_ + meta_layout_.sample_dyn_off),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
+                reinterpret_cast<const std::uint32_t*>(
+                    d_meta_ + meta_layout_.rep_history_lens_off),
+                meta_layout_.rep_history_cap_ints, d_sample_partials_,
+                reinterpret_cast<std::int32_t*>(d_meta_ + meta_layout_.out_tokens_off),
+                reinterpret_cast<std::uint64_t*>(d_meta_ + meta_layout_.rng_states_off), num_seqs,
+                vocab_size, kMaxSampleStages, stream_);
+
+            if (capturing_head_) {
+                cudaGraph_t raw_graph = nullptr;
+                if (cudaStreamEndCapture(stream_, &raw_graph) == cudaSuccess &&
+                    raw_graph != nullptr) {
+                    cudaGraphExec_t exec = nullptr;
+                    if (cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0) == cudaSuccess) {
+                        graph_head_[step_num_tokens_][head_seqs_] = exec;
+                        cudaGraphLaunch(exec, stream_);
+                    }
+                    cudaGraphDestroy(raw_graph);
+                }
+                capturing_head_ = false;
+            }
+        }
+
+        // Single D2H copy of ONLY B * 4 bytes token_ids (+ B * 8 bytes RNG states) to pinned host ring.
+        const std::size_t out_b = static_cast<std::size_t>(num_seqs) * sizeof(std::int32_t);
+        cudaMemcpyAsync(meta_host_ptr(meta_layout_.out_tokens_off),
+                        d_meta_ + meta_layout_.out_tokens_off, out_b,
+                        cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(meta_host_ptr(meta_layout_.rng_states_off),
+                        d_meta_ + meta_layout_.rng_states_off, rng_b,
+                        cudaMemcpyDeviceToHost, stream_);
+        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+        step_active_ = false;
+        if (sync_err != cudaSuccess) {
+            return core::Status::InternalError(
+                std::string("CUDA step execution failed: ") + cudaGetErrorString(sync_err));
+        }
+
+        std::memcpy(sampled_ids_out, meta_host_ptr(meta_layout_.out_tokens_off), out_b);
+        std::memcpy(rng_states, meta_host_ptr(meta_layout_.rng_states_off), rng_b);
+        return core::Status::Ok();
+    }
+
+private:
+    static constexpr std::uint32_t kMaxSampleStages = 256U;
+
+    struct PendingFuse {
+        bool active = false;
+        const CudaQuantLinearWeight* head = nullptr;
+        const CudaQuantLinearWeight* w1 = nullptr;
+        std::size_t x_off = 0;
+        std::size_t y0_off = 0;
+        std::size_t y1_off = 0;
+        std::uint32_t batch_rows = 0;
+        std::uint32_t count = 0;
+
+        void reset() noexcept {
+            active = false;
+            head = nullptr;
+            w1 = nullptr;
+            x_off = 0;
+            y0_off = 0;
+            y1_off = 0;
+            batch_rows = 0;
+            count = 0;
+        }
+    };
+
+    void* alloc_device_bytes(std::size_t bytes) {
+        const std::size_t alloc_sz = std::max<std::size_t>(256ULL, align_up(bytes, 256ULL));
+        if (vram_budget_bytes_ > 0 && allocated_vram_bytes_ + alloc_sz > vram_budget_bytes_) {
+            return nullptr;
+        }
+        void* p = nullptr;
+        if (cudaMalloc(&p, alloc_sz) != cudaSuccess || !p) {
+            return nullptr;
+        }
+        allocated_vram_bytes_ += alloc_sz;
+        owned_dev_ptrs_.push_back(p);
+        return p;
+    }
+
+    std::uint8_t* meta_host_ptr(std::size_t off) noexcept {
+        return static_cast<std::uint8_t*>(h_meta_pinned_) + off;
+    }
+
+    static void launch_single_linear(const CudaQuantLinearWeight* cw,
+                                     const void* d_x,
+                                     void* d_y,
+                                     std::uint32_t batch_rows,
+                                     cudaStream_t stream) {
+        cuda_kernels::CudaQuantLinearParams p{
+            cw->in_features,
+            cw->out_features,
+            cw->group_size,
+            cw->in_features / cw->group_size,
+            batch_rows,
+            (cw->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
+            cw->has_bias ? 1U : 0U,
+            cw->in_features / 8U,
+        };
+        cuda_kernels::launch_linear_w4a16(
+            cw->d_w_u32, cw->d_scales_f16, cw->d_qzeros_u8, cw->d_bias_f32, d_x, d_y, p, stream);
+    }
+
+    void flush_pending_fuse() {
+        if (!pending_fuse_.active) {
+            return;
+        }
+        if (pending_fuse_.count >= 1 && pending_fuse_.head) {
+            launch_single_linear(pending_fuse_.head, d_scratch_ + pending_fuse_.x_off,
+                                 d_scratch_ + pending_fuse_.y0_off, pending_fuse_.batch_rows,
+                                 stream_);
+        }
+        if (pending_fuse_.count >= 2 && pending_fuse_.w1) {
+            launch_single_linear(pending_fuse_.w1, d_scratch_ + pending_fuse_.x_off,
+                                 d_scratch_ + pending_fuse_.y1_off, pending_fuse_.batch_rows,
+                                 stream_);
+        }
+        pending_fuse_.reset();
+    }
+
+    core::Status load_f32_slice(const std::string& name, core::DeviceSlice& out_slice) {
+        core::LogicalTensorDescriptor desc;
+        auto view_res = active_loader_->tensor_view(name, &desc);
+        if (!view_res.ok()) {
+            return view_res.status();
+        }
+        std::size_t elems = 1;
+        for (auto d : desc.shape) elems *= static_cast<std::size_t>(d);
+        const std::size_t bytes = elems * sizeof(float);
+        void* d_buf = alloc_device_bytes(bytes);
+        if (!d_buf) {
+            return core::Status::NotSupported("CUDA VRAM budget exceeded loading: " + name);
+        }
+
+        const std::uint8_t* raw = view_res.value();
+        if (desc.source_format == core::SourceQuantFormat::SafetensorsFp32) {
+            if (auto st = staging_ring_.upload_host_span_chunked(d_buf, raw, bytes); !st.ok()) {
+                return st;
+            }
+        } else if (desc.source_format == core::SourceQuantFormat::SafetensorsFp16) {
+            tmp_f32_.resize(elems);
+            const auto* s16 = reinterpret_cast<const std::uint16_t*>(raw);
+            for (std::size_t i = 0; i < elems; ++i) tmp_f32_[i] = fp16_to_f32(s16[i]);
+            if (auto st = staging_ring_.upload_host_span_chunked(d_buf, tmp_f32_.data(), bytes);
+                !st.ok()) {
+                return st;
+            }
+        } else if (desc.source_format == core::SourceQuantFormat::SafetensorsBf16) {
+            tmp_f32_.resize(elems);
+            const auto* s16 = reinterpret_cast<const std::uint16_t*>(raw);
+            for (std::size_t i = 0; i < elems; ++i) tmp_f32_[i] = bf16_to_f32(s16[i]);
+            if (auto st = staging_ring_.upload_host_span_chunked(d_buf, tmp_f32_.data(), bytes);
+                !st.ok()) {
+                return st;
+            }
+        } else {
+            return core::Status::InvalidArgument("Unsupported float dtype for " + name);
+        }
+        active_loader_->release_shard_pages(desc.shard_index, desc.byte_offset, desc.byte_size);
+
+        out_slice.ptr = d_buf;
+        out_slice.byte_size = bytes;
+        stats_.total_resident_weight_bytes += bytes;
+        return core::Status::Ok();
+    }
+
+    core::Status load_fp16_slice(const core::SafetensorsWeightLoader& loader,
+                                 const std::string& name,
+                                 core::DeviceSlice& out_slice) {
+        core::LogicalTensorDescriptor desc;
+        auto view_res = loader.tensor_view(name, &desc);
+        if (!view_res.ok()) {
+            return view_res.status();
+        }
+        std::size_t elems = 1;
+        for (auto d : desc.shape) elems *= static_cast<std::size_t>(d);
+        const std::size_t bytes = elems * sizeof(std::uint16_t);
+        void* d_buf = alloc_device_bytes(bytes);
+        if (!d_buf) {
+            return core::Status::NotSupported("CUDA VRAM budget exceeded loading: " + name);
+        }
+
+        const std::uint8_t* raw = view_res.value();
+        if (desc.source_format == core::SourceQuantFormat::SafetensorsFp16) {
+            if (auto st = staging_ring_.upload_host_span_chunked(d_buf, raw, bytes); !st.ok()) {
+                return st;
+            }
+        } else if (desc.source_format == core::SourceQuantFormat::SafetensorsBf16 ||
+                   desc.source_format == core::SourceQuantFormat::SafetensorsFp32) {
+            // Stream row/chunk conversions through the 64 MiB pinned ring cleanly.
+            constexpr std::size_t kChunkElems = PinnedStagingRing::kSlotBytes / sizeof(std::uint16_t);
+            std::size_t off_e = 0;
+            while (off_e < elems) {
+                const std::size_t n = std::min(kChunkElems, elems - off_e);
+                std::uint8_t* slot = staging_ring_.acquire_slot(n * sizeof(std::uint16_t));
+                auto* dst16 = reinterpret_cast<std::uint16_t*>(slot);
+                if (desc.source_format == core::SourceQuantFormat::SafetensorsBf16) {
+                    const auto* s16 = reinterpret_cast<const std::uint16_t*>(raw) + off_e;
+                    for (std::size_t i = 0; i < n; ++i) dst16[i] = f32_to_fp16(bf16_to_f32(s16[i]));
+                } else {
+                    const auto* s32 = reinterpret_cast<const float*>(raw) + off_e;
+                    for (std::size_t i = 0; i < n; ++i) dst16[i] = f32_to_fp16(s32[i]);
+                }
+                if (auto st = staging_ring_.submit_slot_async(
+                        static_cast<std::uint16_t*>(d_buf) + off_e, n * sizeof(std::uint16_t));
+                    !st.ok()) {
+                    return st;
+                }
+                off_e += n;
+            }
+        } else {
+            return core::Status::InvalidArgument("Unsupported FP16 slice dtype for " + name);
+        }
+        loader.release_shard_pages(desc.shard_index, desc.byte_offset, desc.byte_size);
+
+        out_slice.ptr = d_buf;
+        out_slice.byte_size = bytes;
+        stats_.total_resident_weight_bytes += bytes;
+        return core::Status::Ok();
+    }
+
+    core::Status unpack_quant_into_host(const core::SafetensorsWeightLoader& loader,
+                                        const std::string& prefix,
+                                        std::uint32_t in_f,
+                                        std::uint32_t out_f,
+                                        std::uint32_t group_size,
+                                        bool opt_bias,
+                                        std::uint8_t* dst_w,
+                                        std::uint16_t* dst_scales,
+                                        std::uint8_t* dst_qzeros,
+                                        float* dst_bias,
+                                        core::QuantZeroMode& out_mode,
+                                        bool& out_has_bias) {
+        core::LogicalTensorDescriptor qw_desc, sc_desc;
+        auto qw_res = loader.tensor_view(prefix + ".qweight", &qw_desc);
+        if (!qw_res.ok()) return qw_res.status();
+        auto sc_res = loader.tensor_view(prefix + ".scales", &sc_desc);
+        if (!sc_res.ok()) return sc_res.status();
+
+        const std::uint32_t num_groups = in_f / group_size;
+        const std::size_t w_stride = in_f / 2U;
+        out_mode = qw_desc.zero_mode;
+
+        const auto* qw_i32 = reinterpret_cast<const std::int32_t*>(qw_res.value());
+        if (qw_desc.source_format == core::SourceQuantFormat::SafetensorsAwqInt4G128) {
+            if (auto st = core::unpack_awq_int32_to_rowmajor_int4(
+                    qw_i32, in_f, out_f, dst_w, w_stride);
+                !st.ok()) {
+                return st;
+            }
+        } else if (qw_desc.source_format == core::SourceQuantFormat::SafetensorsGptqInt4G128) {
+            if (auto st = core::unpack_gptq_int32_to_rowmajor_int4(
+                    qw_i32, in_f, out_f, dst_w, w_stride);
+                !st.ok()) {
+                return st;
+            }
+        } else {
+            return core::Status::InvalidArgument("Unsupported qweight format for " + prefix);
+        }
+
+        if (sc_desc.source_format == core::SourceQuantFormat::SafetensorsFp16) {
+            const auto* sc_f16 = reinterpret_cast<const std::uint16_t*>(sc_res.value());
+            if (auto st = core::transpose_scales_f16_to_rowmajor(
+                    sc_f16, num_groups, out_f, dst_scales, num_groups);
+                !st.ok()) {
+                return st;
+            }
+        } else if (sc_desc.source_format == core::SourceQuantFormat::SafetensorsFp32) {
+            const auto* sc_f32 = reinterpret_cast<const float*>(sc_res.value());
+            tmp_f16_.resize(static_cast<std::size_t>(num_groups) * out_f);
+            for (std::size_t i = 0; i < tmp_f16_.size(); ++i) tmp_f16_[i] = f32_to_fp16(sc_f32[i]);
+            if (auto st = core::transpose_scales_f16_to_rowmajor(
+                    tmp_f16_.data(), num_groups, out_f, dst_scales, num_groups);
+                !st.ok()) {
+                return st;
+            }
+        } else {
+            return core::Status::InvalidArgument("Unsupported scales format for " + prefix);
+        }
+
+        if (out_mode == core::QuantZeroMode::AsymmetricPerGroup && dst_qzeros) {
+            core::LogicalTensorDescriptor qz_desc;
+            auto qz_res = loader.tensor_view(prefix + ".qzeros", &qz_desc);
+            if (!qz_res.ok()) return qz_res.status();
+            const auto* qz_i32 = reinterpret_cast<const std::int32_t*>(qz_res.value());
+            if (qw_desc.source_format == core::SourceQuantFormat::SafetensorsAwqInt4G128) {
+                if (auto st = core::unpack_awq_qzeros_to_rowmajor(
+                        qz_i32, num_groups, out_f, dst_qzeros, num_groups);
+                    !st.ok()) {
+                    return st;
+                }
+            } else {
+                if (auto st = unpack_gptq_qzeros_to_rowmajor(
+                        qz_i32, num_groups, out_f, dst_qzeros, num_groups);
+                    !st.ok()) {
+                    return st;
+                }
+            }
+        }
+
+        out_has_bias = false;
+        if (opt_bias && dst_bias && loader.find_tensor(prefix + ".bias") != nullptr) {
+            core::LogicalTensorDescriptor b_desc;
+            auto b_res = loader.tensor_view(prefix + ".bias", &b_desc);
+            if (!b_res.ok()) return b_res.status();
+            const std::uint8_t* raw = b_res.value();
+            if (b_desc.source_format == core::SourceQuantFormat::SafetensorsFp32) {
+                std::memcpy(dst_bias, raw, static_cast<std::size_t>(out_f) * sizeof(float));
+            } else if (b_desc.source_format == core::SourceQuantFormat::SafetensorsFp16) {
+                const auto* b16 = reinterpret_cast<const std::uint16_t*>(raw);
+                for (std::uint32_t i = 0; i < out_f; ++i) dst_bias[i] = fp16_to_f32(b16[i]);
+            } else if (b_desc.source_format == core::SourceQuantFormat::SafetensorsBf16) {
+                const auto* b16 = reinterpret_cast<const std::uint16_t*>(raw);
+                for (std::uint32_t i = 0; i < out_f; ++i) dst_bias[i] = bf16_to_f32(b16[i]);
+            }
+            out_has_bias = true;
+        }
+
+        if (loader.find_tensor(prefix + ".g_idx") != nullptr) {
+            auto gidx_res = loader.tensor_view(prefix + ".g_idx");
+            if (!gidx_res.ok()) return gidx_res.status();
+            const auto* gidx = reinterpret_cast<const std::int32_t*>(gidx_res.value());
+            for (std::uint32_t k = 0; k < in_f; ++k) {
+                if (gidx[k] != static_cast<std::int32_t>(k / group_size)) {
+                    return core::Status::NotSupported(
+                        "Non-identity GPTQ g_idx (desc_act=true) unsupported: " + prefix);
+                }
+            }
+        }
+
+        loader.release_shard_pages(qw_desc.shard_index, qw_desc.byte_offset, qw_desc.byte_size);
+        return core::Status::Ok();
+    }
+
+    core::Status upload_quant_linear_into_device(const std::string& prefix,
+                                                 std::uint32_t in_f,
+                                                 std::uint32_t out_f,
+                                                 bool opt_bias,
+                                                 std::uint32_t* d_w_dst,
+                                                 std::uint16_t* d_sc_dst,
+                                                 std::uint8_t* d_qz_dst,
+                                                 float* d_b_dst,
+                                                 core::QuantZeroMode& out_mode,
+                                                 bool& out_has_bias) {
+        const std::uint32_t num_groups = in_f / cfg_.group_size;
+        const std::size_t w_bytes = static_cast<std::size_t>(out_f) * (in_f / 2U);
+        const std::size_t sc_bytes =
+            static_cast<std::size_t>(out_f) * num_groups * sizeof(std::uint16_t);
+        const std::size_t qz_bytes = static_cast<std::size_t>(out_f) * num_groups;
+        const std::size_t b_bytes = static_cast<std::size_t>(out_f) * sizeof(float);
+
+        tmp_u8_.resize(w_bytes);
+        tmp_f16_.resize(static_cast<std::size_t>(out_f) * num_groups);
+        if (d_qz_dst) {
+            tmp_qz_u8_.resize(qz_bytes);
+        }
+        if (opt_bias && d_b_dst) {
+            tmp_f32_.assign(out_f, 0.0f);
+        }
+
+        if (auto st = unpack_quant_into_host(
+                *active_loader_, prefix, in_f, out_f, cfg_.group_size, opt_bias, tmp_u8_.data(),
+                tmp_f16_.data(), d_qz_dst ? tmp_qz_u8_.data() : nullptr,
+                (opt_bias && d_b_dst) ? tmp_f32_.data() : nullptr, out_mode, out_has_bias);
+            !st.ok()) {
+            return st;
+        }
+
+        if (auto st = staging_ring_.upload_host_span_chunked(d_w_dst, tmp_u8_.data(), w_bytes);
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = staging_ring_.upload_host_span_chunked(d_sc_dst, tmp_f16_.data(), sc_bytes);
+            !st.ok()) {
+            return st;
+        }
+        if (d_qz_dst && out_mode == core::QuantZeroMode::AsymmetricPerGroup) {
+            if (auto st =
+                    staging_ring_.upload_host_span_chunked(d_qz_dst, tmp_qz_u8_.data(), qz_bytes);
+                !st.ok()) {
+                return st;
+            }
+        }
+        if (opt_bias && d_b_dst) {
+            if (auto st = staging_ring_.upload_host_span_chunked(d_b_dst, tmp_f32_.data(), b_bytes);
+                !st.ok()) {
+                return st;
+            }
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status load_quant_linear(const std::string& prefix,
+                                   std::uint32_t in_f,
+                                   std::uint32_t out_f,
+                                   bool opt_bias,
+                                   core::QuantLinearHandle& out_handle,
+                                   std::uint64_t& out_bytes) {
+        const std::uint32_t num_groups = in_f / cfg_.group_size;
+        const std::size_t w_bytes = static_cast<std::size_t>(out_f) * (in_f / 2U);
+        const std::size_t sc_bytes =
+            static_cast<std::size_t>(out_f) * num_groups * sizeof(std::uint16_t);
+        const bool asym = (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+        const std::size_t qz_bytes = asym ? static_cast<std::size_t>(out_f) * num_groups : 0U;
+        const bool bias_present = opt_bias && (active_loader_->find_tensor(prefix + ".bias") != nullptr);
+
+        auto cw = std::make_unique<CudaQuantLinearWeight>();
+        cw->in_features = in_f;
+        cw->out_features = out_f;
+        cw->group_size = cfg_.group_size;
+        cw->d_w_u32 = static_cast<std::uint32_t*>(alloc_device_bytes(w_bytes));
+        cw->d_scales_f16 = static_cast<std::uint16_t*>(alloc_device_bytes(sc_bytes));
+        if (!cw->d_w_u32 || !cw->d_scales_f16) {
+            return core::Status::NotSupported("Quant linear exceeds CUDA VRAM budget: " + prefix);
+        }
+        if (asym) {
+            cw->d_qzeros_u8 = static_cast<std::uint8_t*>(alloc_device_bytes(qz_bytes));
+            if (!cw->d_qzeros_u8) {
+                return core::Status::NotSupported("Quant qzeros exceeds CUDA VRAM budget");
+            }
+        }
+        if (bias_present) {
+            cw->d_bias_f32 = static_cast<float*>(
+                alloc_device_bytes(static_cast<std::size_t>(out_f) * sizeof(float)));
+            if (!cw->d_bias_f32) {
+                return core::Status::NotSupported("Quant bias exceeds CUDA VRAM budget");
+            }
+        }
+
+        if (auto st = upload_quant_linear_into_device(
+                prefix, in_f, out_f, bias_present, cw->d_w_u32, cw->d_scales_f16, cw->d_qzeros_u8,
+                cw->d_bias_f32, cw->zero_mode, cw->has_bias);
+            !st.ok()) {
+            return st;
+        }
+
+        out_bytes = w_bytes + sc_bytes + (asym ? qz_bytes : 0U) +
+                    (cw->has_bias ? static_cast<std::uint64_t>(out_f) * sizeof(float) : 0U);
+        stats_.total_resident_weight_bytes += out_bytes;
+
+        out_handle.impl = cw.get();
+        out_handle.in_features = in_f;
+        out_handle.out_features = out_f;
+        out_handle.has_bias = cw->has_bias;
+        quant_weights_.push_back(std::move(cw));
+        return core::Status::Ok();
+    }
+
+    core::Status load_row_fused_group(const std::vector<std::string>& prefixes,
+                                      const std::vector<std::uint32_t>& out_dims,
+                                      std::uint32_t in_f,
+                                      bool opt_bias,
+                                      std::vector<core::QuantLinearHandle*>& out_handles,
+                                      std::uint64_t& out_bytes) {
+        const std::size_t n_parts = prefixes.size();
+        if (!opts_.fuse_qkv_gate_up || n_parts < 2 || n_parts > 3) {
+            out_bytes = 0;
+            for (std::size_t i = 0; i < n_parts; ++i) {
+                std::uint64_t b = 0;
+                if (auto st = load_quant_linear(
+                        prefixes[i], in_f, out_dims[i], opt_bias, *out_handles[i], b);
+                    !st.ok()) {
+                    return st;
+                }
+                out_bytes += b;
+            }
+            return core::Status::Ok();
+        }
+
+        std::uint32_t total_out = 0;
+        for (auto d : out_dims) total_out += d;
+        const std::uint32_t num_groups = in_f / cfg_.group_size;
+        const std::uint32_t k_packs = in_f / 8U;
+        const bool asym = (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+
+        bool any_bias = false;
+        if (opt_bias) {
+            for (const auto& pfx : prefixes) {
+                if (active_loader_->find_tensor(pfx + ".bias") != nullptr) {
+                    any_bias = true;
+                    break;
+                }
+            }
+        }
+
+        const std::size_t w_bytes = static_cast<std::size_t>(total_out) * (in_f / 2U);
+        const std::size_t sc_bytes =
+            static_cast<std::size_t>(total_out) * num_groups * sizeof(std::uint16_t);
+        const std::size_t qz_bytes = asym ? static_cast<std::size_t>(total_out) * num_groups : 0U;
+        const std::size_t b_bytes = any_bias ? static_cast<std::size_t>(total_out) * sizeof(float) : 0U;
+
+        auto* d_w = static_cast<std::uint32_t*>(alloc_device_bytes(w_bytes));
+        auto* d_sc = static_cast<std::uint16_t*>(alloc_device_bytes(sc_bytes));
+        auto* d_qz = asym ? static_cast<std::uint8_t*>(alloc_device_bytes(qz_bytes)) : nullptr;
+        auto* d_b = any_bias ? static_cast<float*>(alloc_device_bytes(b_bytes)) : nullptr;
+        if (!d_w || !d_sc || (asym && !d_qz) || (any_bias && !d_b)) {
+            return core::Status::NotSupported("Row-fused weights exceed CUDA VRAM budget");
+        }
+
+        std::vector<std::unique_ptr<CudaQuantLinearWeight>> parts;
+        parts.reserve(n_parts);
+        std::uint32_t row_off = 0;
+        core::QuantZeroMode common_mode = cfg_.quant_zero_mode;
+        bool common_bias = false;
+
+        for (std::size_t i = 0; i < n_parts; ++i) {
+            const std::uint32_t od = out_dims[i];
+            auto cw = std::make_unique<CudaQuantLinearWeight>();
+            cw->in_features = in_f;
+            cw->out_features = od;
+            cw->group_size = cfg_.group_size;
+            cw->d_w_u32 = d_w + static_cast<std::size_t>(row_off) * k_packs;
+            cw->d_scales_f16 = d_sc + static_cast<std::size_t>(row_off) * num_groups;
+            cw->d_qzeros_u8 = d_qz ? (d_qz + static_cast<std::size_t>(row_off) * num_groups) : nullptr;
+            cw->d_bias_f32 = d_b ? (d_b + row_off) : nullptr;
+
+            bool part_bias = false;
+            if (auto st = upload_quant_linear_into_device(
+                    prefixes[i], in_f, od, any_bias, cw->d_w_u32, cw->d_scales_f16,
+                    cw->d_qzeros_u8, cw->d_bias_f32, cw->zero_mode, part_bias);
+                !st.ok()) {
+                return st;
+            }
+            if (i == 0) {
+                common_mode = cw->zero_mode;
+                common_bias = any_bias;
+            }
+            cw->has_bias = any_bias;
+            row_off += od;
+            parts.push_back(std::move(cw));
+        }
+
+        // Only link fusion if all components share the exact same QuantZeroMode.
+        bool can_link = true;
+        for (const auto& p : parts) {
+            if (p->zero_mode != common_mode) {
+                can_link = false;
+                break;
+            }
+        }
+        if (can_link) {
+            parts[0]->fused_p1 = parts[1].get();
+            parts[0]->fused_p2 = (n_parts == 3) ? parts[2].get() : nullptr;
+            parts[0]->fused_total_out = total_out;
+        }
+        (void)common_bias;
+
+        for (std::size_t i = 0; i < n_parts; ++i) {
+            out_handles[i]->impl = parts[i].get();
+            out_handles[i]->in_features = in_f;
+            out_handles[i]->out_features = out_dims[i];
+            out_handles[i]->has_bias = parts[i]->has_bias;
+            quant_weights_.push_back(std::move(parts[i]));
+        }
+
+        out_bytes = w_bytes + sc_bytes + qz_bytes + b_bytes;
+        stats_.total_resident_weight_bytes += out_bytes;
+        return core::Status::Ok();
+    }
+
+    core::Status load_qkv_projections(const std::string& layer_prefix,
+                                      std::uint32_t hidden_size,
+                                      std::uint32_t q_dim,
+                                      std::uint32_t kv_dim,
+                                      bool opt_bias,
+                                      core::QuantLinearHandle& q_out,
+                                      core::QuantLinearHandle& k_out,
+                                      core::QuantLinearHandle& v_out,
+                                      std::uint64_t& out_bytes) {
+        std::vector<std::string> pfx = {
+            layer_prefix + ".self_attn.q_proj",
+            layer_prefix + ".self_attn.k_proj",
+            layer_prefix + ".self_attn.v_proj",
+        };
+        std::vector<std::uint32_t> dims = {q_dim, kv_dim, kv_dim};
+        std::vector<core::QuantLinearHandle*> hs = {&q_out, &k_out, &v_out};
+        return load_row_fused_group(pfx, dims, hidden_size, opt_bias, hs, out_bytes);
+    }
+
+    core::Status load_gate_up_projections(const std::string& mlp_prefix,
+                                          std::uint32_t hidden_size,
+                                          std::uint32_t inter_size,
+                                          core::QuantLinearHandle& gate_out,
+                                          core::QuantLinearHandle& up_out,
+                                          std::uint64_t& out_bytes) {
+        std::vector<std::string> pfx = {
+            mlp_prefix + ".gate_proj",
+            mlp_prefix + ".up_proj",
+        };
+        std::vector<std::uint32_t> dims = {inter_size, inter_size};
+        std::vector<core::QuantLinearHandle*> hs = {&gate_out, &up_out};
+        return load_row_fused_group(pfx, dims, hidden_size, false, hs, out_bytes);
+    }
+
+    core::Status load_moe_experts_layer(const std::string& layer_prefix,
+                                        std::uint32_t /*layer_idx*/,
+                                        std::vector<core::ExpertWeightsHandles>& out_experts,
+                                        std::uint64_t& out_per_expert_bytes) {
+        const std::uint32_t E = cfg_.num_experts;
+        const std::uint32_t H = cfg_.hidden_size;
+        const std::uint32_t I = cfg_.moe_intermediate_size;
+        const std::uint32_t G = cfg_.group_size;
+        const bool asym = (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+        out_experts.resize(E);
+
+        auto build_expert_proj_array = [&](const std::string& proj_name, std::uint32_t in_f,
+                                           std::uint32_t out_f,
+                                           std::uint32_t* w_stride_words_out,
+                                           std::uint32_t* sz_stride_elems_out,
+                                           std::uint64_t& per_exp_b,
+                                           std::vector<CudaQuantLinearWeight*>& created_handles)
+            -> core::Status {
+            const std::uint32_t num_groups = in_f / G;
+            const std::uint32_t k_packs = in_f / 8U;
+            const std::size_t one_w_b = static_cast<std::size_t>(out_f) * (in_f / 2U);
+            const std::size_t one_sc_b =
+                static_cast<std::size_t>(out_f) * num_groups * sizeof(std::uint16_t);
+            const std::size_t one_qz_b = asym ? static_cast<std::size_t>(out_f) * num_groups : 0U;
+
+            auto* d_w = static_cast<std::uint32_t*>(alloc_device_bytes(E * one_w_b));
+            auto* d_sc = static_cast<std::uint16_t*>(alloc_device_bytes(E * one_sc_b));
+            auto* d_qz =
+                asym ? static_cast<std::uint8_t*>(alloc_device_bytes(E * one_qz_b)) : nullptr;
+            if (!d_w || !d_sc || (asym && !d_qz)) {
+                return core::Status::NotSupported("CUDA MoE expert array exceeds VRAM budget");
+            }
+
+            const std::uint32_t w_stride = out_f * k_packs;
+            const std::uint32_t sz_stride = out_f * num_groups;
+            *w_stride_words_out = w_stride;
+            *sz_stride_elems_out = sz_stride;
+
+            core::QuantZeroMode zm = cfg_.quant_zero_mode;
+            tmp_u8_.resize(one_w_b);
+            tmp_f16_.resize(static_cast<std::size_t>(out_f) * num_groups);
+            if (d_qz) tmp_qz_u8_.resize(one_qz_b);
+
+            for (std::uint32_t e = 0; e < E; ++e) {
+                const std::string ep = layer_prefix + ".mlp.experts." + std::to_string(e) + "." + proj_name;
+                bool has_b = false;
+                if (auto st = unpack_quant_into_host(
+                        *active_loader_, ep, in_f, out_f, G, false, tmp_u8_.data(), tmp_f16_.data(),
+                        d_qz ? tmp_qz_u8_.data() : nullptr, nullptr, zm, has_b);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = staging_ring_.upload_host_span_chunked(
+                        d_w + static_cast<std::size_t>(e) * w_stride, tmp_u8_.data(), one_w_b);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = staging_ring_.upload_host_span_chunked(
+                        d_sc + static_cast<std::size_t>(e) * sz_stride, tmp_f16_.data(), one_sc_b);
+                    !st.ok()) {
+                    return st;
+                }
+                if (d_qz && zm == core::QuantZeroMode::AsymmetricPerGroup) {
+                    if (auto st = staging_ring_.upload_host_span_chunked(
+                            d_qz + static_cast<std::size_t>(e) * sz_stride, tmp_qz_u8_.data(),
+                            one_qz_b);
+                        !st.ok()) {
+                        return st;
+                    }
+                }
+            }
+
+            created_handles.resize(E);
+            for (std::uint32_t e = 0; e < E; ++e) {
+                auto cw = std::make_unique<CudaQuantLinearWeight>();
+                cw->in_features = in_f;
+                cw->out_features = out_f;
+                cw->group_size = G;
+                cw->zero_mode = zm;
+                cw->d_w_u32 = d_w; // Shared base for device-indirect fixed-grid indexing!
+                cw->d_scales_f16 = d_sc;
+                cw->d_qzeros_u8 = d_qz;
+                cw->w_stride_words = w_stride;
+                cw->sz_stride_elems = sz_stride;
+                created_handles[e] = cw.get();
+                quant_weights_.push_back(std::move(cw));
+            }
+            per_exp_b = one_w_b + one_sc_b + one_qz_b;
+            stats_.total_resident_weight_bytes += static_cast<std::uint64_t>(E) * per_exp_b;
+            return core::Status::Ok();
+        };
+
+        std::uint32_t gw_s = 0, gsz_s = 0, uw_s = 0, usz_s = 0, dw_s = 0, dsz_s = 0;
+        std::uint64_t gb = 0, ub = 0, db = 0;
+        std::vector<CudaQuantLinearWeight*> gs, us, ds;
+        if (auto st = build_expert_proj_array("gate_proj", H, I, &gw_s, &gsz_s, gb, gs); !st.ok())
+            return st;
+        if (auto st = build_expert_proj_array("up_proj", H, I, &uw_s, &usz_s, ub, us); !st.ok())
+            return st;
+        if (auto st = build_expert_proj_array("down_proj", I, H, &dw_s, &dsz_s, db, ds); !st.ok())
+            return st;
+
+        for (std::uint32_t e = 0; e < E; ++e) {
+            out_experts[e].gate_proj = {gs[e], H, I, false};
+            out_experts[e].up_proj = {us[e], H, I, false};
+            out_experts[e].down_proj = {ds[e], I, H, false};
+        }
+        out_per_expert_bytes = gb + ub + db;
+        return core::Status::Ok();
+    }
+
+    bool resolve_scratch_offset(const void* ptr, std::size_t& out_off) const noexcept {
+        if (!ptr || !host_scratch_base_ || !d_scratch_) {
+            return false;
+        }
+        const auto* p = static_cast<const std::uint8_t*>(ptr);
+        if (p < host_scratch_base_) {
+            return false;
+        }
+        const std::size_t off = static_cast<std::size_t>(p - host_scratch_base_);
+        if (off >= scratch_plan_.total_bytes) {
+            return false;
+        }
+        out_off = off;
+        return true;
+    }
+
+    bool resolve_kv_offsets(const void* k_ptr,
+                            const void* v_ptr,
+                            std::size_t& out_k_off,
+                            std::size_t& out_v_off) const noexcept {
+        if (!host_kv_latched_ || !d_kv_k_ || !d_kv_v_) {
+            return false;
+        }
+        const auto* ku8 = static_cast<const std::uint8_t*>(k_ptr);
+        const auto* vu8 = static_cast<const std::uint8_t*>(v_ptr);
+        if (ku8 < host_kv_k_base_ || vu8 < host_kv_v_base_) {
+            return false;
+        }
+        const std::size_t ko = static_cast<std::size_t>(ku8 - host_kv_k_base_);
+        const std::size_t vo = static_cast<std::size_t>(vu8 - host_kv_v_base_);
+        const std::size_t half_kv = kv_plan_.total_kv_bytes / 2ULL;
+        if (ko >= half_kv || vo >= half_kv) {
+            return false;
+        }
+        out_k_off = ko;
+        out_v_off = vo;
+        return true;
+    }
+
+    void destroy_graphs() noexcept {
+        for (auto& g : graph_body_) {
+            if (g) {
+                cudaGraphExecDestroy(g);
+                g = nullptr;
+            }
+        }
+        for (auto& row : graph_head_) {
+            for (auto& g : row) {
+                if (g) {
+                    cudaGraphExecDestroy(g);
+                    g = nullptr;
+                }
+            }
+        }
+    }
+
+    void reset_device_resources_only() noexcept {
+        abort_active_step();
+        destroy_graphs();
+        quant_weights_.clear();
+        for (void* p : owned_dev_ptrs_) {
+            cudaFree(p);
+        }
+        owned_dev_ptrs_.clear();
+        if (h_meta_pinned_) {
+            cudaFreeHost(h_meta_pinned_);
+            h_meta_pinned_ = nullptr;
+        }
+        d_scratch_ = nullptr;
+        d_kv_k_ = nullptr;
+        d_kv_v_ = nullptr;
+        d_meta_ = nullptr;
+        d_sample_partials_ = nullptr;
+        allocated_vram_bytes_ = 0;
+        host_kv_latched_ = false;
+        last_lm_logits_off_ = 0;
+        last_lm_logits_floats_ = 0;
+        graph_replays_ = 0;
+    }
+
+    void reset_allocations() noexcept {
+        reset_device_resources_only();
+        staging_ring_.destroy();
+        if (stream_) {
+            cudaStreamDestroy(stream_);
+            stream_ = nullptr;
+        }
+    }
+
+    void abort_active_step() noexcept {
+        if ((capturing_body_ || capturing_head_) && stream_) {
+            cudaGraph_t raw = nullptr;
+            cudaStreamEndCapture(stream_, &raw);
+            if (raw) {
+                cudaGraphDestroy(raw);
+            }
+        }
+        capturing_body_ = false;
+        capturing_head_ = false;
+        replaying_body_ = false;
+        replaying_head_ = false;
+        step_active_ = false;
+        pending_embed_residual_mirror_ = false;
+        pending_fuse_.reset();
+    }
+
+    core::Status abort_with(const core::Status& st) noexcept {
+        abort_active_step();
+        return st;
+    }
+
+    CudaSessionOptions opts_;
+    bool device_ready_ = false;
+    std::string init_error_;
+    std::uint64_t vram_budget_bytes_ = 0;
+    std::uint64_t allocated_vram_bytes_ = 0;
+    std::uint64_t graph_replays_ = 0;
+
+    cudaStream_t stream_ = nullptr;
+    PinnedStagingRing staging_ring_;
+
+    core::ModelConfig cfg_;
+    core::ModelWeightHandles handles_;
+    WeightMemoryStats stats_;
+    core::ActivationScratchpadPlan scratch_plan_;
+    core::PagedKvPoolPlan kv_plan_;
+    CudaMetaLayout meta_layout_;
+    const core::SafetensorsWeightLoader* active_loader_ = nullptr;
+
+    std::vector<std::unique_ptr<CudaQuantLinearWeight>> quant_weights_;
+    std::vector<void*> owned_dev_ptrs_;
+
+    std::uint8_t* d_scratch_ = nullptr;
+    std::uint8_t* d_kv_k_ = nullptr;
+    std::uint8_t* d_kv_v_ = nullptr;
+    std::uint8_t* d_meta_ = nullptr;
+    void* h_meta_pinned_ = nullptr;
+    cuda_kernels::CudaSampleCandidate* d_sample_partials_ = nullptr;
+
+    // Captured CUDA Graphs keyed by Decode bucket B in {1,2,4,8} and num_seqs in {1..8}.
+    std::array<cudaGraphExec_t, 9> graph_body_{};
+    std::array<std::array<cudaGraphExec_t, 9>, 9> graph_head_{};
+
+    // Ephemeral load buffers freed immediately after upload drain.
+    std::vector<std::uint8_t> tmp_u8_;
+    std::vector<std::uint8_t> tmp_qz_u8_;
+    std::vector<std::uint16_t> tmp_f16_;
+    std::vector<float> tmp_f32_;
+
+    // Per-step execution state.
+    const std::uint8_t* host_scratch_base_ = nullptr;
+    const std::uint8_t* host_kv_k_base_ = nullptr;
+    const std::uint8_t* host_kv_v_base_ = nullptr;
+    bool host_kv_latched_ = false;
+    bool step_active_ = false;
+    bool pending_embed_residual_mirror_ = false;
+    bool kv_meta_copied_this_step_ = false;
+    bool capturing_body_ = false;
+    bool capturing_head_ = false;
+    bool replaying_body_ = false;
+    bool replaying_head_ = false;
+    std::uint32_t body_bucket_ = 0;
+    std::uint32_t head_seqs_ = 0;
+    std::uint32_t step_num_tokens_ = 0;
+    std::uint32_t cur_layer_idx_ = 0;
+    std::uint32_t kv_max_seq_slots_this_step_ = 0;
+    std::size_t last_lm_logits_off_ = 0;
+    std::size_t last_lm_logits_floats_ = 0;
+    PendingFuse pending_fuse_;
+};
+
+bool is_cuda_device_available() noexcept {
+    int count = 0;
+    return (cudaGetDeviceCount(&count) == cudaSuccess && count > 0);
+}
+
+std::unique_ptr<IExecutionSession> create_cuda_execution_session(const CudaSessionOptions& opts) {
+    if (!is_cuda_device_available()) {
+        return nullptr;
+    }
+    return std::make_unique<CudaExecutionSession>(opts);
+}
+
+} // namespace udf::backends
