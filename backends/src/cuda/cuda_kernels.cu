@@ -22,7 +22,7 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 
 __device__ __forceinline__ float warp_reduce_max(float val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val = fmaxf(val, __shfl_down_sync(0xFFFFFFFFU, val, offset));
+        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFU, val, offset));
     }
     return val;
 }
