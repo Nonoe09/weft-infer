@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -59,10 +61,19 @@ public:
                             cpu_spin_pause();
                         } else {
                             sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+#if defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L)
                             const std::uint64_t seen = epoch_.load(std::memory_order_seq_cst);
                             if (seen < next_epoch) {
                                 epoch_.wait(seen, std::memory_order_acquire);
                             }
+#else
+                            {
+                                std::unique_lock<std::mutex> lk(wait_mu_);
+                                worker_cv_.wait(lk, [&]() {
+                                    return epoch_.load(std::memory_order_acquire) >= next_epoch;
+                                });
+                            }
+#endif
                             sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
                             spins = 0;
                         }
@@ -84,7 +95,14 @@ public:
                     }
                     if (done_.fetch_add(1, std::memory_order_seq_cst) + 1U == (n_ - 1U)) {
                         if (coordinator_waiting_.load(std::memory_order_seq_cst) > 0U) {
+#if defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L)
                             done_.notify_one();
+#else
+                            {
+                                std::lock_guard<std::mutex> lk(wait_mu_);
+                            }
+                            coord_cv_.notify_one();
+#endif
                         }
                     }
                     ++next_epoch;
@@ -107,7 +125,14 @@ public:
         }
         stop_.store(true, std::memory_order_relaxed);
         epoch_.fetch_add(1, std::memory_order_seq_cst);
+#if defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L)
         epoch_.notify_all();
+#else
+        {
+            std::lock_guard<std::mutex> lk(wait_mu_);
+        }
+        worker_cv_.notify_all();
+#endif
         for (auto& w : workers_) {
             if (w.joinable()) {
                 w.join();
@@ -140,7 +165,14 @@ public:
         done_.store(0, std::memory_order_relaxed);
         epoch_.fetch_add(1, std::memory_order_seq_cst);
         if (sleeping_workers_.load(std::memory_order_seq_cst) > 0U) {
+#if defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L)
             epoch_.notify_all();
+#else
+            {
+                std::lock_guard<std::mutex> lk(wait_mu_);
+            }
+            worker_cv_.notify_all();
+#endif
         }
 
         for (;;) {
@@ -163,10 +195,19 @@ public:
                 cpu_spin_pause();
             } else {
                 coordinator_waiting_.store(1U, std::memory_order_seq_cst);
+#if defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L)
                 const std::uint32_t d2 = done_.load(std::memory_order_seq_cst);
                 if (d2 < target) {
                     done_.wait(d2, std::memory_order_acquire);
                 }
+#else
+                {
+                    std::unique_lock<std::mutex> lk(wait_mu_);
+                    coord_cv_.wait(lk, [&]() {
+                        return done_.load(std::memory_order_acquire) >= target;
+                    });
+                }
+#endif
                 coordinator_waiting_.store(0U, std::memory_order_relaxed);
                 spins = 0;
             }
@@ -188,6 +229,11 @@ private:
     Thunk fn_ = nullptr;
     std::size_t work_items_ = 0;
     std::size_t chunk_size_ = 32;
+#if !(defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L))
+    std::mutex wait_mu_;
+    std::condition_variable worker_cv_;
+    std::condition_variable coord_cv_;
+#endif
 };
 
 } // namespace udf::backends::detail
