@@ -1,6 +1,10 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#  include <mma.h>
+#endif
+
 #include <cstdint>
 
 namespace udf::backends::cuda_kernels {
@@ -19,7 +23,51 @@ __global__ void vram_triad_kernel(const float4* __restrict__ a,
     }
 }
 
-__global__ void fp16_fma_peak_kernel(half2* __restrict__ out, std::uint32_t iters) {
+__global__ void fp16_wmma_peak_kernel(half* __restrict__ out,
+                                          std::uint32_t* __restrict__ used_wmma_out,
+                                          std::uint32_t iters) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    using namespace nvcuda;
+    const std::uint32_t warp_id =
+        (static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    if (blockIdx.x == 0U && threadIdx.x == 0U) {
+        *used_wmma_out = 1U;
+    }
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a0;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a1;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b0;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, half> c0;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, half> c1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, half> c2;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, half> c3;
+
+    wmma::fill_fragment(a0, __float2half(0.01f));
+    wmma::fill_fragment(a1, __float2half(-0.01f));
+    wmma::fill_fragment(b0, __float2half(0.01f));
+    wmma::fill_fragment(b1, __float2half(0.01f));
+    wmma::fill_fragment(c0, __float2half(0.0f));
+    wmma::fill_fragment(c1, __float2half(0.0f));
+    wmma::fill_fragment(c2, __float2half(0.0f));
+    wmma::fill_fragment(c3, __float2half(0.0f));
+
+    for (std::uint32_t i = 0; i < iters; ++i) {
+        wmma::mma_sync(c0, a0, b0, c0);
+        wmma::mma_sync(c1, a0, b1, c1);
+        wmma::mma_sync(c2, a1, b0, c2);
+        wmma::mma_sync(c3, a1, b1, c3);
+    }
+
+    for (int t = 0; t < c0.num_elements; ++t) {
+        c0.x[t] = __hadd(c0.x[t], __hadd(c1.x[t], __hadd(c2.x[t], c3.x[t])));
+    }
+    wmma::store_matrix_sync(out + static_cast<std::size_t>(warp_id) * 256U, c0, 16U,
+                            wmma::mem_row_major);
+#else
+    if (blockIdx.x == 0U && threadIdx.x == 0U) {
+        *used_wmma_out = 0U;
+    }
     half2 a0 = __float2half2_rn(1.0001f);
     half2 a1 = __float2half2_rn(0.9999f);
     const half2 mul_c = __float2half2_rn(1.00001f);
@@ -31,7 +79,8 @@ __global__ void fp16_fma_peak_kernel(half2* __restrict__ out, std::uint32_t iter
         a1 = __hfma2(a1, mul_c, add_c);
     }
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    out[idx] = __hadd2(a0, a1);
+    reinterpret_cast<half2*>(out)[idx] = __hadd2(a0, a1);
+#endif
 }
 
 __global__ void int4_dp4a_expert_kernel(const std::uint8_t* __restrict__ packed_w,
@@ -82,12 +131,16 @@ void launch_vram_triad(const void* a, const void* b, void* c,
         static_cast<float4*>(c), float4_count);
 }
 
-void launch_fp16_fma_peak(void* out, std::uint32_t total_threads,
-                          std::uint32_t iters, cudaStream_t stream) {
-    constexpr int threads = 256;
-    const int blocks = static_cast<int>((total_threads + threads - 1) / threads);
-    fp16_fma_peak_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<half2*>(out), iters);
+void launch_fp16_wmma_peak(void* out,
+                           std::uint32_t* used_wmma_out,
+                           std::uint32_t total_warps,
+                           std::uint32_t iters,
+                           cudaStream_t stream) {
+    constexpr int threads = 256; // 8 warps per block
+    constexpr int warps_per_block = threads / 32;
+    const int blocks = static_cast<int>((total_warps + warps_per_block - 1) / warps_per_block);
+    fp16_wmma_peak_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<half*>(out), used_wmma_out, iters);
 }
 
 void launch_int4_expert_gemm(const std::uint8_t* packed_w, const void* scales_f16,

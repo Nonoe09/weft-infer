@@ -1198,11 +1198,59 @@ public:
         return core::Status::NotSupported("CPU backend has no PCIe device transfers");
     }
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2,fma")))
+void stream_triad_avx2_range(const float* a,
+                             const float* b,
+                             float* c,
+                             std::size_t begin,
+                             std::size_t end,
+                             float scalar) noexcept {
+    std::size_t i = begin;
+    while (i < end && ((reinterpret_cast<std::uintptr_t>(c + i) & 31U) != 0U)) {
+        c[i] = a[i] + scalar * b[i];
+        ++i;
+    }
+    const bool ab_aligned = ((reinterpret_cast<std::uintptr_t>(a + i) & 31U) == 0U) &&
+                            ((reinterpret_cast<std::uintptr_t>(b + i) & 31U) == 0U);
+    const __m256 v_sc = _mm256_set1_ps(scalar);
+    if (ab_aligned) {
+        for (; i + 32 <= end; i += 32) {
+            const __m256 a0 = _mm256_load_ps(a + i + 0);
+            const __m256 b0 = _mm256_load_ps(b + i + 0);
+            const __m256 a1 = _mm256_load_ps(a + i + 8);
+            const __m256 b1 = _mm256_load_ps(b + i + 8);
+            const __m256 a2 = _mm256_load_ps(a + i + 16);
+            const __m256 b2 = _mm256_load_ps(b + i + 16);
+            const __m256 a3 = _mm256_load_ps(a + i + 24);
+            const __m256 b3 = _mm256_load_ps(b + i + 24);
+            _mm256_stream_ps(c + i + 0, _mm256_fmadd_ps(v_sc, b0, a0));
+            _mm256_stream_ps(c + i + 8, _mm256_fmadd_ps(v_sc, b1, a1));
+            _mm256_stream_ps(c + i + 16, _mm256_fmadd_ps(v_sc, b2, a2));
+            _mm256_stream_ps(c + i + 24, _mm256_fmadd_ps(v_sc, b3, a3));
+        }
+        for (; i + 8 <= end; i += 8) {
+            _mm256_stream_ps(c + i,
+                             _mm256_fmadd_ps(v_sc, _mm256_load_ps(b + i), _mm256_load_ps(a + i)));
+        }
+    } else {
+        for (; i + 8 <= end; i += 8) {
+            _mm256_stream_ps(c + i,
+                             _mm256_fmadd_ps(v_sc, _mm256_loadu_ps(b + i), _mm256_loadu_ps(a + i)));
+        }
+    }
+    for (; i < end; ++i) {
+        c[i] = a[i] + scalar * b[i];
+    }
+    _mm_sfence();
+}
+#endif
+
     core::Result<double> benchmark_host_stream_bw_gbps(const core::CpuTopology& topo,
                                                        std::size_t working_set_bytes) override {
         const std::size_t min_ws = std::max<std::size_t>(
-            128ULL * 1024ULL * 1024ULL,
-            std::max(topo.l3_cache_bytes * 4ULL, topo.l2_cache_bytes * 4ULL));
+            256ULL * 1024ULL * 1024ULL,
+            std::max(topo.l3_cache_bytes * 8ULL, topo.l2_cache_bytes * 8ULL));
         const std::size_t total_bytes = (working_set_bytes > 0) ? working_set_bytes : min_ws;
         const std::size_t num_floats = std::max<std::size_t>(1024, total_bytes / sizeof(float));
 
@@ -1213,8 +1261,14 @@ public:
             return core::Status::InternalError("Failed to allocate aligned stream benchmark buffers");
         }
 
+        const std::uint32_t phys =
+            (topo.physical_cores > 0U) ? topo.physical_cores : topo.logical_cores;
         const std::uint32_t threads = std::max<std::uint32_t>(
-            1, topo.performance_cores > 0 ? topo.performance_cores : topo.logical_cores);
+            1U, (topo.performance_cores > 0U && topo.performance_cores < phys)
+                    ? topo.performance_cores
+                    : phys);
+        const std::size_t chunk_floats =
+            std::max<std::size_t>(8, ((num_floats / threads) / 8U) * 8U);
 
         auto sys_probe = pal::create_sys_probe();
         detail::PersistentTeam team(threads, sys_probe.get(), true);
@@ -1224,24 +1278,33 @@ public:
                 b[i] = 2.0f;
                 c[i] = 0.0f;
             }
-        }, num_floats / threads);
-        team.parallel_for(num_floats, [&](std::size_t begin, std::size_t end) {
-            for (std::size_t i = begin; i < end; ++i) {
-                c[i] = a[i] + 1.5f * b[i];
-            }
-        }, num_floats / threads);
+        }, chunk_floats);
+
+#if defined(__x86_64__) || defined(_M_X64)
+        const bool use_avx2_stream = topo.isa.avx2 && __builtin_cpu_supports("fma");
+#endif
+        auto run_triad = [&](float scalar) {
+            team.parallel_for(num_floats, [&](std::size_t begin, std::size_t end) {
+#if defined(__x86_64__) || defined(_M_X64)
+                if (use_avx2_stream) {
+                    stream_triad_avx2_range(a.get(), b.get(), c.get(), begin, end, scalar);
+                    return;
+                }
+#endif
+                for (std::size_t i = begin; i < end; ++i) {
+                    c[i] = a[i] + scalar * b[i];
+                }
+            }, chunk_floats);
+        };
+
+        run_triad(1.5f);
 
         std::vector<double> samples_gbps;
         constexpr int kIters = 5;
         volatile float sink = 0.0f;
         for (int iter = 0; iter < kIters; ++iter) {
             const auto t0 = std::chrono::steady_clock::now();
-            team.parallel_for(num_floats, [&](std::size_t begin, std::size_t end) {
-                const float scalar = 1.5f;
-                for (std::size_t i = begin; i < end; ++i) {
-                    c[i] = a[i] + scalar * b[i];
-                }
-            }, num_floats / threads);
+            run_triad(1.5f);
             const auto t1 = std::chrono::steady_clock::now();
             sink = c[iter % num_floats];
             const double sec = std::chrono::duration<double>(t1 - t0).count();

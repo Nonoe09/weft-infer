@@ -22,8 +22,11 @@ namespace udf::backends {
 namespace cuda_kernels {
 void launch_vram_triad(const void* a, const void* b, void* c,
                        std::size_t float4_count, cudaStream_t stream);
-void launch_fp16_fma_peak(void* out, std::uint32_t total_threads,
-                          std::uint32_t iters, cudaStream_t stream);
+void launch_fp16_wmma_peak(void* out,
+                           std::uint32_t* used_wmma_out,
+                           std::uint32_t total_warps,
+                           std::uint32_t iters,
+                           cudaStream_t stream);
 void launch_int4_expert_gemm(const std::uint8_t* packed_w, const void* scales_f16,
                              const float* x, float* y,
                              std::uint32_t batch_size, std::uint32_t rows,
@@ -195,24 +198,38 @@ public:
         cudaFree(d_b);
         cudaFree(d_c);
 
-        // FP16 FMA microbenchmark.
-        constexpr std::uint32_t kThreads = 262144;
+        // FP16 Tensor Core WMMA peak microbenchmark (falls back cleanly to half2 FMA on < sm_70).
+        constexpr std::uint32_t kWarps = 2048;
         constexpr std::uint32_t kIters = 8192;
         void* d_out = nullptr;
-        if (cudaMalloc(&d_out, kThreads * 4ULL) == cudaSuccess) {
-            cuda_kernels::launch_fp16_fma_peak(d_out, kThreads, 256, stream);
+        std::uint32_t* d_used_wmma = nullptr;
+        if (cudaMalloc(&d_out, kWarps * 256ULL * 2ULL) == cudaSuccess &&
+            cudaMalloc(&d_used_wmma, sizeof(std::uint32_t)) == cudaSuccess) {
+            cudaMemsetAsync(d_used_wmma, 0, sizeof(std::uint32_t), stream);
+            cuda_kernels::launch_fp16_wmma_peak(d_out, d_used_wmma, kWarps, 128, stream);
             cudaStreamSynchronize(stream);
+
+            std::uint32_t used_wmma = 0U;
+            cudaMemcpy(&used_wmma, d_used_wmma, sizeof(used_wmma), cudaMemcpyDeviceToHost);
+
             cudaEventRecord(ev_start, stream);
-            cuda_kernels::launch_fp16_fma_peak(d_out, kThreads, kIters, stream);
+            cuda_kernels::launch_fp16_wmma_peak(d_out, d_used_wmma, kWarps, kIters, stream);
             cudaEventRecord(ev_stop, stream);
             cudaEventSynchronize(ev_stop);
             float ms = 0.0f;
             cudaEventElapsedTime(&ms, ev_start, ev_stop);
             if (ms > 0.0f) {
-                // 4 half2 FMAs per iter * 2 lanes * 2 ops = 16 FLOP/iter/thread.
-                const double flops = static_cast<double>(kThreads) * kIters * 16.0;
+                // WMMA: 4 x (16x16x16 MMA) per warp per iter = 4 * 2 * 16^3 = 32768 FLOP/warp/iter.
+                // Fallback half2 FMA: 32 threads/warp * 4 half2 FMAs * 4 FLOP = 512 FLOP/warp/iter.
+                const double flops_per_warp_iter = (used_wmma != 0U) ? 32768.0 : 512.0;
+                const double flops = static_cast<double>(kWarps) * kIters * flops_per_warp_iter;
                 bench.peak_fp16_tflops = (flops / (ms * 1e-3)) / 1e12;
             }
+        }
+        if (d_used_wmma) {
+            cudaFree(d_used_wmma);
+        }
+        if (d_out) {
             cudaFree(d_out);
         }
 

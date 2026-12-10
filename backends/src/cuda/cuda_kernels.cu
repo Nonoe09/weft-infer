@@ -8,6 +8,7 @@
 #endif
 
 #include <cstdint>
+#include <cstring>
 
 namespace udf::backends::cuda_kernels {
 
@@ -118,6 +119,84 @@ __global__ void rmsnorm_residual_f16_kernel(const half* __restrict__ x,
     }
     const std::size_t base = static_cast<std::size_t>(row) * hidden_size;
     float local_ss = 0.0f;
+
+    const bool can_vec8 =
+        ((hidden_size & 7U) == 0U) && (hidden_size <= 4096U) &&
+        ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(out) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(norm_w) & 15U) == 0U) &&
+        (mode == 0U || (reinterpret_cast<std::uintptr_t>(residual) & 15U) == 0U);
+    if (can_vec8) {
+        const std::uint32_t vec8 = hidden_size >> 3;
+        const uint4* __restrict__ xv4 = reinterpret_cast<const uint4*>(x + base);
+        uint4* __restrict__ rv4 =
+            (mode != 0U) ? reinterpret_cast<uint4*>(residual + base) : nullptr;
+        uint4* __restrict__ ov4 = reinterpret_cast<uint4*>(out + base);
+        const float4* __restrict__ nw4 = reinterpret_cast<const float4*>(norm_w);
+
+        // Up to 4096 / (8 * 256) = 2 chunks of 8 floats per thread held cleanly in registers.
+        float cached[16];
+        int chunk = 0;
+        for (std::uint32_t v = threadIdx.x; v < vec8; v += blockDim.x) {
+            const uint4 x4 = xv4[v];
+            const half2* xh = reinterpret_cast<const half2*>(&x4);
+            float tmp[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(xh[j]);
+                tmp[j * 2 + 0] = f.x;
+                tmp[j * 2 + 1] = f.y;
+            }
+            if (mode == 1U) {
+                const uint4 r4 = rv4[v];
+                const half2* rh = reinterpret_cast<const half2*>(&r4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 rf = __half22float2(rh[j]);
+                    tmp[j * 2 + 0] += rf.x;
+                    tmp[j * 2 + 1] += rf.y;
+                }
+            }
+            if (mode != 0U) {
+                uint4 r_out;
+                half2* roh = reinterpret_cast<half2*>(&r_out);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    roh[j] = __floats2half2_rn(tmp[j * 2 + 0], tmp[j * 2 + 1]);
+                }
+                rv4[v] = r_out;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                local_ss += tmp[j] * tmp[j];
+                cached[chunk * 8 + j] = tmp[j];
+            }
+            ++chunk;
+        }
+
+        const float total_ss = block_reduce_sum(local_ss);
+        const float inv_rms = rsqrtf(total_ss / static_cast<float>(hidden_size) + eps);
+        chunk = 0;
+        for (std::uint32_t v = threadIdx.x; v < vec8; v += blockDim.x) {
+            const float4 w0 = nw4[v * 2U + 0U];
+            const float4 w1 = nw4[v * 2U + 1U];
+            uint4 y_out;
+            half2* yh = reinterpret_cast<half2*>(&y_out);
+            const int b0 = chunk * 8;
+            yh[0] = __floats2half2_rn(cached[b0 + 0] * inv_rms * w0.x,
+                                      cached[b0 + 1] * inv_rms * w0.y);
+            yh[1] = __floats2half2_rn(cached[b0 + 2] * inv_rms * w0.z,
+                                      cached[b0 + 3] * inv_rms * w0.w);
+            yh[2] = __floats2half2_rn(cached[b0 + 4] * inv_rms * w1.x,
+                                      cached[b0 + 5] * inv_rms * w1.y);
+            yh[3] = __floats2half2_rn(cached[b0 + 6] * inv_rms * w1.z,
+                                      cached[b0 + 7] * inv_rms * w1.w);
+            ov4[v] = y_out;
+            ++chunk;
+        }
+        return;
+    }
+
     for (std::uint32_t c = threadIdx.x; c < hidden_size; c += blockDim.x) {
         float v = __half2float(x[base + c]);
         if (mode == 1U) {
@@ -142,6 +221,198 @@ __global__ void rmsnorm_residual_f16_kernel(const half* __restrict__ x,
 // 3. W4A16 Quantized Linear (Decode M <= 8 Warp GEMV & Prefill WMMA GEMM)
 //    Supports single output OR fused QKV / Gate+Up multi-output cleanly.
 // -----------------------------------------------------------------------------
+__device__ __forceinline__ half2 u32_to_half2(std::uint32_t u) {
+    half2 h;
+    std::memcpy(&h, &u, sizeof(h));
+    return h;
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 530)
+// Accumulate 8 INT4 weights (packed in 1 uint32_t word) * 8 FP16 activations (packed in x_v4)
+// using IEEE-754 FP16 magic bias 0x6400 (exact 1024 + n - (1024 + zp)) and __byte_perm.
+__device__ __forceinline__ void accumulate_w4_word_half2(std::uint32_t word,
+                                                         uint4 x_v4,
+                                                         half2 h2_1024_zp,
+                                                         half2& hsum) {
+    const half2 w04 = u32_to_half2((word & 0x000F000FU) | 0x64006400U);
+    const half2 w15 = u32_to_half2(((word >> 4) & 0x000F000FU) | 0x64006400U);
+    const half2 w26 = u32_to_half2(((word >> 8) & 0x000F000FU) | 0x64006400U);
+    const half2 w37 = u32_to_half2(((word >> 12) & 0x000F000FU) | 0x64006400U);
+
+    const half2 x04 = u32_to_half2(__byte_perm(x_v4.x, x_v4.z, 0x5410U));
+    const half2 x15 = u32_to_half2(__byte_perm(x_v4.x, x_v4.z, 0x7632U));
+    const half2 x26 = u32_to_half2(__byte_perm(x_v4.y, x_v4.w, 0x5410U));
+    const half2 x37 = u32_to_half2(__byte_perm(x_v4.y, x_v4.w, 0x7632U));
+
+    hsum = __hfma2(__hsub2(w04, h2_1024_zp), x04, hsum);
+    hsum = __hfma2(__hsub2(w15, h2_1024_zp), x15, hsum);
+    hsum = __hfma2(__hsub2(w26, h2_1024_zp), x26, hsum);
+    hsum = __hfma2(__hsub2(w37, h2_1024_zp), x37, hsum);
+}
+
+__device__ __forceinline__ void unpack_w4_word_half2(std::uint32_t word,
+                                                     half2 h2_1024_zp,
+                                                     half2* dst4) {
+    dst4[0] = __hsub2(u32_to_half2((word & 0x000F000FU) | 0x64006400U), h2_1024_zp);
+    dst4[1] = __hsub2(u32_to_half2(((word >> 4) & 0x000F000FU) | 0x64006400U), h2_1024_zp);
+    dst4[2] = __hsub2(u32_to_half2(((word >> 8) & 0x000F000FU) | 0x64006400U), h2_1024_zp);
+    dst4[3] = __hsub2(u32_to_half2(((word >> 12) & 0x000F000FU) | 0x64006400U), h2_1024_zp);
+}
+#endif
+
+template <bool IsMulti, std::uint32_t ThreadsPerRow, std::uint32_t RowsPerBlock, bool SingleBatch>
+__global__ void linear_w4a16_decode_v4_kernel(const std::uint32_t* __restrict__ w_u32,
+                                              const half* __restrict__ scales_f16,
+                                              const std::uint8_t* __restrict__ qzeros_u8,
+                                              const float* __restrict__ bias_f32,
+                                              const half* __restrict__ x,
+                                              half* __restrict__ y0,
+                                              half* __restrict__ y1,
+                                              half* __restrict__ y2,
+                                              CudaFusedMultiLinearParams p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 530)
+    const std::uint32_t local_row = threadIdx.x / ThreadsPerRow;
+    const std::uint32_t lane_in_row = threadIdx.x & (ThreadsPerRow - 1U);
+    const std::uint32_t row = blockIdx.x * RowsPerBlock + local_row;
+    const bool valid = (row < p.total_out_features);
+
+    const std::uint32_t k_vec4 = p.k_packs >> 2;
+    const std::uint32_t vec_per_group = p.group_size >> 5;
+
+    if constexpr (SingleBatch) {
+        float acc = 0.0f;
+        if (valid) {
+            const uint4* __restrict__ w_row4 =
+                reinterpret_cast<const uint4*>(w_u32 + static_cast<std::size_t>(row) * p.k_packs);
+            const half* __restrict__ s_row =
+                scales_f16 + static_cast<std::size_t>(row) * p.num_groups;
+            const std::uint8_t* __restrict__ z_row =
+                p.asymmetric ? (qzeros_u8 + static_cast<std::size_t>(row) * p.num_groups) : nullptr;
+            const uint4* __restrict__ x_v4 = reinterpret_cast<const uint4*>(x);
+
+            for (std::uint32_t kv = lane_in_row; kv < k_vec4; kv += ThreadsPerRow) {
+                const uint4 w4 = __ldg(&w_row4[kv]);
+                const std::uint32_t g = kv / vec_per_group;
+                const float sc = __half2float(__ldg(&s_row[g]));
+                const std::uint32_t zp_u =
+                    z_row ? static_cast<std::uint32_t>(__ldg(&z_row[g])) : 8U;
+                const half2 h2_1024_zp = u32_to_half2((0x6400U + zp_u) * 0x00010001U);
+
+                const std::size_t x_base = static_cast<std::size_t>(kv) * 4U;
+                const uint4 x0 = __ldg(&x_v4[x_base + 0U]);
+                const uint4 x1 = __ldg(&x_v4[x_base + 1U]);
+                const uint4 x2 = __ldg(&x_v4[x_base + 2U]);
+                const uint4 x3 = __ldg(&x_v4[x_base + 3U]);
+
+                half2 hsum0 = __float2half2_rn(0.0f);
+                half2 hsum1 = __float2half2_rn(0.0f);
+                accumulate_w4_word_half2(w4.x, x0, h2_1024_zp, hsum0);
+                accumulate_w4_word_half2(w4.y, x1, h2_1024_zp, hsum1);
+                accumulate_w4_word_half2(w4.z, x2, h2_1024_zp, hsum0);
+                accumulate_w4_word_half2(w4.w, x3, h2_1024_zp, hsum1);
+
+                const float2 hs = __half22float2(__hadd2(hsum0, hsum1));
+                acc += sc * (hs.x + hs.y);
+            }
+        }
+
+        // Keep all 32 warp lanes converged across __shfl_down_sync.
+        for (int offset = static_cast<int>(ThreadsPerRow >> 1); offset > 0; offset >>= 1) {
+            acc += __shfl_down_sync(0xFFFFFFFFU, acc, offset, ThreadsPerRow);
+        }
+        if (valid && lane_in_row == 0U) {
+            const float bias_val = p.has_bias ? bias_f32[row] : 0.0f;
+            const half out_h = __float2half_rn(acc + bias_val);
+            if constexpr (!IsMulti) {
+                y0[row] = out_h;
+            } else {
+                store_multi_y(row, 0U, p.q_out_features, p.k_out_features, p.total_out_features, y0,
+                              y1, y2, out_h);
+            }
+        }
+    } else {
+        float acc[8];
+#  pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            acc[b] = 0.0f;
+        }
+        if (valid) {
+            const uint4* __restrict__ w_row4 =
+                reinterpret_cast<const uint4*>(w_u32 + static_cast<std::size_t>(row) * p.k_packs);
+            const half* __restrict__ s_row =
+                scales_f16 + static_cast<std::size_t>(row) * p.num_groups;
+            const std::uint8_t* __restrict__ z_row =
+                p.asymmetric ? (qzeros_u8 + static_cast<std::size_t>(row) * p.num_groups) : nullptr;
+            const std::size_t x_row_v4 = static_cast<std::size_t>(p.in_features) >> 3;
+            const uint4* __restrict__ x_v4 = reinterpret_cast<const uint4*>(x);
+
+            for (std::uint32_t kv = lane_in_row; kv < k_vec4; kv += ThreadsPerRow) {
+                const uint4 w4 = __ldg(&w_row4[kv]);
+                const std::uint32_t g = kv / vec_per_group;
+                const float sc = __half2float(__ldg(&s_row[g]));
+                const std::uint32_t zp_u =
+                    z_row ? static_cast<std::uint32_t>(__ldg(&z_row[g])) : 8U;
+                const half2 h2_1024_zp = u32_to_half2((0x6400U + zp_u) * 0x00010001U);
+
+                half2 wd[16];
+                unpack_w4_word_half2(w4.x, h2_1024_zp, wd + 0);
+                unpack_w4_word_half2(w4.y, h2_1024_zp, wd + 4);
+                unpack_w4_word_half2(w4.z, h2_1024_zp, wd + 8);
+                unpack_w4_word_half2(w4.w, h2_1024_zp, wd + 12);
+
+                const std::size_t x_base = static_cast<std::size_t>(kv) * 4U;
+                for (std::uint32_t b = 0; b < p.batch_rows; ++b) {
+                    const uint4* __restrict__ xb4 = x_v4 + static_cast<std::size_t>(b) * x_row_v4 + x_base;
+                    const uint4 x0 = __ldg(&xb4[0]);
+                    const uint4 x1 = __ldg(&xb4[1]);
+                    const uint4 x2 = __ldg(&xb4[2]);
+                    const uint4 x3 = __ldg(&xb4[3]);
+
+                    half2 hsum0 = __float2half2_rn(0.0f);
+                    half2 hsum1 = __float2half2_rn(0.0f);
+                    hsum0 = __hfma2(wd[0], u32_to_half2(__byte_perm(x0.x, x0.z, 0x5410U)), hsum0);
+                    hsum1 = __hfma2(wd[1], u32_to_half2(__byte_perm(x0.x, x0.z, 0x7632U)), hsum1);
+                    hsum0 = __hfma2(wd[2], u32_to_half2(__byte_perm(x0.y, x0.w, 0x5410U)), hsum0);
+                    hsum1 = __hfma2(wd[3], u32_to_half2(__byte_perm(x0.y, x0.w, 0x7632U)), hsum1);
+                    hsum0 = __hfma2(wd[4], u32_to_half2(__byte_perm(x1.x, x1.z, 0x5410U)), hsum0);
+                    hsum1 = __hfma2(wd[5], u32_to_half2(__byte_perm(x1.x, x1.z, 0x7632U)), hsum1);
+                    hsum0 = __hfma2(wd[6], u32_to_half2(__byte_perm(x1.y, x1.w, 0x5410U)), hsum0);
+                    hsum1 = __hfma2(wd[7], u32_to_half2(__byte_perm(x1.y, x1.w, 0x7632U)), hsum1);
+                    hsum0 = __hfma2(wd[8], u32_to_half2(__byte_perm(x2.x, x2.z, 0x5410U)), hsum0);
+                    hsum1 = __hfma2(wd[9], u32_to_half2(__byte_perm(x2.x, x2.z, 0x7632U)), hsum1);
+                    hsum0 = __hfma2(wd[10], u32_to_half2(__byte_perm(x2.y, x2.w, 0x5410U)), hsum0);
+                    hsum1 = __hfma2(wd[11], u32_to_half2(__byte_perm(x2.y, x2.w, 0x7632U)), hsum1);
+                    hsum0 = __hfma2(wd[12], u32_to_half2(__byte_perm(x3.x, x3.z, 0x5410U)), hsum0);
+                    hsum1 = __hfma2(wd[13], u32_to_half2(__byte_perm(x3.x, x3.z, 0x7632U)), hsum1);
+                    hsum0 = __hfma2(wd[14], u32_to_half2(__byte_perm(x3.y, x3.w, 0x5410U)), hsum0);
+                    hsum1 = __hfma2(wd[15], u32_to_half2(__byte_perm(x3.y, x3.w, 0x7632U)), hsum1);
+
+                    const float2 hs = __half22float2(__hadd2(hsum0, hsum1));
+                    acc[b] += sc * (hs.x + hs.y);
+                }
+            }
+        }
+
+        const float bias_val = (valid && p.has_bias && lane_in_row == 0U) ? bias_f32[row] : 0.0f;
+        for (std::uint32_t b = 0; b < p.batch_rows; ++b) {
+            float v = acc[b];
+            for (int offset = static_cast<int>(ThreadsPerRow >> 1); offset > 0; offset >>= 1) {
+                v += __shfl_down_sync(0xFFFFFFFFU, v, offset, ThreadsPerRow);
+            }
+            if (valid && lane_in_row == 0U) {
+                const half out_h = __float2half_rn(v + bias_val);
+                if constexpr (!IsMulti) {
+                    y0[static_cast<std::size_t>(b) * p.total_out_features + row] = out_h;
+                } else {
+                    store_multi_y(row, b, p.q_out_features, p.k_out_features, p.total_out_features,
+                                  y0, y1, y2, out_h);
+                }
+            }
+        }
+    }
+#endif
+}
+
 template <bool IsMulti>
 __global__ void linear_w4a16_decode_kernel(const std::uint32_t* __restrict__ w_u32,
                                            const half* __restrict__ scales_f16,
@@ -479,6 +750,178 @@ __global__ void qk_norm_rope_append_kv_kernel(half* __restrict__ q_buf,
 // -----------------------------------------------------------------------------
 // 5. Split-KV FlashDecoding Paged Attention (8 warps / head)
 // -----------------------------------------------------------------------------
+template <std::uint32_t HeadDim, std::uint32_t ThreadsPerTok>
+__global__ void paged_attention_f16_vec_kernel(const half* __restrict__ q_buf,
+                                               const half* __restrict__ kv_k,
+                                               const half* __restrict__ kv_v,
+                                               const std::int32_t* __restrict__ block_table,
+                                               const std::int32_t* __restrict__ seq_lens,
+                                               const std::int32_t* __restrict__ positions,
+                                               const std::int32_t* __restrict__ token_seq_slots,
+                                               half* __restrict__ out_buf,
+                                               std::uint32_t num_tokens,
+                                               std::uint32_t num_q_heads,
+                                               std::uint32_t num_kv_heads,
+                                               std::uint32_t block_size,
+                                               std::uint32_t max_blocks_per_seq,
+                                               float inv_sqrt_d) {
+    const std::uint32_t qh = blockIdx.x;
+    const std::uint32_t t = blockIdx.y;
+    if (qh >= num_q_heads || t >= num_tokens) {
+        return;
+    }
+
+    constexpr std::uint32_t TokensPerWarp = 32U / ThreadsPerTok;
+    const std::uint32_t wid = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t sub = lane / ThreadsPerTok;
+    const std::uint32_t d_lane = lane & (ThreadsPerTok - 1U);
+    const std::uint32_t d_base = d_lane * 8U;
+
+    const std::uint32_t gqa_ratio = num_q_heads / num_kv_heads;
+    const std::uint32_t kvh = qh / gqa_ratio;
+    const std::uint32_t seq_slot = static_cast<std::uint32_t>(token_seq_slots[t]);
+    const std::uint32_t pos = static_cast<std::uint32_t>(positions[t]);
+    const std::int32_t seq_len = seq_lens[seq_slot];
+    const std::size_t out_base = (static_cast<std::size_t>(t) * num_q_heads + qh) * HeadDim;
+
+    if (seq_len <= 0) {
+        if (threadIdx.x < HeadDim) {
+            out_buf[out_base + threadIdx.x] = __float2half(0.0f);
+        }
+        return;
+    }
+
+    const std::uint32_t max_attend_pos =
+        min(static_cast<std::uint32_t>(seq_len - 1), pos);
+    const std::uint32_t num_blocks = max_attend_pos / block_size + 1U;
+
+    const uint4 q4 = __ldg(reinterpret_cast<const uint4*>(q_buf + out_base + d_base));
+    const half2* qh2 = reinterpret_cast<const half2*>(&q4);
+    float2 q_f2[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        q_f2[j] = __half22float2(qh2[j]);
+    }
+
+    float m_sub = -1e38f;
+    float l_sub = 0.0f;
+    float o_reg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        o_reg[i] = 0.0f;
+    }
+
+    for (std::uint32_t lb = wid; lb < num_blocks; lb += 8U) {
+        const std::int32_t phys_blk =
+            block_table[static_cast<std::size_t>(seq_slot) * max_blocks_per_seq + lb];
+        if (phys_blk < 0) {
+            continue;
+        }
+        const std::uint32_t blk_start_pos = lb * block_size;
+        const std::size_t blk_base =
+            (static_cast<std::size_t>(phys_blk) * num_kv_heads + kvh) * block_size * HeadDim;
+
+        for (std::uint32_t off_base = 0; off_base < block_size; off_base += TokensPerWarp) {
+            const std::uint32_t off = off_base + sub;
+            const std::uint32_t gpos = blk_start_pos + off;
+            const bool tok_ok = (off < block_size) && (gpos <= max_attend_pos);
+            float dot = 0.0f;
+            std::size_t kv_off = 0;
+            if (tok_ok) {
+                kv_off = blk_base + static_cast<std::size_t>(off) * HeadDim + d_base;
+                const uint4 k4 = __ldg(reinterpret_cast<const uint4*>(kv_k + kv_off));
+                const half2* kh2 = reinterpret_cast<const half2*>(&k4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 kf = __half22float2(kh2[j]);
+                    dot += q_f2[j].x * kf.x + q_f2[j].y * kf.y;
+                }
+            }
+            for (int offset = static_cast<int>(ThreadsPerTok >> 1); offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset, ThreadsPerTok);
+            }
+            if (tok_ok) {
+                const float score = dot * inv_sqrt_d;
+                const float new_m = (l_sub > 0.0f) ? fmaxf(m_sub, score) : score;
+                const float alpha = (l_sub > 0.0f) ? expf(m_sub - new_m) : 0.0f;
+                const float beta = expf(score - new_m);
+                const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(kv_v + kv_off));
+                const half2* vh2 = reinterpret_cast<const half2*>(&v4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 vf = __half22float2(vh2[j]);
+                    o_reg[j * 2 + 0] = o_reg[j * 2 + 0] * alpha + beta * vf.x;
+                    o_reg[j * 2 + 1] = o_reg[j * 2 + 1] * alpha + beta * vf.y;
+                }
+                m_sub = new_m;
+                l_sub = l_sub * alpha + beta;
+            }
+        }
+    }
+
+    auto merge_sub = [&](int xor_mask) {
+        const float m_o = __shfl_xor_sync(0xFFFFFFFFU, m_sub, xor_mask);
+        const float l_o = __shfl_xor_sync(0xFFFFFFFFU, l_sub, xor_mask);
+        float o_o[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            o_o[i] = __shfl_xor_sync(0xFFFFFFFFU, o_reg[i], xor_mask);
+        }
+        if (l_sub > 0.0f || l_o > 0.0f) {
+            const float m_new = (l_sub > 0.0f && l_o > 0.0f) ? fmaxf(m_sub, m_o)
+                                                             : ((l_sub > 0.0f) ? m_sub : m_o);
+            const float a = (l_sub > 0.0f) ? expf(m_sub - m_new) : 0.0f;
+            const float b = (l_o > 0.0f) ? expf(m_o - m_new) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                o_reg[i] = o_reg[i] * a + o_o[i] * b;
+            }
+            m_sub = m_new;
+            l_sub = l_sub * a + l_o * b;
+        }
+    };
+    merge_sub(16);
+    if constexpr (ThreadsPerTok == 8U) {
+        merge_sub(8);
+    }
+
+    __shared__ float sh_m[8];
+    __shared__ float sh_l[8];
+    __shared__ float sh_o[8][HeadDim];
+    if (lane == 0U) {
+        sh_m[wid] = m_sub;
+        sh_l[wid] = l_sub;
+    }
+    if (sub == 0U) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sh_o[wid][d_base + static_cast<std::uint32_t>(i)] = o_reg[i];
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < HeadDim) {
+        float m_all = -1e38f;
+        for (int k = 0; k < 8; ++k) {
+            if (sh_l[k] > 0.0f) {
+                m_all = fmaxf(m_all, sh_m[k]);
+            }
+        }
+        float l_all = 0.0f;
+        float acc = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            if (sh_l[k] > 0.0f) {
+                const float wk = expf(sh_m[k] - m_all);
+                l_all += wk * sh_l[k];
+                acc += wk * sh_o[k][threadIdx.x];
+            }
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        out_buf[out_base + threadIdx.x] = __float2half_rn(acc * inv_l);
+    }
+}
+
 __global__ void paged_attention_f16_kernel(const half* __restrict__ q_buf,
                                            const half* __restrict__ kv_k,
                                            const half* __restrict__ kv_v,
@@ -636,6 +1079,21 @@ __global__ void swiglu_f16_kernel(const half* __restrict__ gate,
     out[i] = __float2half_rn(silu * u);
 }
 
+__global__ void swiglu_f16_v2_kernel(const half2* __restrict__ gate,
+                                     const half2* __restrict__ up,
+                                     half2* __restrict__ out,
+                                     std::uint32_t pairs) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) {
+        return;
+    }
+    const float2 gf = __half22float2(gate[i]);
+    const float2 uf = __half22float2(up[i]);
+    const float s0 = (gf.x / (1.0f + expf(-gf.x))) * uf.x;
+    const float s1 = (gf.y / (1.0f + expf(-gf.y))) * uf.y;
+    out[i] = __floats2half2_rn(s0, s1);
+}
+
 __global__ void add_residual_f16_kernel(const half* __restrict__ addend,
                                         half* __restrict__ accum_io,
                                         std::uint32_t count) {
@@ -644,6 +1102,18 @@ __global__ void add_residual_f16_kernel(const half* __restrict__ addend,
         return;
     }
     accum_io[i] = __float2half_rn(__half2float(accum_io[i]) + __half2float(addend[i]));
+}
+
+__global__ void add_residual_f16_v2_kernel(const half2* __restrict__ addend,
+                                           half2* __restrict__ accum_io,
+                                           std::uint32_t pairs) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) {
+        return;
+    }
+    const float2 af = __half22float2(addend[i]);
+    const float2 bf = __half22float2(accum_io[i]);
+    accum_io[i] = __floats2half2_rn(af.x + bf.x, af.y + bf.y);
 }
 
 __global__ void gather_rows_f16_kernel(const half* __restrict__ src,
@@ -1252,10 +1722,48 @@ void launch_linear_w4a16(const std::uint32_t* w_u32,
         p.has_bias,    p.k_packs,
     };
     if (p.batch_rows <= 8U) {
-        const std::uint32_t blocks = (p.out_features + 7U) / 8U;
-        linear_w4a16_decode_kernel<false><<<blocks, 256, 0, stream>>>(
-            w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-            static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr, nullptr, mp);
+        const bool vec128 =
+            ((p.k_packs & 3U) == 0U) && ((p.group_size & 31U) == 0U) && (p.group_size >= 32U) &&
+            ((reinterpret_cast<std::uintptr_t>(w_u32) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U);
+        if (vec128) {
+            if (p.batch_rows == 1U) {
+                if (p.out_features <= 8192U) {
+                    if (p.k_packs >= 1024U) {
+                        const std::uint32_t blocks = (p.out_features + 3U) / 4U;
+                        linear_w4a16_decode_v4_kernel<false, 32U, 4U, true>
+                            <<<blocks, 128, 0, stream>>>(
+                                w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                                static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr,
+                                nullptr, mp);
+                    } else {
+                        const std::uint32_t blocks = (p.out_features + 3U) / 4U;
+                        linear_w4a16_decode_v4_kernel<false, 16U, 4U, true>
+                            <<<blocks, 64, 0, stream>>>(
+                                w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                                static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr,
+                                nullptr, mp);
+                    }
+                } else {
+                    const std::uint32_t blocks = (p.out_features + 7U) / 8U;
+                    linear_w4a16_decode_v4_kernel<false, 16U, 8U, true><<<blocks, 128, 0, stream>>>(
+                        w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                        static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr,
+                        nullptr, mp);
+                }
+            } else {
+                const std::uint32_t blocks = (p.out_features + 7U) / 8U;
+                linear_w4a16_decode_v4_kernel<false, 16U, 8U, false><<<blocks, 128, 0, stream>>>(
+                    w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                    static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr, nullptr,
+                    mp);
+            }
+        } else {
+            const std::uint32_t blocks = (p.out_features + 7U) / 8U;
+            linear_w4a16_decode_kernel<false><<<blocks, 256, 0, stream>>>(
+                w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr, nullptr, mp);
+        }
     } else {
         dim3 block(256);
         dim3 grid((p.out_features + 63U) / 64U, (p.batch_rows + 63U) / 64U);
@@ -1276,11 +1784,39 @@ void launch_linear_w4a16_fused_multi(const std::uint32_t* w_u32,
                                      const CudaFusedMultiLinearParams& p,
                                      cudaStream_t stream) {
     if (p.batch_rows <= 8U) {
-        const std::uint32_t blocks = (p.total_out_features + 7U) / 8U;
-        linear_w4a16_decode_kernel<true><<<blocks, 256, 0, stream>>>(
-            w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-            static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
-            static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
+        const bool vec128 =
+            ((p.k_packs & 3U) == 0U) && ((p.group_size & 31U) == 0U) && (p.group_size >= 32U) &&
+            ((reinterpret_cast<std::uintptr_t>(w_u32) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U);
+        if (vec128) {
+            if (p.batch_rows == 1U) {
+                if (p.total_out_features <= 8192U) {
+                    const std::uint32_t blocks = (p.total_out_features + 3U) / 4U;
+                    linear_w4a16_decode_v4_kernel<true, 16U, 4U, true><<<blocks, 64, 0, stream>>>(
+                        w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                        static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
+                        static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
+                } else {
+                    const std::uint32_t blocks = (p.total_out_features + 7U) / 8U;
+                    linear_w4a16_decode_v4_kernel<true, 16U, 8U, true><<<blocks, 128, 0, stream>>>(
+                        w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                        static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
+                        static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
+                }
+            } else {
+                const std::uint32_t blocks = (p.total_out_features + 7U) / 8U;
+                linear_w4a16_decode_v4_kernel<true, 16U, 8U, false><<<blocks, 128, 0, stream>>>(
+                    w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                    static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
+                    static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
+            }
+        } else {
+            const std::uint32_t blocks = (p.total_out_features + 7U) / 8U;
+            linear_w4a16_decode_kernel<true><<<blocks, 256, 0, stream>>>(
+                w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
+                static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
+        }
     } else {
         dim3 block(256);
         dim3 grid((p.total_out_features + 63U) / 64U, (p.batch_rows + 63U) / 64U);
@@ -1337,11 +1873,30 @@ void launch_paged_attention_f16(const void* q_f16,
                                 float inv_sqrt_d,
                                 cudaStream_t stream) {
     dim3 grid(num_q_heads, num_tokens);
-    paged_attention_f16_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
-        static_cast<const half*>(kv_v_f16), block_table, seq_lens, positions, token_seq_slots,
-        static_cast<half*>(out_f16), num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
-        max_blocks_per_seq, inv_sqrt_d);
+    const bool aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(q_f16) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(kv_k_f16) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(kv_v_f16) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(out_f16) & 15U) == 0U);
+    if (aligned16 && head_dim == 64U && block_size >= 4U && (block_size & 3U) == 0U) {
+        paged_attention_f16_vec_kernel<64U, 8U><<<grid, 256, 0, stream>>>(
+            static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
+            static_cast<const half*>(kv_v_f16), block_table, seq_lens, positions, token_seq_slots,
+            static_cast<half*>(out_f16), num_tokens, num_q_heads, num_kv_heads, block_size,
+            max_blocks_per_seq, inv_sqrt_d);
+    } else if (aligned16 && head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U) {
+        paged_attention_f16_vec_kernel<128U, 16U><<<grid, 256, 0, stream>>>(
+            static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
+            static_cast<const half*>(kv_v_f16), block_table, seq_lens, positions, token_seq_slots,
+            static_cast<half*>(out_f16), num_tokens, num_q_heads, num_kv_heads, block_size,
+            max_blocks_per_seq, inv_sqrt_d);
+    } else {
+        paged_attention_f16_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
+            static_cast<const half*>(kv_v_f16), block_table, seq_lens, positions, token_seq_slots,
+            static_cast<half*>(out_f16), num_tokens, num_q_heads, num_kv_heads, head_dim,
+            block_size, max_blocks_per_seq, inv_sqrt_d);
+    }
 }
 
 void launch_swiglu_f16(const void* gate_f16,
@@ -1349,19 +1904,37 @@ void launch_swiglu_f16(const void* gate_f16,
                        void* out_f16,
                        std::uint32_t count,
                        cudaStream_t stream) {
-    const std::uint32_t blocks = (count + 255U) / 256U;
-    swiglu_f16_kernel<<<blocks, 256, 0, stream>>>(
-        static_cast<const half*>(gate_f16), static_cast<const half*>(up_f16),
-        static_cast<half*>(out_f16), count);
+    if ((count & 1U) == 0U && ((reinterpret_cast<std::uintptr_t>(gate_f16) & 3U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(up_f16) & 3U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(out_f16) & 3U) == 0U)) {
+        const std::uint32_t pairs = count >> 1;
+        const std::uint32_t blocks = (pairs + 255U) / 256U;
+        swiglu_f16_v2_kernel<<<blocks, 256, 0, stream>>>(
+            static_cast<const half2*>(gate_f16), static_cast<const half2*>(up_f16),
+            static_cast<half2*>(out_f16), pairs);
+    } else {
+        const std::uint32_t blocks = (count + 255U) / 256U;
+        swiglu_f16_kernel<<<blocks, 256, 0, stream>>>(
+            static_cast<const half*>(gate_f16), static_cast<const half*>(up_f16),
+            static_cast<half*>(out_f16), count);
+    }
 }
 
 void launch_add_residual_f16(const void* addend_f16,
                              void* accum_io_f16,
                              std::uint32_t count,
                              cudaStream_t stream) {
-    const std::uint32_t blocks = (count + 255U) / 256U;
-    add_residual_f16_kernel<<<blocks, 256, 0, stream>>>(
-        static_cast<const half*>(addend_f16), static_cast<half*>(accum_io_f16), count);
+    if ((count & 1U) == 0U && ((reinterpret_cast<std::uintptr_t>(addend_f16) & 3U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(accum_io_f16) & 3U) == 0U)) {
+        const std::uint32_t pairs = count >> 1;
+        const std::uint32_t blocks = (pairs + 255U) / 256U;
+        add_residual_f16_v2_kernel<<<blocks, 256, 0, stream>>>(
+            static_cast<const half2*>(addend_f16), static_cast<half2*>(accum_io_f16), pairs);
+    } else {
+        const std::uint32_t blocks = (count + 255U) / 256U;
+        add_residual_f16_kernel<<<blocks, 256, 0, stream>>>(
+            static_cast<const half*>(addend_f16), static_cast<half*>(accum_io_f16), count);
+    }
 }
 
 void launch_gather_rows_f16(const void* src_f16,
