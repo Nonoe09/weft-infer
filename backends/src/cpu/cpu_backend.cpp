@@ -942,6 +942,13 @@ void fp16_weights_f32_neon_range(const std::uint16_t* weights_f16,
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
 __attribute__((target("avx2,fma,f16c")))
+inline float hsum256_ps(__m256 v) noexcept {
+    alignas(32) float buf[8];
+    _mm256_store_ps(buf, v);
+    return buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
+}
+
+__attribute__((target("avx2,fma,f16c")))
 void fp16_weights_f32_avx2_f16c_range(const std::uint16_t* weights_f16,
                                       const float* x_f32,
                                       float* y_f32,
@@ -982,15 +989,10 @@ void fp16_weights_f32_avx2_f16c_range(const std::uint16_t* weights_f16,
                     xv, acc3);
             }
 
-            auto hsum256 = [](__m256 v) noexcept {
-                alignas(32) float buf[8];
-                _mm256_store_ps(buf, v);
-                return buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
-            };
-            float s0 = hsum256(acc0);
-            float s1 = hsum256(acc1);
-            float s2 = hsum256(acc2);
-            float s3 = hsum256(acc3);
+            float s0 = hsum256_ps(acc0);
+            float s1 = hsum256_ps(acc1);
+            float s2 = hsum256_ps(acc2);
+            float s3 = hsum256_ps(acc3);
             for (; c < cols; ++c) {
                 const float xv = x_row[c];
                 s0 += fp16_bits_to_f32(w0[c]) * xv;

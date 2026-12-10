@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <unordered_map>
 
@@ -16,7 +17,7 @@ struct JsonVal {
     std::int64_t int_val = 0;
     std::string str_val;
     std::vector<JsonVal> arr_val;
-    std::unordered_map<std::string, JsonVal> obj_val;
+    std::unordered_map<std::string, std::unique_ptr<JsonVal>> obj_val;
 };
 
 class MiniJsonParser {
@@ -98,8 +99,8 @@ private:
                 return false;
             }
             ++pos_;
-            JsonVal val;
-            if (!parse_value(val)) {
+            auto val = std::make_unique<JsonVal>();
+            if (!parse_value(*val)) {
                 return false;
             }
             out.obj_val.emplace(std::move(k), std::move(val));
@@ -300,40 +301,40 @@ Status parse_safetensors_header(const IByteRegion& region,
         if (name == "__metadata__") {
             continue;
         }
-        if (entry.kind != JsonVal::Kind::Object) {
+        if (!entry || entry->kind != JsonVal::Kind::Object) {
             return Status::InvalidArgument("Safetensors tensor entry must be an object");
         }
-        const auto dtype_it = entry.obj_val.find("dtype");
-        const auto shape_it = entry.obj_val.find("shape");
-        const auto offsets_it = entry.obj_val.find("data_offsets");
-        if (dtype_it == entry.obj_val.end() || shape_it == entry.obj_val.end() ||
-            offsets_it == entry.obj_val.end()) {
+        const auto dtype_it = entry->obj_val.find("dtype");
+        const auto shape_it = entry->obj_val.find("shape");
+        const auto offsets_it = entry->obj_val.find("data_offsets");
+        if (dtype_it == entry->obj_val.end() || shape_it == entry->obj_val.end() ||
+            offsets_it == entry->obj_val.end()) {
             return Status::InvalidArgument("Safetensors tensor entry missing required fields");
         }
-        if (dtype_it->second.kind != JsonVal::Kind::String ||
-            shape_it->second.kind != JsonVal::Kind::Array ||
-            offsets_it->second.kind != JsonVal::Kind::Array ||
-            offsets_it->second.arr_val.size() != 2) {
+        if (dtype_it->second->kind != JsonVal::Kind::String ||
+            shape_it->second->kind != JsonVal::Kind::Array ||
+            offsets_it->second->kind != JsonVal::Kind::Array ||
+            offsets_it->second->arr_val.size() != 2) {
             return Status::InvalidArgument("Invalid Safetensors tensor metadata types");
         }
 
         const std::uint64_t rel_begin =
-            static_cast<std::uint64_t>(offsets_it->second.arr_val[0].int_val);
+            static_cast<std::uint64_t>(offsets_it->second->arr_val[0].int_val);
         const std::uint64_t rel_end =
-            static_cast<std::uint64_t>(offsets_it->second.arr_val[1].int_val);
+            static_cast<std::uint64_t>(offsets_it->second->arr_val[1].int_val);
         if (rel_end < rel_begin || (out_payload_offset + rel_end) > region.size()) {
             return Status::InvalidArgument("Safetensors tensor data_offsets out of file bounds");
         }
 
         LogicalTensorDescriptor desc;
         desc.name = name;
-        desc.dtype_name = dtype_it->second.str_val;
+        desc.dtype_name = dtype_it->second->str_val;
         desc.source_format = dtype_to_source_format(desc.dtype_name);
         desc.shard_index = shard_index;
         desc.byte_offset = out_payload_offset + rel_begin;
         desc.byte_size = rel_end - rel_begin;
-        desc.shape.reserve(shape_it->second.arr_val.size());
-        for (const auto& dim : shape_it->second.arr_val) {
+        desc.shape.reserve(shape_it->second->arr_val.size());
+        for (const auto& dim : shape_it->second->arr_val) {
             desc.shape.push_back(static_cast<std::uint64_t>(dim.int_val));
         }
         out_tensors.push_back(std::move(desc));
@@ -351,14 +352,16 @@ Status parse_safetensors_index_json(std::string_view json_text,
         return Status::InvalidArgument("Invalid safetensors index JSON");
     }
     const auto wm_it = root.obj_val.find("weight_map");
-    if (wm_it == root.obj_val.end() || wm_it->second.kind != JsonVal::Kind::Object) {
+    if (wm_it == root.obj_val.end() || !wm_it->second ||
+        wm_it->second->kind != JsonVal::Kind::Object) {
         return Status::InvalidArgument("Missing weight_map in safetensors index JSON");
     }
     std::set<std::string> seen;
-    for (const auto& [tensor_name, shard_val] : wm_it->second.obj_val) {
+    for (const auto& [tensor_name, shard_val] : wm_it->second->obj_val) {
         (void)tensor_name;
-        if (shard_val.kind == JsonVal::Kind::String && seen.insert(shard_val.str_val).second) {
-            out_shard_files.push_back(shard_val.str_val);
+        if (shard_val && shard_val->kind == JsonVal::Kind::String &&
+            seen.insert(shard_val->str_val).second) {
+            out_shard_files.push_back(shard_val->str_val);
         }
     }
     if (out_shard_files.empty()) {

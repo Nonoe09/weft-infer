@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -18,7 +19,7 @@ struct HfJsonVal {
     std::int64_t int_val = 0;
     std::string str_val;
     std::vector<HfJsonVal> arr_val;
-    std::unordered_map<std::string, HfJsonVal> obj_val;
+    std::unordered_map<std::string, std::unique_ptr<HfJsonVal>> obj_val;
 };
 
 class HfJsonParser {
@@ -96,8 +97,8 @@ private:
                 return false;
             }
             ++pos_;
-            HfJsonVal v;
-            if (!parse_value(v)) {
+            auto v = std::make_unique<HfJsonVal>();
+            if (!parse_value(*v)) {
                 return false;
             }
             out.obj_val.emplace(std::move(k), std::move(v));
@@ -221,7 +222,7 @@ private:
 const HfJsonVal* find_obj(const HfJsonVal& obj, const std::string& key) {
     if (obj.kind != HfJsonVal::Kind::Object) return nullptr;
     const auto it = obj.obj_val.find(key);
-    return (it == obj.obj_val.end()) ? nullptr : &it->second;
+    return (it == obj.obj_val.end()) ? nullptr : it->second.get();
 }
 
 std::uint32_t get_u32(const HfJsonVal& obj, const std::string& key, std::uint32_t def) {
