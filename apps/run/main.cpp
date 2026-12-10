@@ -16,6 +16,7 @@
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/sampler.hpp"
 #include "udf/core/tokenizer.hpp"
+#include "udf/core/vram_arena.hpp"
 #include "udf/pal/mapped_file.hpp"
 #include "udf/pal/sys_probe.hpp"
 
@@ -34,6 +35,7 @@ struct RunCliOptions {
     std::uint32_t max_tokens = 128;
     std::uint32_t max_seq_len = 2048;
     std::uint32_t threads = 0;
+    std::uint64_t vram_budget_bytes = 0;
     float temperature = 0.0f;
     std::uint32_t top_k = 40;
     float top_p = 0.95f;
@@ -59,6 +61,7 @@ void print_usage(const char* argv0) {
               << "  --profile <json>      Optional Stage-1 profile.json for eta_bw & thread policy\n"
               << "  --backend <mode>      Execution backend: auto | cpu | metal | cuda (default: auto)\n"
               << "  --no-cuda-graph       Disable bucketed CUDA Graph capture/replay\n"
+              << "  --vram-budget <spec>  Hard GPU/unified memory ceiling (e.g. 6144MiB, 8G)\n"
               << "  --threads <N>         Override worker thread count (default: auto from profile)\n"
               << "  --help                Show this help message\n";
 }
@@ -118,6 +121,15 @@ bool parse_cli(int argc, char** argv, RunCliOptions& opts) {
         if (arg == "--seed" && i + 1 < argc) { opts.seed = std::stoull(argv[++i]); continue; }
         if (arg == "--threads" && i + 1 < argc) {
             opts.threads = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        if (arg == "--vram-budget" && i + 1 < argc) {
+            auto parsed = udf::core::parse_vram_budget_string(argv[++i]);
+            if (!parsed.ok()) {
+                std::cerr << "Invalid --vram-budget: " << parsed.status().message() << "\n";
+                return false;
+            }
+            opts.vram_budget_bytes = parsed.value();
             continue;
         }
         std::cerr << "Unknown or incomplete option: " << arg << "\n";
@@ -330,6 +342,7 @@ int main(int argc, char** argv) {
         copts.max_seq_len = opts.max_seq_len;
         copts.max_seqs = 1;
         copts.enable_cuda_graphs = opts.enable_cuda_graphs;
+        copts.vram_budget_bytes = opts.vram_budget_bytes;
         session = udf::backends::create_cuda_execution_session(copts);
         if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
             !st.ok()) {
@@ -345,6 +358,7 @@ int main(int argc, char** argv) {
         mopts.profile_path = opts.profile_path;
         mopts.max_seq_len = opts.max_seq_len;
         mopts.max_seqs = 1;
+        mopts.vram_budget_bytes = opts.vram_budget_bytes;
         session = udf::backends::create_metal_execution_session(mopts);
         if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
             !st.ok()) {
@@ -357,12 +371,17 @@ int main(int argc, char** argv) {
         copts.max_seq_len = opts.max_seq_len;
         copts.max_seqs = 1;
         copts.enable_cuda_graphs = opts.enable_cuda_graphs;
+        copts.vram_budget_bytes = opts.vram_budget_bytes;
         auto c_sess = udf::backends::create_cuda_execution_session(copts);
         auto c_st = c_sess ? c_sess->load_from_safetensors(loader.config(), loader.weights(), prompt_len)
                            : udf::core::Status::NotSupported("CUDA unavailable");
         if (c_st.ok()) {
             session = std::move(c_sess);
         } else {
+            if (opts.vram_budget_bytes > 0) {
+                std::cerr << "CUDA --vram-budget check failed: " << c_st.message() << "\n";
+                return 1;
+            }
             std::cerr << "[udf-run] CUDA fallback to CPU: " << c_st.message() << "\n";
             if (!init_cpu_session()) {
                 return 1;
@@ -373,12 +392,17 @@ int main(int argc, char** argv) {
         mopts.profile_path = opts.profile_path;
         mopts.max_seq_len = opts.max_seq_len;
         mopts.max_seqs = 1;
+        mopts.vram_budget_bytes = opts.vram_budget_bytes;
         auto m_sess = udf::backends::create_metal_execution_session(mopts);
         auto m_st = m_sess ? m_sess->load_from_safetensors(loader.config(), loader.weights(), prompt_len)
                            : udf::core::Status::NotSupported("Metal unavailable");
         if (m_st.ok()) {
             session = std::move(m_sess);
         } else {
+            if (opts.vram_budget_bytes > 0) {
+                std::cerr << "Metal --vram-budget check failed: " << m_st.message() << "\n";
+                return 1;
+            }
             std::cerr << "[udf-run] Metal fallback to CPU: " << m_st.message() << "\n";
             if (!init_cpu_session()) {
                 return 1;
@@ -413,11 +437,15 @@ int main(int argc, char** argv) {
               << " layers=" << cfg.num_hidden_layers
               << " hidden=" << cfg.hidden_size;
     if (is_gpu) {
+        const auto arena = session->arena_telemetry();
         std::cerr << (active_bname == "cuda" ? " vram_used_mb=" : " wired_used_mb=")
                   << std::fixed << std::setprecision(1)
                   << (static_cast<double>(session->allocated_device_bytes()) / (1024.0 * 1024.0))
                   << "/"
-                  << (static_cast<double>(session->wired_budget_bytes()) / (1024.0 * 1024.0));
+                  << (static_cast<double>(session->wired_budget_bytes()) / (1024.0 * 1024.0))
+                  << " arena_pages=" << arena.total_pages << "/" << arena.budget_total_pages
+                  << " kv_slabs=" << arena.kv_slab_pages
+                  << " hot_expert_slots=" << arena.hot_expert_capacity_slots;
     } else {
         std::cerr << " threads=" << session->active_threads()
                   << " p_only=" << (session->prefer_p_core_only() ? 1 : 0);
@@ -550,6 +578,21 @@ int main(int argc, char** argv) {
               << "achieved_bw_gbps  : " << achieved_bw_gbps << " GB/s\n"
               << "baseline_bw_gbps  : " << baseline_bw_gbps << " GB/s\n"
               << "eta_bw            : " << eta_bw_pct << " %\n";
+    if (is_gpu) {
+        const auto arena = session->arena_telemetry();
+        std::cerr << "arena_page_kib    : " << (arena.page_bytes / 1024ULL) << " KiB ("
+                  << arena.kv_blocks_per_page << " kv_blocks/page)\n"
+                  << "arena_pages       : " << arena.total_pages << " prealloc / "
+                  << arena.budget_total_pages << " budget_max\n"
+                  << "arena_kv_peak     : " << arena.peak_kv_slab_pages << " slabs ("
+                  << arena.peak_kv_blocks << " blocks)\n"
+                  << "arena_expert_slots: " << arena.hot_expert_capacity_slots << "\n"
+                  << "vram_footprint_mb : "
+                  << (static_cast<double>(session->allocated_device_bytes()) / (1024.0 * 1024.0))
+                  << " / "
+                  << (static_cast<double>(session->wired_budget_bytes()) / (1024.0 * 1024.0))
+                  << " MB\n";
+    }
     if (active_bname == "cuda") {
         std::cerr << "cuda_graph_replays: " << session->graph_replay_count() << "\n";
     }

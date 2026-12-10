@@ -48,3 +48,10 @@ add_executable(test_cuda_execution
 target_link_libraries(test_cuda_execution PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_cuda_execution)
 add_test(NAME cuda_execution COMMAND test_cuda_execution)
+
+add_executable(test_vram_arena
+    test_vram_arena.cpp
+)
+target_link_libraries(test_vram_arena PRIVATE udf::core ${CMAKE_DL_LIBS})
+udf_configure_test(test_vram_arena)
+add_test(NAME vram_arena COMMAND test_vram_arena)

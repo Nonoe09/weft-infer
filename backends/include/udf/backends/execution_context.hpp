@@ -50,19 +50,33 @@ struct CpuSessionOptions {
     std::int32_t p_core_only_override = -1; // -1 = auto, 0 = false, 1 = true
 };
 
+struct ArenaTelemetry {
+    std::uint64_t page_bytes = 0;
+    std::uint32_t total_pages = 0;
+    std::uint32_t budget_total_pages = 0;
+    std::uint32_t kv_blocks_per_page = 0;
+    std::uint32_t kv_slab_pages = 0;
+    std::uint32_t peak_kv_slab_pages = 0;
+    std::uint32_t active_kv_blocks = 0;
+    std::uint32_t peak_kv_blocks = 0;
+    std::uint32_t hot_expert_capacity_slots = 0;
+};
+
 struct MetalSessionOptions {
-    std::string profile_path;          // Empty = auto-probe profile.json / build/profile.json
-    std::uint32_t max_seq_len = 2048;  // Pre-allocated Paged KV capacity per sequence
-    std::uint32_t max_seqs = 2;        // Pre-allocated concurrent sequence slots
+    std::string profile_path;              // Empty = auto-probe profile.json / build/profile.json
+    std::uint32_t max_seq_len = 2048;      // Pre-allocated Paged KV capacity per sequence
+    std::uint32_t max_seqs = 2;            // Pre-allocated concurrent sequence slots
+    std::uint64_t vram_budget_bytes = 0;   // 0 = auto from profile.json; >0 clamps working set
 };
 
 struct CudaSessionOptions {
-    std::string profile_path;          // Empty = auto-probe profile.json / build/profile.json
-    std::uint32_t device_index = 0;    // Target CUDA device index
-    std::uint32_t max_seq_len = 2048;  // Pre-allocated Paged KV capacity per sequence
-    std::uint32_t max_seqs = 8;        // Pre-allocated sequence slots (supports B in {1,2,4,8})
-    bool enable_cuda_graphs = true;    // Capture/replay bucketed CUDA Graphs for B in {1,2,4,8}
-    bool fuse_qkv_gate_up = true;      // Row-concatenate Q/K/V and Gate/Up at load time
+    std::string profile_path;              // Empty = auto-probe profile.json / build/profile.json
+    std::uint32_t device_index = 0;        // Target CUDA device index
+    std::uint32_t max_seq_len = 2048;      // Pre-allocated Paged KV capacity per sequence
+    std::uint32_t max_seqs = 8;            // Pre-allocated sequence slots (supports B in {1,2,4,8})
+    bool enable_cuda_graphs = true;        // Capture/replay bucketed CUDA Graphs for B in {1,2,4,8}
+    bool fuse_qkv_gate_up = true;          // Row-concatenate Q/K/V and Gate/Up at load time
+    std::uint64_t vram_budget_bytes = 0;   // 0 = auto from profile.json; >0 clamps working set
 };
 
 /// Execution session interface bridging core::IKernelExecutor and backend weight ingestion.
@@ -80,6 +94,7 @@ public:
     [[nodiscard]] virtual bool prefer_p_core_only() const noexcept { return false; }
     [[nodiscard]] virtual std::uint64_t wired_budget_bytes() const noexcept { return 0; }
     [[nodiscard]] virtual std::uint64_t allocated_device_bytes() const noexcept { return 0; }
+    [[nodiscard]] virtual ArenaTelemetry arena_telemetry() const noexcept { return {}; }
     [[nodiscard]] virtual std::uint64_t graph_replay_count() const noexcept { return 0; }
     [[nodiscard]] virtual core::Status copy_last_step_logits(float* /*dst*/,
                                                              std::size_t /*num_floats*/) const {

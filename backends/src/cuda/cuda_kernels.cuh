@@ -120,7 +120,9 @@ void launch_qk_norm_rope_and_append_kv_f16(void* q_f16,
                                            bool has_k_norm,
                                            float rope_theta,
                                            float rms_eps,
-                                           cudaStream_t stream);
+                                           cudaStream_t stream,
+                                           const std::uint32_t* arena_kv_off256 = nullptr,
+                                           std::uint32_t arena_v_half_elems = 0);
 
 void launch_paged_attention_f16(const void* q_f16,
                                 const void* kv_k_f16,
@@ -137,7 +139,9 @@ void launch_paged_attention_f16(const void* q_f16,
                                 std::uint32_t block_size,
                                 std::uint32_t max_blocks_per_seq,
                                 float inv_sqrt_d,
-                                cudaStream_t stream);
+                                cudaStream_t stream,
+                                const std::uint32_t* arena_kv_off256 = nullptr,
+                                std::uint32_t arena_v_half_elems = 0);
 
 void launch_swiglu_f16(const void* gate_f16,
                        const void* up_f16,

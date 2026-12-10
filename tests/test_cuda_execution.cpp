@@ -694,6 +694,10 @@ void run_cuda_fixture_test(const std::filesystem::path& file_path,
     }
     assert(step_allocs == 0);
     assert(c_sess->allocated_device_bytes() == vram_before);
+    const auto arena_stat = c_sess->arena_telemetry();
+    assert(arena_stat.total_pages >= 1U);
+    assert(arena_stat.peak_kv_slab_pages >= 1U);
+    assert(arena_stat.peak_kv_blocks >= om.cfg.num_hidden_layers);
     // For each of B in {1, 2, 4, 8}, 3 decode steps -> step 1 captures, steps 2 & 3 replay (>= 8 total).
     assert(c_sess->graph_replay_count() - replays_before >= 8ULL);
 
@@ -732,6 +736,29 @@ void run_cuda_fixture_test(const std::filesystem::path& file_path,
     auto eager_gen = eager_engine.generate_tokens(prompt, 4, greedy);
     assert(eager_gen.ok() && eager_gen.value() == cuda_gen.value());
     assert(c_eager->graph_replay_count() == 0);
+
+    // 5. Cross-KV-block (>= 16 tokens) Arena paging check under CUDA Graph vs Eager & CPU.
+    udf::core::MvpEngine cross_cuda;
+    assert(cross_cuda.initialize(om.cfg, c_sess->model_weights(), c_sess.get(), 32, 8, 128).ok());
+    auto cross_gen = cross_cuda.generate_tokens(prompt, 20, greedy);
+    assert(cross_gen.ok() && cross_gen.value().size() == 20);
+    assert(c_sess->arena_telemetry().peak_kv_blocks >= 2U * om.cfg.num_hidden_layers);
+
+    udf::core::MvpEngine cross_eager;
+    assert(cross_eager.initialize(om.cfg, c_eager->model_weights(), c_eager.get(), 32, 8, 128).ok());
+    auto cross_eager_gen = cross_eager.generate_tokens(prompt, 20, greedy);
+    assert(cross_eager_gen.ok() && cross_eager_gen.value() == cross_gen.value());
+
+    const auto last_oracle_20 = [&]() {
+        std::vector<std::int32_t> seq = prompt;
+        for (int i = 0; i < 19; ++i) seq.push_back(cross_gen.value()[i]);
+        return run_fp32_oracle_last_logits(om, seq);
+    }();
+    std::size_t best_20 = 0;
+    for (std::size_t v = 1; v < om.cfg.vocab_size; ++v) {
+        if (last_oracle_20[v] > last_oracle_20[best_20]) best_20 = v;
+    }
+    assert(cross_gen.value()[19] == static_cast<std::int32_t>(best_20));
 
     auto cpu_sess = udf::backends::create_cpu_execution_session();
     assert(cpu_sess->load_from_safetensors(om.cfg, loader, 32).ok());

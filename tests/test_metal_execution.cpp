@@ -674,6 +674,10 @@ void run_metal_fixture_test(const std::filesystem::path& file_path,
     }
     assert(step_allocs == 0);
     assert(m_sess->allocated_device_bytes() == metal_bytes_before);
+    const auto m_arena = m_sess->arena_telemetry();
+    assert(m_arena.total_pages >= 1U);
+    assert(m_arena.peak_kv_slab_pages >= 1U);
+    assert(m_arena.peak_kv_blocks >= om.cfg.num_hidden_layers);
 
     // Check logits snapshot against FP32 CPU oracle + CPU session consistency.
     udf::core::MvpEngine engine_logits;
@@ -709,6 +713,21 @@ void run_metal_fixture_test(const std::filesystem::path& file_path,
     auto cpu_gen = cpu_engine.generate_tokens(prompt, 4, greedy);
     assert(cpu_gen.ok());
     assert(metal_gen.value()[0] == cpu_gen.value()[0]);
+
+    // Cross-KV-block (>= 16 tokens) Arena paging parity against FP32 oracle.
+    udf::core::MvpEngine cross_metal;
+    assert(cross_metal.initialize(om.cfg, m_sess->model_weights(), m_sess.get(), 32, 2, 128).ok());
+    auto cross_m_gen = cross_metal.generate_tokens(prompt, 20, greedy);
+    assert(cross_m_gen.ok() && cross_m_gen.value().size() == 20);
+    assert(m_sess->arena_telemetry().peak_kv_blocks >= 2U * om.cfg.num_hidden_layers);
+    std::vector<std::int32_t> seq20 = prompt;
+    for (int i = 0; i < 19; ++i) seq20.push_back(cross_m_gen.value()[i]);
+    const auto oracle_20 = run_fp32_oracle_last_logits(om, seq20);
+    std::size_t best_m20 = 0;
+    for (std::size_t v = 1; v < om.cfg.vocab_size; ++v) {
+        if (oracle_20[v] > oracle_20[best_m20]) best_m20 = v;
+    }
+    assert(cross_m_gen.value()[19] == static_cast<std::int32_t>(best_m20));
 
     // Stochastic Top-K / Top-P + Repetition Penalty GPU sampling determinism check.
     udf::core::SamplingParams stoch;

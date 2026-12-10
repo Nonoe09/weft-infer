@@ -6,6 +6,7 @@
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/scratchpad.hpp"
+#include "udf/core/vram_arena.hpp"
 
 #include <algorithm>
 #include <array>
@@ -77,6 +78,8 @@ struct QkNormRopeParams {
     std::uint32_t has_k_norm;
     float rope_theta;
     float rms_eps;
+    std::uint32_t arena_v_half_elems;
+    std::uint32_t use_arena_kv;
 };
 
 struct PagedAttnParams {
@@ -87,6 +90,8 @@ struct PagedAttnParams {
     std::uint32_t block_size;
     std::uint32_t max_blocks_per_seq;
     float inv_sqrt_d;
+    std::uint32_t arena_v_half_elems;
+    std::uint32_t use_arena_kv;
     std::uint32_t pad0;
 };
 
@@ -315,6 +320,7 @@ struct StepMetaLayout {
     NSUInteger rng_states_off = 0;
     NSUInteger rep_history_off = 0;
     NSUInteger rep_history_cap_ints = 0;
+    NSUInteger arena_kv_off256_off = 0;
     NSUInteger total_bytes = 0;
 };
 
@@ -328,6 +334,11 @@ public:
                 return;
             }
             wired_budget_bytes_ = resolve_wired_budget_bytes(dev_, opts_.profile_path);
+            if (opts_.vram_budget_bytes > 0 && wired_budget_bytes_ > 0) {
+                wired_budget_bytes_ = std::min(wired_budget_bytes_, opts_.vram_budget_bytes);
+            } else if (opts_.vram_budget_bytes > 0) {
+                wired_budget_bytes_ = opts_.vram_budget_bytes;
+            }
             queue_ = [dev_ newCommandQueue];
             if (!queue_) {
                 init_error_ = "Failed to create MTLCommandQueue";
@@ -396,6 +407,20 @@ public:
 
     std::string backend_name() const override { return "metal"; }
     std::uint64_t wired_budget_bytes() const noexcept override { return wired_budget_bytes_; }
+    ArenaTelemetry arena_telemetry() const noexcept override {
+        const auto s = arena_.stats();
+        ArenaTelemetry t;
+        t.page_bytes = s.page_bytes;
+        t.total_pages = s.total_pages;
+        t.budget_total_pages = budget_plan_.budget_total_pages;
+        t.kv_blocks_per_page = s.kv_blocks_per_page;
+        t.kv_slab_pages = s.kv_slab_pages;
+        t.peak_kv_slab_pages = s.peak_kv_slab_pages;
+        t.active_kv_blocks = s.active_kv_blocks;
+        t.peak_kv_blocks = s.peak_active_kv_blocks;
+        t.hot_expert_capacity_slots = budget_plan_.hot_expert_capacity_slots;
+        return t;
+    }
     std::uint64_t allocated_device_bytes() const noexcept override { return allocated_bytes_; }
     std::size_t activation_elem_bytes() const noexcept override { return sizeof(std::uint16_t); }
 
@@ -448,13 +473,7 @@ public:
         @autoreleasepool {
             scratch_buf_ = alloc_shared_buffer(scratch_plan_.total_bytes);
             if (!scratch_buf_) {
-                return core::Status::NotSupported("Scratchpad exceeds unified_wired_limit_bytes");
-            }
-            const std::size_t kv_half_bytes = kv_plan_.total_kv_bytes / 2;
-            kv_k_buf_ = alloc_shared_buffer(kv_half_bytes);
-            kv_v_buf_ = alloc_shared_buffer(kv_half_bytes);
-            if (!kv_k_buf_ || !kv_v_buf_) {
-                return core::Status::NotSupported("KV cache exceeds unified_wired_limit_bytes");
+                return core::Status::NotSupported("Scratchpad exceeds --vram-budget / wired limit");
             }
 
             // Build fixed-offset metadata buffer for integer indices, block_table, RNG, history.
@@ -478,6 +497,9 @@ public:
             meta_layout_.rep_history_cap_ints = static_cast<NSUInteger>(max_seq_len + 64U);
             meta_layout_.rep_history_off =
                 alloc_meta(meta_layout_.rep_history_cap_ints * sizeof(std::int32_t));
+            meta_layout_.arena_kv_off256_off =
+                alloc_meta(static_cast<std::size_t>(cfg.num_hidden_layers) * kv_plan_.num_blocks *
+                           sizeof(std::uint32_t));
             meta_layout_.total_bytes = static_cast<NSUInteger>(align_up(cur, 256));
 
             step_meta_buf_ = alloc_shared_buffer(meta_layout_.total_bytes);
@@ -636,6 +658,35 @@ public:
                     }
                 }
             }
+
+            // 3. Allocate Unified VRAM Arena contiguous backing buffer (unified uses 2 MiB KV pages).
+            core::ArenaBudgetInput budget_in;
+            budget_in.hardware_safe_limit_bytes = wired_budget_bytes_;
+            budget_in.user_vram_budget_bytes = opts_.vram_budget_bytes;
+            budget_in.resident_static_bytes = allocated_bytes_;
+            budget_in.required_kv_bytes = kv_plan_.total_kv_bytes;
+            budget_in.kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
+            budget_in.expert_slot_bytes = 0; // Unified memory shares L1/L2, no discrete offload
+            auto bp_res = core::ArenaBudgetPlan::compute(budget_in);
+            if (!bp_res.ok()) {
+                return bp_res.status();
+            }
+            budget_plan_ = bp_res.value();
+            if (auto st = arena_.initialize(budget_plan_.prealloc_arena_pages,
+                                            budget_plan_.arena_page_bytes,
+                                            budget_in.kv_block_bytes);
+                !st.ok()) {
+                return st;
+            }
+            arena_buf_ = alloc_shared_buffer(budget_plan_.prealloc_arena_bytes());
+            if (!arena_buf_) {
+                return core::Status::NotSupported(
+                    "Unified VRAM Arena allocation exceeds --vram-budget / wired limit");
+            }
+            arena_kv_handles_.assign(
+                static_cast<std::size_t>(cfg.num_hidden_layers) * kv_plan_.num_blocks, -1);
+            slot_bound_blocks_.assign(
+                static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
         }
         return core::Status::Ok();
     }
@@ -925,16 +976,6 @@ public:
             return abort_with(core::Status::InvalidArgument("Out-of-bounds q/k/v scratch ptr"));
         }
 
-        if (cur_layer_idx_ == 0) {
-            host_kv_k_base_ = static_cast<const std::uint8_t*>(kv_cache_k_ptr);
-            host_kv_v_base_ = static_cast<const std::uint8_t*>(kv_cache_v_ptr);
-            host_kv_latched_ = true;
-        }
-        NSUInteger kv_k_off = 0, kv_v_off = 0;
-        if (!resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
-            return abort_with(core::Status::InvalidArgument("KV cache offset exceeds Metal pool"));
-        }
-
         if (!kv_meta_copied_this_step_) {
             if (max_blocks_per_seq > kv_plan_.max_blocks_per_seq) {
                 return abort_with(core::Status::InvalidArgument(
@@ -948,6 +989,12 @@ public:
                 }
                 max_slot = std::max(max_slot, static_cast<std::uint32_t>(token_seq_slots[t]));
             }
+            if (auto st = ensure_arena_kv_for_step(kv_cache_k_ptr, kv_cache_v_ptr, positions,
+                                                   token_seq_slots, block_table, num_tokens,
+                                                   block_size, max_blocks_per_seq);
+                !st.ok()) {
+                return abort_with(st);
+            }
             auto* meta_base = reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents);
             std::memcpy(meta_base + meta_layout_.positions_off, positions,
                         static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
@@ -959,9 +1006,15 @@ public:
             kv_max_seq_slots_this_step_ = max_slot + 1U;
             kv_meta_copied_this_step_ = true;
         }
+        NSUInteger kv_k_off = 0, kv_v_off = 0;
+        if (!resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
+            return abort_with(core::Status::InvalidArgument("KV cache offset exceeds Metal pool"));
+        }
 
         const auto qn_ref = q_norm_w.ptr ? lookup_device_slice(q_norm_w) : MetalBufferRef{};
         const auto kn_ref = k_norm_w.ptr ? lookup_device_slice(k_norm_w) : MetalBufferRef{};
+        const std::uint32_t v_half_elems =
+            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
         QkNormRopeParams p{
             num_tokens,
             num_q_heads,
@@ -973,6 +1026,8 @@ public:
             (kn_ref.buf != nil) ? 1U : 0U,
             rope_theta,
             rms_eps,
+            v_half_elems,
+            1U,
         };
 
         const NSUInteger q_bytes =
@@ -984,26 +1039,29 @@ public:
             {kBufScratch, k_off, kv_token_bytes},
             {kBufScratch, v_off, kv_token_bytes},
         };
-        const BufferSpan writes[4] = {
+        const BufferSpan writes[3] = {
             {kBufScratch, q_off, q_bytes},
             {kBufScratch, k_off, kv_token_bytes},
-            {kBufKvK, kv_k_off, 1},
-            {kBufKvV, kv_v_off, 1},
+            {kBufArena, 0, arena_buf_.length},
         };
-        sync_and_record(active_enc_, reads, 3, writes, 4);
+        sync_and_record(active_enc_, reads, 3, writes, 3);
 
+        const NSUInteger layer_off256_off =
+            meta_layout_.arena_kv_off256_off +
+            static_cast<NSUInteger>(cur_layer_idx_) * kv_plan_.num_blocks * sizeof(std::uint32_t);
         [active_enc_ setComputePipelineState:pso_qk_norm_rope_append_kv_];
         [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:0];
         [active_enc_ setBuffer:scratch_buf_ offset:k_off atIndex:1];
         [active_enc_ setBuffer:scratch_buf_ offset:v_off atIndex:2];
         [active_enc_ setBuffer:(qn_ref.buf ? qn_ref.buf : dummy_buf_) offset:qn_ref.offset atIndex:3];
         [active_enc_ setBuffer:(kn_ref.buf ? kn_ref.buf : dummy_buf_) offset:kn_ref.offset atIndex:4];
-        [active_enc_ setBuffer:kv_k_buf_ offset:kv_k_off atIndex:5];
-        [active_enc_ setBuffer:kv_v_buf_ offset:kv_v_off atIndex:6];
+        [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:5];
+        [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:6];
         [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_off atIndex:7];
         [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_seq_slots_off atIndex:8];
         [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.block_table_off atIndex:9];
         [active_enc_ setBytes:&p length:sizeof(p) atIndex:10];
+        [active_enc_ setBuffer:step_meta_buf_ offset:layer_off256_off atIndex:11];
         [active_enc_ dispatchThreadgroups:MTLSizeMake(num_q_heads + num_kv_heads, num_tokens, 1)
                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return core::Status::Ok();
@@ -1040,6 +1098,8 @@ public:
                 seq_lens, static_cast<std::size_t>(kv_max_seq_slots_this_step_) * sizeof(std::int32_t));
         }
 
+        const std::uint32_t v_half_elems =
+            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
         PagedAttnParams p{
             num_tokens,
             num_q_heads,
@@ -1048,29 +1108,34 @@ public:
             block_size,
             max_blocks_per_seq,
             1.0f / std::sqrt(static_cast<float>(head_dim)),
+            v_half_elems,
+            1U,
             0U,
         };
 
         const NSUInteger q_bytes =
             static_cast<NSUInteger>(num_tokens) * num_q_heads * head_dim * sizeof(std::uint16_t);
-        const BufferSpan reads[3] = {
+        const BufferSpan reads[2] = {
             {kBufScratch, q_off, q_bytes},
-            {kBufKvK, kv_k_off, 1},
-            {kBufKvV, kv_v_off, 1},
+            {kBufArena, 0, arena_buf_.length},
         };
         const BufferSpan writes[1] = {{kBufScratch, out_off, q_bytes}};
-        sync_and_record(active_enc_, reads, 3, writes, 1);
+        sync_and_record(active_enc_, reads, 2, writes, 1);
 
+        const NSUInteger layer_off256_off =
+            meta_layout_.arena_kv_off256_off +
+            static_cast<NSUInteger>(cur_layer_idx_) * kv_plan_.num_blocks * sizeof(std::uint32_t);
         [active_enc_ setComputePipelineState:pso_paged_attention_];
         [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:0];
-        [active_enc_ setBuffer:kv_k_buf_ offset:kv_k_off atIndex:1];
-        [active_enc_ setBuffer:kv_v_buf_ offset:kv_v_off atIndex:2];
+        [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:1];
+        [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:2];
         [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.block_table_off atIndex:3];
         [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.seq_lens_off atIndex:4];
         [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_off atIndex:5];
         [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_seq_slots_off atIndex:6];
         [active_enc_ setBuffer:scratch_buf_ offset:out_off atIndex:7];
         [active_enc_ setBytes:&p length:sizeof(p) atIndex:8];
+        [active_enc_ setBuffer:step_meta_buf_ offset:layer_off256_off atIndex:9];
         [active_enc_ dispatchThreadgroups:MTLSizeMake(num_q_heads, num_tokens, 1)
                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -1978,11 +2043,99 @@ private:
         return true;
     }
 
+    void arena_reset_all_kv() noexcept {
+        for (std::int32_t& h : arena_kv_handles_) {
+            if (h >= 0) {
+                arena_.free_kv_block(static_cast<std::uint32_t>(h));
+                h = -1;
+            }
+        }
+        std::fill(slot_bound_blocks_.begin(), slot_bound_blocks_.end(), -1);
+        if (step_meta_buf_ && !arena_kv_handles_.empty()) {
+            std::memset(reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents) +
+                            meta_layout_.arena_kv_off256_off,
+                        0, arena_kv_handles_.size() * sizeof(std::uint32_t));
+        }
+    }
+
+    void arena_free_slot_kv(std::uint32_t slot) noexcept {
+        const std::size_t row_off = static_cast<std::size_t>(slot) * kv_plan_.max_blocks_per_seq;
+        for (std::uint32_t lb = 0; lb < kv_plan_.max_blocks_per_seq; ++lb) {
+            const std::int32_t blk = slot_bound_blocks_[row_off + lb];
+            if (blk >= 0) {
+                for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+                    const std::size_t idx =
+                        static_cast<std::size_t>(l) * kv_plan_.num_blocks +
+                        static_cast<std::uint32_t>(blk);
+                    if (arena_kv_handles_[idx] >= 0) {
+                        arena_.free_kv_block(static_cast<std::uint32_t>(arena_kv_handles_[idx]));
+                        arena_kv_handles_[idx] = -1;
+                    }
+                }
+                slot_bound_blocks_[row_off + lb] = -1;
+            }
+        }
+    }
+
+    core::Status ensure_arena_kv_for_step(const void* kv_cache_k_ptr,
+                                          const void* kv_cache_v_ptr,
+                                          const std::int32_t* positions,
+                                          const std::int32_t* token_seq_slots,
+                                          const std::int32_t* block_table,
+                                          std::uint32_t num_tokens,
+                                          std::uint32_t block_size,
+                                          std::uint32_t max_blocks_per_seq) {
+        if (!host_kv_latched_ || kv_cache_k_ptr != host_kv_k_base_ ||
+            kv_cache_v_ptr != host_kv_v_base_) {
+            arena_reset_all_kv();
+            host_kv_k_base_ = static_cast<const std::uint8_t*>(kv_cache_k_ptr);
+            host_kv_v_base_ = static_cast<const std::uint8_t*>(kv_cache_v_ptr);
+            host_kv_latched_ = true;
+        }
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            if (positions[t] == 0) {
+                arena_free_slot_kv(static_cast<std::uint32_t>(token_seq_slots[t]));
+            }
+        }
+        auto* off_ptr = reinterpret_cast<std::uint32_t*>(
+            reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents) +
+            meta_layout_.arena_kv_off256_off);
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            const std::uint32_t pos = static_cast<std::uint32_t>(positions[t]);
+            const std::uint32_t slot = static_cast<std::uint32_t>(token_seq_slots[t]);
+            const std::uint32_t lb = pos / block_size;
+            const std::int32_t logical_blk =
+                block_table[static_cast<std::size_t>(slot) * max_blocks_per_seq + lb];
+            if (logical_blk < 0 ||
+                static_cast<std::uint32_t>(logical_blk) >= kv_plan_.num_blocks) {
+                return core::Status::InvalidArgument("Logical KV block index out of Arena bounds");
+            }
+            const std::size_t slot_idx =
+                static_cast<std::size_t>(slot) * kv_plan_.max_blocks_per_seq + lb;
+            if (arena_kv_handles_[static_cast<std::uint32_t>(logical_blk)] < 0) {
+                for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+                    auto bres = arena_.alloc_kv_block();
+                    if (!bres.ok()) {
+                        return bres.status();
+                    }
+                    const std::uint32_t h = bres.value();
+                    const std::size_t idx =
+                        static_cast<std::size_t>(l) * kv_plan_.num_blocks +
+                        static_cast<std::uint32_t>(logical_blk);
+                    arena_kv_handles_[idx] = static_cast<std::int32_t>(h);
+                    off_ptr[idx] = static_cast<std::uint32_t>(arena_.kv_block_offset_bytes(h) >> 8);
+                }
+            }
+            slot_bound_blocks_[slot_idx] = logical_blk;
+        }
+        return core::Status::Ok();
+    }
+
     bool resolve_kv_offsets(const void* k_ptr,
                             const void* v_ptr,
                             NSUInteger& out_k_off,
                             NSUInteger& out_v_off) const noexcept {
-        if (!host_kv_latched_ || !kv_k_buf_ || !kv_v_buf_) {
+        if (!host_kv_latched_ || !arena_buf_) {
             return false;
         }
         const auto* ku8 = static_cast<const std::uint8_t*>(k_ptr);
@@ -1992,7 +2145,8 @@ private:
         }
         const std::size_t ko = static_cast<std::size_t>(ku8 - host_kv_k_base_);
         const std::size_t vo = static_cast<std::size_t>(vu8 - host_kv_v_base_);
-        if (ko >= kv_k_buf_.length || vo >= kv_v_buf_.length) {
+        const std::size_t half_kv = kv_plan_.total_kv_bytes / 2ULL;
+        if (ko >= half_kv || vo >= half_kv) {
             return false;
         }
         out_k_off = static_cast<NSUInteger>(ko);
@@ -2005,8 +2159,11 @@ private:
         slice_map_.clear();
         owned_buffers_.clear();
         scratch_buf_ = nil;
-        kv_k_buf_ = nil;
-        kv_v_buf_ = nil;
+        arena_buf_ = nil;
+        arena_ = core::UnifiedVramArena{};
+        budget_plan_ = core::ArenaBudgetPlan{};
+        arena_kv_handles_.clear();
+        slot_bound_blocks_.clear();
         step_meta_buf_ = nil;
         sample_stage_buf_ = nil;
         allocated_bytes_ = 0;
@@ -2037,10 +2194,9 @@ private:
     };
 
     static constexpr std::uint8_t kBufScratch = 0;
-    static constexpr std::uint8_t kBufKvK = 1;
-    static constexpr std::uint8_t kBufKvV = 2;
-    static constexpr std::uint8_t kBufStepMeta = 3;
-    static constexpr std::uint8_t kBufSampleStage = 4;
+    static constexpr std::uint8_t kBufArena = 1;
+    static constexpr std::uint8_t kBufStepMeta = 2;
+    static constexpr std::uint8_t kBufSampleStage = 3;
 
     struct HazardTracker {
         static constexpr std::size_t kMaxSpans = 32;
@@ -2159,8 +2315,11 @@ private:
     std::vector<std::uint16_t> tmp_f16_;
 
     id<MTLBuffer> scratch_buf_ = nil;
-    id<MTLBuffer> kv_k_buf_ = nil;
-    id<MTLBuffer> kv_v_buf_ = nil;
+    id<MTLBuffer> arena_buf_ = nil;
+    core::ArenaBudgetPlan budget_plan_;
+    core::UnifiedVramArena arena_;
+    std::vector<std::int32_t> arena_kv_handles_;
+    std::vector<std::int32_t> slot_bound_blocks_;
     id<MTLBuffer> step_meta_buf_ = nil;
     id<MTLBuffer> sample_stage_buf_ = nil;
 

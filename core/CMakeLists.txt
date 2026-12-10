@@ -9,6 +9,7 @@ add_library(udf_core STATIC
     src/sampler.cpp
     src/scratchpad.cpp
     src/tokenizer.cpp
+    src/vram_arena.cpp
 )
 
 add_library(udf::core ALIAS udf_core)

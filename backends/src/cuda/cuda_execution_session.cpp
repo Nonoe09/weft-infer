@@ -4,6 +4,7 @@
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/scratchpad.hpp"
+#include "udf/core/vram_arena.hpp"
 
 #include <cuda_runtime.h>
 
@@ -341,6 +342,7 @@ struct CudaMetaLayout {
     std::size_t rep_history_lens_off = 0;
     std::size_t rep_history_off = 0;
     std::uint32_t rep_history_cap_ints = 0;
+    std::size_t arena_kv_off256_off = 0;
     std::size_t total_bytes = 0;
 };
 
@@ -387,6 +389,11 @@ public:
                     (free_b > reserve) ? (free_b - reserve) : (free_b * 85ULL) / 100ULL;
             }
         }
+        if (opts_.vram_budget_bytes > 0 && vram_budget_bytes_ > 0) {
+            vram_budget_bytes_ = std::min(vram_budget_bytes_, opts_.vram_budget_bytes);
+        } else if (opts_.vram_budget_bytes > 0) {
+            vram_budget_bytes_ = opts_.vram_budget_bytes;
+        }
         device_ready_ = true;
     }
 
@@ -395,6 +402,20 @@ public:
     std::string backend_name() const override { return "cuda"; }
     std::uint64_t wired_budget_bytes() const noexcept override { return vram_budget_bytes_; }
     std::uint64_t allocated_device_bytes() const noexcept override { return allocated_vram_bytes_; }
+    ArenaTelemetry arena_telemetry() const noexcept override {
+        const auto s = arena_.stats();
+        ArenaTelemetry t;
+        t.page_bytes = s.page_bytes;
+        t.total_pages = s.total_pages;
+        t.budget_total_pages = budget_plan_.budget_total_pages;
+        t.kv_blocks_per_page = s.kv_blocks_per_page;
+        t.kv_slab_pages = s.kv_slab_pages;
+        t.peak_kv_slab_pages = s.peak_kv_slab_pages;
+        t.active_kv_blocks = s.active_kv_blocks;
+        t.peak_kv_blocks = s.peak_active_kv_blocks;
+        t.hot_expert_capacity_slots = budget_plan_.hot_expert_capacity_slots;
+        return t;
+    }
     std::uint64_t graph_replay_count() const noexcept override { return graph_replays_; }
     std::size_t activation_elem_bytes() const noexcept override { return sizeof(std::uint16_t); }
 
@@ -442,16 +463,11 @@ public:
         kv_plan_ = kv_res.value();
 
         d_scratch_ = static_cast<std::uint8_t*>(alloc_device_bytes(scratch_plan_.total_bytes));
-        const std::size_t kv_half_bytes = kv_plan_.total_kv_bytes / 2ULL;
-        d_kv_k_ = static_cast<std::uint8_t*>(alloc_device_bytes(kv_half_bytes));
-        d_kv_v_ = static_cast<std::uint8_t*>(alloc_device_bytes(kv_half_bytes));
-        if (!d_scratch_ || !d_kv_k_ || !d_kv_v_) {
+        if (!d_scratch_) {
             return core::Status::NotSupported(
-                "CUDA scratchpad + KV pool allocation exceeds safe_working_set_bytes");
+                "CUDA scratchpad allocation exceeds --vram-budget / safe_working_set_bytes");
         }
         cudaMemsetAsync(d_scratch_, 0, scratch_plan_.total_bytes, stream_);
-        cudaMemsetAsync(d_kv_k_, 0, kv_half_bytes, stream_);
-        cudaMemsetAsync(d_kv_v_, 0, kv_half_bytes, stream_);
 
         std::size_t cur = 0;
         auto alloc_meta = [&](std::size_t bytes) {
@@ -477,6 +493,9 @@ public:
         meta_layout_.rep_history_off =
             alloc_meta(static_cast<std::size_t>(max_seqs) * meta_layout_.rep_history_cap_ints *
                        sizeof(std::int32_t));
+        meta_layout_.arena_kv_off256_off =
+            alloc_meta(static_cast<std::size_t>(cfg_.num_hidden_layers) * kv_plan_.num_blocks *
+                       sizeof(std::uint32_t));
         meta_layout_.total_bytes = align_up(cur, 256);
 
         if (cudaHostAlloc(&h_meta_pinned_, meta_layout_.total_bytes, cudaHostAllocDefault) !=
@@ -624,6 +643,50 @@ public:
         if (auto st = staging_ring_.drain(); !st.ok()) {
             return st;
         }
+
+        // 3. Allocate Unified VRAM Arena contiguous backing pool after exact static weight footprint
+        // is known, clamping strictly to effective VRAM budget.
+        core::ArenaBudgetInput budget_in;
+        budget_in.hardware_safe_limit_bytes = vram_budget_bytes_;
+        budget_in.user_vram_budget_bytes = opts_.vram_budget_bytes;
+        budget_in.resident_static_bytes = allocated_vram_bytes_;
+        budget_in.required_kv_bytes = kv_plan_.total_kv_bytes;
+        budget_in.kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
+        if (cfg_.arch == core::ModelArchKind::SparseMoE && cfg_.num_experts > 0) {
+            const std::uint32_t h = cfg_.hidden_size;
+            const std::uint32_t mi = cfg_.moe_intermediate_size;
+            const std::uint32_t gs = std::max<std::uint32_t>(1U, cfg_.group_size);
+            const std::uint64_t meta_per_group =
+                (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 3ULL : 2ULL;
+            const std::uint64_t gu_one =
+                static_cast<std::uint64_t>(mi) * (h / 2ULL + (h / gs) * meta_per_group);
+            const std::uint64_t d_one =
+                static_cast<std::uint64_t>(h) * (mi / 2ULL + (mi / gs) * meta_per_group);
+            budget_in.expert_slot_bytes = 2ULL * gu_one + d_one;
+            budget_in.total_moe_experts = cfg_.num_hidden_layers * cfg_.num_experts;
+        }
+
+        auto bp_res = core::ArenaBudgetPlan::compute(budget_in);
+        if (!bp_res.ok()) {
+            return bp_res.status();
+        }
+        budget_plan_ = bp_res.value();
+        if (auto st = arena_.initialize(budget_plan_.prealloc_arena_pages,
+                                        budget_plan_.arena_page_bytes, budget_in.kv_block_bytes);
+            !st.ok()) {
+            return st;
+        }
+        d_arena_ = static_cast<std::uint8_t*>(alloc_device_bytes(budget_plan_.prealloc_arena_bytes()));
+        if (!d_arena_) {
+            return core::Status::NotSupported(
+                "Unified VRAM Arena allocation exceeds --vram-budget / safe_working_set_bytes");
+        }
+        cudaMemsetAsync(d_arena_, 0, budget_plan_.prealloc_arena_bytes(), stream_);
+        arena_kv_handles_.assign(
+            static_cast<std::size_t>(cfg_.num_hidden_layers) * kv_plan_.num_blocks, -1);
+        slot_bound_blocks_.assign(
+            static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
+
         // Release upload staging temporary host scratch buffers, keep staging ring cleanly drained,
         // or free ring if no longer needed (keep ring alive only if streaming later; here all weights loaded).
         tmp_f16_.clear();
@@ -679,7 +742,9 @@ public:
         pending_embed_residual_mirror_ = true;
         cur_layer_idx_ = 0;
         kv_meta_copied_this_step_ = false;
-        host_kv_latched_ = false;
+        if (!host_kv_latched_) {
+            // Will be latched by ensure_arena_kv_for_step on layer 0.
+        }
         pending_fuse_.reset();
 
         const std::size_t bytes = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
@@ -909,6 +974,15 @@ public:
             std::memcpy(meta_host_ptr(meta_layout_.positions_off), positions, pos_b);
             std::memcpy(meta_host_ptr(meta_layout_.token_seq_slots_off), token_seq_slots, pos_b);
             std::memcpy(meta_host_ptr(meta_layout_.block_table_off), block_table, bt_b);
+
+            bool arena_kv_dirty = false;
+            if (auto st = ensure_arena_kv_for_step(kv_cache_k_ptr, kv_cache_v_ptr, positions,
+                                                   token_seq_slots, block_table, num_tokens,
+                                                   block_size, max_blocks_per_seq, arena_kv_dirty);
+                !st.ok()) {
+                return abort_with(st);
+            }
+
             if (!replaying_body_) {
                 cudaMemcpyAsync(d_meta_ + meta_layout_.positions_off,
                                 meta_host_ptr(meta_layout_.positions_off), pos_b,
@@ -919,6 +993,13 @@ public:
                 cudaMemcpyAsync(d_meta_ + meta_layout_.block_table_off,
                                 meta_host_ptr(meta_layout_.block_table_off), bt_b,
                                 cudaMemcpyHostToDevice, stream_);
+                if (arena_kv_dirty || capturing_body_) {
+                    cudaMemcpyAsync(
+                        d_meta_ + meta_layout_.arena_kv_off256_off,
+                        meta_host_ptr(meta_layout_.arena_kv_off256_off),
+                        arena_kv_handles_.size() * sizeof(std::uint32_t),
+                        cudaMemcpyHostToDevice, stream_);
+                }
             }
             kv_max_seq_slots_this_step_ = max_slot + 1U;
             kv_meta_copied_this_step_ = true;
@@ -935,25 +1016,26 @@ public:
             !resolve_scratch_offset(v_buf_ptr, v_off)) {
             return abort_with(core::Status::InvalidArgument("Out-of-bounds q/k/v scratch ptr"));
         }
-        if (cur_layer_idx_ == 0) {
-            host_kv_k_base_ = static_cast<const std::uint8_t*>(kv_cache_k_ptr);
-            host_kv_v_base_ = static_cast<const std::uint8_t*>(kv_cache_v_ptr);
-            host_kv_latched_ = true;
-        }
         std::size_t kv_k_off = 0, kv_v_off = 0;
         if (!resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
             return abort_with(core::Status::InvalidArgument("KV cache offset exceeds CUDA pool"));
         }
 
+        const auto* layer_kv_off256 =
+            reinterpret_cast<const std::uint32_t*>(d_meta_ + meta_layout_.arena_kv_off256_off) +
+            static_cast<std::size_t>(cur_layer_idx_) * kv_plan_.num_blocks;
+        const std::uint32_t v_half_elems =
+            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
         cuda_kernels::launch_qk_norm_rope_and_append_kv_f16(
             d_scratch_ + q_off, d_scratch_ + k_off, d_scratch_ + v_off,
             static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
-            d_kv_k_ + kv_k_off, d_kv_v_ + kv_v_off,
+            d_arena_, d_arena_,
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.block_table_off),
             num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
-            q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps, stream_);
+            q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps, stream_,
+            layer_kv_off256, v_half_elems);
         return core::Status::Ok();
     }
 
@@ -1001,14 +1083,19 @@ public:
         }
 
         const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const auto* layer_kv_off256 =
+            reinterpret_cast<const std::uint32_t*>(d_meta_ + meta_layout_.arena_kv_off256_off) +
+            static_cast<std::size_t>(cur_layer_idx_) * kv_plan_.num_blocks;
+        const std::uint32_t v_half_elems =
+            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
         cuda_kernels::launch_paged_attention_f16(
-            d_scratch_ + q_off, d_kv_k_ + kv_k_off, d_kv_v_ + kv_v_off,
+            d_scratch_ + q_off, d_arena_, d_arena_,
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.block_table_off),
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.seq_lens_off),
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
             d_scratch_ + out_off, num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
-            max_blocks_per_seq, inv_sqrt_d, stream_);
+            max_blocks_per_seq, inv_sqrt_d, stream_, layer_kv_off256, v_half_elems);
         ++cur_layer_idx_;
         return core::Status::Ok();
     }
@@ -2134,11 +2221,101 @@ private:
         return true;
     }
 
+    void arena_reset_all_kv() noexcept {
+        for (std::int32_t& h : arena_kv_handles_) {
+            if (h >= 0) {
+                arena_.free_kv_block(static_cast<std::uint32_t>(h));
+                h = -1;
+            }
+        }
+        std::fill(slot_bound_blocks_.begin(), slot_bound_blocks_.end(), -1);
+        if (h_meta_pinned_ && !arena_kv_handles_.empty()) {
+            std::memset(meta_host_ptr(meta_layout_.arena_kv_off256_off), 0,
+                        arena_kv_handles_.size() * sizeof(std::uint32_t));
+        }
+    }
+
+    void arena_free_slot_kv(std::uint32_t slot) noexcept {
+        const std::size_t row_off = static_cast<std::size_t>(slot) * kv_plan_.max_blocks_per_seq;
+        for (std::uint32_t lb = 0; lb < kv_plan_.max_blocks_per_seq; ++lb) {
+            const std::int32_t blk = slot_bound_blocks_[row_off + lb];
+            if (blk >= 0) {
+                for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+                    const std::size_t idx =
+                        static_cast<std::size_t>(l) * kv_plan_.num_blocks +
+                        static_cast<std::uint32_t>(blk);
+                    if (arena_kv_handles_[idx] >= 0) {
+                        arena_.free_kv_block(static_cast<std::uint32_t>(arena_kv_handles_[idx]));
+                        arena_kv_handles_[idx] = -1;
+                    }
+                }
+                slot_bound_blocks_[row_off + lb] = -1;
+            }
+        }
+    }
+
+    core::Status ensure_arena_kv_for_step(const void* kv_cache_k_ptr,
+                                          const void* kv_cache_v_ptr,
+                                          const std::int32_t* positions,
+                                          const std::int32_t* token_seq_slots,
+                                          const std::int32_t* block_table,
+                                          std::uint32_t num_tokens,
+                                          std::uint32_t block_size,
+                                          std::uint32_t max_blocks_per_seq,
+                                          bool& out_dirty) {
+        out_dirty = false;
+        if (!host_kv_latched_ || kv_cache_k_ptr != host_kv_k_base_ ||
+            kv_cache_v_ptr != host_kv_v_base_) {
+            arena_reset_all_kv();
+            host_kv_k_base_ = static_cast<const std::uint8_t*>(kv_cache_k_ptr);
+            host_kv_v_base_ = static_cast<const std::uint8_t*>(kv_cache_v_ptr);
+            host_kv_latched_ = true;
+            out_dirty = true;
+        }
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            if (positions[t] == 0) {
+                arena_free_slot_kv(static_cast<std::uint32_t>(token_seq_slots[t]));
+            }
+        }
+        auto* off_ptr = reinterpret_cast<std::uint32_t*>(
+            meta_host_ptr(meta_layout_.arena_kv_off256_off));
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            const std::uint32_t pos = static_cast<std::uint32_t>(positions[t]);
+            const std::uint32_t slot = static_cast<std::uint32_t>(token_seq_slots[t]);
+            const std::uint32_t lb = pos / block_size;
+            const std::int32_t logical_blk =
+                block_table[static_cast<std::size_t>(slot) * max_blocks_per_seq + lb];
+            if (logical_blk < 0 ||
+                static_cast<std::uint32_t>(logical_blk) >= kv_plan_.num_blocks) {
+                return core::Status::InvalidArgument("Logical KV block index out of Arena bounds");
+            }
+            const std::size_t slot_idx =
+                static_cast<std::size_t>(slot) * kv_plan_.max_blocks_per_seq + lb;
+            if (arena_kv_handles_[static_cast<std::uint32_t>(logical_blk)] < 0) {
+                for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+                    auto bres = arena_.alloc_kv_block();
+                    if (!bres.ok()) {
+                        return bres.status();
+                    }
+                    const std::uint32_t h = bres.value();
+                    const std::size_t idx =
+                        static_cast<std::size_t>(l) * kv_plan_.num_blocks +
+                        static_cast<std::uint32_t>(logical_blk);
+                    arena_kv_handles_[idx] = static_cast<std::int32_t>(h);
+                    off_ptr[idx] = static_cast<std::uint32_t>(arena_.kv_block_offset_bytes(h) >> 8);
+                }
+                out_dirty = true;
+            }
+            slot_bound_blocks_[slot_idx] = logical_blk;
+        }
+        return core::Status::Ok();
+    }
+
     bool resolve_kv_offsets(const void* k_ptr,
                             const void* v_ptr,
                             std::size_t& out_k_off,
                             std::size_t& out_v_off) const noexcept {
-        if (!host_kv_latched_ || !d_kv_k_ || !d_kv_v_) {
+        if (!host_kv_latched_ || !d_arena_) {
             return false;
         }
         const auto* ku8 = static_cast<const std::uint8_t*>(k_ptr);
@@ -2187,10 +2364,13 @@ private:
             h_meta_pinned_ = nullptr;
         }
         d_scratch_ = nullptr;
-        d_kv_k_ = nullptr;
-        d_kv_v_ = nullptr;
+        d_arena_ = nullptr;
         d_meta_ = nullptr;
         d_sample_partials_ = nullptr;
+        arena_ = core::UnifiedVramArena{};
+        budget_plan_ = core::ArenaBudgetPlan{};
+        arena_kv_handles_.clear();
+        slot_bound_blocks_.clear();
         allocated_vram_bytes_ = 0;
         host_kv_latched_ = false;
         last_lm_logits_off_ = 0;
@@ -2251,8 +2431,11 @@ private:
     std::vector<void*> owned_dev_ptrs_;
 
     std::uint8_t* d_scratch_ = nullptr;
-    std::uint8_t* d_kv_k_ = nullptr;
-    std::uint8_t* d_kv_v_ = nullptr;
+    std::uint8_t* d_arena_ = nullptr;
+    core::ArenaBudgetPlan budget_plan_;
+    core::UnifiedVramArena arena_;
+    std::vector<std::int32_t> arena_kv_handles_;
+    std::vector<std::int32_t> slot_bound_blocks_;
     std::uint8_t* d_meta_ = nullptr;
     void* h_meta_pinned_ = nullptr;
     cuda_kernels::CudaSampleCandidate* d_sample_partials_ = nullptr;

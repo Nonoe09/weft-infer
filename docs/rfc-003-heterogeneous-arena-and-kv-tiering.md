@@ -54,12 +54,10 @@ backends/
    - Attention 全部 `QKV/O/Norm` 权重、MoE `Router` 权重、可选 `Shared Expert`、Dense 模型高频基础层、以及 `embed_tokens` / `lm_head`（按带宽收益，优先保住每步必读 100% 命中的共享层）。
    - 若连 `M_res` 亦超出 `M_budget`（极端低显存场景，如 4–6 GB 卡跑 7B+ 稠密层），Planner 按层自尾端向首端将部分稠密 FFN/Attention 层标记为 `ResidentTier::HostRamPinned`，进入后续双流预取队列。
 2. **Unified VRAM Arena（弹性物理页池，$M_{\text{arena}} = M_{\text{budget}} - M_{\text{res}} - M_{\text{reserve}}$）**：
-   - 划分为等大小的物理超级页（**Arena Slab Page**，推荐 **$P_{\text{slab}} = 2\text{ MiB}$** 或可整除单专家槽/KV 块的粒度）：
-     - 一方面完美对齐 RTX 3090 画像中 `vmm_granularity_bytes = 2097152`（2 MiB）；
-     - 另一方面 **1 个 2 MiB Slab** 可无碎片切分为：
-       - **KV Sub-pool**：多个连续的 `Block=16 Token` 物理页（例如 Qwen2.5-7B 单层 KV Block = `16 * 2 * 4 * 128 * 2B = 32 KiB`，一个 2 MiB Slab 刚好容纳 **64 个 KV Block = 1024 Tokens/层**；全模型 28 层则对应跨层统一索引表，实际分配仍按单层 `32 KiB` Sub-page 从 `KV Slab` 切分，避免跨层浪费）；
-       - **Expert Slot**：一个 MoE 专家（Gate+Up+Down INT4 + Scales + Qzeros）按 $S_{\text{exp}}$ 占 $K$ 个连续 Arena 槽位（`Qwen3-30B-A3B` 单专家约 `4.7 MB`，占 3 个 2 MiB Slab 或按 512 KiB/1 MiB 亚页对齐）。
-   - **零碎片硬件保证**：初始化一次性向 CUDA/Metal 申请整块 `Arena` 基址，运行期只修改 `core/vram_arena.hpp` 中的整型位图与双向链表数组，**绝对不调用 `cudaMalloc` / `cudaFree` / `MTLBuffer` 分配**。
+   - 彻底消除外部碎片：取消“单专家占 3 个连续 2 MiB Slab”的拼接设计，统一采用**单一大页等分粒度**：
+     - **开启 MoE 热专家缓存时**：Arena 统一页大小锁定为 **`P_arena = align_up(S_expert, 256 KiB)`**（确保 **1 个专家严格 = 1 个 Arena Page**，不存在多页连续查找或外部碎片，例如 `Qwen3-30B-A3B` 单专家直接对应 1 页）。当 KV 池从 Arena 借用 1 个物理页时，在其内部线性切分为 **`floor(P_arena / kv_block_bytes)`** 个 `Block=16` KV 块（如 `P_arena = 5 MiB`、`kv_block_bytes = 32 KiB` 时线性切分出 `160` 个 KV 块），并在页元数据内维护 **`active_kv_blocks`** 引用计数；一旦该页内所有 KV 块释放使 `active_kv_blocks == 0`，该页即刻在 0 微秒内整页归还 Arena 供热专家重新抢占。
+     - **稠密模型或 `unified` 统一内存节点**：无需热专家页表切分，Arena 页大小默认锁定为 **`2 MiB`**（对齐 RTX 3090 画像 `vmm_granularity_bytes = 2097152`），专职托管 Paged KV 物理页分配与回收。
+   - **零碎片硬件保证**：初始化一次性向 CUDA/Metal 申请整块 `Arena` 连续基址，运行期只修改 `core/vram_arena.hpp` 中的整型位图与 O(1) 链表数组，**绝对不调用 `cudaMalloc` / `cudaFree` / `MTLBuffer` 动态分配**。
 
 ### 2.2 动态借还状态机与 LRU-K 热点替换
 
@@ -86,23 +84,18 @@ backends/
 
 ### 3.1 轨道 A：Decode 与小批量（$B < B_{\text{cross}}$）—— 冷专家严禁过 PCIe
 
-当某一层触发 `moe_router_topk` 后，在 `stream_compute` 上同步读回极小的路由索引与权重表（`B * top_k * 8 Bytes`，例如 `B=1, K=8` 仅 **64 字节**）至 Host Pinned Ring：
+当某一层触发 `moe_router_topk` 后，在 `stream_compute` 上先计算共享层再结合 `stream_xfer` 执行严格的**无竞态跨流发射顺序**（**严禁在 `cudaEventRecord(ev_cpu_done, stream_xfer)` 发射之前提前在 `stream_compute` 上调用 `cudaStreamWaitEvent(stream_compute, ev_cpu_done)`**，避免 CUDA 流事件尚未录制时形成死锁或读到旧信号）：
 
-1. **分流判定**：Router 结果在 CPU 快速查表 Arena 槽位映射 `expert_slot_table[layer][exp_id]`：
-   - **Hot Experts（命中 VRAM Arena）**：留在 GPU `stream_compute`，直接走 `moe_linear_indirect_w4a16_kernel`；
-   - **Resident Shared Expert（若模型含共享专家）**：同样常驻 GPU，与 CPU 侧完全并行；
-   - **Cold Experts（未命中 VRAM）**：**严禁执行 H2D 权重拷贝**！仅当所有请求均命中 GPU 时走纯 GPU 路径；一旦存在 Cold Slot：
-     1. 若本层存在至少 1 个 Cold Slot，在路由完成前由 GPU 将激活行 `x_norm[0..B-1, H]`（`B=1` 时 **Qwen3-30B-A3B 仅 4 KB，Qwen1.5-MoE 仅 4 KB**）通过 `stream_xfer` 异步 D2H 拷贝至 Pinned Staging Buffer，并记录 `CudaEvent ev_act_ready`；
-     2. CPU 主线程等待 `ev_act_ready`（此时 GPU `stream_compute` 正在并行计算本层 Hot Experts 与 Shared Expert，**零阻塞 GPU**），唤醒 Stage-1 绑核 `PersistentTeam` 执行：
-        - 一次性 `prepare_w4a8_activations`（将这 `<= B` 行 FP16 激活量化为 INT8+group_sum）；
-        - 遍历 Cold Slots 就地从 RAM 执行 `group_int4_w4a8` (`gate+up -> swiglu -> down` + `top_k` 权重加权累加) 到 Host Pinned Accum Buffer `cpu_cold_accum[B, H]`；
-     3. CPU 计算完成后，将极小的累加结果 `cpu_cold_accum[B, H]`（`B * H * 2 Bytes`，仍仅数 KB！）通过 `stream_xfer` 异步 H2D 写回 GPU Scratchpad 暂存区，并触发（或由 `cudaStreamWaitEvent` 等待 `ev_cpu_done`）；
-     4. GPU `stream_compute` 执行 `moe_weighted_reduce_f16`（同时汇总 `gpu_hot_out + shared_out + cpu_cold_accum`），完成该层残差规约。
+1. **前置路由与 D2H**：`stream_compute` 发射 `RMSNorm + RouterTopK + SharedExpert`；紧随路由输出通过 `stream_xfer`（等待 `ev_router_ready`）异步 D2H 拷贝极小的 `x_norm[0..B-1, H]`（`~4 KB`）与 `topk_ids/weights`（`~64 B`）并同步等待极小 `topk` 到达 Host。
+2. **Host 分流 + 先发 GPU Hot**：Host 在微秒内查表 `expert_slot_table[layer][exp_id]` 划分 `Hot Experts` 与 `Cold Experts`：
+   - **第一步（立即非阻塞）**：先由 Host 向 `stream_compute` 异步发射所有 **Hot Experts**（`moe_linear_indirect_w4a16_kernel`），保持 GPU 不空等；
+   - **第二步（真并发执行）**：随即并发唤醒 Stage-1 绑核 CPU `PersistentTeam`，直接在 Host RAM 上对 `Cold Experts` 执行 `prepare_w4a8_activations` + `group_int4_w4a8` + 加权累加到 Pinned Buffer `cpu_cold_accum[B, H]`；
+   - **第三步（事件录制与门控汇合）**：待 CPU 计算完成后，Host 在 `stream_xfer` 发射 `H2D(cpu_cold_accum)` 与 **`cudaEventRecord(ev_cpu_done, stream_xfer)`**；**最后**才向 `stream_compute` 发射 **`cudaStreamWaitEvent(stream_compute, ev_cpu_done)`** 与 `moe_weighted_reduce_f16`（汇总 `gpu_hot_out + shared_out + cpu_cold_accum`）。
 
 ```text
-GPU stream_compute : [Router TopK] ─▶ [Shared + Hot Experts W4A16] ──────────▶ [Wait ev_cpu_done] ─▶ [Final Reduce]
-GPU stream_xfer    :      └─(D2H x_norm 4KB)─▶ [ev_act_ready]            [H2D cold_out 4KB] ─▶ [ev_cpu_done]
-Host CPU Team      :                                  └─▶ [W4A8 In-Place Cold Experts in RAM] ─┘
+GPU stream_compute : [Norm+Router+Shared] ─▶ [Async Launch Hot Experts] ───────────▶ [Wait ev_cpu_done] ─▶ [Weighted Reduce]
+GPU stream_xfer    :       └─(Wait ev_router ─▶ D2H topk/x_norm 4KB)               [H2D cold_out 4KB + Record ev_cpu_done]
+Host CPU Team      :                                  └─▶ [Wait topk ─▶ W4A8 In-Place Cold Experts in RAM] ──┘
 ```
 
 ### 3.2 两条关键工程纪律
@@ -170,10 +163,10 @@ Host CPU Team      :                                  └─▶ [W4A8 In-Place C
 2. **常驻轻量 Page Metadata（体积占原 KV 的 1%–2%）**：每个换出到盘上的 `Block=16`（共 16 个 Key 向量），在 RAM 中仅常驻一对包围盒向量：
    $$\mathbf{k}_{\min}[b, h] = \min_{t \in b} K_{t,h}, \quad \mathbf{k}_{\max}[b, h] = \max_{t \in b} K_{t,h} \quad (\text{FP16，体积占 } \frac{2}{16} \text{ 但仅按 KV Head 存储})$$
    或轻量均值质心 $\bar{\mathbf{k}}[b,h]$ + 半径 $r_{b,h}$（**占原 FP16 KV 的 1.56%–3.1%，128K 上下文仅需 ~200–400 MB RAM**，全部常驻内存/VRAM）。
-3. **Top-K 页级稀疏异步预取**：
-   - 第 $L$ 层算出本步 Query $\mathbf{q}$ 后，立即对冷页 Metadata 计算上界得分（$S_{\text{upper}}(b) = \sum_d \max(q_d k_{\min,d}, q_d k_{\max,d})$，100% 保证不漏掉高权重关键 KV 页）；
-   - 仅选取排名前 $K_{\text{blocks}}$（如 `Top-64` 或 `Top-128` 块，约 `1–4 MB`）与滑动窗口页一起，通过 `IAsyncBlockStore` 异步批量预取并解压回 VRAM Paged KV 临时槽中。
-   - **吞吐收益**：单步 NVMe 读盘量从 **14 GiB（4600 ms）** 锐减至 **1–2 MiB（< 1 ms）**，长上下文退化曲线平稳，不崩溃、不雪崩。
+3. **Top-K 页级跨层推测预取 + 按需精确补读**：
+   - **避免第 $L$ 层算出 $\mathbf{q}_L$ 后同步死等读盘**：在执行第 $L$ 层 Attention 与 MLP 期间，后台异步根据**上一步（Step $t-1$）第 $L+1$ 层的 Top-K 命中页表**，提前向 `IAsyncBlockStore` 发起第 $L+1$ 层的**推测预取**（相邻 Decode 步间稀疏注意力页重合率通常达 `85%–95%`），用第 $L$ 层的计算时间掩盖 `~185–379 us` NVMe 延迟；
+   - 进入第 $L+1$ 层算出精确 $\mathbf{q}_{L+1}$ 后，立即对冷页 Metadata 计算真实上界得分 $S_{\text{upper}}(b) = \sum_d \max(q_d k_{\min,d}, q_d k_{\max,d})$，识别精确 Top-$K_{\text{blocks}}$（如 `Top-64..128` 块，仅 `1–4 MB`）与滑动窗口页：命中的推测预取页零等待直接消费，仅需向 `IAsyncBlockStore` **按需补读少量（5%–15%）新晋缺失页**并解压至 VRAM KV 临时槽；
+   - **吞吐收益**：单步 NVMe 读盘量从 **14 GiB（4600 ms）** 锐减至 **1–2 MiB** 且绝大部分 I/O 延迟被跨层掩盖，长上下文退化曲线平稳、不崩溃、不雪崩。
 
 ### 4.3 机械硬盘（HDD）与 NAS 的隔离及代价判定模型
 
@@ -192,6 +185,6 @@ Host CPU Team      :                                  └─▶ [W4A8 In-Place C
 
 | Milestone | 核心交付内容 | 硬件验证环境与量化验收指标 |
 | --- | --- | --- |
-| **3A: Unified VRAM Arena + `--vram-budget`** | `core/vram_arena.hpp`、LRU-2 槽位状态机、CUDA/Metal Arena 接入、CLI `--vram-budget` | RTX 3090 开启 `--vram-budget` 压缩至模型 60% 显存时，Dense/MoE 长上下文 0 OOM、`step()` 热路径 `0 malloc / 0 cudaMalloc`；全驻留模式（预算充足）$\eta_{\text{bw}}$ 相对阶段 2 退化 $< 2\%$ |
-| **3B: CPU/GPU 异构双轨执行** | `hetero_planner.hpp`、双流异步协议（`stream_compute` + `stream_xfer`）、CPU RAM 就地冷专家直算、Prefill 双缓冲 DMA | RTX 3090 限制热专家槽位为 25% 跑 `SparseMoE`：`B=1` 冷专家全部 CPU 就地算（0 权重经 PCIe H2D），Output Logits 与全 GPU Oracle 保持数值一致，且显存受限下较“纯 GPU 经 PCIe 搬运”方案提速 $\ge 2.0\times$；`B >= 4` 自动切回双缓冲 H2D 流水线 |
-| **3C: NVMe 分层与双模态 KV 存储** | `pal::IAsyncBlockStore` 批量异步升级、`kv_tier_manager.hpp`（Prefix Swap + 跨层预取 + 可选 FP8/INT8 稀疏 Top-K Metadata + HDD 策略隔离） | M3 Mac & Linux SSD 验证 64K–128K 长上下文不触发 OOM 且稳态 TPOT 无锯齿毛刺；模拟 HDD（`rotational=1`）时自动禁绝分页热路径并正确输出代价判定结果 |
+| **3A: Unified VRAM Arena + `--vram-budget`** | `core/vram_arena.hpp/cpp`（`P_arena` 大页状态机、KV 页 `active_kv_blocks` 线性子块管理、`LRU-2`/`pin_refcount`/`STATE_PROMOTING`、预算解析 `BudgetPlan`）、CUDA/Metal Paged KV 接入统一 Arena 基址、`udf-run --vram-budget` | `test_vram_arena` 10 万次 Expert↔KV 借还 / LRU-2 抗扫描 / Pin 保护全过且 `0 malloc`、零外部碎片；`--vram-budget` 严格限制显存水线（超预算清晰报错或约束容量）；RTX 3090 7B CUDA 全驻留模式 $\eta_{\text{bw}} \ge 86\%$（相对 `88.51%` 退化 $< 2\%$） |
+| **3B: CPU/GPU 异构双轨执行** | `hetero_planner.hpp`、无竞态双流异步协议（`stream_compute` + `stream_xfer`）、CPU RAM 冷母本就地直算、Prefill 双缓冲 DMA | RTX 3090 使用 `--vram-budget` 将显存压缩至 MoE 模型 60% 运行端到端推理保持 **0 OOM**；`B=1` 冷专家全部 CPU 就地算（0 权重经 PCIe H2D），Output Logits 与全 GPU Oracle 保持数值一致，且显存受限下较“纯 GPU 经 PCIe 搬运”方案提速 $\ge 2.0\times$；`B >= 4` 自动切回双缓冲 H2D 流水线 |
+| **3C: NVMe 分层与双模态 KV 存储** | `pal::IAsyncBlockStore` 批量异步升级、`kv_tier_manager.hpp`（Prefix Swap + 跨层推测预取 + 可选 FP8/INT8 稀疏 Top-K Metadata + HDD 策略隔离） | M3 Mac & Linux SSD 验证 64K–128K 长上下文不触发 OOM 且稳态 TPOT 无锯齿毛刺；模拟 HDD（`rotational=1`）时自动禁绝分页热路径并正确输出代价判定结果 |

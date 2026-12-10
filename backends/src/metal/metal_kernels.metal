@@ -52,6 +52,8 @@ struct QkNormRopeParams {
     uint has_k_norm;
     float rope_theta;
     float rms_eps;
+    uint arena_v_half_elems;
+    uint use_arena_kv;
 };
 
 struct PagedAttnParams {
@@ -62,6 +64,8 @@ struct PagedAttnParams {
     uint block_size;
     uint max_blocks_per_seq;
     float inv_sqrt_d;
+    uint arena_v_half_elems;
+    uint use_arena_kv;
     uint pad0;
 };
 
@@ -434,6 +438,7 @@ kernel void udf_qk_norm_rope_append_kv_f16(device half* q_buf [[buffer(0)]],
                                            device const int* token_seq_slots [[buffer(8)]],
                                            device const int* block_table [[buffer(9)]],
                                            constant QkNormRopeParams& p [[buffer(10)]],
+                                           device const uint* arena_kv_off256 [[buffer(11)]],
                                            uint2 tgid [[threadgroup_position_in_grid]],
                                            uint tid [[thread_index_in_threadgroup]],
                                            uint lane [[thread_index_in_simdgroup]],
@@ -484,15 +489,26 @@ kernel void udf_qk_norm_rope_append_kv_f16(device half* q_buf [[buffer(0)]],
     }
 
     const int pos = positions[t];
-    ulong kv_dst_base = 0;
+    ulong kv_dst_base_k = 0;
+    ulong kv_dst_base_v = 0;
     device const half* v_src = nullptr;
     if (!is_q) {
         const uint seq_slot = uint(token_seq_slots[t]);
         const uint logical_blk = uint(pos) / p.block_size;
         const uint slot_in_blk = uint(pos) % p.block_size;
         const int phys_blk = block_table[ulong(seq_slot) * p.max_blocks_per_seq + logical_blk];
-        kv_dst_base = (ulong(uint(phys_blk)) * p.block_size + slot_in_blk) * kv_dim +
-                      ulong(head_idx) * p.head_dim;
+        const ulong in_blk_off = (ulong(slot_in_blk) * kv_dim) + ulong(head_idx) * p.head_dim;
+        if (p.use_arena_kv != 0u) {
+            const ulong blk_half_base = ulong(arena_kv_off256[phys_blk]) << 7;
+            kv_dst_base_k = blk_half_base + in_blk_off;
+            kv_dst_base_v = blk_half_base + ulong(p.arena_v_half_elems) + in_blk_off;
+        } else {
+            const ulong base =
+                (ulong(uint(phys_blk)) * p.block_size + slot_in_blk) * kv_dim +
+                ulong(head_idx) * p.head_dim;
+            kv_dst_base_k = base;
+            kv_dst_base_v = base;
+        }
         v_src = v_buf + ulong(t) * kv_dim + ulong(head_idx) * p.head_dim;
     }
 
@@ -512,10 +528,10 @@ kernel void udf_qk_norm_rope_append_kv_f16(device half* q_buf [[buffer(0)]],
         head[d] = out0;
         head[d + half_dim] = out1;
         if (!is_q) {
-            kv_cache_k[kv_dst_base + d] = out0;
-            kv_cache_k[kv_dst_base + d + half_dim] = out1;
-            kv_cache_v[kv_dst_base + d] = v_src[d];
-            kv_cache_v[kv_dst_base + d + half_dim] = v_src[d + half_dim];
+            kv_cache_k[kv_dst_base_k + d] = out0;
+            kv_cache_k[kv_dst_base_k + d + half_dim] = out1;
+            kv_cache_v[kv_dst_base_v + d] = v_src[d];
+            kv_cache_v[kv_dst_base_v + d + half_dim] = v_src[d + half_dim];
         }
     }
 }
@@ -532,6 +548,7 @@ kernel void udf_paged_attention_f16(device const half* q_buf [[buffer(0)]],
                                     device const int* token_seq_slots [[buffer(6)]],
                                     device half* attn_out [[buffer(7)]],
                                     constant PagedAttnParams& p [[buffer(8)]],
+                                    device const uint* arena_kv_off256 [[buffer(9)]],
                                     uint2 tgid [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg_id [[simdgroup_index_in_threadgroup]]) {
@@ -568,10 +585,19 @@ kernel void udf_paged_attention_f16(device const half* q_buf [[buffer(0)]],
     for (uint pos = sg_id; pos < max_kv; pos += 8u) {
         const int phys_blk = seq_blocks[pos / p.block_size];
         const uint sb = pos % p.block_size;
-        const ulong slot_off =
-            (ulong(uint(phys_blk)) * p.block_size + sb) * kv_dim + ulong(kvh) * p.head_dim;
-        device const half* k_head = kv_cache_k + slot_off;
-        device const half* v_head = kv_cache_v + slot_off;
+        const ulong in_blk_off = ulong(sb) * kv_dim + ulong(kvh) * p.head_dim;
+        device const half* k_head = nullptr;
+        device const half* v_head = nullptr;
+        if (p.use_arena_kv != 0u) {
+            const ulong blk_half_base = ulong(arena_kv_off256[phys_blk]) << 7;
+            k_head = kv_cache_k + blk_half_base + in_blk_off;
+            v_head = kv_cache_v + blk_half_base + ulong(p.arena_v_half_elems) + in_blk_off;
+        } else {
+            const ulong slot_off =
+                (ulong(uint(phys_blk)) * p.block_size + sb) * kv_dim + ulong(kvh) * p.head_dim;
+            k_head = kv_cache_k + slot_off;
+            v_head = kv_cache_v + slot_off;
+        }
 
         float partial_dot = 0.0f;
         for (uint j = 0u; j < n_elems; ++j) {
