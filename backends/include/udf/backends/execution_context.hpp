@@ -8,6 +8,7 @@
 
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/hetero_planner.hpp"
+#include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_config.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/status.hpp"
@@ -45,10 +46,25 @@ struct WeightMemoryStats {
     std::uint64_t active_decode_weight_bytes = 0;
 };
 
+struct KvTierOptions {
+    std::string kv_cache_dir;
+    std::uint64_t ram_kv_budget_bytes = 0;
+    core::KvSparseOffloadMode kv_sparse_offload = core::KvSparseOffloadMode::Off;
+    std::uint32_t kv_sparse_topk = 64;
+    std::uint32_t sink_blocks = 2;
+    std::uint32_t recent_window_blocks = 8;
+    std::uint32_t tier0_kv_blocks_cap = 0; // 0 = auto from VRAM budget; >0 clamps Tier-0 blocks
+    bool require_direct_io = true;
+    std::int32_t disk_policy_override = -1; // -1 auto, 0 HotKvAllowed, 1 SequentialSnapshotOnly
+};
+
 struct CpuSessionOptions {
     std::string profile_path;               // Empty = auto-probe profile.json / build/profile.json
     std::uint32_t threads_override = 0;     // 0 = resolve from profile.json or topology fallback
     std::int32_t p_core_only_override = -1; // -1 = auto, 0 = false, 1 = true
+    std::uint32_t max_seq_len = 2048;
+    std::uint32_t max_seqs = 1;
+    KvTierOptions kv_tier;
 };
 
 struct ArenaTelemetry {
@@ -68,6 +84,16 @@ struct ArenaTelemetry {
     std::uint64_t pcie_cold_weight_h2d_bytes = 0;
     core::HeteroModePolicy hetero_mode = core::HeteroModePolicy::Auto;
     bool hetero_offload_active = false;
+
+    // Stage 3C KV Tiering telemetry
+    std::uint64_t kv_tier_swaps_out = 0;
+    std::uint64_t kv_tier_swaps_in = 0;
+    double kv_prefetch_hit_rate_pct = 0.0;
+    std::uint64_t kv_disk_read_bytes = 0;
+    std::uint64_t kv_disk_write_bytes = 0;
+    core::TierPolicy kv_disk_policy = core::TierPolicy::HotKvAllowed;
+    bool kv_tiering_active = false;
+    bool kv_sparse_active = false;
 };
 
 struct MetalSessionOptions {
@@ -75,6 +101,7 @@ struct MetalSessionOptions {
     std::uint32_t max_seq_len = 2048;      // Pre-allocated Paged KV capacity per sequence
     std::uint32_t max_seqs = 2;            // Pre-allocated concurrent sequence slots
     std::uint64_t vram_budget_bytes = 0;   // 0 = auto from profile.json; >0 clamps working set
+    KvTierOptions kv_tier;
 };
 
 struct CudaSessionOptions {
@@ -87,6 +114,7 @@ struct CudaSessionOptions {
     std::uint64_t vram_budget_bytes = 0;   // 0 = auto from profile.json; >0 clamps working set
     core::HeteroModePolicy hetero_mode = core::HeteroModePolicy::Auto;
     std::uint32_t cpu_threads_override = 0; // 0 = auto from profile.json / topology
+    KvTierOptions kv_tier;
 };
 
 /// Execution session interface bridging core::IKernelExecutor and backend weight ingestion.
@@ -109,6 +137,11 @@ public:
     [[nodiscard]] virtual core::Status copy_last_step_logits(float* /*dst*/,
                                                              std::size_t /*num_floats*/) const {
         return core::Status::NotSupported("Direct logits snapshot not enabled on this backend");
+    }
+    virtual core::Status swap_out_kv_blocks(std::uint32_t /*seq_slot*/,
+                                            std::uint32_t /*start_block*/,
+                                            std::uint32_t /*end_block*/) {
+        return core::Status::NotSupported("KV tier swap-out not enabled on this backend");
     }
 };
 

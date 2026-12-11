@@ -39,9 +39,18 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
     }
 
     scratch_storage_.assign(scratch_plan_.total_bytes, 0);
-    const std::size_t kv_half_bytes = kv_plan_.total_kv_bytes / 2;
-    kv_cache_k_.assign(kv_half_bytes, 0);
-    kv_cache_v_.assign(kv_half_bytes, 0);
+    if (executor_->manages_own_kv_pool()) {
+        // Executor backs KV cache directly inside VRAM Arena / tiered manager; keep tiny per-layer
+        // sentinel offsets instead of allocating unused multi-GB host arrays on 64K-128K contexts.
+        const std::size_t sentinel_bytes =
+            static_cast<std::size_t>(cfg_.num_hidden_layers) * 64ULL;
+        kv_cache_k_.assign(sentinel_bytes, 0);
+        kv_cache_v_.assign(sentinel_bytes, 0);
+    } else {
+        const std::size_t kv_half_bytes = kv_plan_.total_kv_bytes / 2;
+        kv_cache_k_.assign(kv_half_bytes, 0);
+        kv_cache_v_.assign(kv_half_bytes, 0);
+    }
     rng_states_.assign(max_seqs, 42);
 
     gen_history_.reserve(max_seq_len + 16);
@@ -122,8 +131,10 @@ Status MvpEngine::step(const StepBatchInput& input,
             return st;
         }
 
-        std::uint8_t* layer_k_cache = kv_cache_k_.data() + layer * kv_plan_.k_or_v_layer_bytes;
-        std::uint8_t* layer_v_cache = kv_cache_v_.data() + layer * kv_plan_.k_or_v_layer_bytes;
+        const std::size_t kv_layer_stride =
+            executor_->manages_own_kv_pool() ? 64ULL : kv_plan_.k_or_v_layer_bytes;
+        std::uint8_t* layer_k_cache = kv_cache_k_.data() + layer * kv_layer_stride;
+        std::uint8_t* layer_v_cache = kv_cache_v_.data() + layer * kv_layer_stride;
 
         // 3. Fused QK-Norm (if enabled) + RoPE + Paged KV Append.
         if (auto st = executor_->qk_norm_rope_and_append_kv(

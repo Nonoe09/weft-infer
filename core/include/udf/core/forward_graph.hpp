@@ -88,6 +88,7 @@ public:
     virtual ~IKernelExecutor() = default;
 
     [[nodiscard]] virtual std::size_t activation_elem_bytes() const noexcept = 0;
+    [[nodiscard]] virtual bool manages_own_kv_pool() const noexcept { return false; }
 
     virtual Status embedding_lookup(const DeviceSlice& embed_table,
                                     const std::int32_t* token_ids,

@@ -5,7 +5,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <fcntl.h>
 #include <mutex>
 #include <thread>
@@ -38,8 +37,15 @@ public:
             }
         }
 
+        completed_.reserve(4096);
+        pending_cap_ = std::max<std::size_t>(4096U, static_cast<std::size_t>(config.queue_depth) * 64U);
+        pending_ring_.resize(pending_cap_);
+        pending_head_ = 0;
+        pending_tail_ = 0;
+        pending_count_ = 0;
+
         stop_workers_ = false;
-        const std::uint32_t num_workers = std::clamp<std::uint32_t>(config.queue_depth, 1, 8);
+        const std::uint32_t num_workers = std::clamp<std::uint32_t>(config.queue_depth, 4, 16);
         workers_.reserve(num_workers);
         for (std::uint32_t i = 0; i < num_workers; ++i) {
             workers_.emplace_back([this]() { worker_loop(); });
@@ -64,8 +70,12 @@ public:
             fd_ = -1;
         }
         std::lock_guard<std::mutex> lock(mu_);
-        pending_.clear();
+        pending_ring_.clear();
+        pending_head_ = 0;
+        pending_tail_ = 0;
+        pending_count_ = 0;
         completed_.clear();
+        next_batch_id_ = 1;
     }
 
     bool is_direct_io_active() const override { return direct_io_active_; }
@@ -79,9 +89,12 @@ public:
         return core::Status::Ok();
     }
 
-    core::Status submit_batch(const std::vector<BlockIoRequest>& requests) override {
+    core::Result<BlockBatchHandle> submit_batch(std::span<const BlockIoRequest> requests) override {
         if (fd_ < 0) {
             return core::Status::InvalidArgument("Block store is not open");
+        }
+        if (requests.empty()) {
+            return BlockBatchHandle{0, 0};
         }
         const std::size_t align = std::max<std::size_t>(4096, config_.alignment_bytes);
         for (const auto& req : requests) {
@@ -93,14 +106,117 @@ public:
                 return core::Status::InvalidArgument("Buffer must be aligned to alignment_bytes");
             }
         }
+        std::uint64_t bid = 0;
         {
             std::lock_guard<std::mutex> lock(mu_);
+            bid = next_batch_id_++;
+            if (next_batch_id_ == 0) {
+                next_batch_id_ = 1;
+            }
             for (const auto& req : requests) {
-                pending_.push_back(req);
+                if (pending_count_ == pending_cap_) {
+                    // Rare overflow fallback outside steady state.
+                    std::vector<TaggedReq> grown(pending_cap_ * 2U);
+                    for (std::size_t i = 0; i < pending_count_; ++i) {
+                        grown[i] = pending_ring_[(pending_head_ + i) % pending_cap_];
+                    }
+                    pending_ring_ = std::move(grown);
+                    pending_head_ = 0;
+                    pending_tail_ = pending_count_;
+                    pending_cap_ *= 2U;
+                }
+                pending_ring_[pending_tail_] = TaggedReq{bid, req};
+                pending_tail_ = (pending_tail_ + 1U) % pending_cap_;
+                ++pending_count_;
             }
         }
         cv_submit_.notify_all();
-        return core::Status::Ok();
+        return BlockBatchHandle{bid, static_cast<std::uint32_t>(requests.size())};
+    }
+
+    core::Result<std::vector<BlockIoCompletion>> wait_batch(
+        BlockBatchHandle handle, std::uint32_t timeout_ms) override {
+        if (!handle.valid() || handle.expected_count == 0) {
+            return std::vector<BlockIoCompletion>{};
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        auto count_matching = [&]() -> std::size_t {
+            std::size_t n = 0;
+            for (const auto& item : completed_) {
+                if (item.batch_id == handle.batch_id) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        while (count_matching() < handle.expected_count) {
+            if (cv_done_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                if (count_matching() < handle.expected_count) {
+                    return core::Status::IoError("Timed out waiting for async block batch");
+                }
+                break;
+            }
+        }
+        std::vector<BlockIoCompletion> out;
+        out.reserve(handle.expected_count);
+        std::size_t write_idx = 0;
+        for (std::size_t i = 0; i < completed_.size(); ++i) {
+            if (completed_[i].batch_id == handle.batch_id) {
+                out.push_back(std::move(completed_[i].comp));
+            } else {
+                if (write_idx != i) {
+                    completed_[write_idx] = std::move(completed_[i]);
+                }
+                ++write_idx;
+            }
+        }
+        completed_.resize(write_idx);
+        return out;
+    }
+
+    core::Status wait_batch_status(BlockBatchHandle handle,
+                                   std::uint32_t timeout_ms = 10000) override {
+        if (!handle.valid() || handle.expected_count == 0) {
+            return core::Status::Ok();
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        auto count_matching = [&]() -> std::size_t {
+            std::size_t n = 0;
+            for (const auto& item : completed_) {
+                if (item.batch_id == handle.batch_id) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        while (count_matching() < handle.expected_count) {
+            if (cv_done_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                if (count_matching() < handle.expected_count) {
+                    return core::Status::IoError("Timed out waiting for async block batch");
+                }
+                break;
+            }
+        }
+        core::Status first_err = core::Status::Ok();
+        std::size_t write_idx = 0;
+        for (std::size_t i = 0; i < completed_.size(); ++i) {
+            if (completed_[i].batch_id == handle.batch_id) {
+                if (first_err.ok() && !completed_[i].comp.status.ok()) {
+                    first_err = std::move(completed_[i].comp.status);
+                }
+            } else {
+                if (write_idx != i) {
+                    completed_[write_idx] = std::move(completed_[i]);
+                }
+                ++write_idx;
+            }
+        }
+        completed_.resize(write_idx);
+        return first_err;
     }
 
     core::Result<std::vector<BlockIoCompletion>> poll_completions(
@@ -114,23 +230,38 @@ public:
             }
         }
         std::vector<BlockIoCompletion> out;
-        out.swap(completed_);
+        out.reserve(completed_.size());
+        for (auto& item : completed_) {
+            out.push_back(std::move(item.comp));
+        }
+        completed_.clear();
         return out;
     }
 
 private:
+    struct TaggedReq {
+        std::uint64_t batch_id = 0;
+        BlockIoRequest req{};
+    };
+    struct TaggedCompletion {
+        std::uint64_t batch_id = 0;
+        BlockIoCompletion comp;
+    };
+
     void worker_loop() {
         for (;;) {
-            BlockIoRequest req{};
+            TaggedReq treq{};
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                cv_submit_.wait(lock, [this]() { return stop_workers_ || !pending_.empty(); });
-                if (stop_workers_ && pending_.empty()) {
+                cv_submit_.wait(lock, [this]() { return stop_workers_ || pending_count_ > 0; });
+                if (stop_workers_ && pending_count_ == 0) {
                     return;
                 }
-                req = pending_.front();
-                pending_.pop_front();
+                treq = pending_ring_[pending_head_];
+                pending_head_ = (pending_head_ + 1U) % pending_cap_;
+                --pending_count_;
             }
+            const auto& req = treq.req;
 
             const auto t0 = std::chrono::steady_clock::now();
             std::size_t total_done = 0;
@@ -170,7 +301,7 @@ private:
 
             {
                 std::lock_guard<std::mutex> lock(mu_);
-                completed_.push_back(std::move(comp));
+                completed_.push_back(TaggedCompletion{treq.batch_id, std::move(comp)});
             }
             cv_done_.notify_all();
         }
@@ -184,8 +315,13 @@ private:
     std::mutex mu_;
     std::condition_variable cv_submit_;
     std::condition_variable cv_done_;
-    std::deque<BlockIoRequest> pending_;
-    std::vector<BlockIoCompletion> completed_;
+    std::vector<TaggedReq> pending_ring_;
+    std::size_t pending_cap_ = 0;
+    std::size_t pending_head_ = 0;
+    std::size_t pending_tail_ = 0;
+    std::size_t pending_count_ = 0;
+    std::vector<TaggedCompletion> completed_;
+    std::uint64_t next_batch_id_ = 1;
 };
 
 } // namespace

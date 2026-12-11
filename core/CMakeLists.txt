@@ -3,6 +3,7 @@ add_library(udf_core STATIC
     src/hetero_planner.cpp
     src/hf_model_loader.cpp
     src/json_writer.cpp
+    src/kv_tier_manager.cpp
     src/paged_kv_layout.cpp
     src/profile_schema.cpp
     src/roofline.cpp

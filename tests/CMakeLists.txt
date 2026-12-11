@@ -62,3 +62,10 @@ add_executable(test_hetero_dual_track
 target_link_libraries(test_hetero_dual_track PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_hetero_dual_track)
 add_test(NAME hetero_dual_track COMMAND test_hetero_dual_track)
+
+add_executable(test_kv_tiering
+    test_kv_tiering.cpp
+)
+target_link_libraries(test_kv_tiering PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_kv_tiering)
+add_test(NAME kv_tiering COMMAND test_kv_tiering)

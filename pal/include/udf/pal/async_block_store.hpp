@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +33,13 @@ struct BlockIoCompletion {
     core::Status status;
 };
 
+struct BlockBatchHandle {
+    std::uint64_t batch_id = 0;
+    std::uint32_t expected_count = 0;
+
+    [[nodiscard]] bool valid() const noexcept { return batch_id != 0; }
+};
+
 struct BlockStoreConfig {
     std::string target_file_path;
     bool create_if_missing = false;
@@ -51,7 +60,36 @@ public:
 
     virtual core::Status register_fixed_buffers(
         const std::vector<std::pair<void*, std::size_t>>& buffers) = 0;
-    virtual core::Status submit_batch(const std::vector<BlockIoRequest>& requests) = 0;
+
+    /// Non-blocking batch submission (up to queue_depth concurrent requests).
+    [[nodiscard]] virtual core::Result<BlockBatchHandle> submit_batch(
+        std::span<const BlockIoRequest> requests) = 0;
+
+    /// Convenience helper for small inline initializer lists.
+    [[nodiscard]] core::Result<BlockBatchHandle> submit_batch(
+        std::initializer_list<BlockIoRequest> requests) {
+        return submit_batch(std::span<const BlockIoRequest>(requests.begin(), requests.size()));
+    }
+
+    /// Waits for all requests belonging to `handle` to finish without dropping other batches.
+    [[nodiscard]] virtual core::Result<std::vector<BlockIoCompletion>> wait_batch(
+        BlockBatchHandle handle, std::uint32_t timeout_ms = 10000) = 0;
+
+    /// Zero-allocation wait returning Ok() or the first failing status for `handle`.
+    [[nodiscard]] virtual core::Status wait_batch_status(BlockBatchHandle handle,
+                                                         std::uint32_t timeout_ms = 10000) {
+        auto res = wait_batch(handle, timeout_ms);
+        if (!res.ok()) {
+            return res.status();
+        }
+        for (const auto& c : res.value()) {
+            if (!c.status.ok()) {
+                return c.status;
+            }
+        }
+        return core::Status::Ok();
+    }
+
     virtual core::Result<std::vector<BlockIoCompletion>> poll_completions(
         std::size_t min_completed, std::uint32_t timeout_ms) = 0;
 };

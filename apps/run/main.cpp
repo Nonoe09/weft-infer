@@ -15,6 +15,7 @@
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/hetero_planner.hpp"
 #include "udf/core/hf_model_loader.hpp"
+#include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/sampler.hpp"
 #include "udf/core/tokenizer.hpp"
 #include "udf/core/vram_arena.hpp"
@@ -38,6 +39,10 @@ struct RunCliOptions {
     std::uint32_t threads = 0;
     std::uint64_t vram_budget_bytes = 0;
     udf::core::HeteroModePolicy hetero_mode = udf::core::HeteroModePolicy::Auto;
+    std::string kv_cache_dir;
+    std::uint64_t ram_kv_budget_bytes = 0;
+    udf::core::KvSparseOffloadMode kv_sparse_offload = udf::core::KvSparseOffloadMode::Off;
+    std::uint32_t kv_sparse_topk = 64;
     float temperature = 0.0f;
     std::uint32_t top_k = 40;
     float top_p = 0.95f;
@@ -65,6 +70,10 @@ void print_usage(const char* argv0) {
               << "  --no-cuda-graph       Disable bucketed CUDA Graph capture/replay\n"
               << "  --vram-budget <spec>  Hard GPU/unified memory ceiling (e.g. 6144MiB, 8G)\n"
               << "  --hetero-mode <mode>  MoE offload: auto | cpu_cold | pcie_only (default: auto)\n"
+              << "  --kv-cache-dir <path> Directory for NVMe/SSD Tier-2 cold KV cache swaps\n"
+              << "  --ram-kv-budget <spec> Host RAM KV tier ceiling (e.g. 512MiB, 4G; default: auto)\n"
+              << "  --kv-sparse-offload <m> Long-context Mode B cold KV offload: off | int8 (default: off)\n"
+              << "  --kv-sparse-topk <K>  Mode B cold Top-K block budget (default: 64)\n"
               << "  --threads <N>         Override worker thread count (default: auto from profile)\n"
               << "  --help                Show this help message\n";
 }
@@ -142,6 +151,32 @@ bool parse_cli(int argc, char** argv, RunCliOptions& opts) {
                 return false;
             }
             opts.hetero_mode = parsed.value();
+            continue;
+        }
+        if (arg == "--kv-cache-dir" && i + 1 < argc) {
+            opts.kv_cache_dir = argv[++i];
+            continue;
+        }
+        if (arg == "--ram-kv-budget" && i + 1 < argc) {
+            auto parsed = udf::core::parse_vram_budget_string(argv[++i]);
+            if (!parsed.ok()) {
+                std::cerr << "Invalid --ram-kv-budget: " << parsed.status().message() << "\n";
+                return false;
+            }
+            opts.ram_kv_budget_bytes = parsed.value();
+            continue;
+        }
+        if (arg == "--kv-sparse-offload" && i + 1 < argc) {
+            auto parsed = udf::core::parse_kv_sparse_offload_string(argv[++i]);
+            if (!parsed.ok()) {
+                std::cerr << parsed.status().message() << "\n";
+                return false;
+            }
+            opts.kv_sparse_offload = parsed.value();
+            continue;
+        }
+        if (arg == "--kv-sparse-topk" && i + 1 < argc) {
+            opts.kv_sparse_topk = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             continue;
         }
         std::cerr << "Unknown or incomplete option: " << arg << "\n";
@@ -330,11 +365,20 @@ int main(int argc, char** argv) {
         opts.max_seq_len = prompt_len + opts.max_tokens + 16;
     }
 
+    udf::backends::KvTierOptions kv_tier_opts;
+    kv_tier_opts.kv_cache_dir = opts.kv_cache_dir;
+    kv_tier_opts.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
+    kv_tier_opts.kv_sparse_offload = opts.kv_sparse_offload;
+    kv_tier_opts.kv_sparse_topk = opts.kv_sparse_topk;
+
     std::unique_ptr<udf::backends::IExecutionSession> session;
     auto init_cpu_session = [&]() -> bool {
         udf::backends::CpuSessionOptions session_opts;
         session_opts.profile_path = opts.profile_path;
         session_opts.threads_override = opts.threads;
+        session_opts.max_seq_len = opts.max_seq_len;
+        session_opts.max_seqs = 1;
+        session_opts.kv_tier = kv_tier_opts;
         session = udf::backends::create_cpu_execution_session(session_opts);
         if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
             !st.ok()) {
@@ -357,6 +401,7 @@ int main(int argc, char** argv) {
         copts.vram_budget_bytes = opts.vram_budget_bytes;
         copts.hetero_mode = opts.hetero_mode;
         copts.cpu_threads_override = opts.threads;
+        copts.kv_tier = kv_tier_opts;
         session = udf::backends::create_cuda_execution_session(copts);
         if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
             !st.ok()) {
@@ -373,6 +418,7 @@ int main(int argc, char** argv) {
         mopts.max_seq_len = opts.max_seq_len;
         mopts.max_seqs = 1;
         mopts.vram_budget_bytes = opts.vram_budget_bytes;
+        mopts.kv_tier = kv_tier_opts;
         session = udf::backends::create_metal_execution_session(mopts);
         if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
             !st.ok()) {
@@ -388,6 +434,7 @@ int main(int argc, char** argv) {
         copts.vram_budget_bytes = opts.vram_budget_bytes;
         copts.hetero_mode = opts.hetero_mode;
         copts.cpu_threads_override = opts.threads;
+        copts.kv_tier = kv_tier_opts;
         auto c_sess = udf::backends::create_cuda_execution_session(copts);
         auto c_st = c_sess ? c_sess->load_from_safetensors(loader.config(), loader.weights(), prompt_len)
                            : udf::core::Status::NotSupported("CUDA unavailable");
@@ -409,6 +456,7 @@ int main(int argc, char** argv) {
         mopts.max_seq_len = opts.max_seq_len;
         mopts.max_seqs = 1;
         mopts.vram_budget_bytes = opts.vram_budget_bytes;
+        mopts.kv_tier = kv_tier_opts;
         auto m_sess = udf::backends::create_metal_execution_session(mopts);
         auto m_st = m_sess ? m_sess->load_from_safetensors(loader.config(), loader.weights(), prompt_len)
                            : udf::core::Status::NotSupported("Metal unavailable");
@@ -594,8 +642,8 @@ int main(int argc, char** argv) {
               << "achieved_bw_gbps  : " << achieved_bw_gbps << " GB/s\n"
               << "baseline_bw_gbps  : " << baseline_bw_gbps << " GB/s\n"
               << "eta_bw            : " << eta_bw_pct << " %\n";
+    const auto arena = session->arena_telemetry();
     if (is_gpu) {
-        const auto arena = session->arena_telemetry();
         std::cerr << "arena_page_kib         : " << (arena.page_bytes / 1024ULL) << " KiB ("
                   << arena.kv_blocks_per_page << " kv_blocks/page)\n"
                   << "arena_pages            : " << arena.total_pages << " prealloc / "
@@ -627,6 +675,29 @@ int main(int argc, char** argv) {
                       << " MB\n"
                       << "arena_evictions        : " << arena.arena_evictions << "\n";
         }
+    }
+    if (arena.kv_tiering_active || !opts.kv_cache_dir.empty() || opts.ram_kv_budget_bytes > 0 ||
+        opts.kv_sparse_offload != udf::core::KvSparseOffloadMode::Off) {
+        std::string hdd_decision = "not_rotational";
+        if (arena.kv_disk_policy == udf::core::TierPolicy::SequentialSnapshotOnly) {
+            udf::core::SnapshotCostInput sci;
+            sci.prefix_tokens = prompt_len;
+            sci.prefix_kv_bytes =
+                static_cast<std::uint64_t>(prompt_len) * kv_bytes_per_token_all_layers;
+            sci.disk_seq_read_mbps = 120.0;
+            sci.measured_prefill_tps =
+                (ttft_ms > 0.0) ? (static_cast<double>(prompt_len) / (ttft_ms * 1e-3)) : 0.0;
+            sci.tier_policy = arena.kv_disk_policy;
+            const auto dec = udf::core::evaluate_snapshot_restore_cost(sci);
+            hdd_decision = udf::core::snapshot_action_name(dec.action);
+        }
+        std::cerr << "kv_tier_swaps_out      : " << arena.kv_tier_swaps_out << "\n"
+                  << "kv_tier_swaps_in       : " << arena.kv_tier_swaps_in << "\n"
+                  << "kv_prefetch_hit_rate   : " << arena.kv_prefetch_hit_rate_pct << " %\n"
+                  << "kv_disk_read_mb        : "
+                  << (static_cast<double>(arena.kv_disk_read_bytes) / (1024.0 * 1024.0))
+                  << " MB\n"
+                  << "hdd_snapshot_decision  : " << hdd_decision << "\n";
     }
     if (active_bname == "cuda") {
         std::cerr << "cuda_graph_replays: " << session->graph_replay_count() << "\n";
