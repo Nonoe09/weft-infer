@@ -1302,8 +1302,152 @@ __global__ void moe_linear_indirect_w4a16_kernel(const std::uint32_t* __restrict
     }
 }
 
+__global__ void moe_arena_linear_w4a16_kernel(const std::uint8_t* __restrict__ arena_base,
+                                               const std::uint32_t* __restrict__ slot_base_off256,
+                                               std::size_t w_sub_off,
+                                               std::size_t sc_sub_off,
+                                               std::size_t qz_sub_off,
+                                               const half* __restrict__ x,
+                                               half* __restrict__ y,
+                                               CudaMoeQuantLinearParams p) {
+    const std::uint32_t slot = blockIdx.y;
+    const std::uint32_t wid = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t row = blockIdx.x * 8U + wid;
+    if (slot >= p.total_slots || row >= p.out_features) {
+        return;
+    }
+
+    const std::uint32_t off256 = slot_base_off256[slot];
+    if (off256 == 0xFFFFFFFFU) {
+        return;
+    }
+
+    const std::uint8_t* exp_base = arena_base + (static_cast<std::size_t>(off256) << 8);
+    const std::uint32_t* w_u32 = reinterpret_cast<const std::uint32_t*>(exp_base + w_sub_off);
+    const half* scales_f16 = reinterpret_cast<const half*>(exp_base + sc_sub_off);
+    const std::uint8_t* qzeros_u8 = p.asymmetric ? (exp_base + qz_sub_off) : nullptr;
+
+    const std::uint32_t tok_idx = p.x_per_slot ? slot : (slot / p.top_k);
+    const half* x_row = x + static_cast<std::size_t>(tok_idx) * p.in_features;
+
+    const std::uint32_t* w_row = w_u32 + static_cast<std::size_t>(row) * p.k_packs;
+    const half* s_row = scales_f16 + static_cast<std::size_t>(row) * p.num_groups;
+    const std::uint8_t* z_row =
+        qzeros_u8 ? (qzeros_u8 + static_cast<std::size_t>(row) * p.num_groups) : nullptr;
+
+    float acc = 0.0f;
+    for (std::uint32_t k_pk = lane; k_pk < p.k_packs; k_pk += 32U) {
+        const std::uint32_t k0 = k_pk * 8U;
+        const std::uint32_t g = k0 / p.group_size;
+        const std::uint32_t word = __ldg(&w_row[k_pk]);
+        const float sc = __half2float(__ldg(&s_row[g]));
+        const float zp = z_row ? static_cast<float>(__ldg(&z_row[g])) : 8.0f;
+        const half* xb = x_row + k0;
+        const float2 fx01 = __half22float2(*reinterpret_cast<const half2*>(xb + 0));
+        const float2 fx23 = __half22float2(*reinterpret_cast<const half2*>(xb + 2));
+        const float2 fx45 = __half22float2(*reinterpret_cast<const half2*>(xb + 4));
+        const float2 fx67 = __half22float2(*reinterpret_cast<const half2*>(xb + 6));
+
+        acc += sc * ((static_cast<float>((word >> 0) & 0xFU) - zp) * fx01.x +
+                     (static_cast<float>((word >> 4) & 0xFU) - zp) * fx01.y +
+                     (static_cast<float>((word >> 8) & 0xFU) - zp) * fx23.x +
+                     (static_cast<float>((word >> 12) & 0xFU) - zp) * fx23.y +
+                     (static_cast<float>((word >> 16) & 0xFU) - zp) * fx45.x +
+                     (static_cast<float>((word >> 20) & 0xFU) - zp) * fx45.y +
+                     (static_cast<float>((word >> 24) & 0xFU) - zp) * fx67.x +
+                     (static_cast<float>((word >> 28) & 0xFU) - zp) * fx67.y);
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0U) {
+        y[static_cast<std::size_t>(slot) * p.out_features + row] = __float2half_rn(acc);
+    }
+}
+
+__global__ void moe_arena_linear_w4a16_v4_kernel(const std::uint8_t* __restrict__ arena_base,
+                                                  const std::uint32_t* __restrict__ slot_base_off256,
+                                                  std::size_t w_sub_off,
+                                                  std::size_t sc_sub_off,
+                                                  std::size_t qz_sub_off,
+                                                  const half* __restrict__ x,
+                                                  half* __restrict__ y,
+                                                  CudaMoeQuantLinearParams p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 530)
+    const std::uint32_t slot = blockIdx.y;
+    const std::uint32_t wid = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t row = blockIdx.x * 8U + wid;
+    if (slot >= p.total_slots || row >= p.out_features) {
+        return;
+    }
+
+    const std::uint32_t off256 = slot_base_off256[slot];
+    if (off256 == 0xFFFFFFFFU) {
+        return;
+    }
+
+    const std::uint8_t* exp_base = arena_base + (static_cast<std::size_t>(off256) << 8);
+    const std::uint32_t* w_u32 = reinterpret_cast<const std::uint32_t*>(exp_base + w_sub_off);
+    const half* scales_f16 = reinterpret_cast<const half*>(exp_base + sc_sub_off);
+    const std::uint8_t* qzeros_u8 = p.asymmetric ? (exp_base + qz_sub_off) : nullptr;
+
+    const std::uint32_t tok_idx = p.x_per_slot ? slot : (slot / p.top_k);
+    const uint4* __restrict__ x_v4 =
+        reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(tok_idx) * p.in_features);
+    const uint4* __restrict__ w_row4 =
+        reinterpret_cast<const uint4*>(w_u32 + static_cast<std::size_t>(row) * p.k_packs);
+    const half* __restrict__ s_row = scales_f16 + static_cast<std::size_t>(row) * p.num_groups;
+    const std::uint8_t* __restrict__ z_row =
+        qzeros_u8 ? (qzeros_u8 + static_cast<std::size_t>(row) * p.num_groups) : nullptr;
+
+    const std::uint32_t k_vec4 = p.k_packs >> 2;
+    const std::uint32_t vec_per_group = p.group_size >> 5;
+
+    float acc = 0.0f;
+    for (std::uint32_t kv = lane; kv < k_vec4; kv += 32U) {
+        const uint4 w4 = __ldg(&w_row4[kv]);
+        const std::uint32_t g = kv / vec_per_group;
+        const float sc = __half2float(__ldg(&s_row[g]));
+        const std::uint32_t zp_u = z_row ? static_cast<std::uint32_t>(__ldg(&z_row[g])) : 8U;
+        const half2 h2_1024_zp = u32_to_half2((0x6400U + zp_u) * 0x00010001U);
+
+        const std::size_t x_base = static_cast<std::size_t>(kv) * 4U;
+        const uint4 x0 = __ldg(&x_v4[x_base + 0U]);
+        const uint4 x1 = __ldg(&x_v4[x_base + 1U]);
+        const uint4 x2 = __ldg(&x_v4[x_base + 2U]);
+        const uint4 x3 = __ldg(&x_v4[x_base + 3U]);
+
+        half2 hsum0 = __float2half2_rn(0.0f);
+        half2 hsum1 = __float2half2_rn(0.0f);
+        accumulate_w4_word_half2(w4.x, x0, h2_1024_zp, hsum0);
+        accumulate_w4_word_half2(w4.y, x1, h2_1024_zp, hsum1);
+        accumulate_w4_word_half2(w4.z, x2, h2_1024_zp, hsum0);
+        accumulate_w4_word_half2(w4.w, x3, h2_1024_zp, hsum1);
+
+        const float2 hs = __half22float2(__hadd2(hsum0, hsum1));
+        acc += sc * (hs.x + hs.y);
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0U) {
+        y[static_cast<std::size_t>(slot) * p.out_features + row] = __float2half_rn(acc);
+    }
+#else
+    (void)arena_base;
+    (void)slot_base_off256;
+    (void)w_sub_off;
+    (void)sc_sub_off;
+    (void)qz_sub_off;
+    (void)x;
+    (void)y;
+    (void)p;
+#endif
+}
+
 __global__ void moe_weighted_reduce_f16_kernel(const half* __restrict__ expert_out,
                                                const float* __restrict__ topk_weights,
+                                               const std::uint32_t* __restrict__ active_slot_off256,
                                                half* __restrict__ accum_out,
                                                std::uint32_t num_tokens,
                                                std::uint32_t hidden_size,
@@ -1316,10 +1460,36 @@ __global__ void moe_weighted_reduce_f16_kernel(const half* __restrict__ expert_o
     float acc = 0.0f;
     for (std::uint32_t k = 0; k < top_k; ++k) {
         const std::uint32_t slot = t * top_k + k;
+        if (active_slot_off256 && active_slot_off256[slot] == 0xFFFFFFFFU) {
+            continue;
+        }
         acc += topk_weights[slot] *
                __half2float(expert_out[static_cast<std::size_t>(slot) * hidden_size + c]);
     }
     accum_out[static_cast<std::size_t>(t) * hidden_size + c] = __float2half_rn(acc);
+}
+
+__global__ void moe_scatter_weighted_add_f16_kernel(const half* __restrict__ expert_out,
+                                                    const float* __restrict__ slot_weights,
+                                                    const std::int32_t* __restrict__ dst_tok_indices,
+                                                    half* __restrict__ accum_io,
+                                                    std::uint32_t num_rows,
+                                                    std::uint32_t hidden_size) {
+    const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const std::uint32_t r = blockIdx.y;
+    if (c >= hidden_size || r >= num_rows) {
+        return;
+    }
+    const std::int32_t dst_t = dst_tok_indices[r];
+    if (dst_t < 0) {
+        return;
+    }
+    const float w = slot_weights[r];
+    const std::size_t dst_idx = static_cast<std::size_t>(dst_t) * hidden_size + c;
+    const std::size_t src_idx = static_cast<std::size_t>(r) * hidden_size + c;
+    const float cur = __half2float(accum_io[dst_idx]);
+    const float add = w * __half2float(expert_out[src_idx]);
+    accum_io[dst_idx] = __float2half_rn(cur + add);
 }
 
 __global__ void moe_shared_gate_combine_f16_kernel(const half* __restrict__ hidden,
@@ -2008,17 +2178,62 @@ void launch_moe_linear_indirect_w4a16(const std::uint32_t* w_u32,
         static_cast<const half*>(x_f16), topk_ids, static_cast<half*>(y_f16), p);
 }
 
+void launch_moe_arena_linear_w4a16(const void* arena_base,
+                                   const std::uint32_t* slot_base_off256,
+                                   std::size_t w_sub_off,
+                                   std::size_t sc_sub_off,
+                                   std::size_t qz_sub_off,
+                                   const void* x_f16,
+                                   void* y_f16,
+                                   const CudaMoeQuantLinearParams& p,
+                                   cudaStream_t stream) {
+    if (p.total_slots == 0U || p.out_features == 0U) {
+        return;
+    }
+    dim3 grid((p.out_features + 7U) / 8U, p.total_slots);
+    const bool vec_ok =
+        ((p.k_packs & 3U) == 0U) && (p.group_size >= 32U) && ((p.group_size & 31U) == 0U) &&
+        ((w_sub_off & 15U) == 0U) && ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U) &&
+        ((p.in_features & 7U) == 0U);
+    if (vec_ok) {
+        moe_arena_linear_w4a16_v4_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const std::uint8_t*>(arena_base), slot_base_off256, w_sub_off, sc_sub_off,
+            qz_sub_off, static_cast<const half*>(x_f16), static_cast<half*>(y_f16), p);
+    } else {
+        moe_arena_linear_w4a16_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const std::uint8_t*>(arena_base), slot_base_off256, w_sub_off, sc_sub_off,
+            qz_sub_off, static_cast<const half*>(x_f16), static_cast<half*>(y_f16), p);
+    }
+}
+
 void launch_moe_weighted_reduce_f16(const void* expert_out_f16,
                                     const float* topk_weights,
                                     void* accum_out_f16,
                                     std::uint32_t num_tokens,
                                     std::uint32_t hidden_size,
                                     std::uint32_t top_k,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream,
+                                    const std::uint32_t* active_slot_off256) {
     dim3 grid((hidden_size + 255U) / 256U, num_tokens);
     moe_weighted_reduce_f16_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const half*>(expert_out_f16), topk_weights,
+        static_cast<const half*>(expert_out_f16), topk_weights, active_slot_off256,
         static_cast<half*>(accum_out_f16), num_tokens, hidden_size, top_k);
+}
+
+void launch_moe_scatter_weighted_add_f16(const void* expert_out_f16,
+                                         const float* slot_weights,
+                                         const std::int32_t* dst_tok_indices,
+                                         void* accum_io_f16,
+                                         std::uint32_t num_rows,
+                                         std::uint32_t hidden_size,
+                                         cudaStream_t stream) {
+    if (num_rows == 0U || hidden_size == 0U) {
+        return;
+    }
+    dim3 grid((hidden_size + 255U) / 256U, num_rows);
+    moe_scatter_weighted_add_f16_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const half*>(expert_out_f16), slot_weights, dst_tok_indices,
+        static_cast<half*>(accum_io_f16), num_rows, hidden_size);
 }
 
 void launch_moe_shared_gate_combine_f16(const void* hidden_f16,

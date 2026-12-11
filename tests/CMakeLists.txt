@@ -55,3 +55,10 @@ add_executable(test_vram_arena
 target_link_libraries(test_vram_arena PRIVATE udf::core ${CMAKE_DL_LIBS})
 udf_configure_test(test_vram_arena)
 add_test(NAME vram_arena COMMAND test_vram_arena)
+
+add_executable(test_hetero_dual_track
+    test_hetero_dual_track.cpp
+)
+target_link_libraries(test_hetero_dual_track PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_hetero_dual_track)
+add_test(NAME hetero_dual_track COMMAND test_hetero_dual_track)

@@ -13,6 +13,7 @@
 #include "udf/backends/compute_backend.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/core/forward_graph.hpp"
+#include "udf/core/hetero_planner.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/sampler.hpp"
 #include "udf/core/tokenizer.hpp"
@@ -36,6 +37,7 @@ struct RunCliOptions {
     std::uint32_t max_seq_len = 2048;
     std::uint32_t threads = 0;
     std::uint64_t vram_budget_bytes = 0;
+    udf::core::HeteroModePolicy hetero_mode = udf::core::HeteroModePolicy::Auto;
     float temperature = 0.0f;
     std::uint32_t top_k = 40;
     float top_p = 0.95f;
@@ -62,6 +64,7 @@ void print_usage(const char* argv0) {
               << "  --backend <mode>      Execution backend: auto | cpu | metal | cuda (default: auto)\n"
               << "  --no-cuda-graph       Disable bucketed CUDA Graph capture/replay\n"
               << "  --vram-budget <spec>  Hard GPU/unified memory ceiling (e.g. 6144MiB, 8G)\n"
+              << "  --hetero-mode <mode>  MoE offload: auto | cpu_cold | pcie_only (default: auto)\n"
               << "  --threads <N>         Override worker thread count (default: auto from profile)\n"
               << "  --help                Show this help message\n";
 }
@@ -130,6 +133,15 @@ bool parse_cli(int argc, char** argv, RunCliOptions& opts) {
                 return false;
             }
             opts.vram_budget_bytes = parsed.value();
+            continue;
+        }
+        if (arg == "--hetero-mode" && i + 1 < argc) {
+            auto parsed = udf::core::parse_hetero_mode_string(argv[++i]);
+            if (!parsed.ok()) {
+                std::cerr << parsed.status().message() << "\n";
+                return false;
+            }
+            opts.hetero_mode = parsed.value();
             continue;
         }
         std::cerr << "Unknown or incomplete option: " << arg << "\n";
@@ -343,6 +355,8 @@ int main(int argc, char** argv) {
         copts.max_seqs = 1;
         copts.enable_cuda_graphs = opts.enable_cuda_graphs;
         copts.vram_budget_bytes = opts.vram_budget_bytes;
+        copts.hetero_mode = opts.hetero_mode;
+        copts.cpu_threads_override = opts.threads;
         session = udf::backends::create_cuda_execution_session(copts);
         if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
             !st.ok()) {
@@ -372,6 +386,8 @@ int main(int argc, char** argv) {
         copts.max_seqs = 1;
         copts.enable_cuda_graphs = opts.enable_cuda_graphs;
         copts.vram_budget_bytes = opts.vram_budget_bytes;
+        copts.hetero_mode = opts.hetero_mode;
+        copts.cpu_threads_override = opts.threads;
         auto c_sess = udf::backends::create_cuda_execution_session(copts);
         auto c_st = c_sess ? c_sess->load_from_safetensors(loader.config(), loader.weights(), prompt_len)
                            : udf::core::Status::NotSupported("CUDA unavailable");
@@ -580,18 +596,37 @@ int main(int argc, char** argv) {
               << "eta_bw            : " << eta_bw_pct << " %\n";
     if (is_gpu) {
         const auto arena = session->arena_telemetry();
-        std::cerr << "arena_page_kib    : " << (arena.page_bytes / 1024ULL) << " KiB ("
+        std::cerr << "arena_page_kib         : " << (arena.page_bytes / 1024ULL) << " KiB ("
                   << arena.kv_blocks_per_page << " kv_blocks/page)\n"
-                  << "arena_pages       : " << arena.total_pages << " prealloc / "
+                  << "arena_pages            : " << arena.total_pages << " prealloc / "
                   << arena.budget_total_pages << " budget_max\n"
-                  << "arena_kv_peak     : " << arena.peak_kv_slab_pages << " slabs ("
+                  << "arena_kv_peak          : " << arena.peak_kv_slab_pages << " slabs ("
                   << arena.peak_kv_blocks << " blocks)\n"
-                  << "arena_expert_slots: " << arena.hot_expert_capacity_slots << "\n"
-                  << "vram_footprint_mb : "
+                  << "arena_expert_slots     : " << arena.hot_expert_capacity_slots << "\n"
+                  << "vram_footprint_mb      : "
                   << (static_cast<double>(session->allocated_device_bytes()) / (1024.0 * 1024.0))
                   << " / "
                   << (static_cast<double>(session->wired_budget_bytes()) / (1024.0 * 1024.0))
                   << " MB\n";
+        if (arena.hetero_offload_active ||
+            (arena.hot_expert_hits + arena.hot_expert_misses) > 0) {
+            const std::uint64_t total_lookups =
+                arena.hot_expert_hits + arena.hot_expert_misses;
+            const double hit_rate =
+                (total_lookups > 0)
+                    ? (100.0 * static_cast<double>(arena.hot_expert_hits) / total_lookups)
+                    : 0.0;
+            std::cerr << "hetero_mode            : "
+                      << udf::core::hetero_mode_name(arena.hetero_mode) << "\n"
+                      << "hot_expert_hit_rate    : " << hit_rate << " % ("
+                      << arena.hot_expert_hits << "/" << total_lookups << ")\n"
+                      << "cpu_cold_expert_evals  : " << arena.cpu_cold_expert_evals << "\n"
+                      << "pcie_cold_weight_h2d_mb: "
+                      << (static_cast<double>(arena.pcie_cold_weight_h2d_bytes) /
+                          (1024.0 * 1024.0))
+                      << " MB\n"
+                      << "arena_evictions        : " << arena.arena_evictions << "\n";
+        }
     }
     if (active_bname == "cuda") {
         std::cerr << "cuda_graph_replays: " << session->graph_replay_count() << "\n";

@@ -1,5 +1,6 @@
 add_library(udf_core STATIC
     src/forward_graph.cpp
+    src/hetero_planner.cpp
     src/hf_model_loader.cpp
     src/json_writer.cpp
     src/paged_kv_layout.cpp

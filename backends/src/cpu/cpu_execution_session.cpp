@@ -1353,6 +1353,200 @@ private:
 
 } // namespace
 
+struct CpuColdExpertRunner::Impl {
+    core::CpuTopology topo;
+    std::uint32_t active_threads = 1;
+    bool prefer_p_core_only = false;
+    std::unique_ptr<detail::PersistentTeam> team;
+
+    std::uint32_t max_tokens = 0;
+    std::uint32_t hidden_size = 0;
+    std::uint32_t moe_inter_size = 0;
+    std::uint32_t top_k = 0;
+    std::uint32_t group_size = 128;
+
+    std::vector<float> x_norm_f32;
+    std::vector<PreparedW4A8Input> qx_tok;
+    std::vector<PreparedW4A8Input> qx_inter;
+    std::vector<float> gate_f32;
+    std::vector<float> up_f32;
+    std::vector<float> inter_f32;
+    std::vector<float> down_f32;
+    std::vector<float> accum_f32;
+};
+
+CpuColdExpertRunner::CpuColdExpertRunner() : impl_(std::make_unique<Impl>()) {}
+CpuColdExpertRunner::~CpuColdExpertRunner() = default;
+
+core::Status CpuColdExpertRunner::initialize(std::uint32_t max_batch_tokens,
+                                             std::uint32_t hidden_size,
+                                             std::uint32_t moe_inter_size,
+                                             std::uint32_t top_k,
+                                             std::uint32_t group_size,
+                                             const std::string& profile_path,
+                                             std::uint32_t threads_override) {
+    if (max_batch_tokens == 0 || hidden_size == 0 || moe_inter_size == 0 || top_k == 0 ||
+        group_size == 0) {
+        return core::Status::InvalidArgument("CpuColdExpertRunner dimensions must be > 0");
+    }
+
+    auto sys = pal::create_sys_probe();
+    if (sys) {
+        if (auto t = sys->probe_cpu_topology(); t.ok()) {
+            impl_->topo = t.value();
+        }
+    }
+    CpuSessionOptions opts;
+    opts.profile_path = profile_path;
+    opts.threads_override = threads_override;
+    const CpuThreadPolicy policy = resolve_cpu_thread_policy(impl_->topo, opts);
+    impl_->active_threads = policy.threads;
+    impl_->prefer_p_core_only = policy.prefer_p_core_only;
+    impl_->team = std::make_unique<detail::PersistentTeam>(
+        impl_->active_threads, sys.get(), impl_->prefer_p_core_only);
+
+    impl_->max_tokens = max_batch_tokens;
+    impl_->hidden_size = hidden_size;
+    impl_->moe_inter_size = moe_inter_size;
+    impl_->top_k = top_k;
+    impl_->group_size = group_size;
+
+    const std::size_t max_slots = static_cast<std::size_t>(max_batch_tokens) * top_k;
+    impl_->x_norm_f32.resize(static_cast<std::size_t>(max_batch_tokens) * hidden_size);
+    impl_->qx_tok.resize(max_batch_tokens);
+    for (auto& qx : impl_->qx_tok) {
+        qx.reserve_for(1U, hidden_size, group_size);
+    }
+    impl_->qx_inter.resize(max_slots);
+    for (auto& qx : impl_->qx_inter) {
+        qx.reserve_for(1U, moe_inter_size, group_size);
+    }
+    impl_->gate_f32.resize(max_slots * moe_inter_size);
+    impl_->up_f32.resize(max_slots * moe_inter_size);
+    impl_->inter_f32.resize(max_slots * moe_inter_size);
+    impl_->down_f32.resize(max_slots * hidden_size);
+    impl_->accum_f32.resize(static_cast<std::size_t>(max_batch_tokens) * hidden_size);
+    return core::Status::Ok();
+}
+
+std::uint32_t CpuColdExpertRunner::active_threads() const noexcept {
+    return impl_ ? impl_->active_threads : 1U;
+}
+
+void CpuColdExpertRunner::evaluate_cold_experts_f16(const std::uint16_t* x_norm_f16,
+                                                    std::uint32_t num_tokens,
+                                                    const CpuColdSlotSpec* slots,
+                                                    std::uint32_t num_slots,
+                                                    const core::ExpertBlobLayout& layout,
+                                                    std::uint16_t* out_accum_f16) noexcept {
+    const std::uint32_t H = impl_->hidden_size;
+    const std::uint32_t I = impl_->moe_inter_size;
+    const std::uint32_t G = impl_->group_size;
+    if (num_tokens == 0 || num_slots == 0) {
+        if (out_accum_f16 && num_tokens > 0) {
+            std::memset(out_accum_f16, 0,
+                        static_cast<std::size_t>(num_tokens) * H * sizeof(std::uint16_t));
+        }
+        return;
+    }
+
+    for (std::uint32_t t = 0; t < num_tokens; ++t) {
+        float* xt = impl_->x_norm_f32.data() + static_cast<std::size_t>(t) * H;
+        fp16_row_to_f32(x_norm_f16 + static_cast<std::size_t>(t) * H, xt, H);
+        prepare_w4a8_activations(xt, 1U, H, G, impl_->qx_tok[t]);
+    }
+
+    const std::size_t total_i = static_cast<std::size_t>(num_slots) * I;
+    const std::size_t chunk_i =
+        std::max<std::size_t>(32U, ((total_i / (impl_->active_threads * 4U)) + 15U) & ~std::size_t(15U));
+    impl_->team->parallel_for(
+        total_i,
+        [&](std::size_t b0, std::size_t e0) {
+            std::size_t cur = b0;
+            while (cur < e0) {
+                const std::uint32_t c = static_cast<std::uint32_t>(cur / I);
+                const std::uint32_t rb = static_cast<std::uint32_t>(cur % I);
+                const std::uint32_t re =
+                    static_cast<std::uint32_t>(std::min<std::size_t>(I, rb + (e0 - cur)));
+                const auto& sl = slots[c];
+                const std::uint8_t* blob = sl.expert_blob;
+                const auto& qx_t = impl_->qx_tok[sl.token_idx];
+
+                float* gc = impl_->gate_f32.data() + static_cast<std::size_t>(c) * I;
+                float* uc = impl_->up_f32.data() + static_cast<std::size_t>(c) * I;
+                float* ic = impl_->inter_f32.data() + static_cast<std::size_t>(c) * I;
+
+                const std::uint8_t* g_qz =
+                    layout.gate_qz_bytes ? (blob + layout.gate_qz_off) : nullptr;
+                const std::uint8_t* u_qz =
+                    layout.up_qz_bytes ? (blob + layout.up_qz_off) : nullptr;
+
+                group_int4_w4a8_gemm_dispatch(
+                    impl_->topo.isa, blob + layout.gate_w_off,
+                    reinterpret_cast<const std::uint16_t*>(blob + layout.gate_s_off), g_qz,
+                    layout.zero_mode, nullptr, qx_t, gc, I, rb, re, H / 2U, H / G);
+                group_int4_w4a8_gemm_dispatch(
+                    impl_->topo.isa, blob + layout.up_w_off,
+                    reinterpret_cast<const std::uint16_t*>(blob + layout.up_s_off), u_qz,
+                    layout.zero_mode, nullptr, qx_t, uc, I, rb, re, H / 2U, H / G);
+
+                for (std::uint32_t r = rb; r < re; ++r) {
+                    const float g = gc[r];
+                    ic[r] = (g / (1.0f + std::exp(-g))) * uc[r];
+                }
+                cur += (re - rb);
+            }
+        },
+        chunk_i);
+
+    for (std::uint32_t c = 0; c < num_slots; ++c) {
+        prepare_w4a8_activations(
+            impl_->inter_f32.data() + static_cast<std::size_t>(c) * I, 1U, I, G,
+            impl_->qx_inter[c]);
+    }
+
+    const std::size_t chunk_h =
+        std::max<std::size_t>(32U, ((H / (impl_->active_threads * 4U)) + 15U) & ~std::size_t(15U));
+    impl_->team->parallel_for(
+        H,
+        [&](std::size_t b0, std::size_t e0) {
+            const std::uint32_t rb = static_cast<std::uint32_t>(b0);
+            const std::uint32_t re = static_cast<std::uint32_t>(e0);
+            for (std::uint32_t t = 0; t < num_tokens; ++t) {
+                float* acc_t = impl_->accum_f32.data() + static_cast<std::size_t>(t) * H;
+                for (std::uint32_t r = rb; r < re; ++r) {
+                    acc_t[r] = 0.0f;
+                }
+            }
+            for (std::uint32_t c = 0; c < num_slots; ++c) {
+                const auto& sl = slots[c];
+                const std::uint8_t* blob = sl.expert_blob;
+                float* dc = impl_->down_f32.data() + static_cast<std::size_t>(c) * H;
+                const std::uint8_t* d_qz =
+                    layout.down_qz_bytes ? (blob + layout.down_qz_off) : nullptr;
+                group_int4_w4a8_gemm_dispatch(
+                    impl_->topo.isa, blob + layout.down_w_off,
+                    reinterpret_cast<const std::uint16_t*>(blob + layout.down_s_off), d_qz,
+                    layout.zero_mode, nullptr, impl_->qx_inter[c], dc, H, rb, re, I / 2U, I / G);
+
+                const float w = sl.weight;
+                float* acc_t =
+                    impl_->accum_f32.data() + static_cast<std::size_t>(sl.token_idx) * H;
+                for (std::uint32_t r = rb; r < re; ++r) {
+                    acc_t[r] += w * dc[r];
+                }
+            }
+            for (std::uint32_t t = 0; t < num_tokens; ++t) {
+                const float* acc_t = impl_->accum_f32.data() + static_cast<std::size_t>(t) * H;
+                std::uint16_t* out_t = out_accum_f16 + static_cast<std::size_t>(t) * H;
+                for (std::uint32_t r = rb; r < re; ++r) {
+                    out_t[r] = f32_to_fp16_bits(acc_t[r]);
+                }
+            }
+        },
+        chunk_h);
+}
+
 std::unique_ptr<IExecutionSession> create_cpu_execution_session(const CpuSessionOptions& opts) {
     return std::make_unique<CpuExecutionSession>(opts);
 }

@@ -1,6 +1,8 @@
 #include "cuda_kernels.cuh"
 #include "udf/backends/compute_backend.hpp"
+#include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
+#include "udf/core/hetero_planner.hpp"
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/scratchpad.hpp"
@@ -176,6 +178,33 @@ std::uint64_t extract_cuda_working_set_from_profile(const std::string& json_text
     return 0;
 }
 
+std::uint32_t extract_cuda_crossover_from_profile(const std::string& json_text) {
+    if (json_text.empty()) {
+        return 4U;
+    }
+    const std::size_t cp = json_text.find("\"pcie_crossover\"");
+    if (cp == std::string::npos) {
+        return 4U;
+    }
+    const std::size_t win_end = std::min(json_text.size(), cp + 600);
+    const std::string_view win(json_text.data() + cp, win_end - cp);
+    const std::size_t kp = win.find("\"crossover_batch_size\"");
+    if (kp == std::string_view::npos) {
+        return 4U;
+    }
+    std::size_t cur = win.find(':', kp);
+    if (cur == std::string_view::npos) {
+        return 4U;
+    }
+    ++cur;
+    while (cur < win.size() &&
+           (win[cur] == ' ' || win[cur] == '\t' || win[cur] == '\n')) {
+        ++cur;
+    }
+    const unsigned long val = std::strtoul(std::string(win.substr(cur, 16)).c_str(), nullptr, 10);
+    return (val > 0UL) ? static_cast<std::uint32_t>(val) : 4U;
+}
+
 bool is_decode_bucket(std::uint32_t tokens) noexcept {
     return tokens == 1U || tokens == 2U || tokens == 4U || tokens == 8U;
 }
@@ -324,9 +353,41 @@ struct CudaQuantLinearWeight {
     const CudaQuantLinearWeight* fused_p2 = nullptr;
     std::uint32_t fused_total_out = 0;
 
-    // MoE contiguous expert array strides.
+    // MoE contiguous expert array strides & global expert index (-1 for dense/non-MoE).
     std::uint32_t w_stride_words = 0;
     std::uint32_t sz_stride_elems = 0;
+    std::int32_t expert_key = -1;
+};
+
+struct CudaHeteroSwapLayout {
+    std::size_t x_bytes = 0;
+    std::size_t topk_ids_bytes = 0;
+    std::size_t topk_w_bytes = 0;
+
+    // Offsets inside d_hetero_swap_
+    std::size_t cold_accum_off = 0;
+    std::size_t hot_off256_off = 0;
+    std::size_t gather_toks_off = 0;
+    std::size_t gather_w_off = 0;
+    std::size_t gather_x_off = 0;
+    std::size_t dev_total_bytes = 0;
+
+    // Offsets inside h_pinned_hetero_swap_
+    std::size_t h_x_off = 0;
+    std::size_t h_topk_ids_off = 0;
+    std::size_t h_topk_w_off = 0;
+    std::size_t h_cold_accum_off = 0;
+    std::size_t h_hot_off256_off = 0;
+    std::size_t h_gather_toks_off = 0;
+    std::size_t h_gather_w_off = 0;
+    std::size_t host_total_bytes = 0;
+};
+
+struct ColdSlotItem {
+    std::uint32_t tok_idx = 0;
+    float weight = 0.0f;
+    std::int32_t exp_id = -1;
+    std::int32_t exp_key = -1;
 };
 
 struct CudaMetaLayout {
@@ -369,6 +430,7 @@ public:
         const std::string prof_txt = read_profile_text(opts_.profile_path);
         vram_budget_bytes_ =
             extract_cuda_working_set_from_profile(prof_txt, opts_.device_index);
+        crossover_batch_size_ = extract_cuda_crossover_from_profile(prof_txt);
 
         if (vram_budget_bytes_ == 0) {
             auto backend = create_cuda_backend();
@@ -407,13 +469,20 @@ public:
         ArenaTelemetry t;
         t.page_bytes = s.page_bytes;
         t.total_pages = s.total_pages;
-        t.budget_total_pages = budget_plan_.budget_total_pages;
+        t.budget_total_pages = hetero_plan_.budget_total_pages;
         t.kv_blocks_per_page = s.kv_blocks_per_page;
         t.kv_slab_pages = s.kv_slab_pages;
         t.peak_kv_slab_pages = s.peak_kv_slab_pages;
         t.active_kv_blocks = s.active_kv_blocks;
         t.peak_kv_blocks = s.peak_active_kv_blocks;
-        t.hot_expert_capacity_slots = budget_plan_.hot_expert_capacity_slots;
+        t.hot_expert_capacity_slots = hetero_plan_.hot_expert_slots;
+        t.hot_expert_hits = hetero_hot_hits_;
+        t.hot_expert_misses = hetero_hot_misses_;
+        t.arena_evictions = s.evictions;
+        t.cpu_cold_expert_evals = hetero_cpu_cold_evals_;
+        t.pcie_cold_weight_h2d_bytes = hetero_pcie_cold_h2d_bytes_;
+        t.hetero_mode = hetero_plan_.effective_policy;
+        t.hetero_offload_active = hetero_offload_active_;
         return t;
     }
     std::uint64_t graph_replay_count() const noexcept override { return graph_replays_; }
@@ -604,13 +673,6 @@ public:
                 }
                 stats_.active_decode_weight_bytes += lw.moe_router_w.byte_size;
 
-                std::uint64_t ex_active = 0;
-                if (auto st = load_moe_experts_layer(lp, l, lw.experts, ex_active); !st.ok()) {
-                    return st;
-                }
-                stats_.active_decode_weight_bytes +=
-                    static_cast<std::uint64_t>(cfg.num_experts_per_tok) * ex_active;
-
                 if (cfg.shared_expert_intermediate_size > 0) {
                     std::uint64_t sgu = 0;
                     std::uint64_t sd = 0;
@@ -644,48 +706,142 @@ public:
             return st;
         }
 
-        // 3. Allocate Unified VRAM Arena contiguous backing pool after exact static weight footprint
-        // is known, clamping strictly to effective VRAM budget.
-        core::ArenaBudgetInput budget_in;
-        budget_in.hardware_safe_limit_bytes = vram_budget_bytes_;
-        budget_in.user_vram_budget_bytes = opts_.vram_budget_bytes;
-        budget_in.resident_static_bytes = allocated_vram_bytes_;
-        budget_in.required_kv_bytes = kv_plan_.total_kv_bytes;
-        budget_in.kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
+        // 4. Plan Unified VRAM Arena + CPU/GPU Heterogeneous Dual-Track policy after exact
+        // resident skeleton footprint is measured.
+        const std::uint64_t kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
+        CudaHeteroSwapLayout swap_layout{};
         if (cfg_.arch == core::ModelArchKind::SparseMoE && cfg_.num_experts > 0) {
-            const std::uint32_t h = cfg_.hidden_size;
-            const std::uint32_t mi = cfg_.moe_intermediate_size;
-            const std::uint32_t gs = std::max<std::uint32_t>(1U, cfg_.group_size);
-            const std::uint64_t meta_per_group =
-                (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 3ULL : 2ULL;
-            const std::uint64_t gu_one =
-                static_cast<std::uint64_t>(mi) * (h / 2ULL + (h / gs) * meta_per_group);
-            const std::uint64_t d_one =
-                static_cast<std::uint64_t>(h) * (mi / 2ULL + (mi / gs) * meta_per_group);
-            budget_in.expert_slot_bytes = 2ULL * gu_one + d_one;
-            budget_in.total_moe_experts = cfg_.num_hidden_layers * cfg_.num_experts;
+            expert_blob_layout_ = core::ExpertBlobLayout::compute(
+                cfg_.hidden_size, cfg_.moe_intermediate_size, cfg_.group_size,
+                cfg_.quant_zero_mode);
+            std::size_t sc = 0;
+            auto alloc_s = [&](std::size_t bytes) {
+                sc = align_up(sc, 256);
+                const std::size_t off = sc;
+                sc += bytes;
+                return off;
+            };
+            const std::size_t s_max =
+                static_cast<std::size_t>(max_batch_tokens) * cfg_.num_experts_per_tok;
+            swap_layout.x_bytes =
+                static_cast<std::size_t>(max_batch_tokens) * cfg_.hidden_size *
+                sizeof(std::uint16_t);
+            swap_layout.topk_ids_bytes = s_max * sizeof(std::int32_t);
+            swap_layout.topk_w_bytes = s_max * sizeof(float);
+            swap_layout.cold_accum_off = alloc_s(swap_layout.x_bytes);
+            swap_layout.hot_off256_off = alloc_s(s_max * sizeof(std::uint32_t));
+            swap_layout.gather_toks_off = alloc_s(s_max * sizeof(std::int32_t));
+            swap_layout.gather_w_off = alloc_s(s_max * sizeof(float));
+            swap_layout.gather_x_off = alloc_s(swap_layout.x_bytes);
+            swap_layout.dev_total_bytes = align_up(sc, 256);
+
+            std::size_t hc = 0;
+            auto alloc_h = [&](std::size_t bytes) {
+                hc = align_up(hc, 256);
+                const std::size_t off = hc;
+                hc += bytes;
+                return off;
+            };
+            swap_layout.h_x_off = alloc_h(swap_layout.x_bytes);
+            swap_layout.h_topk_ids_off = alloc_h(swap_layout.topk_ids_bytes);
+            swap_layout.h_topk_w_off = alloc_h(swap_layout.topk_w_bytes);
+            swap_layout.h_cold_accum_off = alloc_h(swap_layout.x_bytes);
+            swap_layout.h_hot_off256_off = alloc_h(s_max * sizeof(std::uint32_t));
+            swap_layout.h_gather_toks_off = alloc_h(s_max * sizeof(std::int32_t));
+            swap_layout.h_gather_w_off = alloc_h(s_max * sizeof(float));
+            swap_layout.host_total_bytes = align_up(hc, 256);
         }
 
-        auto bp_res = core::ArenaBudgetPlan::compute(budget_in);
-        if (!bp_res.ok()) {
-            return bp_res.status();
+        core::HeteroPlannerInput hpi;
+        hpi.memory_arch = core::MemoryArchitecture::Discrete;
+        hpi.model_arch = cfg_.arch;
+        hpi.policy = opts_.hetero_mode;
+        hpi.effective_vram_budget_bytes = vram_budget_bytes_;
+        hpi.resident_skeleton_bytes =
+            allocated_vram_bytes_ + align_up(swap_layout.dev_total_bytes, 256ULL);
+        hpi.required_kv_bytes = kv_plan_.total_kv_bytes;
+        hpi.kv_block_bytes = kv_block_bytes;
+        hpi.expert_slot_bytes = expert_blob_layout_.total_bytes;
+        hpi.total_moe_experts =
+            (cfg_.arch == core::ModelArchKind::SparseMoE)
+                ? (cfg_.num_hidden_layers * cfg_.num_experts)
+                : 0U;
+        hpi.crossover_batch_size = crossover_batch_size_;
+
+        auto hp_res = core::HeteroPlan::build(hpi);
+        if (!hp_res.ok()) {
+            return hp_res.status();
         }
-        budget_plan_ = bp_res.value();
-        if (auto st = arena_.initialize(budget_plan_.prealloc_arena_pages,
-                                        budget_plan_.arena_page_bytes, budget_in.kv_block_bytes);
+        hetero_plan_ = hp_res.value();
+        hetero_offload_active_ = hetero_plan_.cpu_cold_expert_offload;
+
+        if (cfg_.arch == core::ModelArchKind::SparseMoE && cfg_.num_experts > 0) {
+            if (!hetero_offload_active_) {
+                // All experts + KV fit inside effective VRAM budget: load all experts statically
+                // so bucketed CUDA Graph fast paths run with zero hetero overhead.
+                for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+                    const std::string lp = "model.layers." + std::to_string(l);
+                    std::uint64_t ex_active = 0;
+                    if (auto st = load_moe_experts_layer(lp, l, handles_.layers[l].experts,
+                                                         ex_active);
+                        !st.ok()) {
+                        return st;
+                    }
+                    stats_.active_decode_weight_bytes +=
+                        static_cast<std::uint64_t>(cfg_.num_experts_per_tok) * ex_active;
+                }
+                if (auto st = staging_ring_.drain(); !st.ok()) {
+                    return st;
+                }
+            } else {
+                // Single-copy Host RAM cold experts + bounded Arena Hot Expert Cache + dual streams.
+                if (auto st = setup_hetero_moe_resources(max_batch_tokens, swap_layout); !st.ok()) {
+                    return st;
+                }
+            }
+        }
+
+        if (auto st = arena_.initialize(hetero_plan_.arena_pages, hetero_plan_.arena_page_bytes,
+                                        kv_block_bytes);
             !st.ok()) {
             return st;
         }
-        d_arena_ = static_cast<std::uint8_t*>(alloc_device_bytes(budget_plan_.prealloc_arena_bytes()));
+        d_arena_ = static_cast<std::uint8_t*>(alloc_device_bytes(hetero_plan_.arena_bytes()));
         if (!d_arena_) {
             return core::Status::NotSupported(
                 "Unified VRAM Arena allocation exceeds --vram-budget / safe_working_set_bytes");
         }
-        cudaMemsetAsync(d_arena_, 0, budget_plan_.prealloc_arena_bytes(), stream_);
+        cudaMemsetAsync(d_arena_, 0, hetero_plan_.arena_bytes(), stream_);
         arena_kv_handles_.assign(
             static_cast<std::size_t>(cfg_.num_hidden_layers) * kv_plan_.num_blocks, -1);
         slot_bound_blocks_.assign(
             static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
+
+        if (hetero_offload_active_ && hetero_plan_.hot_expert_slots > 0) {
+            const std::uint32_t total_exp = cfg_.num_hidden_layers * cfg_.num_experts;
+            const std::uint32_t preload_n = std::min(hetero_plan_.hot_expert_slots, total_exp);
+            for (std::uint32_t k = 0; k < preload_n; ++k) {
+                bool hit = false;
+                auto slot_res = arena_.acquire_expert_slot(static_cast<std::int32_t>(k), 0ULL, hit);
+                if (!slot_res.ok()) {
+                    return slot_res.status();
+                }
+                const std::uint32_t pid = slot_res.value();
+                const std::uint8_t* src_blob =
+                    host_cold_base_ + static_cast<std::size_t>(k) * expert_blob_layout_.total_bytes;
+                if (auto st = staging_ring_.upload_host_span_chunked(
+                        d_arena_ + arena_.page_offset_bytes(pid), src_blob,
+                        expert_blob_layout_.total_bytes);
+                    !st.ok()) {
+                    return st;
+                }
+                arena_.set_promoting(pid, false);
+                stats_.total_resident_weight_bytes += expert_blob_layout_.total_bytes;
+            }
+            if (auto st = staging_ring_.drain(); !st.ok()) {
+                return st;
+            }
+        }
 
         // Release upload staging temporary host scratch buffers, keep staging ring cleanly drained,
         // or free ring if no longer needed (keep ring alive only if streaming later; here all weights loaded).
@@ -738,6 +894,7 @@ public:
         abort_active_step();
         host_scratch_base_ = static_cast<const std::uint8_t*>(out_hidden);
         step_active_ = true;
+        ++hetero_step_id_;
         step_num_tokens_ = num_tokens;
         pending_embed_residual_mirror_ = true;
         cur_layer_idx_ = 0;
@@ -750,7 +907,8 @@ public:
         const std::size_t bytes = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
         std::memcpy(meta_host_ptr(meta_layout_.token_ids_off), token_ids, bytes);
 
-        const bool graph_bucket = opts_.enable_cuda_graphs && is_decode_bucket(num_tokens);
+        const bool graph_bucket = hetero_plan_.full_gpu_resident && opts_.enable_cuda_graphs &&
+                                  is_decode_bucket(num_tokens);
         if (graph_bucket && graph_body_[num_tokens] != nullptr) {
             replaying_body_ = true;
             body_bucket_ = num_tokens;
@@ -1211,46 +1369,372 @@ public:
             return abort_with(core::Status::InvalidArgument("Out-of-bounds MoE scratch ptr"));
         }
 
-        const auto* gw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].gate_proj.impl);
-        const auto* uw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].up_proj.impl);
-        const auto* dw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].down_proj.impl);
-        if (!gw0 || !uw0 || !dw0) {
-            return abort_with(core::Status::InvalidArgument("Null MoE expert CUDA handle"));
+        const std::uint32_t total_slots = num_tokens * top_k;
+
+        if (!hetero_offload_active_) {
+            const auto* gw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].gate_proj.impl);
+            const auto* uw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].up_proj.impl);
+            const auto* dw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].down_proj.impl);
+            if (!gw0 || !uw0 || !dw0) {
+                return abort_with(core::Status::InvalidArgument("Null MoE expert CUDA handle"));
+            }
+
+            auto encode_moe_proj = [&](const CudaQuantLinearWeight* cw, std::size_t x_off,
+                                       std::size_t y_off, std::uint32_t x_per_slot) {
+                cuda_kernels::CudaMoeQuantLinearParams mp{
+                    cw->in_features,
+                    cw->out_features,
+                    cw->group_size,
+                    cw->in_features / cw->group_size,
+                    total_slots,
+                    top_k,
+                    (cw->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
+                    cw->has_bias ? 1U : 0U,
+                    cw->in_features / 8U,
+                    x_per_slot,
+                    cw->w_stride_words,
+                    cw->sz_stride_elems,
+                };
+                cuda_kernels::launch_moe_linear_indirect_w4a16(
+                    cw->d_w_u32, cw->d_scales_f16, cw->d_qzeros_u8, cw->d_bias_f32,
+                    d_scratch_ + x_off, reinterpret_cast<const std::int32_t*>(d_scratch_ + ids_off),
+                    d_scratch_ + y_off, mp, stream_);
+            };
+
+            // Fixed-grid GPU-indirect gate/up -> SwiGLU -> down -> weighted combine.
+            encode_moe_proj(gw0, h_off, eg_off, 0U);
+            encode_moe_proj(uw0, h_off, eu_off, 0U);
+            cuda_kernels::launch_swiglu_f16(
+                d_scratch_ + eg_off, d_scratch_ + eu_off, d_scratch_ + eg_off,
+                total_slots * moe_inter_size, stream_);
+            encode_moe_proj(dw0, eg_off, eo_off, 1U);
+            cuda_kernels::launch_moe_weighted_reduce_f16(
+                d_scratch_ + eo_off, reinterpret_cast<const float*>(d_scratch_ + tw_off),
+                d_scratch_ + acc_off, num_tokens, hidden_size, top_k, stream_);
+            return core::Status::Ok();
         }
 
-        const std::uint32_t total_slots = num_tokens * top_k;
-        auto encode_moe_proj = [&](const CudaQuantLinearWeight* cw, std::size_t x_off,
-                                   std::size_t y_off, std::uint32_t x_per_slot) {
-            cuda_kernels::CudaMoeQuantLinearParams mp{
-                cw->in_features,
-                cw->out_features,
-                cw->group_size,
-                cw->in_features / cw->group_size,
+        // Hetero Dual-Track execution path (RFC-003 §3.1 strict race-free ordering).
+        const std::size_t x_bytes =
+            static_cast<std::size_t>(num_tokens) * hidden_size * sizeof(std::uint16_t);
+        const std::size_t ids_bytes = static_cast<std::size_t>(total_slots) * sizeof(std::int32_t);
+        const std::size_t tw_bytes = static_cast<std::size_t>(total_slots) * sizeof(float);
+
+        cudaEventRecord(ev_router_ready_, stream_);
+        cudaStreamWaitEvent(stream_xfer_, ev_router_ready_, 0);
+
+        auto* h_base = static_cast<std::uint8_t*>(h_pinned_hetero_swap_);
+        auto* h_topk_ids = reinterpret_cast<std::int32_t*>(h_base + swap_layout_.h_topk_ids_off);
+        auto* h_topk_w = reinterpret_cast<float*>(h_base + swap_layout_.h_topk_w_off);
+        auto* h_x_norm = reinterpret_cast<std::uint16_t*>(h_base + swap_layout_.h_x_off);
+        auto* h_hot_off256 =
+            reinterpret_cast<std::uint32_t*>(h_base + swap_layout_.h_hot_off256_off);
+        auto* h_cold_accum =
+            reinterpret_cast<std::uint16_t*>(h_base + swap_layout_.h_cold_accum_off);
+        auto* h_gather_toks =
+            reinterpret_cast<std::int32_t*>(h_base + swap_layout_.h_gather_toks_off);
+        auto* h_gather_w = reinterpret_cast<float*>(h_base + swap_layout_.h_gather_w_off);
+
+        cudaMemcpyAsync(h_topk_ids, d_scratch_ + ids_off, ids_bytes, cudaMemcpyDeviceToHost,
+                        stream_xfer_);
+        cudaMemcpyAsync(h_topk_w, d_scratch_ + tw_off, tw_bytes, cudaMemcpyDeviceToHost,
+                        stream_xfer_);
+        const bool may_run_track_a =
+            (hetero_plan_.effective_policy == core::HeteroModePolicy::CpuCold) ||
+            (hetero_plan_.effective_policy == core::HeteroModePolicy::Auto &&
+             num_tokens < hetero_plan_.crossover_batch_size) ||
+            (d_trackb_buf_[0] == nullptr);
+        if (may_run_track_a) {
+            cudaMemcpyAsync(h_x_norm, d_scratch_ + h_off, x_bytes, cudaMemcpyDeviceToHost,
+                            stream_xfer_);
+        }
+        if (cudaStreamSynchronize(stream_xfer_) != cudaSuccess) {
+            return abort_with(core::Status::InternalError("CUDA hetero D2H sync failed"));
+        }
+
+        cold_slots_.clear();
+        bool all_hit = true;
+        bool has_any_hot = false;
+        for (std::uint32_t slot = 0; slot < total_slots; ++slot) {
+            const std::int32_t exp_id = h_topk_ids[slot];
+            if (exp_id < 0 || static_cast<std::size_t>(exp_id) >= experts.size()) {
+                h_hot_off256[slot] = 0xFFFFFFFFU;
+                continue;
+            }
+            const auto* gw =
+                static_cast<const CudaQuantLinearWeight*>(experts[exp_id].gate_proj.impl);
+            const std::int32_t exp_key = gw ? gw->expert_key : -1;
+            const std::int32_t existing = (exp_key >= 0) ? arena_.find_expert_page(exp_key) : -1;
+            if (existing >= 0) {
+                bool hit = false;
+                (void)arena_.acquire_expert_slot(exp_key, hetero_step_id_, hit);
+                const std::uint32_t pid = static_cast<std::uint32_t>(existing);
+                arena_.pin_page(pid);
+                pinned_arena_pages_this_step_.push_back(pid);
+                h_hot_off256[slot] = static_cast<std::uint32_t>(arena_.page_offset_bytes(pid) >> 8);
+                has_any_hot = true;
+                ++hetero_hot_hits_;
+            } else {
+                all_hit = false;
+                h_hot_off256[slot] = 0xFFFFFFFFU;
+                ++hetero_hot_misses_;
+                if (exp_key >= 0 &&
+                    static_cast<std::size_t>(exp_key) < hetero_miss_counts_.size()) {
+                    ++hetero_miss_counts_[static_cast<std::size_t>(exp_key)];
+                }
+                cold_slots_.push_back(ColdSlotItem{slot / top_k, h_topk_w[slot], exp_id, exp_key});
+            }
+        }
+
+        const bool asym = (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+        auto* d_hot_off256 =
+            reinterpret_cast<std::uint32_t*>(d_hetero_swap_ + swap_layout_.hot_off256_off);
+        auto run_hot_on_compute = [&]() {
+            cudaMemcpyAsync(d_hot_off256, h_hot_off256, total_slots * sizeof(std::uint32_t),
+                            cudaMemcpyHostToDevice, stream_);
+            cuda_kernels::CudaMoeQuantLinearParams mp_gu{
+                hidden_size,
+                moe_inter_size,
+                cfg_.group_size,
+                hidden_size / cfg_.group_size,
                 total_slots,
                 top_k,
-                (cw->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
-                cw->has_bias ? 1U : 0U,
-                cw->in_features / 8U,
-                x_per_slot,
-                cw->w_stride_words,
-                cw->sz_stride_elems,
+                asym ? 1U : 0U,
+                0U,
+                hidden_size / 8U,
+                0U,
+                0U,
+                0U,
             };
-            cuda_kernels::launch_moe_linear_indirect_w4a16(
-                cw->d_w_u32, cw->d_scales_f16, cw->d_qzeros_u8, cw->d_bias_f32,
-                d_scratch_ + x_off, reinterpret_cast<const std::int32_t*>(d_scratch_ + ids_off),
-                d_scratch_ + y_off, mp, stream_);
+            cuda_kernels::launch_moe_arena_linear_w4a16(
+                d_arena_, d_hot_off256, expert_blob_layout_.gate_w_off,
+                expert_blob_layout_.gate_s_off, expert_blob_layout_.gate_qz_off,
+                d_scratch_ + h_off, d_scratch_ + eg_off, mp_gu, stream_);
+            cuda_kernels::launch_moe_arena_linear_w4a16(
+                d_arena_, d_hot_off256, expert_blob_layout_.up_w_off,
+                expert_blob_layout_.up_s_off, expert_blob_layout_.up_qz_off,
+                d_scratch_ + h_off, d_scratch_ + eu_off, mp_gu, stream_);
+            cuda_kernels::launch_swiglu_f16(
+                d_scratch_ + eg_off, d_scratch_ + eu_off, d_scratch_ + eg_off,
+                total_slots * moe_inter_size, stream_);
+            cuda_kernels::CudaMoeQuantLinearParams mp_dn{
+                moe_inter_size,
+                hidden_size,
+                cfg_.group_size,
+                moe_inter_size / cfg_.group_size,
+                total_slots,
+                top_k,
+                asym ? 1U : 0U,
+                0U,
+                moe_inter_size / 8U,
+                1U,
+                0U,
+                0U,
+            };
+            cuda_kernels::launch_moe_arena_linear_w4a16(
+                d_arena_, d_hot_off256, expert_blob_layout_.down_w_off,
+                expert_blob_layout_.down_s_off, expert_blob_layout_.down_qz_off,
+                d_scratch_ + eg_off, d_scratch_ + eo_off, mp_dn, stream_);
+            cuda_kernels::launch_moe_weighted_reduce_f16(
+                d_scratch_ + eo_off, reinterpret_cast<const float*>(d_scratch_ + tw_off),
+                d_scratch_ + acc_off, num_tokens, hidden_size, top_k, stream_, d_hot_off256);
         };
 
-        // Fixed-grid GPU-indirect gate/up -> SwiGLU -> down -> weighted combine.
-        encode_moe_proj(gw0, h_off, eg_off, 0U);
-        encode_moe_proj(uw0, h_off, eu_off, 0U);
-        cuda_kernels::launch_swiglu_f16(
-            d_scratch_ + eg_off, d_scratch_ + eu_off, d_scratch_ + eg_off,
-            total_slots * moe_inter_size, stream_);
-        encode_moe_proj(dw0, eg_off, eo_off, 1U);
-        cuda_kernels::launch_moe_weighted_reduce_f16(
-            d_scratch_ + eo_off, reinterpret_cast<const float*>(d_scratch_ + tw_off),
-            d_scratch_ + acc_off, num_tokens, hidden_size, top_k, stream_);
+        core::HeteroStepTrack track = hetero_plan_.select_step_track(num_tokens, all_hit);
+        if (track == core::HeteroStepTrack::TrackB_DoubleBufDma && d_trackb_buf_[0] == nullptr) {
+            track = core::HeteroStepTrack::TrackA_CpuInPlace;
+        }
+
+        if (track == core::HeteroStepTrack::FullGpuResident) {
+            if (has_any_hot) {
+                run_hot_on_compute();
+            } else {
+                cudaMemsetAsync(d_scratch_ + acc_off, 0, x_bytes, stream_);
+            }
+            return core::Status::Ok();
+        }
+
+        if (track == core::HeteroStepTrack::TrackA_CpuInPlace) {
+            // 1) Launch Hot Experts on stream_ FIRST (overlaps with CPU cold work).
+            if (has_any_hot) {
+                run_hot_on_compute();
+            }
+
+            // 2) Run Cold Experts in-place on Host RAM (zero cold weight PCIe H2D!).
+            cpu_cold_specs_.clear();
+            for (const auto& cs : cold_slots_) {
+                if (cs.exp_key < 0) {
+                    continue;
+                }
+                cpu_cold_specs_.push_back(CpuColdSlotSpec{
+                    cs.tok_idx,
+                    cs.weight,
+                    host_cold_base_ + static_cast<std::size_t>(cs.exp_key) *
+                                           expert_blob_layout_.total_bytes,
+                });
+            }
+            if (!cpu_cold_specs_.empty()) {
+                cpu_cold_runner_.evaluate_cold_experts_f16(
+                    h_x_norm, num_tokens, cpu_cold_specs_.data(),
+                    static_cast<std::uint32_t>(cpu_cold_specs_.size()), expert_blob_layout_,
+                    h_cold_accum);
+                hetero_cpu_cold_evals_ += cpu_cold_specs_.size();
+
+                // 3) AFTER CPU finishes: H2D accum -> Record(ev_cpu_done_) -> Wait(stream_).
+                void* h2d_dst =
+                    has_any_hot ? static_cast<void*>(d_hetero_swap_ + swap_layout_.cold_accum_off)
+                                : static_cast<void*>(d_scratch_ + acc_off);
+                cudaMemcpyAsync(h2d_dst, h_cold_accum, x_bytes, cudaMemcpyHostToDevice,
+                                stream_xfer_);
+                cudaEventRecord(ev_cpu_done_, stream_xfer_);
+                cudaStreamWaitEvent(stream_, ev_cpu_done_, 0);
+                if (has_any_hot) {
+                    cuda_kernels::launch_add_residual_f16(
+                        d_hetero_swap_ + swap_layout_.cold_accum_off, d_scratch_ + acc_off,
+                        num_tokens * hidden_size, stream_);
+                }
+            } else if (!has_any_hot) {
+                cudaMemsetAsync(d_scratch_ + acc_off, 0, x_bytes, stream_);
+            }
+            return core::Status::Ok();
+        }
+
+        // Track B: Batched Double-Buffered Ping-Pong PCIe DMA + optional LRU-2 promotion.
+        if (has_any_hot) {
+            run_hot_on_compute();
+        } else {
+            cudaMemsetAsync(d_scratch_ + acc_off, 0, x_bytes, stream_);
+        }
+
+        if (cold_slots_.empty()) {
+            return core::Status::Ok();
+        }
+
+        std::sort(cold_slots_.begin(), cold_slots_.end(),
+                  [](const ColdSlotItem& a, const ColdSlotItem& b) {
+                      if (a.exp_key != b.exp_key) {
+                          return a.exp_key < b.exp_key;
+                      }
+                      return a.tok_idx < b.tok_idx;
+                  });
+
+        const std::uint32_t cold_n = static_cast<std::uint32_t>(cold_slots_.size());
+        for (std::uint32_t i = 0; i < cold_n; ++i) {
+            h_gather_toks[i] = static_cast<std::int32_t>(cold_slots_[i].tok_idx);
+            h_gather_w[i] = cold_slots_[i].weight;
+        }
+        auto* d_gather_toks =
+            reinterpret_cast<std::int32_t*>(d_hetero_swap_ + swap_layout_.gather_toks_off);
+        auto* d_gather_w = reinterpret_cast<float*>(d_hetero_swap_ + swap_layout_.gather_w_off);
+        void* d_gather_x = d_hetero_swap_ + swap_layout_.gather_x_off;
+        cudaMemcpyAsync(d_gather_toks, h_gather_toks, cold_n * sizeof(std::int32_t),
+                        cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_gather_w, h_gather_w, cold_n * sizeof(float), cudaMemcpyHostToDevice,
+                        stream_);
+
+        cold_groups_.clear();
+        std::uint32_t g_start = 0;
+        while (g_start < cold_n) {
+            const std::int32_t ek = cold_slots_[g_start].exp_key;
+            std::uint32_t g_end = g_start + 1U;
+            while (g_end < cold_n && cold_slots_[g_end].exp_key == ek) {
+                ++g_end;
+            }
+            if (ek >= 0) {
+                cold_groups_.push_back(ColdGroupSpan{ek, g_start, g_end - g_start});
+            }
+            g_start = g_end;
+        }
+        if (cold_groups_.empty()) {
+            return core::Status::Ok();
+        }
+
+        auto stage_group_async = [&](std::size_t gi) {
+            const std::uint32_t p = static_cast<std::uint32_t>(gi & 1U);
+            if (trackb_compute_armed_[p]) {
+                cudaEventSynchronize(ev_trackb_compute_done_[p]);
+                trackb_compute_armed_[p] = false;
+            }
+            const std::int32_t ek = cold_groups_[gi].exp_key;
+            const std::uint8_t* src_blob =
+                host_cold_base_ + static_cast<std::size_t>(ek) * expert_blob_layout_.total_bytes;
+            std::memcpy(h_pinned_trackb_[p], src_blob, expert_blob_layout_.total_bytes);
+            cudaMemcpyAsync(d_trackb_buf_[p], h_pinned_trackb_[p],
+                            expert_blob_layout_.total_bytes, cudaMemcpyHostToDevice,
+                            stream_xfer_);
+            cudaEventRecord(ev_trackb_ready_[p], stream_xfer_);
+            hetero_pcie_cold_h2d_bytes_ += expert_blob_layout_.total_bytes;
+        };
+
+        stage_group_async(0);
+        const std::uint32_t asym_u = asym ? 1U : 0U;
+        const std::uint32_t gs = cfg_.group_size;
+
+        for (std::size_t gi = 0; gi < cold_groups_.size(); ++gi) {
+            if (gi + 1U < cold_groups_.size()) {
+                stage_group_async(gi + 1U);
+            }
+            const std::uint32_t p = static_cast<std::uint32_t>(gi & 1U);
+            cudaStreamWaitEvent(stream_, ev_trackb_ready_[p], 0);
+
+            const auto& grp = cold_groups_[gi];
+            const std::uint32_t M = grp.count;
+            const std::uint8_t* exp_dev = d_trackb_buf_[p];
+
+            cuda_kernels::launch_gather_rows_f16(d_scratch_ + h_off, d_gather_toks + grp.start,
+                                                 d_gather_x, M, hidden_size, stream_);
+
+            cuda_kernels::CudaQuantLinearParams gp{hidden_size, moe_inter_size, gs,
+                                                    hidden_size / gs, M, asym_u, 0U,
+                                                    hidden_size / 8U};
+            cuda_kernels::launch_linear_w4a16(
+                reinterpret_cast<const std::uint32_t*>(exp_dev + expert_blob_layout_.gate_w_off),
+                exp_dev + expert_blob_layout_.gate_s_off,
+                asym ? (exp_dev + expert_blob_layout_.gate_qz_off) : nullptr, nullptr, d_gather_x,
+                d_scratch_ + eg_off, gp, stream_);
+            cuda_kernels::launch_linear_w4a16(
+                reinterpret_cast<const std::uint32_t*>(exp_dev + expert_blob_layout_.up_w_off),
+                exp_dev + expert_blob_layout_.up_s_off,
+                asym ? (exp_dev + expert_blob_layout_.up_qz_off) : nullptr, nullptr, d_gather_x,
+                d_scratch_ + eu_off, gp, stream_);
+            cuda_kernels::launch_swiglu_f16(d_scratch_ + eg_off, d_scratch_ + eu_off,
+                                            d_scratch_ + eg_off, M * moe_inter_size, stream_);
+
+            cuda_kernels::CudaQuantLinearParams dp{moe_inter_size, hidden_size, gs,
+                                                    moe_inter_size / gs, M, asym_u, 0U,
+                                                    moe_inter_size / 8U};
+            cuda_kernels::launch_linear_w4a16(
+                reinterpret_cast<const std::uint32_t*>(exp_dev + expert_blob_layout_.down_w_off),
+                exp_dev + expert_blob_layout_.down_s_off,
+                asym ? (exp_dev + expert_blob_layout_.down_qz_off) : nullptr, nullptr,
+                d_scratch_ + eg_off, d_scratch_ + eo_off, dp, stream_);
+            cuda_kernels::launch_moe_scatter_weighted_add_f16(
+                d_scratch_ + eo_off, d_gather_w + grp.start, d_gather_toks + grp.start,
+                d_scratch_ + acc_off, M, hidden_size, stream_);
+
+            if (hetero_plan_.effective_policy == core::HeteroModePolicy::Auto &&
+                hetero_plan_.hot_expert_slots > 0 && grp.exp_key >= 0 &&
+                static_cast<std::size_t>(grp.exp_key) < hetero_miss_counts_.size() &&
+                hetero_miss_counts_[static_cast<std::size_t>(grp.exp_key)] >= 2U) {
+                bool already_hit = false;
+                auto prom_res =
+                    arena_.acquire_expert_slot(grp.exp_key, hetero_step_id_, already_hit);
+                if (prom_res.ok()) {
+                    const std::uint32_t pid = prom_res.value();
+                    arena_.pin_page(pid);
+                    pinned_arena_pages_this_step_.push_back(pid);
+                    if (!already_hit) {
+                        cudaMemcpyAsync(d_arena_ + arena_.page_offset_bytes(pid), exp_dev,
+                                        expert_blob_layout_.total_bytes, cudaMemcpyDeviceToDevice,
+                                        stream_);
+                    }
+                    arena_.set_promoting(pid, false);
+                }
+            }
+
+            cudaEventRecord(ev_trackb_compute_done_[p], stream_);
+            trackb_compute_armed_[p] = true;
+        }
         return core::Status::Ok();
     }
 
@@ -1335,8 +1819,8 @@ public:
         const std::size_t idx_b = static_cast<std::size_t>(num_rows) * sizeof(std::int32_t);
         std::memcpy(meta_host_ptr(meta_layout_.last_token_indices_off), row_indices, idx_b);
 
-        if (opts_.enable_cuda_graphs && is_decode_bucket(step_num_tokens_) &&
-            num_rows <= 8U) {
+        if (hetero_plan_.full_gpu_resident && opts_.enable_cuda_graphs &&
+            is_decode_bucket(step_num_tokens_) && num_rows <= 8U) {
             head_seqs_ = num_rows;
             if (graph_head_[step_num_tokens_][num_rows] != nullptr) {
                 replaying_head_ = true;
@@ -1530,6 +2014,10 @@ public:
                         d_meta_ + meta_layout_.rng_states_off, rng_b,
                         cudaMemcpyDeviceToHost, stream_);
         const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+        unpin_step_pages();
+        if (hetero_offload_active_ && (hetero_step_id_ % 8ULL) == 0ULL) {
+            arena_.decay_frequencies();
+        }
         step_active_ = false;
         if (sync_err != cudaSuccess) {
             return core::Status::InternalError(
@@ -2205,6 +2693,159 @@ private:
         return core::Status::Ok();
     }
 
+    core::Status setup_hetero_moe_resources(std::uint32_t max_batch_tokens,
+                                            const CudaHeteroSwapLayout& swap_layout) {
+        swap_layout_ = swap_layout;
+        d_hetero_swap_ = static_cast<std::uint8_t*>(alloc_device_bytes(swap_layout_.dev_total_bytes));
+        if (!d_hetero_swap_) {
+            return core::Status::NotSupported("CUDA hetero swap allocation exceeds VRAM budget");
+        }
+        cudaMemsetAsync(d_hetero_swap_, 0, swap_layout_.dev_total_bytes, stream_);
+
+        if (cudaHostAlloc(&h_pinned_hetero_swap_, swap_layout_.host_total_bytes,
+                          cudaHostAllocDefault) != cudaSuccess) {
+            return core::Status::InternalError("Failed to allocate CUDA pinned hetero swap");
+        }
+        std::memset(h_pinned_hetero_swap_, 0, swap_layout_.host_total_bytes);
+
+        if (cudaStreamCreateWithFlags(&stream_xfer_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_router_ready_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_cpu_done_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_trackb_ready_[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_trackb_ready_[1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_trackb_compute_done_[0], cudaEventDisableTiming) !=
+                cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_trackb_compute_done_[1], cudaEventDisableTiming) !=
+                cudaSuccess) {
+            return core::Status::InternalError("Failed to create CUDA hetero stream/events");
+        }
+
+        if (hetero_plan_.trackb_staging_pages > 0) {
+            for (int p = 0; p < 2; ++p) {
+                d_trackb_buf_[p] =
+                    static_cast<std::uint8_t*>(alloc_device_bytes(hetero_plan_.arena_page_bytes));
+                if (!d_trackb_buf_[p]) {
+                    return core::Status::NotSupported(
+                        "CUDA Track B double-buffer exceeds VRAM budget");
+                }
+                if (cudaHostAlloc(&h_pinned_trackb_[p], expert_blob_layout_.total_bytes,
+                                  cudaHostAllocDefault) != cudaSuccess) {
+                    return core::Status::InternalError(
+                        "Failed to allocate CUDA Track B pinned buffer");
+                }
+            }
+        }
+
+        const std::uint32_t L = cfg_.num_hidden_layers;
+        const std::uint32_t E = cfg_.num_experts;
+        const std::uint32_t H = cfg_.hidden_size;
+        const std::uint32_t I = cfg_.moe_intermediate_size;
+        const std::uint32_t G = cfg_.group_size;
+        const std::size_t total_exp = static_cast<std::size_t>(L) * E;
+
+        // Allocate ONE contiguous regular Host RAM blob for all experts (NO full-model cudaHostAlloc).
+        host_cold_blobs_.assign(total_exp * expert_blob_layout_.total_bytes + 256ULL, 0U);
+        host_cold_base_ = reinterpret_cast<std::uint8_t*>(
+            align_up(reinterpret_cast<std::uintptr_t>(host_cold_blobs_.data()), 256ULL));
+
+        const std::uint64_t raw_one_expert_bytes =
+            expert_blob_layout_.gate_w_bytes + expert_blob_layout_.up_w_bytes +
+            expert_blob_layout_.down_w_bytes + expert_blob_layout_.gate_s_bytes +
+            expert_blob_layout_.up_s_bytes + expert_blob_layout_.down_s_bytes +
+            expert_blob_layout_.gate_qz_bytes + expert_blob_layout_.up_qz_bytes +
+            expert_blob_layout_.down_qz_bytes;
+        const bool asym = (cfg_.quant_zero_mode == core::QuantZeroMode::AsymmetricPerGroup);
+
+        for (std::uint32_t l = 0; l < L; ++l) {
+            const std::string lp = "model.layers." + std::to_string(l);
+            auto& experts = handles_.layers[l].experts;
+            experts.resize(E);
+            for (std::uint32_t e = 0; e < E; ++e) {
+                const std::uint32_t exp_key = l * E + e;
+                std::uint8_t* dst =
+                    host_cold_base_ + static_cast<std::size_t>(exp_key) *
+                                          expert_blob_layout_.total_bytes;
+                const std::string ep = lp + ".mlp.experts." + std::to_string(e);
+                core::QuantZeroMode zm = cfg_.quant_zero_mode;
+                bool has_b = false;
+
+                if (auto st = unpack_quant_into_host(
+                        *active_loader_, ep + ".gate_proj", H, I, G, false,
+                        dst + expert_blob_layout_.gate_w_off,
+                        reinterpret_cast<std::uint16_t*>(dst + expert_blob_layout_.gate_s_off),
+                        asym ? (dst + expert_blob_layout_.gate_qz_off) : nullptr, nullptr, zm,
+                        has_b);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = unpack_quant_into_host(
+                        *active_loader_, ep + ".up_proj", H, I, G, false,
+                        dst + expert_blob_layout_.up_w_off,
+                        reinterpret_cast<std::uint16_t*>(dst + expert_blob_layout_.up_s_off),
+                        asym ? (dst + expert_blob_layout_.up_qz_off) : nullptr, nullptr, zm, has_b);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = unpack_quant_into_host(
+                        *active_loader_, ep + ".down_proj", I, H, G, false,
+                        dst + expert_blob_layout_.down_w_off,
+                        reinterpret_cast<std::uint16_t*>(dst + expert_blob_layout_.down_s_off),
+                        asym ? (dst + expert_blob_layout_.down_qz_off) : nullptr, nullptr, zm,
+                        has_b);
+                    !st.ok()) {
+                    return st;
+                }
+
+                auto cw_g = std::make_unique<CudaQuantLinearWeight>();
+                cw_g->in_features = H;
+                cw_g->out_features = I;
+                cw_g->group_size = G;
+                cw_g->zero_mode = zm;
+                cw_g->expert_key = static_cast<std::int32_t>(exp_key);
+
+                auto cw_u = std::make_unique<CudaQuantLinearWeight>();
+                cw_u->in_features = H;
+                cw_u->out_features = I;
+                cw_u->group_size = G;
+                cw_u->zero_mode = zm;
+                cw_u->expert_key = static_cast<std::int32_t>(exp_key);
+
+                auto cw_d = std::make_unique<CudaQuantLinearWeight>();
+                cw_d->in_features = I;
+                cw_d->out_features = H;
+                cw_d->group_size = G;
+                cw_d->zero_mode = zm;
+                cw_d->expert_key = static_cast<std::int32_t>(exp_key);
+
+                experts[e].gate_proj = {cw_g.get(), H, I, false};
+                experts[e].up_proj = {cw_u.get(), H, I, false};
+                experts[e].down_proj = {cw_d.get(), I, H, false};
+
+                quant_weights_.push_back(std::move(cw_g));
+                quant_weights_.push_back(std::move(cw_u));
+                quant_weights_.push_back(std::move(cw_d));
+            }
+            stats_.active_decode_weight_bytes +=
+                static_cast<std::uint64_t>(cfg_.num_experts_per_tok) * raw_one_expert_bytes;
+        }
+
+        if (auto st = cpu_cold_runner_.initialize(
+                max_batch_tokens, H, I, cfg_.num_experts_per_tok, G, opts_.profile_path,
+                opts_.cpu_threads_override);
+            !st.ok()) {
+            return st;
+        }
+
+        const std::size_t max_slots =
+            static_cast<std::size_t>(max_batch_tokens) * cfg_.num_experts_per_tok;
+        cold_slots_.reserve(max_slots);
+        cold_groups_.reserve(max_slots);
+        cpu_cold_specs_.reserve(max_slots);
+        pinned_arena_pages_this_step_.reserve(static_cast<std::size_t>(L) * max_slots * 2ULL);
+        hetero_miss_counts_.assign(total_exp, 0U);
+        return core::Status::Ok();
+    }
+
     bool resolve_scratch_offset(const void* ptr, std::size_t& out_off) const noexcept {
         if (!ptr || !host_scratch_base_ || !d_scratch_) {
             return false;
@@ -2351,8 +2992,21 @@ private:
         }
     }
 
+    void unpin_step_pages() noexcept {
+        for (std::uint32_t pid : pinned_arena_pages_this_step_) {
+            arena_.unpin_page(pid);
+        }
+        pinned_arena_pages_this_step_.clear();
+    }
+
     void reset_device_resources_only() noexcept {
         abort_active_step();
+        if (stream_) {
+            cudaStreamSynchronize(stream_);
+        }
+        if (stream_xfer_) {
+            cudaStreamSynchronize(stream_xfer_);
+        }
         destroy_graphs();
         quant_weights_.clear();
         for (void* p : owned_dev_ptrs_) {
@@ -2363,12 +3017,61 @@ private:
             cudaFreeHost(h_meta_pinned_);
             h_meta_pinned_ = nullptr;
         }
+        if (h_pinned_hetero_swap_) {
+            cudaFreeHost(h_pinned_hetero_swap_);
+            h_pinned_hetero_swap_ = nullptr;
+        }
+        for (int p = 0; p < 2; ++p) {
+            if (h_pinned_trackb_[p]) {
+                cudaFreeHost(h_pinned_trackb_[p]);
+                h_pinned_trackb_[p] = nullptr;
+            }
+            d_trackb_buf_[p] = nullptr;
+            if (ev_trackb_ready_[p]) {
+                cudaEventDestroy(ev_trackb_ready_[p]);
+                ev_trackb_ready_[p] = nullptr;
+            }
+            if (ev_trackb_compute_done_[p]) {
+                cudaEventDestroy(ev_trackb_compute_done_[p]);
+                ev_trackb_compute_done_[p] = nullptr;
+            }
+            trackb_compute_armed_[p] = false;
+        }
+        if (ev_router_ready_) {
+            cudaEventDestroy(ev_router_ready_);
+            ev_router_ready_ = nullptr;
+        }
+        if (ev_cpu_done_) {
+            cudaEventDestroy(ev_cpu_done_);
+            ev_cpu_done_ = nullptr;
+        }
+        if (stream_xfer_) {
+            cudaStreamDestroy(stream_xfer_);
+            stream_xfer_ = nullptr;
+        }
         d_scratch_ = nullptr;
         d_arena_ = nullptr;
         d_meta_ = nullptr;
+        d_hetero_swap_ = nullptr;
         d_sample_partials_ = nullptr;
         arena_ = core::UnifiedVramArena{};
-        budget_plan_ = core::ArenaBudgetPlan{};
+        hetero_plan_ = core::HeteroPlan{};
+        expert_blob_layout_ = core::ExpertBlobLayout{};
+        swap_layout_ = CudaHeteroSwapLayout{};
+        hetero_offload_active_ = false;
+        host_cold_blobs_.clear();
+        host_cold_blobs_.shrink_to_fit();
+        host_cold_base_ = nullptr;
+        cold_slots_.clear();
+        cold_groups_.clear();
+        cpu_cold_specs_.clear();
+        pinned_arena_pages_this_step_.clear();
+        hetero_miss_counts_.clear();
+        hetero_step_id_ = 0;
+        hetero_hot_hits_ = 0;
+        hetero_hot_misses_ = 0;
+        hetero_cpu_cold_evals_ = 0;
+        hetero_pcie_cold_h2d_bytes_ = 0;
         arena_kv_handles_.clear();
         slot_bound_blocks_.clear();
         allocated_vram_bytes_ = 0;
@@ -2388,6 +3091,7 @@ private:
     }
 
     void abort_active_step() noexcept {
+        unpin_step_pages();
         if ((capturing_body_ || capturing_head_) && stream_) {
             cudaGraph_t raw = nullptr;
             cudaStreamEndCapture(stream_, &raw);
@@ -2413,11 +3117,24 @@ private:
     bool device_ready_ = false;
     std::string init_error_;
     std::uint64_t vram_budget_bytes_ = 0;
+    std::uint32_t crossover_batch_size_ = 4;
     std::uint64_t allocated_vram_bytes_ = 0;
     std::uint64_t graph_replays_ = 0;
 
     cudaStream_t stream_ = nullptr;
+    cudaStream_t stream_xfer_ = nullptr;
+    cudaEvent_t ev_router_ready_ = nullptr;
+    cudaEvent_t ev_cpu_done_ = nullptr;
+    cudaEvent_t ev_trackb_ready_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_trackb_compute_done_[2] = {nullptr, nullptr};
+    bool trackb_compute_armed_[2] = {false, false};
     PinnedStagingRing staging_ring_;
+
+    struct ColdGroupSpan {
+        std::int32_t exp_key = -1;
+        std::uint32_t start = 0;
+        std::uint32_t count = 0;
+    };
 
     core::ModelConfig cfg_;
     core::ModelWeightHandles handles_;
@@ -2432,7 +3149,29 @@ private:
 
     std::uint8_t* d_scratch_ = nullptr;
     std::uint8_t* d_arena_ = nullptr;
-    core::ArenaBudgetPlan budget_plan_;
+    std::uint8_t* d_hetero_swap_ = nullptr;
+    void* h_pinned_hetero_swap_ = nullptr;
+    std::uint8_t* d_trackb_buf_[2] = {nullptr, nullptr};
+    void* h_pinned_trackb_[2] = {nullptr, nullptr};
+
+    core::HeteroPlan hetero_plan_;
+    core::ExpertBlobLayout expert_blob_layout_;
+    CudaHeteroSwapLayout swap_layout_;
+    bool hetero_offload_active_ = false;
+    std::vector<std::uint8_t> host_cold_blobs_;
+    std::uint8_t* host_cold_base_ = nullptr;
+    CpuColdExpertRunner cpu_cold_runner_;
+    std::vector<ColdSlotItem> cold_slots_;
+    std::vector<ColdGroupSpan> cold_groups_;
+    std::vector<CpuColdSlotSpec> cpu_cold_specs_;
+    std::vector<std::uint32_t> pinned_arena_pages_this_step_;
+    std::vector<std::uint32_t> hetero_miss_counts_;
+    std::uint64_t hetero_step_id_ = 0;
+    std::uint64_t hetero_hot_hits_ = 0;
+    std::uint64_t hetero_hot_misses_ = 0;
+    std::uint64_t hetero_cpu_cold_evals_ = 0;
+    std::uint64_t hetero_pcie_cold_h2d_bytes_ = 0;
+
     core::UnifiedVramArena arena_;
     std::vector<std::int32_t> arena_kv_handles_;
     std::vector<std::int32_t> slot_bound_blocks_;

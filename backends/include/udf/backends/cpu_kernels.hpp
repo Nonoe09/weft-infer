@@ -2,10 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "udf/core/hetero_planner.hpp"
 #include "udf/core/profile_schema.hpp"
+#include "udf/core/status.hpp"
 #include "udf/core/tensor_layout.hpp"
 
 namespace udf::backends {
@@ -128,5 +131,43 @@ const char* fp16_weights_f32_gemm_dispatch(const core::IsaCapabilities& isa,
                                            std::uint32_t cols,
                                            std::uint32_t row_begin,
                                            std::uint32_t row_end) noexcept;
+
+/// Cold expert descriptor referencing a single Host RAM ExpertBlobLayout instance.
+struct CpuColdSlotSpec {
+    std::uint32_t token_idx = 0;
+    float weight = 0.0f;
+    const std::uint8_t* expert_blob = nullptr;
+};
+
+/// Pre-allocated persistent CPU runner for Track A in-place cold MoE expert execution.
+/// Uses PersistentTeam with 2 barriers per layer and zero dynamic allocations during step().
+class CpuColdExpertRunner {
+public:
+    CpuColdExpertRunner();
+    ~CpuColdExpertRunner();
+    CpuColdExpertRunner(const CpuColdExpertRunner&) = delete;
+    CpuColdExpertRunner& operator=(const CpuColdExpertRunner&) = delete;
+
+    core::Status initialize(std::uint32_t max_batch_tokens,
+                            std::uint32_t hidden_size,
+                            std::uint32_t moe_inter_size,
+                            std::uint32_t top_k,
+                            std::uint32_t group_size,
+                            const std::string& profile_path,
+                            std::uint32_t threads_override = 0);
+
+    void evaluate_cold_experts_f16(const std::uint16_t* x_norm_f16,
+                                   std::uint32_t num_tokens,
+                                   const CpuColdSlotSpec* slots,
+                                   std::uint32_t num_slots,
+                                   const core::ExpertBlobLayout& layout,
+                                   std::uint16_t* out_accum_f16) noexcept;
+
+    [[nodiscard]] std::uint32_t active_threads() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 } // namespace udf::backends

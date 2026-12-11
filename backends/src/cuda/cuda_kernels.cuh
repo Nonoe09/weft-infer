@@ -182,13 +182,32 @@ void launch_moe_linear_indirect_w4a16(const std::uint32_t* w_u32,
                                       const CudaMoeQuantLinearParams& p,
                                       cudaStream_t stream);
 
+void launch_moe_arena_linear_w4a16(const void* arena_base,
+                                   const std::uint32_t* slot_base_off256,
+                                   std::size_t w_sub_off,
+                                   std::size_t sc_sub_off,
+                                   std::size_t qz_sub_off,
+                                   const void* x_f16,
+                                   void* y_f16,
+                                   const CudaMoeQuantLinearParams& p,
+                                   cudaStream_t stream);
+
 void launch_moe_weighted_reduce_f16(const void* expert_out_f16,
                                     const float* topk_weights,
                                     void* accum_out_f16,
                                     std::uint32_t num_tokens,
                                     std::uint32_t hidden_size,
                                     std::uint32_t top_k,
-                                    cudaStream_t stream);
+                                    cudaStream_t stream,
+                                    const std::uint32_t* active_slot_off256 = nullptr);
+
+void launch_moe_scatter_weighted_add_f16(const void* expert_out_f16,
+                                         const float* slot_weights,
+                                         const std::int32_t* dst_tok_indices,
+                                         void* accum_io_f16,
+                                         std::uint32_t num_rows,
+                                         std::uint32_t hidden_size,
+                                         cudaStream_t stream);
 
 void launch_moe_shared_gate_combine_f16(const void* hidden_f16,
                                         const float* gate_w_f32,

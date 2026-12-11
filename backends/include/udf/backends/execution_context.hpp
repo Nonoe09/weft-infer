@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "udf/core/forward_graph.hpp"
+#include "udf/core/hetero_planner.hpp"
 #include "udf/core/model_config.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/status.hpp"
@@ -60,6 +61,13 @@ struct ArenaTelemetry {
     std::uint32_t active_kv_blocks = 0;
     std::uint32_t peak_kv_blocks = 0;
     std::uint32_t hot_expert_capacity_slots = 0;
+    std::uint64_t hot_expert_hits = 0;
+    std::uint64_t hot_expert_misses = 0;
+    std::uint64_t arena_evictions = 0;
+    std::uint64_t cpu_cold_expert_evals = 0;
+    std::uint64_t pcie_cold_weight_h2d_bytes = 0;
+    core::HeteroModePolicy hetero_mode = core::HeteroModePolicy::Auto;
+    bool hetero_offload_active = false;
 };
 
 struct MetalSessionOptions {
@@ -77,6 +85,8 @@ struct CudaSessionOptions {
     bool enable_cuda_graphs = true;        // Capture/replay bucketed CUDA Graphs for B in {1,2,4,8}
     bool fuse_qkv_gate_up = true;          // Row-concatenate Q/K/V and Gate/Up at load time
     std::uint64_t vram_budget_bytes = 0;   // 0 = auto from profile.json; >0 clamps working set
+    core::HeteroModePolicy hetero_mode = core::HeteroModePolicy::Auto;
+    std::uint32_t cpu_threads_override = 0; // 0 = auto from profile.json / topology
 };
 
 /// Execution session interface bridging core::IKernelExecutor and backend weight ingestion.
