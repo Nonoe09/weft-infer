@@ -693,6 +693,8 @@ int main(int argc, char** argv) {
         }
         std::cerr << "kv_tier_swaps_out      : " << arena.kv_tier_swaps_out << "\n"
                   << "kv_tier_swaps_in       : " << arena.kv_tier_swaps_in << "\n"
+                  << "kv_vram_stage_hits     : " << arena.kv_vram_stage_hits << "\n"
+                  << "kv_ram_warm_hits       : " << arena.kv_ram_warm_hits << "\n"
                   << "kv_prefetch_hit_rate   : " << arena.kv_prefetch_hit_rate_pct << " %\n"
                   << "kv_disk_read_mb        : "
                   << (static_cast<double>(arena.kv_disk_read_bytes) / (1024.0 * 1024.0))

@@ -37,6 +37,8 @@ struct TieredKvRuntime {
 
     // Per-step scratch buffers (zero malloc in step()).
     std::uint64_t step_id = 0;
+    std::uint64_t prof_q_sync_ns = 0;
+    std::uint64_t prof_h2d_ns = 0;
     std::vector<std::int32_t> append_block_table;  // [max_seqs * max_blocks_per_seq]
     std::vector<std::int32_t> compact_block_table; // [max_seqs * (sink + stage + recent)]
     std::vector<std::int32_t> compact_seq_lens;    // [max_seqs]
@@ -44,6 +46,8 @@ struct TieredKvRuntime {
 
     std::vector<std::uint32_t> restore_lbs_tmp;
     std::vector<std::uint32_t> selected_lbs_tmp;
+    std::vector<std::uint32_t> dirty_stage_slots_tmp;
+    std::vector<float> mode_b_lb_scores_tmp;
     std::vector<std::uint8_t> offload_kv_raw_buf;  // [num_layers * 2 * k_or_v_block_bytes]
     std::vector<void*> k_ptrs_tmp;
     std::vector<void*> v_ptrs_tmp;
@@ -97,6 +101,7 @@ struct TieredKvRuntime {
         cfg.max_blocks_per_seq = max_blocks_per_seq;
         cfg.elem_bytes = elem_bytes;
         cfg.tier0_capacity_blocks = tier0_pool_slots;
+        cfg.tier0_stage_slots_per_layer = stage_slots_total;
         cfg.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
         cfg.sparse_mode = opts.kv_sparse_offload;
         cfg.sparse_topk_blocks = opts.kv_sparse_topk;
@@ -130,8 +135,10 @@ struct TieredKvRuntime {
         compact_block_table.assign(static_cast<std::size_t>(max_seqs) * compact_max_blocks, 0);
         compact_seq_lens.assign(max_seqs, 0);
 
-        restore_lbs_tmp.reserve(stage_cap_per_bank);
-        selected_lbs_tmp.reserve(stage_cap_per_bank);
+        restore_lbs_tmp.reserve(stage_slots_total);
+        selected_lbs_tmp.resize(stage_slots_total, 0U);
+        dirty_stage_slots_tmp.resize(stage_slots_total, 0U);
+        mode_b_lb_scores_tmp.assign(max_blocks_per_seq, 0.0f);
 
         const std::size_t half_b = mgr.raw_k_or_v_block_bytes();
         offload_kv_raw_buf.assign(static_cast<std::size_t>(num_layers) * 2ULL * half_b, 0U);
@@ -142,16 +149,18 @@ struct TieredKvRuntime {
             v_ptrs_tmp[l] = offload_kv_raw_buf.data() + (l * 2ULL + 1ULL) * half_b;
         }
 
-        stage_kv_raw_buf.assign(static_cast<std::size_t>(stage_cap_per_bank) * 2ULL * half_b, 0U);
-        stage_k_ptrs_tmp.resize(stage_cap_per_bank);
-        stage_v_ptrs_tmp.resize(stage_cap_per_bank);
-        for (std::uint32_t s = 0; s < stage_cap_per_bank; ++s) {
+        stage_kv_raw_buf.assign(static_cast<std::size_t>(stage_slots_total) * 2ULL * half_b, 0U);
+        stage_k_ptrs_tmp.resize(stage_slots_total);
+        stage_v_ptrs_tmp.resize(stage_slots_total);
+        for (std::uint32_t s = 0; s < stage_slots_total; ++s) {
             stage_k_ptrs_tmp[s] = stage_kv_raw_buf.data() + s * 2ULL * half_b;
             stage_v_ptrs_tmp[s] = stage_kv_raw_buf.data() + (s * 2ULL + 1ULL) * half_b;
         }
 
         q_f32_tmp.assign(static_cast<std::size_t>(num_q_heads) * head_dim, 0.0f);
         step_id = 0;
+        prof_q_sync_ns = 0;
+        prof_h2d_ns = 0;
         return core::Status::Ok();
     }
 
@@ -205,6 +214,40 @@ struct TieredKvRuntime {
             append_block_table[row + lb] = -1;
         }
         mgr.free_sequence(seq_slot);
+    }
+
+    std::uint32_t build_mode_b_compact_table_from_slots(std::uint32_t seq_slot,
+                                                        std::uint32_t true_seq_len,
+                                                        std::uint32_t block_size,
+                                                        const std::uint32_t* selected_stage_slots,
+                                                        std::uint32_t topk_cnt) noexcept {
+        const std::uint32_t total_blks = (true_seq_len + block_size - 1U) / block_size;
+        const std::size_t row_l = static_cast<std::size_t>(seq_slot) * cfg.max_blocks_per_seq;
+        const std::size_t row_c = static_cast<std::size_t>(seq_slot) * compact_max_blocks;
+        std::uint32_t out_n = 0;
+        if (total_blks == 0U) {
+            compact_seq_lens[seq_slot] = 0;
+            return 0;
+        }
+        const std::uint32_t last_lb = total_blks - 1U;
+        for (std::uint32_t lb = 0; lb < last_lb; ++lb) {
+            const std::int32_t p = logical_to_phys[row_l + lb];
+            if (p >= 0) {
+                compact_block_table[row_c + out_n++] = p;
+            }
+        }
+        for (std::uint32_t k = 0; k < topk_cnt; ++k) {
+            compact_block_table[row_c + out_n++] =
+                stage_phys_slots[selected_stage_slots[k]];
+        }
+        const std::int32_t p_tail = logical_to_phys[row_l + last_lb];
+        if (p_tail >= 0) {
+            compact_block_table[row_c + out_n++] = p_tail;
+        }
+        const std::uint32_t tail_valid = ((true_seq_len - 1U) % block_size) + 1U;
+        compact_seq_lens[seq_slot] =
+            static_cast<std::int32_t>((out_n > 0U) ? ((out_n - 1U) * block_size + tail_valid) : 0U);
+        return out_n;
     }
 
     std::uint32_t build_mode_b_compact_table(std::uint32_t seq_slot,
@@ -261,6 +304,13 @@ struct TieredKvRuntime {
         t.kv_disk_policy = disk_adapter.disk_tier_policy();
         t.kv_tiering_active = true;
         t.kv_sparse_active = s.sparse_active;
+        t.kv_vram_stage_hits = s.vram_stage_hits;
+        t.kv_ram_warm_hits = s.ram_warm_hits;
+        t.kv_prof_q_sync_ms = static_cast<double>(prof_q_sync_ns) / 1e6;
+        t.kv_prof_score_ms = static_cast<double>(s.prof_score_ns) / 1e6;
+        t.kv_prof_disk_io_ms = static_cast<double>(s.prof_disk_io_ns) / 1e6;
+        t.kv_prof_dequant_ms = static_cast<double>(s.prof_dequant_ns) / 1e6;
+        t.kv_prof_h2d_ms = static_cast<double>(prof_h2d_ns) / 1e6;
     }
 
 };

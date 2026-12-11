@@ -94,6 +94,13 @@ struct ArenaTelemetry {
     core::TierPolicy kv_disk_policy = core::TierPolicy::HotKvAllowed;
     bool kv_tiering_active = false;
     bool kv_sparse_active = false;
+    std::uint64_t kv_vram_stage_hits = 0;
+    std::uint64_t kv_ram_warm_hits = 0;
+    double kv_prof_q_sync_ms = 0.0;
+    double kv_prof_score_ms = 0.0;
+    double kv_prof_disk_io_ms = 0.0;
+    double kv_prof_dequant_ms = 0.0;
+    double kv_prof_h2d_ms = 0.0;
 };
 
 struct MetalSessionOptions {

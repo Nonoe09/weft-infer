@@ -917,17 +917,47 @@ public:
             const std::size_t q_read_b =
                 static_cast<std::size_t>(max_batch_tokens) * cfg_.num_attention_heads *
                 cfg_.head_dim * sizeof(std::uint16_t);
+            const std::size_t meta_offload_b =
+                (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8)
+                    ? (static_cast<std::size_t>(cfg_.num_hidden_layers) *
+                       tiered_kv_.mgr.page_meta_bytes_per_block())
+                    : 0ULL;
             const std::size_t bounce_kv_b =
-                static_cast<std::size_t>(
-                    std::max(cfg_.num_hidden_layers, tiered_kv_.stage_cap_per_bank)) *
+                static_cast<std::size_t>(std::max<std::uint32_t>(
+                    cfg_.num_hidden_layers, tiered_kv_.stage_slots_total)) *
                 kv_block_bytes;
-            h_kv_bounce_bytes_ = align_up(bounce_kv_b, 256ULL) + align_up(q_read_b, 256ULL);
+            h_kv_bounce_bytes_ = align_up(bounce_kv_b, 256ULL) + align_up(q_read_b, 256ULL) +
+                                 align_up(meta_offload_b, 256ULL);
             if (cudaHostAlloc(&h_kv_bounce_pinned_, h_kv_bounce_bytes_, cudaHostAllocDefault) !=
                 cudaSuccess) {
                 return core::Status::InternalError(
                     "Failed to allocate CUDA pinned KV tier bounce buffer");
             }
             h_q_readback_offset_ = align_up(bounce_kv_b, 256ULL);
+            h_meta_offload_offset_ = h_q_readback_offset_ + align_up(q_read_b, 256ULL);
+
+            if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
+                const std::size_t scores_cap = kv_plan_.max_blocks_per_seq;
+                const std::size_t scores_b = scores_cap * sizeof(float);
+                d_meta_scores_ = static_cast<float*>(alloc_device_bytes(scores_b));
+                if (d_meta_scores_ &&
+                    cudaHostAlloc(&h_meta_scores_pinned_, scores_b, cudaHostAllocDefault) ==
+                        cudaSuccess) {
+                    h_meta_scores_cap_floats_ = scores_cap;
+                    d_page_meta_stride_ = tiered_kv_.mgr.page_meta_bytes_per_block();
+                    d_page_meta_total_uids_ = tiered_kv_.mgr.total_uids();
+                    const std::size_t total_meta_b =
+                        static_cast<std::size_t>(cfg_.num_hidden_layers) *
+                        d_page_meta_total_uids_ * d_page_meta_stride_;
+                    if (total_meta_b > 0ULL) {
+                        d_page_meta_ = static_cast<std::uint8_t*>(alloc_device_bytes(total_meta_b));
+                        if (d_page_meta_) {
+                            d_page_meta_bytes_ = total_meta_b;
+                            cudaMemsetAsync(d_page_meta_, 0, total_meta_b, stream_);
+                        }
+                    }
+                }
+            }
 
             // Bind stage physical slots in Arena once at load so Mode A/B restore never OOMs.
             auto* off_ptr = reinterpret_cast<std::uint32_t*>(
@@ -1415,55 +1445,98 @@ public:
                 static_cast<std::size_t>(bank) * tiered_kv_.stage_cap_per_bank;
 
             if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
-                // Mode B: Readback tiny q_buf (~8 KB), run Top-K + L+1 speculative prefetch, upload deltas.
+                // Mode B: Score PageMetadata on GPU when d_page_meta_ is resident (eliminates
+                // per-layer q D2H + CPU scoring), fallback to pinned q D2H only if tight VRAM.
+                const std::uint32_t end_lb =
+                    std::min(total_blks, tiered_kv_.cfg.max_blocks_per_seq);
                 const std::uint32_t q_elems = num_q_heads * head_dim;
                 const std::size_t q_rep_off =
                     q_off + static_cast<std::size_t>(num_tokens - 1U) * q_elems *
                                 sizeof(std::uint16_t);
-                auto* h_q16 = reinterpret_cast<std::uint16_t*>(
-                    static_cast<std::uint8_t*>(h_kv_bounce_pinned_) + h_q_readback_offset_);
-                cudaMemcpyAsync(h_q16, d_scratch_ + q_rep_off, q_elems * sizeof(std::uint16_t),
-                                cudaMemcpyDeviceToHost, stream_);
-                if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-                    return abort_with(core::Status::InternalError("CUDA Mode B q_buf D2H failed"));
-                }
-                for (std::uint32_t i = 0; i < q_elems; ++i) {
-                    tiered_kv_.q_f32_tmp[i] = fp16_to_f32(h_q16[i]);
+                const float* ext_scores = nullptr;
+                if (d_page_meta_ && d_meta_scores_ && h_meta_scores_pinned_ &&
+                    end_lb <= h_meta_scores_cap_floats_ && end_lb > 0U) {
+                    const auto t_sc0 = std::chrono::steady_clock::now();
+                    const std::size_t seq_meta_off =
+                        (static_cast<std::size_t>(cur_layer_idx_) * d_page_meta_total_uids_ +
+                         static_cast<std::size_t>(seq_slot) *
+                             tiered_kv_.cfg.max_blocks_per_seq) *
+                        d_page_meta_stride_;
+                    cuda_kernels::launch_score_mode_b_metadata_f16(
+                        d_scratch_ + q_rep_off, d_page_meta_ + seq_meta_off, d_meta_scores_,
+                        end_lb, num_q_heads, num_kv_heads, head_dim, d_page_meta_stride_, stream_);
+                    cudaMemcpyAsync(h_meta_scores_pinned_, d_meta_scores_,
+                                    static_cast<std::size_t>(end_lb) * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream_);
+                    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                        return abort_with(
+                            core::Status::InternalError("CUDA Mode B GPU score sync failed"));
+                    }
+                    tiered_kv_.mgr.record_external_score_ns(static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t_sc0)
+                            .count()));
+                    ext_scores = h_meta_scores_pinned_;
+                } else {
+                    const auto t_q0 = std::chrono::steady_clock::now();
+                    auto* h_q16 = reinterpret_cast<std::uint16_t*>(
+                        static_cast<std::uint8_t*>(h_kv_bounce_pinned_) + h_q_readback_offset_);
+                    cudaMemcpyAsync(h_q16, d_scratch_ + q_rep_off,
+                                    q_elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost,
+                                    stream_);
+                    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                        return abort_with(
+                            core::Status::InternalError("CUDA Mode B q_buf D2H failed"));
+                    }
+                    for (std::uint32_t i = 0; i < q_elems; ++i) {
+                        tiered_kv_.q_f32_tmp[i] = fp16_to_f32(h_q16[i]);
+                    }
+                    tiered_kv_.prof_q_sync_ns += static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t_q0)
+                            .count());
                 }
 
                 auto* h_kv_pin = static_cast<std::uint8_t*>(h_kv_bounce_pinned_);
-                for (std::uint32_t k = 0; k < tiered_kv_.stage_cap_per_bank; ++k) {
-                    tiered_kv_.stage_k_ptrs_tmp[k] = h_kv_pin + static_cast<std::size_t>(k) * pair_b;
-                    tiered_kv_.stage_v_ptrs_tmp[k] =
-                        h_kv_pin + static_cast<std::size_t>(k) * pair_b + half_b;
+                for (std::uint32_t s = 0; s < tiered_kv_.stage_slots_total; ++s) {
+                    tiered_kv_.stage_k_ptrs_tmp[s] = h_kv_pin + static_cast<std::size_t>(s) * pair_b;
+                    tiered_kv_.stage_v_ptrs_tmp[s] =
+                        h_kv_pin + static_cast<std::size_t>(s) * pair_b + half_b;
                 }
                 std::uint32_t topk_cnt = 0;
-                tiered_kv_.selected_lbs_tmp.resize(tiered_kv_.stage_cap_per_bank);
-                if (auto st = tiered_kv_.mgr.resolve_mode_b_layer(
+                std::uint32_t dirty_cnt = 0;
+                if (auto st = tiered_kv_.mgr.resolve_mode_b_layer_cached(
                         seq_slot, cur_layer_idx_, total_blks, tiered_kv_.q_f32_tmp.data(),
                         num_q_heads, tiered_kv_.stage_k_ptrs_tmp.data(),
                         tiered_kv_.stage_v_ptrs_tmp.data(), tiered_kv_.selected_lbs_tmp.data(),
-                        topk_cnt);
+                        topk_cnt, tiered_kv_.dirty_stage_slots_tmp.data(), dirty_cnt, ext_scores);
                     !st.ok()) {
                     return abort_with(st);
                 }
 
-                for (std::uint32_t k = 0; k < topk_cnt; ++k) {
-                    const std::int32_t stage_phys = tiered_kv_.stage_phys_slots[bank_base + k];
+                const auto t_h2d0 = std::chrono::steady_clock::now();
+                for (std::uint32_t d = 0; d < dirty_cnt; ++d) {
+                    const std::uint32_t s = tiered_kv_.dirty_stage_slots_tmp[d];
+                    const std::int32_t stage_phys = tiered_kv_.stage_phys_slots[s];
                     const std::size_t h_idx =
                         static_cast<std::size_t>(cur_layer_idx_) * arena_kv_slots_per_layer_ +
                         static_cast<std::uint32_t>(stage_phys);
-                    const std::uint64_t arena_off =
-                        arena_.kv_block_offset_bytes(static_cast<std::uint32_t>(arena_kv_handles_[h_idx]));
+                    const std::uint64_t arena_off = arena_.kv_block_offset_bytes(
+                        static_cast<std::uint32_t>(arena_kv_handles_[h_idx]));
                     cudaMemcpyAsync(d_arena_ + arena_off,
-                                    h_kv_pin + static_cast<std::size_t>(k) * pair_b, pair_b,
+                                    h_kv_pin + static_cast<std::size_t>(s) * pair_b, pair_b,
                                     cudaMemcpyHostToDevice, stream_);
                 }
+                tiered_kv_.prof_h2d_ns += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t_h2d0)
+                        .count());
 
                 const std::size_t row_c =
                     static_cast<std::size_t>(seq_slot) * tiered_kv_.compact_max_blocks;
-                const std::uint32_t out_n = tiered_kv_.build_mode_b_compact_table(
-                    seq_slot, true_seq_len, block_size, bank_base, topk_cnt);
+                const std::uint32_t out_n = tiered_kv_.build_mode_b_compact_table_from_slots(
+                    seq_slot, true_seq_len, block_size, tiered_kv_.selected_lbs_tmp.data(),
+                    topk_cnt);
 
                 const std::size_t layer_cbt_off =
                     meta_layout_.compact_block_table_off +
@@ -3199,9 +3272,30 @@ private:
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {
             return core::Status::InternalError("CUDA KV D2H offload sync failed");
         }
-        return tiered_kv_.mgr.offload_block_from_tier0(
+        auto st = tiered_kv_.mgr.offload_block_from_tier0(
             seq_slot, lb, tiered_kv_.k_ptrs_tmp.data(), tiered_kv_.v_ptrs_tmp.data(),
             tiered_kv_.step_id);
+        if (!st.ok()) {
+            return st;
+        }
+        if (d_page_meta_ && tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
+            const std::size_t mb = d_page_meta_stride_;
+            const std::size_t uid =
+                static_cast<std::size_t>(seq_slot) * tiered_kv_.cfg.max_blocks_per_seq + lb;
+            auto* h_meta_stg =
+                static_cast<std::uint8_t*>(h_kv_bounce_pinned_) + h_meta_offload_offset_;
+            for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+                const std::uint8_t* src_m =
+                    tiered_kv_.mgr.layer_page_meta_ptr(l) + uid * mb;
+                std::memcpy(h_meta_stg + static_cast<std::size_t>(l) * mb, src_m, mb);
+                const std::size_t dst_off =
+                    (static_cast<std::size_t>(l) * d_page_meta_total_uids_ + uid) * mb;
+                cudaMemcpyAsync(d_page_meta_ + dst_off,
+                                h_meta_stg + static_cast<std::size_t>(l) * mb, mb,
+                                cudaMemcpyHostToDevice, stream_);
+            }
+        }
+        return core::Status::Ok();
     }
 
     void free_phys_block_arena_handles(std::int32_t phys_slot) noexcept {
@@ -3468,8 +3562,19 @@ private:
             cudaFreeHost(h_kv_bounce_pinned_);
             h_kv_bounce_pinned_ = nullptr;
         }
+        if (h_meta_scores_pinned_) {
+            cudaFreeHost(h_meta_scores_pinned_);
+            h_meta_scores_pinned_ = nullptr;
+        }
         h_kv_bounce_bytes_ = 0;
         h_q_readback_offset_ = 0;
+        h_meta_offload_offset_ = 0;
+        h_meta_scores_cap_floats_ = 0;
+        d_page_meta_ = nullptr;
+        d_page_meta_bytes_ = 0;
+        d_page_meta_total_uids_ = 0;
+        d_page_meta_stride_ = 0;
+        d_meta_scores_ = nullptr;
         tiered_kv_.reset();
         arena_kv_slots_per_layer_ = 0;
         for (int p = 0; p < 2; ++p) {
@@ -3628,6 +3733,14 @@ private:
     void* h_kv_bounce_pinned_ = nullptr;
     std::size_t h_kv_bounce_bytes_ = 0;
     std::size_t h_q_readback_offset_ = 0;
+    std::size_t h_meta_offload_offset_ = 0;
+    std::uint8_t* d_page_meta_ = nullptr;
+    std::size_t d_page_meta_bytes_ = 0;
+    std::uint32_t d_page_meta_total_uids_ = 0;
+    std::size_t d_page_meta_stride_ = 0;
+    float* d_meta_scores_ = nullptr;
+    float* h_meta_scores_pinned_ = nullptr;
+    std::size_t h_meta_scores_cap_floats_ = 0;
     std::uint32_t arena_kv_slots_per_layer_ = 0;
     std::vector<std::int32_t> arena_kv_handles_;
     std::vector<std::int32_t> slot_bound_blocks_;

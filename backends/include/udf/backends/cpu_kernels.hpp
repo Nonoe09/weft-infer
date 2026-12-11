@@ -132,6 +132,30 @@ const char* fp16_weights_f32_gemm_dispatch(const core::IsaCapabilities& isa,
                                            std::uint32_t row_begin,
                                            std::uint32_t row_end) noexcept;
 
+/// Precomputes q_sum[num_q_heads], q_pos[num_q_heads * head_dim], q_neg[num_q_heads * head_dim]
+/// for algebraic SIMD Mode B bounding-box metadata scoring.
+void prepare_mode_b_query_split(const float* q_heads_f32,
+                                std::uint32_t num_q_heads,
+                                std::uint32_t head_dim,
+                                float* out_q_sum,
+                                float* out_q_pos,
+                                float* out_q_neg) noexcept;
+
+/// Vectorized NEON/AVX2 upper-bound Mode B scoring over contiguous `[layer][uid]` metadata range
+/// `[lb_begin, lb_end)`. Writes `out_scores[lb]` for each block in `[lb_begin, lb_end)`.
+void score_mode_b_metadata_simd_range(const core::IsaCapabilities& isa,
+                                      const std::uint8_t* layer_meta_base,
+                                      std::size_t meta_stride_bytes,
+                                      std::uint32_t lb_begin,
+                                      std::uint32_t lb_end,
+                                      const float* q_sum,
+                                      const float* q_pos,
+                                      const float* q_neg,
+                                      std::uint32_t num_q_heads,
+                                      std::uint32_t num_kv_heads,
+                                      std::uint32_t head_dim,
+                                      float* out_scores) noexcept;
+
 /// Cold expert descriptor referencing a single Host RAM ExpertBlobLayout instance.
 struct CpuColdSlotSpec {
     std::uint32_t token_idx = 0;

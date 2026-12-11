@@ -1172,6 +1172,188 @@ const char* fp16_weights_f32_gemm_dispatch(const core::IsaCapabilities& isa,
 #endif
 }
 
+void prepare_mode_b_query_split(const float* q_heads_f32,
+                                std::uint32_t num_q_heads,
+                                std::uint32_t head_dim,
+                                float* out_q_sum,
+                                float* out_q_pos,
+                                float* out_q_neg) noexcept {
+    if (!q_heads_f32 || num_q_heads == 0U || head_dim == 0U) {
+        return;
+    }
+    for (std::uint32_t qh = 0; qh < num_q_heads; ++qh) {
+        const float* qv = q_heads_f32 + static_cast<std::size_t>(qh) * head_dim;
+        float* qp = out_q_pos + static_cast<std::size_t>(qh) * head_dim;
+        float* qn = out_q_neg + static_cast<std::size_t>(qh) * head_dim;
+        float sum = 0.0f;
+        for (std::uint32_t d = 0; d < head_dim; ++d) {
+            const float x = qv[d];
+            sum += x;
+            qp[d] = (x > 0.0f) ? x : 0.0f;
+            qn[d] = (x < 0.0f) ? x : 0.0f;
+        }
+        out_q_sum[qh] = sum;
+    }
+}
+
+void score_mode_b_metadata_simd_range(const core::IsaCapabilities& isa,
+                                      const std::uint8_t* layer_meta_base,
+                                      std::size_t meta_stride_bytes,
+                                      std::uint32_t lb_begin,
+                                      std::uint32_t lb_end,
+                                      const float* q_sum,
+                                      const float* q_pos,
+                                      const float* q_neg,
+                                      std::uint32_t num_q_heads,
+                                      std::uint32_t num_kv_heads,
+                                      std::uint32_t head_dim,
+                                      float* out_scores) noexcept {
+    if (!layer_meta_base || !out_scores || lb_begin >= lb_end || num_q_heads == 0U ||
+        num_kv_heads == 0U) {
+        return;
+    }
+    const std::uint32_t kv_dim = num_kv_heads * head_dim;
+    const std::uint32_t gqa = std::max<std::uint32_t>(1U, num_q_heads / num_kv_heads);
+    const std::size_t min_off =
+        static_cast<std::size_t>(num_kv_heads) * 2ULL * sizeof(std::uint16_t);
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)isa;
+    for (std::uint32_t lb = lb_begin; lb < lb_end; ++lb) {
+        const std::uint8_t* m = layer_meta_base + static_cast<std::size_t>(lb) * meta_stride_bytes;
+        const auto* off_f16 = reinterpret_cast<const std::uint16_t*>(m);
+        const auto* step_f16 = off_f16 + num_kv_heads;
+        const std::uint8_t* min_q = m + min_off;
+        const std::uint8_t* max_q = min_q + kv_dim;
+
+        float best = -1e30f;
+        for (std::uint32_t qh = 0; qh < num_q_heads; ++qh) {
+            const std::uint32_t kh = qh / gqa;
+            const float off_q = fast_fp16_load(off_f16 + kh);
+            const float step_q = fast_fp16_load(step_f16 + kh);
+            const float* qp = q_pos + static_cast<std::size_t>(qh) * head_dim;
+            const float* qn = q_neg + static_cast<std::size_t>(qh) * head_dim;
+            const std::uint8_t* mn = min_q + static_cast<std::size_t>(kh) * head_dim;
+            const std::uint8_t* mx = max_q + static_cast<std::size_t>(kh) * head_dim;
+
+            float32x4_t vp0 = vdupq_n_f32(0.0f);
+            float32x4_t vp1 = vdupq_n_f32(0.0f);
+            float32x4_t vn0 = vdupq_n_f32(0.0f);
+            float32x4_t vn1 = vdupq_n_f32(0.0f);
+            std::uint32_t d = 0;
+            for (; d + 8 <= head_dim; d += 8) {
+                const uint8x8_t mx_u8 = vld1_u8(mx + d);
+                const uint8x8_t mn_u8 = vld1_u8(mn + d);
+                const uint16x8_t mx_u16 = vmovl_u8(mx_u8);
+                const uint16x8_t mn_u16 = vmovl_u8(mn_u8);
+
+                const float32x4_t mx_f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(mx_u16)));
+                const float32x4_t mx_f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(mx_u16)));
+                const float32x4_t mn_f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(mn_u16)));
+                const float32x4_t mn_f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(mn_u16)));
+
+                vp0 = vfmaq_f32(vp0, vld1q_f32(qp + d), mx_f0);
+                vp1 = vfmaq_f32(vp1, vld1q_f32(qp + d + 4), mx_f1);
+                vn0 = vfmaq_f32(vn0, vld1q_f32(qn + d), mn_f0);
+                vn1 = vfmaq_f32(vn1, vld1q_f32(qn + d + 4), mn_f1);
+            }
+            float acc_p = vaddvq_f32(vaddq_f32(vp0, vp1));
+            float acc_n = vaddvq_f32(vaddq_f32(vn0, vn1));
+            for (; d < head_dim; ++d) {
+                acc_p += qp[d] * static_cast<float>(mx[d]);
+                acc_n += qn[d] * static_cast<float>(mn[d]);
+            }
+            const float s = off_q * q_sum[qh] + step_q * (acc_p + acc_n);
+            if (s > best) {
+                best = s;
+            }
+        }
+        out_scores[lb] = best;
+    }
+    return;
+#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+    if (isa.avx2 && __builtin_cpu_supports("fma")) {
+        auto run_avx2 = [&]() __attribute__((target("avx2,fma"))) {
+            for (std::uint32_t lb = lb_begin; lb < lb_end; ++lb) {
+                const std::uint8_t* m =
+                    layer_meta_base + static_cast<std::size_t>(lb) * meta_stride_bytes;
+                const auto* off_f16 = reinterpret_cast<const std::uint16_t*>(m);
+                const auto* step_f16 = off_f16 + num_kv_heads;
+                const std::uint8_t* min_q = m + min_off;
+                const std::uint8_t* max_q = min_q + kv_dim;
+
+                float best = -1e30f;
+                for (std::uint32_t qh = 0; qh < num_q_heads; ++qh) {
+                    const std::uint32_t kh = qh / gqa;
+                    const float off_q = fast_fp16_load(off_f16 + kh);
+                    const float step_q = fast_fp16_load(step_f16 + kh);
+                    const float* qp = q_pos + static_cast<std::size_t>(qh) * head_dim;
+                    const float* qn = q_neg + static_cast<std::size_t>(qh) * head_dim;
+                    const std::uint8_t* mn = min_q + static_cast<std::size_t>(kh) * head_dim;
+                    const std::uint8_t* mx = max_q + static_cast<std::size_t>(kh) * head_dim;
+
+                    __m256 vp = _mm256_setzero_ps();
+                    __m256 vn = _mm256_setzero_ps();
+                    std::uint32_t d = 0;
+                    for (; d + 8 <= head_dim; d += 8) {
+                        const __m128i mx8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(mx + d));
+                        const __m128i mn8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(mn + d));
+                        const __m256 mx_f = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(mx8));
+                        const __m256 mn_f = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(mn8));
+                        vp = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d), mx_f, vp);
+                        vn = _mm256_fmadd_ps(_mm256_loadu_ps(qn + d), mn_f, vn);
+                    }
+                    alignas(32) float tp[8], tn[8];
+                    _mm256_store_ps(tp, vp);
+                    _mm256_store_ps(tn, vn);
+                    float acc_p = tp[0] + tp[1] + tp[2] + tp[3] + tp[4] + tp[5] + tp[6] + tp[7];
+                    float acc_n = tn[0] + tn[1] + tn[2] + tn[3] + tn[4] + tn[5] + tn[6] + tn[7];
+                    for (; d < head_dim; ++d) {
+                        acc_p += qp[d] * static_cast<float>(mx[d]);
+                        acc_n += qn[d] * static_cast<float>(mn[d]);
+                    }
+                    const float s = off_q * q_sum[qh] + step_q * (acc_p + acc_n);
+                    if (s > best) {
+                        best = s;
+                    }
+                }
+                out_scores[lb] = best;
+            }
+        };
+        run_avx2();
+        return;
+    }
+#endif
+    (void)isa;
+    for (std::uint32_t lb = lb_begin; lb < lb_end; ++lb) {
+        const std::uint8_t* m = layer_meta_base + static_cast<std::size_t>(lb) * meta_stride_bytes;
+        const auto* off_f16 = reinterpret_cast<const std::uint16_t*>(m);
+        const auto* step_f16 = off_f16 + num_kv_heads;
+        const std::uint8_t* min_q = m + min_off;
+        const std::uint8_t* max_q = min_q + kv_dim;
+        float best = -1e30f;
+        for (std::uint32_t qh = 0; qh < num_q_heads; ++qh) {
+            const std::uint32_t kh = qh / gqa;
+            const float off_q = fast_fp16_load(off_f16 + kh);
+            const float step_q = fast_fp16_load(step_f16 + kh);
+            const float* qp = q_pos + static_cast<std::size_t>(qh) * head_dim;
+            const float* qn = q_neg + static_cast<std::size_t>(qh) * head_dim;
+            const std::uint8_t* mn = min_q + static_cast<std::size_t>(kh) * head_dim;
+            const std::uint8_t* mx = max_q + static_cast<std::size_t>(kh) * head_dim;
+            float ap = 0.0f, an = 0.0f;
+            for (std::uint32_t d = 0; d < head_dim; ++d) {
+                ap += qp[d] * static_cast<float>(mx[d]);
+                an += qn[d] * static_cast<float>(mn[d]);
+            }
+            const float s = off_q * q_sum[qh] + step_q * (ap + an);
+            if (s > best) {
+                best = s;
+            }
+        }
+        out_scores[lb] = best;
+    }
+}
+
 namespace {
 
 class CpuComputeBackend final : public IComputeBackend {

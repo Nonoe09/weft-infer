@@ -784,6 +784,13 @@ public:
                 blk_floats;
             cpu_kv_k_pool_.assign(total_pool_floats, 0.0f);
             cpu_kv_v_pool_.assign(total_pool_floats, 0.0f);
+            if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
+                mode_b_q_sum_.assign(cfg.num_attention_heads, 0.0f);
+                mode_b_q_pos_.assign(
+                    static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
+                mode_b_q_neg_.assign(
+                    static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
+            }
         }
         return core::Status::Ok();
     }
@@ -1144,27 +1151,62 @@ public:
                 const std::uint32_t true_seq_len = std::min<std::uint32_t>(
                     static_cast<std::uint32_t>(seq_lens[seq_slot]), pos_last + 1U);
                 const std::uint32_t total_blks = (true_seq_len + block_size - 1U) / block_size;
-                const std::uint32_t bank = cur_layer_idx_ & 1U;
-                const std::size_t bank_base = static_cast<std::size_t>(bank) * tiered_kv_.stage_cap_per_bank;
-                for (std::uint32_t k = 0; k < tiered_kv_.stage_cap_per_bank; ++k) {
-                    const std::size_t phys_s = static_cast<std::size_t>(
-                        tiered_kv_.stage_phys_slots[bank_base + k]);
-                    tiered_kv_.stage_k_ptrs_tmp[k] = kc_mut + phys_s * cpu_kv_half_block_floats_;
-                    tiered_kv_.stage_v_ptrs_tmp[k] = vc_mut + phys_s * cpu_kv_half_block_floats_;
+                for (std::uint32_t s = 0; s < tiered_kv_.stage_slots_total; ++s) {
+                    const std::size_t phys_s =
+                        static_cast<std::size_t>(tiered_kv_.stage_phys_slots[s]);
+                    tiered_kv_.stage_k_ptrs_tmp[s] = kc_mut + phys_s * cpu_kv_half_block_floats_;
+                    tiered_kv_.stage_v_ptrs_tmp[s] = vc_mut + phys_s * cpu_kv_half_block_floats_;
                 }
-                std::uint32_t topk_cnt = 0;
-                tiered_kv_.selected_lbs_tmp.resize(tiered_kv_.stage_cap_per_bank);
                 const float* q_rep = q_buf + static_cast<std::size_t>(num_tokens - 1U) *
                                                  num_q_heads * head_dim;
-                if (auto st = tiered_kv_.mgr.resolve_mode_b_layer(
+                const std::uint32_t end_lb =
+                    std::min(total_blks, tiered_kv_.cfg.max_blocks_per_seq);
+                const float* ext_scores = nullptr;
+                const std::uint8_t* layer_meta =
+                    tiered_kv_.mgr.layer_page_meta_ptr(cur_layer_idx_);
+                const std::size_t meta_stride = tiered_kv_.mgr.page_meta_bytes_per_block();
+                if (layer_meta && meta_stride > 0U && end_lb > 0U) {
+                    const auto t_sc0 = std::chrono::steady_clock::now();
+                    prepare_mode_b_query_split(q_rep, num_q_heads, head_dim,
+                                               mode_b_q_sum_.data(), mode_b_q_pos_.data(),
+                                               mode_b_q_neg_.data());
+                    const std::uint8_t* seq_meta =
+                        layer_meta + static_cast<std::size_t>(seq_slot) *
+                                         tiered_kv_.cfg.max_blocks_per_seq * meta_stride;
+                    float* scores_out = tiered_kv_.mode_b_lb_scores_tmp.data();
+                    const std::size_t chunk = std::max<std::size_t>(
+                        32U, ((end_lb / (std::max<std::uint32_t>(1U, active_threads_) * 2U)) +
+                              15U) &
+                                 ~std::size_t(15U));
+                    team_->parallel_for(
+                        end_lb,
+                        [&](std::size_t b0, std::size_t e0) {
+                            score_mode_b_metadata_simd_range(
+                                topo_.isa, seq_meta, meta_stride, static_cast<std::uint32_t>(b0),
+                                static_cast<std::uint32_t>(e0), mode_b_q_sum_.data(),
+                                mode_b_q_pos_.data(), mode_b_q_neg_.data(), num_q_heads,
+                                num_kv_heads, head_dim, scores_out);
+                        },
+                        chunk);
+                    tiered_kv_.mgr.record_external_score_ns(static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t_sc0)
+                            .count()));
+                    ext_scores = scores_out;
+                }
+                std::uint32_t topk_cnt = 0;
+                std::uint32_t dirty_cnt = 0;
+                if (auto st = tiered_kv_.mgr.resolve_mode_b_layer_cached(
                         seq_slot, cur_layer_idx_, total_blks, q_rep, num_q_heads,
                         tiered_kv_.stage_k_ptrs_tmp.data(), tiered_kv_.stage_v_ptrs_tmp.data(),
-                        tiered_kv_.selected_lbs_tmp.data(), topk_cnt);
+                        tiered_kv_.selected_lbs_tmp.data(), topk_cnt, nullptr, dirty_cnt,
+                        ext_scores);
                     !st.ok()) {
                     return st;
                 }
-                (void)tiered_kv_.build_mode_b_compact_table(seq_slot, true_seq_len, block_size,
-                                                           bank_base, topk_cnt);
+                (void)tiered_kv_.build_mode_b_compact_table_from_slots(
+                    seq_slot, true_seq_len, block_size, tiered_kv_.selected_lbs_tmp.data(),
+                    topk_cnt);
                 active_bt = tiered_kv_.compact_block_table.data();
                 active_seq_lens = tiered_kv_.compact_seq_lens.data();
                 active_bt_stride = tiered_kv_.compact_max_blocks;
@@ -1646,6 +1688,9 @@ private:
     core::SamplerScratch prealloc_sampler_;
     std::vector<float> prealloc_router_probs_;
     std::vector<float> prealloc_inv_freq_;
+    std::vector<float> mode_b_q_sum_;
+    std::vector<float> mode_b_q_pos_;
+    std::vector<float> mode_b_q_neg_;
     float cached_rope_theta_ = 0.0f;
 };
 

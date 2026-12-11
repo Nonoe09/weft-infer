@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -220,21 +221,37 @@ Status KvTierManager::initialize(const KvTierConfig& cfg, IKvDiskStore* disk_sto
         static_cast<std::size_t>(cfg_.num_kv_heads) * 2ULL * sizeof(std::uint16_t) +
         static_cast<std::size_t>(kv_dim) * 2ULL;
 
-    const std::size_t total_uids =
-        static_cast<std::size_t>(cfg_.max_seqs) * cfg_.max_blocks_per_seq;
+    total_uids_ = cfg_.max_seqs * cfg_.max_blocks_per_seq;
+    const std::size_t total_uids = total_uids_;
     records_.assign(total_uids, BlockRecord{});
 
     const std::uint64_t per_uid_ram_bytes =
         static_cast<std::uint64_t>(cfg_.num_layers) * disk_slot_bytes_;
+    std::uint64_t ram_warm_bytes = 0;
     if (cfg_.ram_kv_budget_bytes > 0) {
-        ram_capacity_slots_ =
-            static_cast<std::uint32_t>(cfg_.ram_kv_budget_bytes / per_uid_ram_bytes);
+        if (cfg_.sparse_mode == KvSparseOffloadMode::Int8 &&
+            cfg_.ram_kv_budget_bytes >= disk_slot_bytes_) {
+            // In Mode B, dedicate 75% of RAM KV budget to per-(layer,uid) hot Warm Cache
+            // and 25% to full-block Tier-1 RAM offload.
+            const std::uint64_t whole_budget = cfg_.ram_kv_budget_bytes / 4ULL;
+            ram_capacity_slots_ =
+                static_cast<std::uint32_t>(whole_budget / per_uid_ram_bytes);
+            ram_warm_bytes =
+                cfg_.ram_kv_budget_bytes -
+                static_cast<std::uint64_t>(ram_capacity_slots_) * per_uid_ram_bytes;
+        } else {
+            ram_capacity_slots_ =
+                static_cast<std::uint32_t>(cfg_.ram_kv_budget_bytes / per_uid_ram_bytes);
+        }
     } else {
         const std::uint64_t cap_default = 512ULL * 1024ULL * 1024ULL;
         const std::uint32_t auto_slots =
             static_cast<std::uint32_t>(std::max<std::uint64_t>(16ULL, cap_default / per_uid_ram_bytes));
         ram_capacity_slots_ =
             static_cast<std::uint32_t>(std::min<std::size_t>(total_uids, auto_slots));
+        if (cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
+            ram_warm_bytes = 128ULL * 1024ULL * 1024ULL;
+        }
     }
 
     if (ram_capacity_slots_ > 0) {
@@ -250,6 +267,42 @@ Status KvTierManager::initialize(const KvTierConfig& cfg, IKvDiskStore* disk_sto
 
     free_ram_slots_.resize(ram_capacity_slots_);
     ram_slot_owner_uid_.assign(ram_capacity_slots_, -1);
+
+    ram_warm_cap_ = static_cast<std::uint32_t>(ram_warm_bytes / disk_slot_bytes_);
+    if (ram_warm_cap_ > 0U) {
+        const std::size_t warm_total = static_cast<std::size_t>(ram_warm_cap_) * disk_slot_bytes_;
+        ram_warm_raw_buf_.assign(warm_total + kDiskAlignBytes, 0U);
+        aligned_ram_warm_base_ = reinterpret_cast<std::uint8_t*>(
+            align_up_sz(reinterpret_cast<std::uintptr_t>(ram_warm_raw_buf_.data()), kDiskAlignBytes));
+        std::uint32_t hcap = 8U;
+        while (hcap < ram_warm_cap_ * 2U) {
+            hcap <<= 1U;
+        }
+        ram_warm_hash_mask_ = hcap - 1U;
+        ram_warm_keys_.assign(ram_warm_cap_, ~0ULL);
+        ram_warm_stamp_.assign(ram_warm_cap_, 0ULL);
+        ram_warm_hash_keys_.assign(hcap, ~0ULL);
+        ram_warm_hash_slots_.assign(hcap, -1);
+    } else {
+        ram_warm_raw_buf_.clear();
+        aligned_ram_warm_base_ = nullptr;
+        ram_warm_hash_mask_ = 0U;
+        ram_warm_keys_.clear();
+        ram_warm_stamp_.clear();
+        ram_warm_hash_keys_.clear();
+        ram_warm_hash_slots_.clear();
+    }
+
+    stage_cache_slots_ = cfg_.tier0_stage_slots_per_layer;
+    if (stage_cache_slots_ > 0U) {
+        const std::size_t st_total =
+            static_cast<std::size_t>(cfg_.num_layers) * stage_cache_slots_;
+        stage_slot_uid_.assign(st_total, -1);
+        stage_slot_stamp_.assign(st_total, 0ULL);
+    } else {
+        stage_slot_uid_.clear();
+        stage_slot_stamp_.clear();
+    }
 
     free_disk_slots_.resize(total_uids);
 
@@ -288,11 +341,16 @@ Status KvTierManager::initialize(const KvTierConfig& cfg, IKvDiskStore* disk_sto
     }
     cand_scores_.reserve(cfg_.max_blocks_per_seq);
     exact_topk_tmp_.reserve(stage_bank_cap_);
+    miss_topk_idx_tmp_.reserve(stage_bank_cap_);
+    miss_stage_slots_tmp_.reserve(stage_bank_cap_);
     delta_indices_tmp_.reserve(stage_bank_cap_);
     delta_lbs_tmp_.reserve(stage_bank_cap_);
     io_reqs_tmp_.reserve(std::max<std::uint32_t>(cfg_.num_layers, stage_bank_cap_));
     tmp_k_f32_.assign(static_cast<std::size_t>(cfg_.block_size) * cfg_.head_dim, 0.0f);
     tmp_v_f32_.assign(static_cast<std::size_t>(cfg_.block_size) * cfg_.head_dim, 0.0f);
+    q_sum_tmp_.assign(256U, 0.0f);
+    q_pos_tmp_.assign(static_cast<std::size_t>(256U) * cfg_.head_dim, 0.0f);
+    q_neg_tmp_.assign(static_cast<std::size_t>(256U) * cfg_.head_dim, 0.0f);
 
     initialized_ = true;
     reset();
@@ -325,6 +383,19 @@ void KvTierManager::reset() noexcept {
     for (auto& pt : prev_topk_) {
         pt.clear();
     }
+    if (stage_cache_slots_ > 0U) {
+        std::fill(stage_slot_uid_.begin(), stage_slot_uid_.end(), -1);
+        std::fill(stage_slot_stamp_.begin(), stage_slot_stamp_.end(), 0ULL);
+        stage_lru_clock_ = 0ULL;
+    }
+    if (ram_warm_cap_ > 0U) {
+        std::fill(ram_warm_keys_.begin(), ram_warm_keys_.end(), ~0ULL);
+        std::fill(ram_warm_stamp_.begin(), ram_warm_stamp_.end(), 0ULL);
+        std::fill(ram_warm_hash_keys_.begin(), ram_warm_hash_keys_.end(), ~0ULL);
+        std::fill(ram_warm_hash_slots_.begin(), ram_warm_hash_slots_.end(), -1);
+        ram_warm_clock_ = 0ULL;
+        ram_warm_hand_ = 0U;
+    }
     stats_ = KvTierTelemetry{};
     stats_.sparse_active = (cfg_.sparse_mode == KvSparseOffloadMode::Int8);
     stats_.page_metadata_bytes = page_meta_buf_.size();
@@ -347,7 +418,8 @@ void KvTierManager::compress_block_int8_and_update_meta(std::uint32_t seq_slot,
     }
 
     const std::size_t uid = block_uid(seq_slot, lb);
-    const std::size_t meta_idx = (uid * cfg_.num_layers + layer) * meta_bytes_per_blk_;
+    const std::size_t meta_idx =
+        (static_cast<std::size_t>(layer) * total_uids_ + uid) * meta_bytes_per_blk_;
     std::uint8_t* m = page_meta_buf_.data() + meta_idx;
     auto* off_f16 = reinterpret_cast<std::uint16_t*>(m);
     auto* step_f16 = off_f16 + cfg_.num_kv_heads;
@@ -432,7 +504,8 @@ float KvTierManager::score_block_upper_bound(std::uint32_t seq_slot,
     const std::uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
     const std::uint32_t gqa = std::max<std::uint32_t>(1U, num_q_heads / cfg_.num_kv_heads);
 
-    const std::size_t meta_idx = (uid * cfg_.num_layers + layer) * meta_bytes_per_blk_;
+    const std::size_t meta_idx =
+        (static_cast<std::size_t>(layer) * total_uids_ + uid) * meta_bytes_per_blk_;
     const std::uint8_t* m = page_meta_buf_.data() + meta_idx;
     const auto* off_f16 = reinterpret_cast<const std::uint16_t*>(m);
     const auto* step_f16 = off_f16 + cfg_.num_kv_heads;
@@ -507,6 +580,16 @@ void KvTierManager::register_tier0_block(std::uint32_t seq_slot,
         --stats_.tier2_disk_blocks;
     }
     if (r.tier != KvResidencyTier::Tier0_Vram) {
+        ram_warm_erase_uid(block_uid(seq_slot, lb));
+        const std::int64_t t_uid = static_cast<std::int64_t>(block_uid(seq_slot, lb));
+        if (stage_cache_slots_ > 0U) {
+            for (std::size_t i = 0; i < stage_slot_uid_.size(); ++i) {
+                if (stage_slot_uid_[i] == t_uid) {
+                    stage_slot_uid_[i] = -1;
+                    stage_slot_stamp_[i] = 0ULL;
+                }
+            }
+        }
         r.tier = KvResidencyTier::Tier0_Vram;
         ++stats_.tier0_resident_blocks;
         stats_.peak_tier0_blocks = std::max(stats_.peak_tier0_blocks, stats_.tier0_resident_blocks);
@@ -873,6 +956,342 @@ void KvTierManager::free_sequence(std::uint32_t seq_slot) noexcept {
     for (auto& pt : prev_topk_) {
         pt.clear();
     }
+    invalidate_caches_for_seq(seq_slot);
+}
+
+const std::uint8_t* KvTierManager::layer_page_meta_ptr(std::uint32_t layer) const noexcept {
+    if (page_meta_buf_.empty() || layer >= cfg_.num_layers) {
+        return nullptr;
+    }
+    return page_meta_buf_.data() +
+           static_cast<std::size_t>(layer) * total_uids_ * meta_bytes_per_blk_;
+}
+
+std::size_t KvTierManager::layer_page_meta_bytes() const noexcept {
+    return page_meta_buf_.empty() ? 0ULL
+                                  : (static_cast<std::size_t>(total_uids_) * meta_bytes_per_blk_);
+}
+
+bool KvTierManager::is_block_cold_candidate(std::uint32_t seq_slot,
+                                            std::uint32_t lb,
+                                            std::uint32_t active_seq_blocks) const noexcept {
+    if (!initialized_ || seq_slot >= cfg_.max_seqs || lb >= cfg_.max_blocks_per_seq ||
+        is_block_pinned_in_tier0(seq_slot, lb, active_seq_blocks)) {
+        return false;
+    }
+    const auto t = records_[block_uid(seq_slot, lb)].tier;
+    return (t == KvResidencyTier::Tier1_Ram || t == KvResidencyTier::Tier2_Disk);
+}
+
+std::int32_t KvTierManager::stage_cache_find(std::uint32_t layer,
+                                             std::size_t uid) const noexcept {
+    if (stage_cache_slots_ == 0U || layer >= cfg_.num_layers) {
+        return -1;
+    }
+    const std::size_t base = static_cast<std::size_t>(layer) * stage_cache_slots_;
+    const std::int64_t key = static_cast<std::int64_t>(uid);
+    for (std::uint32_t s = 0; s < stage_cache_slots_; ++s) {
+        if (stage_slot_uid_[base + s] == key) {
+            return static_cast<std::int32_t>(s);
+        }
+    }
+    return -1;
+}
+
+void KvTierManager::stage_cache_touch(std::uint32_t layer, std::uint32_t slot_idx) noexcept {
+    const std::size_t idx = static_cast<std::size_t>(layer) * stage_cache_slots_ + slot_idx;
+    stage_slot_stamp_[idx] = ++stage_lru_clock_;
+}
+
+std::uint32_t KvTierManager::stage_cache_alloc_lru(std::uint32_t layer,
+                                                   std::size_t uid,
+                                                   std::uint64_t protect_mark) noexcept {
+    const std::size_t base = static_cast<std::size_t>(layer) * stage_cache_slots_;
+    std::uint32_t victim = 0U;
+    std::uint64_t best_stamp = 0xFFFFFFFFFFFFFFFFULL;
+    for (std::uint32_t s = 0; s < stage_cache_slots_; ++s) {
+        const std::size_t idx = base + s;
+        if (stage_slot_uid_[idx] < 0) {
+            victim = s;
+            break;
+        }
+        const std::uint64_t st = stage_slot_stamp_[idx];
+        if (st >= protect_mark) {
+            continue;
+        }
+        if (st < best_stamp) {
+            best_stamp = st;
+            victim = s;
+        }
+    }
+    const std::size_t vidx = base + victim;
+    stage_slot_uid_[vidx] = static_cast<std::int64_t>(uid);
+    stage_slot_stamp_[vidx] = ++stage_lru_clock_;
+    return victim;
+}
+
+void KvTierManager::invalidate_caches_for_seq(std::uint32_t seq_slot) noexcept {
+    const std::size_t lo = static_cast<std::size_t>(seq_slot) * cfg_.max_blocks_per_seq;
+    const std::size_t hi = lo + cfg_.max_blocks_per_seq;
+    if (stage_cache_slots_ > 0U) {
+        for (std::size_t i = 0; i < stage_slot_uid_.size(); ++i) {
+            const std::int64_t u = stage_slot_uid_[i];
+            if (u >= static_cast<std::int64_t>(lo) && u < static_cast<std::int64_t>(hi)) {
+                stage_slot_uid_[i] = -1;
+                stage_slot_stamp_[i] = 0ULL;
+            }
+        }
+    }
+    if (ram_warm_cap_ > 0U) {
+        for (std::uint32_t s = 0; s < ram_warm_cap_; ++s) {
+            const std::uint64_t k = ram_warm_keys_[s];
+            if (k != ~0ULL) {
+                const std::size_t u = static_cast<std::size_t>(k & 0xFFFFFFFFULL);
+                if (u >= lo && u < hi) {
+                    // Erase from open-addressed hash table via tombstone-free backward shift.
+                    std::uint32_t idx =
+                        static_cast<std::uint32_t>((k * 11400714819323198485ULL) >> 32) &
+                        ram_warm_hash_mask_;
+                    while (ram_warm_hash_keys_[idx] != ~0ULL && ram_warm_hash_keys_[idx] != k) {
+                        idx = (idx + 1U) & ram_warm_hash_mask_;
+                    }
+                    if (ram_warm_hash_keys_[idx] == k) {
+                        std::uint32_t cur = idx;
+                        for (;;) {
+                            std::uint32_t nxt = (cur + 1U) & ram_warm_hash_mask_;
+                            if (ram_warm_hash_keys_[nxt] == ~0ULL) {
+                                ram_warm_hash_keys_[cur] = ~0ULL;
+                                ram_warm_hash_slots_[cur] = -1;
+                                break;
+                            }
+                            const std::uint32_t ideal = static_cast<std::uint32_t>(
+                                (ram_warm_hash_keys_[nxt] * 11400714819323198485ULL) >> 32) &
+                                ram_warm_hash_mask_;
+                            const bool shift = (cur <= nxt) ? (ideal <= cur || ideal > nxt)
+                                                            : (ideal <= cur && ideal > nxt);
+                            if (shift) {
+                                ram_warm_hash_keys_[cur] = ram_warm_hash_keys_[nxt];
+                                ram_warm_hash_slots_[cur] = ram_warm_hash_slots_[nxt];
+                                cur = nxt;
+                            } else {
+                                nxt = (nxt + 1U) & ram_warm_hash_mask_;
+                                // Find next move or empty.
+                                ram_warm_hash_keys_[cur] = ~0ULL;
+                                ram_warm_hash_slots_[cur] = -1;
+                                break;
+                            }
+                        }
+                    }
+                    ram_warm_keys_[s] = ~0ULL;
+                    ram_warm_stamp_[s] = 0ULL;
+                }
+            }
+        }
+    }
+}
+
+std::int32_t KvTierManager::ram_warm_find(std::uint32_t layer,
+                                          std::size_t uid) const noexcept {
+    if (ram_warm_cap_ == 0U) {
+        return -1;
+    }
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(layer) << 32) | static_cast<std::uint64_t>(uid);
+    std::uint32_t idx =
+        static_cast<std::uint32_t>((key * 11400714819323198485ULL) >> 32) &
+        ram_warm_hash_mask_;
+    while (ram_warm_hash_keys_[idx] != ~0ULL) {
+        if (ram_warm_hash_keys_[idx] == key) {
+            return ram_warm_hash_slots_[idx];
+        }
+        idx = (idx + 1U) & ram_warm_hash_mask_;
+    }
+    return -1;
+}
+
+void KvTierManager::ram_warm_erase_uid(std::size_t uid) noexcept {
+    if (ram_warm_cap_ == 0U) {
+        return;
+    }
+    for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+        const std::int32_t slot = ram_warm_find(l, uid);
+        if (slot < 0) {
+            continue;
+        }
+        const std::uint64_t key = ram_warm_keys_[static_cast<std::size_t>(slot)];
+        ram_warm_keys_[static_cast<std::size_t>(slot)] = ~0ULL;
+        ram_warm_stamp_[static_cast<std::size_t>(slot)] = 0ULL;
+        std::uint32_t idx =
+            static_cast<std::uint32_t>((key * 11400714819323198485ULL) >> 32) &
+            ram_warm_hash_mask_;
+        while (ram_warm_hash_keys_[idx] != ~0ULL && ram_warm_hash_keys_[idx] != key) {
+            idx = (idx + 1U) & ram_warm_hash_mask_;
+        }
+        if (ram_warm_hash_keys_[idx] == key) {
+            ram_warm_hash_keys_[idx] = ~0ULL;
+            ram_warm_hash_slots_[idx] = -1;
+            // Re-insert contiguous cluster after erased slot to preserve linear probing.
+            std::uint32_t cur = (idx + 1U) & ram_warm_hash_mask_;
+            while (ram_warm_hash_keys_[cur] != ~0ULL) {
+                const std::uint64_t rk = ram_warm_hash_keys_[cur];
+                const std::int32_t rs = ram_warm_hash_slots_[cur];
+                ram_warm_hash_keys_[cur] = ~0ULL;
+                ram_warm_hash_slots_[cur] = -1;
+                std::uint32_t ins =
+                    static_cast<std::uint32_t>((rk * 11400714819323198485ULL) >> 32) &
+                    ram_warm_hash_mask_;
+                while (ram_warm_hash_keys_[ins] != ~0ULL) {
+                    ins = (ins + 1U) & ram_warm_hash_mask_;
+                }
+                ram_warm_hash_keys_[ins] = rk;
+                ram_warm_hash_slots_[ins] = rs;
+                cur = (cur + 1U) & ram_warm_hash_mask_;
+            }
+        }
+    }
+}
+
+void KvTierManager::ram_warm_insert(std::uint32_t layer,
+                                    std::size_t uid,
+                                    const std::uint8_t* src_payload) noexcept {
+    if (ram_warm_cap_ == 0U || !src_payload) {
+        return;
+    }
+    const std::int32_t existing = ram_warm_find(layer, uid);
+    if (existing >= 0) {
+        ram_warm_stamp_[static_cast<std::size_t>(existing)] = 1ULL;
+        return;
+    }
+    // Second-chance clock eviction over [0, ram_warm_cap_).
+    std::uint32_t victim = ram_warm_hand_;
+    for (std::uint32_t tries = 0; tries < ram_warm_cap_ * 2U; ++tries) {
+        if (ram_warm_keys_[victim] == ~0ULL || ram_warm_stamp_[victim] == 0ULL) {
+            break;
+        }
+        ram_warm_stamp_[victim] = 0ULL;
+        victim = (victim + 1U) % ram_warm_cap_;
+    }
+    ram_warm_hand_ = (victim + 1U) % ram_warm_cap_;
+
+    const std::uint64_t old_k = ram_warm_keys_[victim];
+    if (old_k != ~0ULL) {
+        std::uint32_t idx =
+            static_cast<std::uint32_t>((old_k * 11400714819323198485ULL) >> 32) &
+            ram_warm_hash_mask_;
+        while (ram_warm_hash_keys_[idx] != ~0ULL && ram_warm_hash_keys_[idx] != old_k) {
+            idx = (idx + 1U) & ram_warm_hash_mask_;
+        }
+        if (ram_warm_hash_keys_[idx] == old_k) {
+            ram_warm_hash_keys_[idx] = ~0ULL;
+            ram_warm_hash_slots_[idx] = -1;
+            std::uint32_t cur = (idx + 1U) & ram_warm_hash_mask_;
+            while (ram_warm_hash_keys_[cur] != ~0ULL) {
+                const std::uint64_t rk = ram_warm_hash_keys_[cur];
+                const std::int32_t rs = ram_warm_hash_slots_[cur];
+                ram_warm_hash_keys_[cur] = ~0ULL;
+                ram_warm_hash_slots_[cur] = -1;
+                std::uint32_t ins =
+                    static_cast<std::uint32_t>((rk * 11400714819323198485ULL) >> 32) &
+                    ram_warm_hash_mask_;
+                while (ram_warm_hash_keys_[ins] != ~0ULL) {
+                    ins = (ins + 1U) & ram_warm_hash_mask_;
+                }
+                ram_warm_hash_keys_[ins] = rk;
+                ram_warm_hash_slots_[ins] = rs;
+                cur = (cur + 1U) & ram_warm_hash_mask_;
+            }
+        }
+    }
+
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(layer) << 32) | static_cast<std::uint64_t>(uid);
+    ram_warm_keys_[victim] = key;
+    ram_warm_stamp_[victim] = 1ULL;
+    std::memcpy(aligned_ram_warm_base_ + static_cast<std::size_t>(victim) * disk_slot_bytes_,
+                src_payload, disk_slot_bytes_);
+
+    std::uint32_t ins =
+        static_cast<std::uint32_t>((key * 11400714819323198485ULL) >> 32) &
+        ram_warm_hash_mask_;
+    while (ram_warm_hash_keys_[ins] != ~0ULL) {
+        ins = (ins + 1U) & ram_warm_hash_mask_;
+    }
+    ram_warm_hash_keys_[ins] = key;
+    ram_warm_hash_slots_[ins] = static_cast<std::int32_t>(victim);
+}
+
+void KvTierManager::prepare_q_split(const float* q_heads_f32,
+                                    std::uint32_t num_q_heads) const noexcept {
+    if (!q_heads_f32 || num_q_heads == 0U || num_q_heads > 256U) {
+        return;
+    }
+    const std::uint32_t hd = cfg_.head_dim;
+    for (std::uint32_t qh = 0; qh < num_q_heads; ++qh) {
+        const float* qv = q_heads_f32 + static_cast<std::size_t>(qh) * hd;
+        float* qp = q_pos_tmp_.data() + static_cast<std::size_t>(qh) * hd;
+        float* qn = q_neg_tmp_.data() + static_cast<std::size_t>(qh) * hd;
+        float sum = 0.0f;
+        for (std::uint32_t d = 0; d < hd; ++d) {
+            const float x = qv[d];
+            sum += x;
+            qp[d] = (x > 0.0f) ? x : 0.0f;
+            qn[d] = (x < 0.0f) ? x : 0.0f;
+        }
+        q_sum_tmp_[qh] = sum;
+    }
+}
+
+float KvTierManager::score_uid_prepared(std::size_t uid,
+                                        std::uint32_t layer,
+                                        std::uint32_t num_q_heads) const noexcept {
+    if (page_meta_buf_.empty() || !records_[uid].has_page_meta) {
+        return 0.0f;
+    }
+    const std::uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
+    const std::uint32_t hd = cfg_.head_dim;
+    const std::uint32_t gqa = std::max<std::uint32_t>(1U, num_q_heads / cfg_.num_kv_heads);
+
+    const std::size_t meta_idx =
+        (static_cast<std::size_t>(layer) * total_uids_ + uid) * meta_bytes_per_blk_;
+    const std::uint8_t* m = page_meta_buf_.data() + meta_idx;
+    const auto* off_f16 = reinterpret_cast<const std::uint16_t*>(m);
+    const auto* step_f16 = off_f16 + cfg_.num_kv_heads;
+    const auto* min_q = m + static_cast<std::size_t>(cfg_.num_kv_heads) * 2ULL * sizeof(std::uint16_t);
+    const auto* max_q = min_q + kv_dim;
+
+    float best_head = -1e30f;
+    for (std::uint32_t qh = 0; qh < num_q_heads; ++qh) {
+        const std::uint32_t kh = qh / gqa;
+        const float off_q = fp16_to_f32(off_f16[kh]);
+        const float step_q = fp16_to_f32(step_f16[kh]);
+        const float* qp = q_pos_tmp_.data() + static_cast<std::size_t>(qh) * hd;
+        const float* qn = q_neg_tmp_.data() + static_cast<std::size_t>(qh) * hd;
+        const std::uint8_t* mn = min_q + static_cast<std::size_t>(kh) * hd;
+        const std::uint8_t* mx = max_q + static_cast<std::size_t>(kh) * hd;
+
+        float acc_pos = 0.0f;
+        float acc_neg = 0.0f;
+        for (std::uint32_t d = 0; d < hd; ++d) {
+            acc_pos += qp[d] * static_cast<float>(mx[d]);
+            acc_neg += qn[d] * static_cast<float>(mn[d]);
+        }
+        const float s = off_q * q_sum_tmp_[qh] + step_q * (acc_pos + acc_neg);
+        if (s > best_head) {
+            best_head = s;
+        }
+    }
+    return best_head;
+}
+
+void KvTierManager::decompress_payload(const std::uint8_t* src,
+                                       void* out_k,
+                                       void* out_v) const noexcept {
+    if (cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
+        decompress_block_int8(src, out_k, out_v);
+    } else {
+        std::memcpy(out_k, src, kv_half_block_bytes_);
+        std::memcpy(out_v, src + kv_half_block_bytes_, kv_half_block_bytes_);
+    }
 }
 
 Status KvTierManager::submit_mode_b_speculative_prefetch(std::uint32_t seq_slot,
@@ -907,9 +1326,13 @@ Status KvTierManager::submit_mode_b_speculative_prefetch(std::uint32_t seq_slot,
         if (lb >= cfg_.max_blocks_per_seq) {
             continue;
         }
-        const auto& r = records_[block_uid(seq_slot, lb)];
+        const std::size_t uid = block_uid(seq_slot, lb);
+        const auto& r = records_[uid];
         if (r.tier != KvResidencyTier::Tier2_Disk) {
             continue;
+        }
+        if (stage_cache_find(layer, uid) >= 0 || ram_warm_find(layer, uid) >= 0) {
+            continue; // Already cached in VRAM Staging or Tier-1 RAM Warm Cache!
         }
         const std::uint32_t slot_idx = static_cast<std::uint32_t>(io_reqs_tmp_.size());
         pb.lbs.push_back(lb);
@@ -951,17 +1374,23 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
 
     auto& pb = pending_layer_batches_[layer];
     if (pb.handle.valid()) {
+        const auto t_wait0 = std::chrono::steady_clock::now();
         if (auto st = disk_store_->wait_batch(pb.handle); !st.ok()) {
             pb.handle = KvDiskBatchHandle{};
             pb.lbs.clear();
             return st;
         }
+        stats_.prof_disk_io_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t_wait0)
+                .count());
         stats_.disk_read_bytes +=
             static_cast<std::uint64_t>(pb.handle.expected_count) * disk_slot_bytes_;
         pb.handle = KvDiskBatchHandle{};
     }
 
     // Score all cold (Tier-1 RAM or Tier-2 Disk) candidate middle blocks.
+    const auto t_sc0 = std::chrono::steady_clock::now();
     cand_scores_.clear();
     const std::uint32_t end_lb = std::min(active_seq_blocks, cfg_.max_blocks_per_seq);
     for (std::uint32_t lb = 0; lb < end_lb; ++lb) {
@@ -1009,11 +1438,16 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
     if (layer + 1U < cfg_.num_layers) {
         (void)submit_mode_b_speculative_prefetch(seq_slot, layer + 1U);
     }
+    stats_.prof_score_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_sc0)
+            .count());
 
     const std::uint32_t bank = layer & 1U;
     delta_indices_tmp_.clear();
     delta_lbs_tmp_.clear();
 
+    const auto t_dq0 = std::chrono::steady_clock::now();
     for (std::uint32_t k = 0; k < k_eff; ++k) {
         const std::uint32_t lb = exact_topk_tmp_[k];
         const auto& r = records_[block_uid(seq_slot, lb)];
@@ -1055,6 +1489,10 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
             delta_lbs_tmp_.push_back(lb);
         }
     }
+    stats_.prof_dequant_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_dq0)
+            .count());
 
     pb.lbs.clear();
 
@@ -1078,6 +1516,7 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
                 stage_bank_slot_ptr(bank, static_cast<std::uint32_t>(d)),
             });
         }
+        const auto t_dw0 = std::chrono::steady_clock::now();
         auto bres = disk_store_->submit_batch(io_reqs_tmp_.data(), io_reqs_tmp_.size());
         if (!bres.ok()) {
             return bres.status();
@@ -1085,9 +1524,14 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
         if (auto st = disk_store_->wait_batch(bres.value()); !st.ok()) {
             return st;
         }
+        stats_.prof_disk_io_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t_dw0)
+                .count());
         stats_.disk_read_bytes +=
             static_cast<std::uint64_t>(delta_lbs_tmp_.size()) * disk_slot_bytes_;
 
+        const auto t_dq1 = std::chrono::steady_clock::now();
         for (std::size_t d = 0; d < delta_indices_tmp_.size(); ++d) {
             const std::uint32_t k = delta_indices_tmp_[d];
             const std::uint8_t* src = stage_bank_slot_ptr(bank, static_cast<std::uint32_t>(d));
@@ -1099,6 +1543,258 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
             }
             ++stats_.swaps_in;
         }
+        stats_.prof_dequant_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t_dq1)
+                .count());
+    }
+
+    prev_topk_[layer].assign(exact_topk_tmp_.begin(), exact_topk_tmp_.end());
+    return Status::Ok();
+}
+
+Status KvTierManager::resolve_mode_b_layer_cached(std::uint32_t seq_slot,
+                                                   std::uint32_t layer,
+                                                   std::uint32_t active_seq_blocks,
+                                                   const float* q_heads_f32,
+                                                   std::uint32_t num_q_heads,
+                                                   void* const* stage_slot_k_ptrs,
+                                                   void* const* stage_slot_v_ptrs,
+                                                   std::uint32_t* out_topk_stage_slots,
+                                                   std::uint32_t& out_topk_count,
+                                                   std::uint32_t* out_dirty_stage_slots,
+                                                   std::uint32_t& out_dirty_count,
+                                                   const float* external_lb_scores) {
+    out_topk_count = 0;
+    out_dirty_count = 0;
+    if (!initialized_ || layer >= cfg_.num_layers) {
+        return Status::InvalidArgument("Invalid cached Mode B layer resolve call");
+    }
+
+    auto& pb = pending_layer_batches_[layer];
+    if (pb.handle.valid()) {
+        const auto t_wait0 = std::chrono::steady_clock::now();
+        if (auto st = disk_store_->wait_batch(pb.handle); !st.ok()) {
+            pb.handle = KvDiskBatchHandle{};
+            pb.lbs.clear();
+            return st;
+        }
+        stats_.prof_disk_io_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t_wait0)
+                .count());
+        stats_.disk_read_bytes +=
+            static_cast<std::uint64_t>(pb.handle.expected_count) * disk_slot_bytes_;
+        pb.handle = KvDiskBatchHandle{};
+    }
+
+    const auto t_sc0 = std::chrono::steady_clock::now();
+    cand_scores_.clear();
+    const std::uint32_t end_lb = std::min(active_seq_blocks, cfg_.max_blocks_per_seq);
+    if (!external_lb_scores) {
+        prepare_q_split(q_heads_f32, num_q_heads);
+    }
+    for (std::uint32_t lb = 0; lb < end_lb; ++lb) {
+        if (is_block_pinned_in_tier0(seq_slot, lb, active_seq_blocks)) {
+            continue;
+        }
+        const std::size_t uid = block_uid(seq_slot, lb);
+        const auto& r = records_[uid];
+        if (r.tier == KvResidencyTier::Tier1_Ram || r.tier == KvResidencyTier::Tier2_Disk) {
+            const float s = external_lb_scores ? external_lb_scores[lb]
+                                               : score_uid_prepared(uid, layer, num_q_heads);
+            cand_scores_.emplace_back(s, lb);
+        }
+    }
+
+    const std::uint32_t max_k = std::min(
+        cfg_.sparse_topk_blocks,
+        (stage_cache_slots_ > 0U) ? stage_cache_slots_ : stage_bank_cap_);
+    const std::uint32_t k_eff =
+        static_cast<std::uint32_t>(std::min<std::size_t>(max_k, cand_scores_.size()));
+    out_topk_count = k_eff;
+    if (k_eff == 0) {
+        pb.lbs.clear();
+        prev_topk_[layer].clear();
+        if (layer + 1U < cfg_.num_layers) {
+            (void)submit_mode_b_speculative_prefetch(seq_slot, layer + 1U);
+        }
+        return Status::Ok();
+    }
+
+    std::partial_sort(cand_scores_.begin(), cand_scores_.begin() + k_eff, cand_scores_.end(),
+                      [](const auto& a, const auto& b) {
+                          if (a.first != b.first) {
+                              return a.first > b.first;
+                          }
+                          return a.second < b.second;
+                      });
+
+    exact_topk_tmp_.clear();
+    for (std::uint32_t i = 0; i < k_eff; ++i) {
+        exact_topk_tmp_.push_back(cand_scores_[i].second);
+    }
+
+    // Check which Top-K blocks are already warm in Tier-0 Staging LRU before launching L+1 IO.
+    const std::uint64_t protect_mark = stage_lru_clock_ + 1ULL;
+    miss_topk_idx_tmp_.clear();
+    miss_stage_slots_tmp_.clear();
+    if (stage_cache_slots_ > 0U) {
+        for (std::uint32_t k = 0; k < k_eff; ++k) {
+            const std::size_t uid = block_uid(seq_slot, exact_topk_tmp_[k]);
+            const std::int32_t cached_slot = stage_cache_find(layer, uid);
+            if (cached_slot >= 0) {
+                const std::uint32_t s = static_cast<std::uint32_t>(cached_slot);
+                stage_cache_touch(layer, s);
+                out_topk_stage_slots[k] = s;
+                ++stats_.vram_stage_hits;
+                ++stats_.prefetch_hits;
+            } else {
+                miss_topk_idx_tmp_.push_back(k);
+            }
+        }
+        for (std::uint32_t m = 0; m < static_cast<std::uint32_t>(miss_topk_idx_tmp_.size()); ++m) {
+            const std::uint32_t k = miss_topk_idx_tmp_[m];
+            const std::size_t uid = block_uid(seq_slot, exact_topk_tmp_[k]);
+            const std::uint32_t s = stage_cache_alloc_lru(layer, uid, protect_mark);
+            miss_stage_slots_tmp_.push_back(s);
+            out_topk_stage_slots[k] = s;
+        }
+    } else {
+        for (std::uint32_t k = 0; k < k_eff; ++k) {
+            miss_topk_idx_tmp_.push_back(k);
+            miss_stage_slots_tmp_.push_back(k);
+            out_topk_stage_slots[k] = k;
+        }
+    }
+
+    // Overlap Layer L+1 speculative NVMe prefetch BEFORE checking/waiting on Layer L deltas.
+    if (layer + 1U < cfg_.num_layers) {
+        (void)submit_mode_b_speculative_prefetch(seq_slot, layer + 1U);
+    }
+    stats_.prof_score_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_sc0)
+            .count());
+
+    const std::uint32_t bank = layer & 1U;
+    delta_indices_tmp_.clear();
+    delta_lbs_tmp_.clear();
+
+    const auto t_dq0 = std::chrono::steady_clock::now();
+    for (std::size_t m = 0; m < miss_topk_idx_tmp_.size(); ++m) {
+        const std::uint32_t s = miss_stage_slots_tmp_[m];
+        const std::uint32_t lb = exact_topk_tmp_[miss_topk_idx_tmp_[m]];
+        const std::size_t uid = block_uid(seq_slot, lb);
+        const auto& r = records_[uid];
+
+        if (r.tier == KvResidencyTier::Tier1_Ram) {
+            decompress_payload(ram_slot_layer_ptr(r.tier1_ram_slot, layer),
+                               stage_slot_k_ptrs[s], stage_slot_v_ptrs[s]);
+            if (out_dirty_stage_slots) {
+                out_dirty_stage_slots[out_dirty_count++] = s;
+            }
+            ++stats_.prefetch_hits;
+            ++stats_.swaps_in;
+            continue;
+        }
+
+        const std::int32_t warm_slot = ram_warm_find(layer, uid);
+        if (warm_slot >= 0) {
+            const std::uint8_t* wsrc =
+                aligned_ram_warm_base_ + static_cast<std::size_t>(warm_slot) * disk_slot_bytes_;
+            ram_warm_stamp_[static_cast<std::size_t>(warm_slot)] = 1ULL;
+            decompress_payload(wsrc, stage_slot_k_ptrs[s], stage_slot_v_ptrs[s]);
+            if (out_dirty_stage_slots) {
+                out_dirty_stage_slots[out_dirty_count++] = s;
+            }
+            ++stats_.ram_warm_hits;
+            ++stats_.prefetch_hits;
+            ++stats_.swaps_in;
+            continue;
+        }
+
+        std::int32_t found_slot = -1;
+        for (std::uint32_t j = 0; j < static_cast<std::uint32_t>(pb.lbs.size()); ++j) {
+            if (pb.lbs[j] == lb) {
+                found_slot = static_cast<std::int32_t>(j);
+                break;
+            }
+        }
+        if (found_slot >= 0) {
+            const std::uint8_t* src =
+                stage_bank_slot_ptr(bank, static_cast<std::uint32_t>(found_slot));
+            ram_warm_insert(layer, uid, src);
+            decompress_payload(src, stage_slot_k_ptrs[s], stage_slot_v_ptrs[s]);
+            if (out_dirty_stage_slots) {
+                out_dirty_stage_slots[out_dirty_count++] = s;
+            }
+            ++stats_.prefetch_hits;
+            ++stats_.swaps_in;
+        } else {
+            ++stats_.prefetch_misses;
+            delta_indices_tmp_.push_back(s);
+            delta_lbs_tmp_.push_back(lb);
+        }
+    }
+    stats_.prof_dequant_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_dq0)
+            .count());
+
+    pb.lbs.clear();
+
+    if (!delta_lbs_tmp_.empty()) {
+        if (!disk_store_ || cfg_.disk_tier_policy == TierPolicy::SequentialSnapshotOnly) {
+            return Status::NotSupported(
+                "Disk store unavailable or rotational during Mode B delta read");
+        }
+        io_reqs_tmp_.clear();
+        for (std::size_t d = 0; d < delta_lbs_tmp_.size(); ++d) {
+            const std::uint32_t lb = delta_lbs_tmp_[d];
+            const auto& r = records_[block_uid(seq_slot, lb)];
+            const std::uint64_t off =
+                (static_cast<std::uint64_t>(r.tier2_disk_slot) * cfg_.num_layers + layer) *
+                disk_slot_bytes_;
+            io_reqs_tmp_.push_back(KvDiskIoReq{
+                static_cast<std::uint64_t>(d),
+                KvDiskOp::Read,
+                off,
+                disk_slot_bytes_,
+                stage_bank_slot_ptr(bank, static_cast<std::uint32_t>(d)),
+            });
+        }
+        const auto t_dw0 = std::chrono::steady_clock::now();
+        auto bres = disk_store_->submit_batch(io_reqs_tmp_.data(), io_reqs_tmp_.size());
+        if (!bres.ok()) {
+            return bres.status();
+        }
+        if (auto st = disk_store_->wait_batch(bres.value()); !st.ok()) {
+            return st;
+        }
+        stats_.prof_disk_io_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t_dw0)
+                .count());
+        stats_.disk_read_bytes +=
+            static_cast<std::uint64_t>(delta_lbs_tmp_.size()) * disk_slot_bytes_;
+
+        const auto t_dq1 = std::chrono::steady_clock::now();
+        for (std::size_t d = 0; d < delta_indices_tmp_.size(); ++d) {
+            const std::uint32_t s = delta_indices_tmp_[d];
+            const std::size_t uid = block_uid(seq_slot, delta_lbs_tmp_[d]);
+            const std::uint8_t* src = stage_bank_slot_ptr(bank, static_cast<std::uint32_t>(d));
+            ram_warm_insert(layer, uid, src);
+            decompress_payload(src, stage_slot_k_ptrs[s], stage_slot_v_ptrs[s]);
+            if (out_dirty_stage_slots) {
+                out_dirty_stage_slots[out_dirty_count++] = s;
+            }
+            ++stats_.swaps_in;
+        }
+        stats_.prof_dequant_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t_dq1)
+                .count());
     }
 
     prev_topk_[layer].assign(exact_topk_tmp_.begin(), exact_topk_tmp_.end());

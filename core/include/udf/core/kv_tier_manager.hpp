@@ -67,6 +67,7 @@ struct KvTierConfig {
     std::size_t elem_bytes = sizeof(std::uint16_t); // 2 (FP16) or 4 (FP32)
 
     std::uint32_t tier0_capacity_blocks = 0; // Total logical KV blocks keepable in Tier-0 VRAM
+    std::uint32_t tier0_stage_slots_per_layer = 0; // Persistent per-layer Mode B staging slots
     std::uint64_t ram_kv_budget_bytes = 0;   // 0 = auto/unconstrained, >0 caps Tier-1 Host RAM KV
     KvSparseOffloadMode sparse_mode = KvSparseOffloadMode::Off;
     std::uint32_t sparse_topk_blocks = 64;
@@ -90,6 +91,12 @@ struct KvTierTelemetry {
     std::uint32_t peak_tier0_blocks = 0;
     std::uint64_t page_metadata_bytes = 0;
     bool sparse_active = false;
+
+    std::uint64_t vram_stage_hits = 0;
+    std::uint64_t ram_warm_hits = 0;
+    std::uint64_t prof_score_ns = 0;
+    std::uint64_t prof_disk_io_ns = 0;
+    std::uint64_t prof_dequant_ns = 0;
 
     [[nodiscard]] double prefetch_hit_rate_pct() const noexcept {
         const std::uint64_t total = prefetch_hits + prefetch_misses;
@@ -249,6 +256,35 @@ public:
                                 std::uint32_t* out_topk_lbs,
                                 std::uint32_t& out_topk_count);
 
+    /// Cached Mode B resolver: checks persistent per-layer Tier-0 Staging LRU cache and Tier-1 RAM
+    /// Warm Cache BEFORE reading disk, returning staging slot indices `out_topk_stage_slots` in
+    /// `[0, tier0_stage_slots_per_layer)` and only newly-materialized `out_dirty_stage_slots`
+    /// needing H2D upload. Optionally accepts `external_lb_scores` [0..active_seq_blocks-1].
+    Status resolve_mode_b_layer_cached(std::uint32_t seq_slot,
+                                       std::uint32_t layer,
+                                       std::uint32_t active_seq_blocks,
+                                       const float* q_heads_f32,
+                                       std::uint32_t num_q_heads,
+                                       void* const* stage_slot_k_ptrs,
+                                       void* const* stage_slot_v_ptrs,
+                                       std::uint32_t* out_topk_stage_slots,
+                                       std::uint32_t& out_topk_count,
+                                       std::uint32_t* out_dirty_stage_slots,
+                                       std::uint32_t& out_dirty_count,
+                                       const float* external_lb_scores = nullptr);
+
+    /// Contiguous `[layer][uid]` Mode B PageMetadata inspection helpers for SIMD / GPU scoring.
+    [[nodiscard]] const std::uint8_t* layer_page_meta_ptr(std::uint32_t layer) const noexcept;
+    [[nodiscard]] std::size_t layer_page_meta_bytes() const noexcept;
+    [[nodiscard]] std::size_t page_meta_bytes_per_block() const noexcept {
+        return meta_bytes_per_blk_;
+    }
+    void record_external_score_ns(std::uint64_t ns) noexcept { stats_.prof_score_ns += ns; }
+    [[nodiscard]] std::uint32_t total_uids() const noexcept { return total_uids_; }
+    [[nodiscard]] bool is_block_cold_candidate(std::uint32_t seq_slot,
+                                               std::uint32_t lb,
+                                               std::uint32_t active_seq_blocks) const noexcept;
+
     /// Writes a contiguous `>= 4 MiB` 4 KiB-aligned sequential prefix snapshot (permitted on HDD).
     Status write_sequential_snapshot(const void* payload, std::size_t payload_bytes,
                                      std::uint64_t disk_offset = 0);
@@ -291,6 +327,26 @@ private:
     void release_ram_slot(std::int32_t ram_slot) noexcept;
     void release_disk_slot(std::int32_t disk_slot) noexcept;
 
+    [[nodiscard]] std::int32_t stage_cache_find(std::uint32_t layer,
+                                                std::size_t uid) const noexcept;
+    void stage_cache_touch(std::uint32_t layer, std::uint32_t slot_idx) noexcept;
+    std::uint32_t stage_cache_alloc_lru(std::uint32_t layer,
+                                        std::size_t uid,
+                                        std::uint64_t protect_mark) noexcept;
+    void invalidate_caches_for_seq(std::uint32_t seq_slot) noexcept;
+
+    [[nodiscard]] std::int32_t ram_warm_find(std::uint32_t layer, std::size_t uid) const noexcept;
+    void ram_warm_insert(std::uint32_t layer, std::size_t uid, const std::uint8_t* src_payload) noexcept;
+    void ram_warm_erase_uid(std::size_t uid) noexcept;
+
+    void prepare_q_split(const float* q_heads_f32, std::uint32_t num_q_heads) const noexcept;
+    [[nodiscard]] float score_uid_prepared(std::size_t uid,
+                                             std::uint32_t layer,
+                                             std::uint32_t num_q_heads) const noexcept;
+    void decompress_payload(const std::uint8_t* src,
+                            void* out_k,
+                            void* out_v) const noexcept;
+
     [[nodiscard]] std::uint8_t* ram_slot_layer_ptr(std::int32_t ram_slot,
                                                    std::uint32_t layer) noexcept {
         const std::size_t idx =
@@ -319,6 +375,7 @@ private:
     std::size_t disk_slot_bytes_ = 0; // align_up(payload, 4096)
     std::size_t meta_bytes_per_blk_ = 0;
     std::size_t quant_half_bytes_ = 0;
+    std::uint32_t total_uids_ = 0;
 
     std::vector<BlockRecord> records_; // [max_seqs * max_blocks_per_seq]
 
@@ -343,21 +400,44 @@ private:
     std::uint8_t* aligned_snap_stage_base_ = nullptr;
     std::size_t snap_stage_bytes_ = 0;
 
-    // Mode B resident quantized PageMetadata [max_seqs * max_blocks_per_seq * num_layers].
+    // Mode B resident quantized PageMetadata [num_layers][total_uids_] (contiguous per layer).
     // Per layer-block: [k_offset_f16 (num_kv_heads), k_scale_f16 (num_kv_heads),
     //                   k_min_q (kv_dim uint8), k_max_q (kv_dim uint8)].
     std::vector<std::uint8_t> page_meta_buf_;
+
+    // Mode B Tier-0 Staging LRU Cache [num_layers * stage_cache_slots_per_layer_].
+    std::uint32_t stage_cache_slots_ = 0;
+    std::uint64_t stage_lru_clock_ = 0;
+    std::vector<std::int64_t> stage_slot_uid_;
+    std::vector<std::uint64_t> stage_slot_stamp_;
+
+    // Mode B Tier-1 RAM Warm Cache (per-(layer, uid) LRU cache of Disk-read INT8 blocks).
+    std::uint32_t ram_warm_cap_ = 0;
+    std::uint32_t ram_warm_hash_mask_ = 0;
+    std::uint64_t ram_warm_clock_ = 0;
+    std::uint32_t ram_warm_hand_ = 0;
+    std::vector<std::uint8_t> ram_warm_raw_buf_;
+    std::uint8_t* aligned_ram_warm_base_ = nullptr;
+    std::vector<std::uint64_t> ram_warm_keys_; // (layer << 32) | uid; UINT64_MAX = free
+    std::vector<std::uint64_t> ram_warm_stamp_;
+    std::vector<std::uint64_t> ram_warm_hash_keys_;
+    std::vector<std::int32_t> ram_warm_hash_slots_;
 
     // Pre-allocated step scratch buffers (ZERO malloc during step).
     std::vector<PendingIoBatch> pending_layer_batches_; // [num_layers]
     std::vector<std::vector<std::uint32_t>> prev_topk_; // [num_layers][sparse_topk]
     std::vector<std::pair<float, std::uint32_t>> cand_scores_;
     std::vector<std::uint32_t> exact_topk_tmp_;
+    std::vector<std::uint32_t> miss_topk_idx_tmp_;
+    std::vector<std::uint32_t> miss_stage_slots_tmp_;
     std::vector<std::uint32_t> delta_indices_tmp_;
     std::vector<std::uint32_t> delta_lbs_tmp_;
     std::vector<KvDiskIoReq> io_reqs_tmp_;
     std::vector<float> tmp_k_f32_;
     std::vector<float> tmp_v_f32_;
+    mutable std::vector<float> q_sum_tmp_;
+    mutable std::vector<float> q_pos_tmp_;
+    mutable std::vector<float> q_neg_tmp_;
 
     KvTierTelemetry stats_{};
 };

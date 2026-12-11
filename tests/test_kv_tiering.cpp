@@ -1064,65 +1064,115 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
             assert(sess->copy_last_step_logits(oracle_logits.data(), cfg.vocab_size).ok());
         }
 
-        const std::filesystem::path dir = tmp_dir / "kv_mode_b_e2e";
-        std::filesystem::remove_all(dir);
-        udf::backends::CpuSessionOptions opts;
-        opts.max_seq_len = 256;
-        opts.max_seqs = 1;
-        opts.threads_override = 2;
-        opts.kv_tier.kv_cache_dir = dir.string();
-        opts.kv_tier.ram_kv_budget_bytes = 1;
-        opts.kv_tier.require_direct_io = false;
-        opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Int8;
-        opts.kv_tier.kv_sparse_topk = 6; // matches middle cold blocks [1..6]
-        opts.kv_tier.sink_blocks = 1;
-        opts.kv_tier.recent_window_blocks = 2;
+        auto verify_mode_b_e2e = [&](const char* label, const std::string& cache_subdir,
+                                     auto&& make_session_fn) {
+            const std::filesystem::path dir = tmp_dir / cache_subdir;
+            std::filesystem::remove_all(dir);
+            auto sess = make_session_fn(dir.string());
+            assert(sess && sess->load_from_safetensors(cfg, loader, 144).ok());
+            MvpEngine engine;
+            assert(engine.initialize(cfg, sess->model_weights(), sess.get(), 144, 1, 256).ok());
 
-        auto sess = udf::backends::create_cpu_execution_session(opts);
-        assert(sess && sess->load_from_safetensors(cfg, loader, 144).ok());
-        MvpEngine engine;
-        assert(engine.initialize(cfg, sess->model_weights(), sess.get(), 144, 1, 256).ok());
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            std::int32_t sampled = -1;
+            StepBatchInput pin{prompt.data(), ppos.data(), pseq.data(), 144, &last_idx, &zero, 1,
+                               nullptr, nullptr};
+            StepBatchOutput pout{&sampled, 1};
+            assert(engine.step(pin, sp, pout).ok());
+            // Swap middle blocks [1..6] out to INT8 Tier-2 Disk!
+            assert(sess->swap_out_kv_blocks(0, 1, 7).ok());
 
-        SamplingParams sp;
-        sp.temperature = 0.0f;
-        std::int32_t sampled = -1;
-        StepBatchInput pin{prompt.data(), ppos.data(), pseq.data(), 144, &last_idx, &zero, 1,
-                           nullptr, nullptr};
-        StepBatchOutput pout{&sampled, 1};
-        assert(engine.step(pin, sp, pout).ok());
-        // Swap middle blocks [1..6] out to INT8 Tier-2 Disk!
-        assert(sess->swap_out_kv_blocks(0, 1, 7).ok());
-
-        std::vector<float> got_logits(cfg.vocab_size, 0.0f);
-        std::size_t allocs = 0;
-        {
-            AllocationScopeGuard guard;
-            for (int step = 0; step < 3; ++step) {
-                const std::int32_t tok = sampled;
-                const std::int32_t dpos = static_cast<std::int32_t>(144 + step);
-                StepBatchInput din{&tok, &dpos, &zero, 1, &zero, &zero, 1, nullptr, nullptr};
-                StepBatchOutput dout{&sampled, 1};
-                assert(engine.step(din, sp, dout).ok());
-                if (step == 0) {
-                    assert(sess->copy_last_step_logits(got_logits.data(), cfg.vocab_size).ok());
+            std::vector<float> got_logits(cfg.vocab_size, 0.0f);
+            std::size_t allocs = 0;
+            std::uint64_t disk_after_step0 = 0;
+            {
+                AllocationScopeGuard guard;
+                for (int step = 0; step < 3; ++step) {
+                    const std::int32_t tok = sampled;
+                    const std::int32_t dpos = static_cast<std::int32_t>(144 + step);
+                    StepBatchInput din{&tok, &dpos, &zero, 1, &zero, &zero, 1, nullptr, nullptr};
+                    StepBatchOutput dout{&sampled, 1};
+                    assert(engine.step(din, sp, dout).ok());
+                    if (step == 0) {
+                        assert(sess->copy_last_step_logits(got_logits.data(), cfg.vocab_size).ok());
+                        disk_after_step0 = sess->arena_telemetry().kv_disk_read_bytes;
+                    }
                 }
+                allocs = guard.count();
             }
-            allocs = guard.count();
-        }
-        const double cos_sim = cosine_similarity(got_logits, oracle_logits);
-        const auto tel = sess->arena_telemetry();
-        std::cout << "  [CPU Mode B E2E] cos_sim=" << cos_sim
-                  << " prefetch_hit_rate=" << tel.kv_prefetch_hit_rate_pct << "%"
-                  << " swaps_out=" << tel.kv_tier_swaps_out
-                  << " disk_read_bytes=" << tel.kv_disk_read_bytes << " step_mallocs=" << allocs
-                  << "\n";
-        assert(allocs == 0);
-        assert(cos_sim > 0.99);
-        assert(tel.kv_tier_swaps_out >= 1);
-        assert(tel.kv_prefetch_hit_rate_pct > 0.0);
-        assert(tel.kv_disk_read_bytes > 0);
+            const double cos_sim = cosine_similarity(got_logits, oracle_logits);
+            const auto tel = sess->arena_telemetry();
+            std::cout << "  [" << label << " Mode B E2E] cos_sim=" << cos_sim
+                      << " prefetch_hit_rate=" << tel.kv_prefetch_hit_rate_pct << "%"
+                      << " vram_stage_hits=" << tel.kv_vram_stage_hits
+                      << " swaps_out=" << tel.kv_tier_swaps_out
+                      << " disk_read_bytes=" << tel.kv_disk_read_bytes
+                      << " (step0=" << disk_after_step0 << ")"
+                      << " step_mallocs=" << allocs << "\n";
+            assert(allocs == 0);
+            assert(cos_sim > 0.99);
+            assert(tel.kv_tier_swaps_out >= 1);
+            assert(tel.kv_prefetch_hit_rate_pct > 0.0);
+            assert(tel.kv_vram_stage_hits > 0);
+            assert(tel.kv_disk_read_bytes > 0);
+            // Warm Tier-0 Staging LRU must prevent redundant SSD reads on steps 1 & 2!
+            assert(tel.kv_disk_read_bytes == disk_after_step0);
 
-        std::filesystem::remove_all(dir);
+            std::filesystem::remove_all(dir);
+        };
+
+        verify_mode_b_e2e("CPU", "kv_mode_b_e2e_cpu", [&](const std::string& dir) {
+            udf::backends::CpuSessionOptions opts;
+            opts.max_seq_len = 256;
+            opts.max_seqs = 1;
+            opts.threads_override = 2;
+            opts.kv_tier.kv_cache_dir = dir;
+            opts.kv_tier.ram_kv_budget_bytes = 1;
+            opts.kv_tier.require_direct_io = false;
+            opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Int8;
+            opts.kv_tier.kv_sparse_topk = 6;
+            opts.kv_tier.sink_blocks = 1;
+            opts.kv_tier.recent_window_blocks = 2;
+            return udf::backends::create_cpu_execution_session(opts);
+        });
+
+        if (udf::backends::is_cuda_device_available()) {
+            verify_mode_b_e2e("CUDA", "kv_mode_b_e2e_cuda", [&](const std::string& dir) {
+                udf::backends::CudaSessionOptions opts;
+                opts.max_seq_len = 256;
+                opts.max_seqs = 1;
+                opts.kv_tier.kv_cache_dir = dir;
+                opts.kv_tier.ram_kv_budget_bytes = 1;
+                opts.kv_tier.require_direct_io = false;
+                opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Int8;
+                opts.kv_tier.kv_sparse_topk = 6;
+                opts.kv_tier.sink_blocks = 1;
+                opts.kv_tier.recent_window_blocks = 2;
+                return udf::backends::create_cuda_execution_session(opts);
+            });
+        } else {
+            std::cout << "  [SKIP] CUDA Mode B E2E test (no CUDA device)\n";
+        }
+
+        if (udf::backends::is_metal_device_available()) {
+            verify_mode_b_e2e("Metal", "kv_mode_b_e2e_metal", [&](const std::string& dir) {
+                udf::backends::MetalSessionOptions opts;
+                opts.max_seq_len = 256;
+                opts.max_seqs = 1;
+                opts.kv_tier.kv_cache_dir = dir;
+                opts.kv_tier.ram_kv_budget_bytes = 1;
+                opts.kv_tier.require_direct_io = false;
+                opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Int8;
+                opts.kv_tier.kv_sparse_topk = 6;
+                opts.kv_tier.sink_blocks = 1;
+                opts.kv_tier.recent_window_blocks = 2;
+                return udf::backends::create_metal_execution_session(opts);
+            });
+        } else {
+            std::cout << "  [SKIP] Metal Mode B E2E test (no Metal device)\n";
+        }
+
         std::filesystem::remove(st_path);
     }
 

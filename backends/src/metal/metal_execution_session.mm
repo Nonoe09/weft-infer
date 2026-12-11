@@ -1,13 +1,16 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "../cpu/cpu_thread_team.hpp"
 #include "metal_kernels_embedded.hpp"
+#include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/scratchpad.hpp"
 #include "udf/core/vram_arena.hpp"
+#include "udf/pal/sys_probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -807,6 +810,25 @@ public:
                             arena_.kv_block_offset_bytes(bres.value()) >> 8);
                     }
                 }
+                if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
+                    auto sys = pal::create_sys_probe();
+                    if (sys) {
+                        auto t_res = sys->probe_cpu_topology();
+                        if (t_res.ok()) {
+                            mode_b_topo_ = t_res.value();
+                        }
+                    }
+                    mode_b_threads_ = (mode_b_topo_.performance_cores > 0U)
+                                          ? mode_b_topo_.performance_cores
+                                          : std::max<std::uint32_t>(1U, mode_b_topo_.logical_cores);
+                    mode_b_team_ = std::make_unique<detail::PersistentTeam>(
+                        mode_b_threads_, sys.get(), mode_b_topo_.performance_cores > 0U);
+                    mode_b_q_sum_.assign(cfg.num_attention_heads, 0.0f);
+                    mode_b_q_pos_.assign(
+                        static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
+                    mode_b_q_neg_.assign(
+                        static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
+                }
             }
         }
         return core::Status::Ok();
@@ -1246,6 +1268,7 @@ public:
             auto* arena_base = reinterpret_cast<std::uint8_t*>(arena_buf_.contents);
 
             if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
+                const auto t_q0 = std::chrono::steady_clock::now();
                 if (auto st = flush_and_reopen_command_buffer(); !st.ok()) {
                     return abort_with(st);
                 }
@@ -1253,34 +1276,72 @@ public:
                 const auto* q_h16 = reinterpret_cast<const std::uint16_t*>(
                     static_cast<const std::uint8_t*>(scratch_buf_.contents) + q_off +
                     static_cast<std::size_t>(num_tokens - 1U) * q_elems * sizeof(std::uint16_t));
-                for (std::uint32_t i = 0; i < q_elems; ++i) {
-                    tiered_kv_.q_f32_tmp[i] = fp16_to_f32(q_h16[i]);
-                }
-                for (std::uint32_t k = 0; k < tiered_kv_.stage_cap_per_bank; ++k) {
-                    const std::int32_t stage_phys = tiered_kv_.stage_phys_slots[bank_base + k];
+                fp16_row_to_f32(q_h16, tiered_kv_.q_f32_tmp.data(), q_elems);
+                tiered_kv_.prof_q_sync_ns += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t_q0)
+                        .count());
+                for (std::uint32_t s = 0; s < tiered_kv_.stage_slots_total; ++s) {
+                    const std::int32_t stage_phys = tiered_kv_.stage_phys_slots[s];
                     const std::size_t h_idx =
                         static_cast<std::size_t>(cur_layer_idx_) * arena_kv_slots_per_layer_ +
                         static_cast<std::uint32_t>(stage_phys);
                     const std::uint64_t arena_off = arena_.kv_block_offset_bytes(
                         static_cast<std::uint32_t>(arena_kv_handles_[h_idx]));
-                    tiered_kv_.stage_k_ptrs_tmp[k] = arena_base + arena_off;
-                    tiered_kv_.stage_v_ptrs_tmp[k] = arena_base + arena_off + half_b;
+                    tiered_kv_.stage_k_ptrs_tmp[s] = arena_base + arena_off;
+                    tiered_kv_.stage_v_ptrs_tmp[s] = arena_base + arena_off + half_b;
+                }
+                const std::uint32_t end_lb =
+                    std::min(total_blks, tiered_kv_.cfg.max_blocks_per_seq);
+                const float* ext_scores = nullptr;
+                const std::uint8_t* layer_meta =
+                    tiered_kv_.mgr.layer_page_meta_ptr(cur_layer_idx_);
+                const std::size_t meta_stride = tiered_kv_.mgr.page_meta_bytes_per_block();
+                if (layer_meta && meta_stride > 0U && end_lb > 0U && mode_b_team_) {
+                    const auto t_sc0 = std::chrono::steady_clock::now();
+                    prepare_mode_b_query_split(tiered_kv_.q_f32_tmp.data(), num_q_heads, head_dim,
+                                               mode_b_q_sum_.data(), mode_b_q_pos_.data(),
+                                               mode_b_q_neg_.data());
+                    const std::uint8_t* seq_meta =
+                        layer_meta + static_cast<std::size_t>(seq_slot) *
+                                         tiered_kv_.cfg.max_blocks_per_seq * meta_stride;
+                    float* scores_out = tiered_kv_.mode_b_lb_scores_tmp.data();
+                    const std::size_t chunk = std::max<std::size_t>(
+                        32U, ((end_lb / (std::max<std::uint32_t>(1U, mode_b_threads_) * 2U)) +
+                              15U) &
+                                 ~std::size_t(15U));
+                    mode_b_team_->parallel_for(
+                        end_lb,
+                        [&](std::size_t b0, std::size_t e0) {
+                            score_mode_b_metadata_simd_range(
+                                mode_b_topo_.isa, seq_meta, meta_stride,
+                                static_cast<std::uint32_t>(b0), static_cast<std::uint32_t>(e0),
+                                mode_b_q_sum_.data(), mode_b_q_pos_.data(), mode_b_q_neg_.data(),
+                                num_q_heads, num_kv_heads, head_dim, scores_out);
+                        },
+                        chunk);
+                    tiered_kv_.mgr.record_external_score_ns(static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t_sc0)
+                            .count()));
+                    ext_scores = scores_out;
                 }
                 std::uint32_t topk_cnt = 0;
-                tiered_kv_.selected_lbs_tmp.resize(tiered_kv_.stage_cap_per_bank);
-                if (auto st = tiered_kv_.mgr.resolve_mode_b_layer(
+                std::uint32_t dirty_cnt = 0;
+                if (auto st = tiered_kv_.mgr.resolve_mode_b_layer_cached(
                         seq_slot, cur_layer_idx_, total_blks, tiered_kv_.q_f32_tmp.data(),
                         num_q_heads, tiered_kv_.stage_k_ptrs_tmp.data(),
                         tiered_kv_.stage_v_ptrs_tmp.data(), tiered_kv_.selected_lbs_tmp.data(),
-                        topk_cnt);
+                        topk_cnt, nullptr, dirty_cnt, ext_scores);
                     !st.ok()) {
                     return abort_with(st);
                 }
 
                 const std::size_t row_c =
                     static_cast<std::size_t>(seq_slot) * tiered_kv_.compact_max_blocks;
-                const std::uint32_t out_n = tiered_kv_.build_mode_b_compact_table(
-                    seq_slot, true_seq_len, block_size, bank_base, topk_cnt);
+                const std::uint32_t out_n = tiered_kv_.build_mode_b_compact_table_from_slots(
+                    seq_slot, true_seq_len, block_size, tiered_kv_.selected_lbs_tmp.data(),
+                    topk_cnt);
 
                 const NSUInteger layer_cbt_off =
                     meta_layout_.compact_block_table_off +
@@ -2744,6 +2805,12 @@ private:
     core::ArenaBudgetPlan budget_plan_;
     core::UnifiedVramArena arena_;
     TieredKvRuntime tiered_kv_;
+    core::CpuTopology mode_b_topo_;
+    std::uint32_t mode_b_threads_ = 1;
+    std::unique_ptr<detail::PersistentTeam> mode_b_team_;
+    std::vector<float> mode_b_q_sum_;
+    std::vector<float> mode_b_q_pos_;
+    std::vector<float> mode_b_q_neg_;
     std::uint32_t arena_kv_slots_per_layer_ = 0;
     std::vector<std::int32_t> arena_kv_handles_;
     std::vector<std::int32_t> slot_bound_blocks_;

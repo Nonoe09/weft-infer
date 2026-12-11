@@ -226,6 +226,16 @@ void launch_lm_head_fp16(const void* lm_head_w_f16,
                          std::uint32_t num_seqs,
                          cudaStream_t stream);
 
+void launch_score_mode_b_metadata_f16(const void* q_rep_f16,
+                                     const std::uint8_t* layer_meta_base,
+                                     float* out_scores_f32,
+                                     std::uint32_t end_lb,
+                                     std::uint32_t num_q_heads,
+                                     std::uint32_t num_kv_heads,
+                                     std::uint32_t head_dim,
+                                     std::size_t meta_stride_bytes,
+                                     cudaStream_t stream);
+
 void launch_sample_unified_f32(float* logits_f32,
                                const CudaSampleDynamicMeta* dyn_meta,
                                const std::int32_t* rep_histories,

@@ -2263,6 +2263,94 @@ void launch_lm_head_fp16(const void* lm_head_w_f16,
         logits_out_f32, vocab_size, hidden_size, num_seqs);
 }
 
+__global__ void score_mode_b_metadata_f16_kernel(const half* __restrict__ q_rep_f16,
+                                                 const std::uint8_t* __restrict__ layer_meta_base,
+                                                 float* __restrict__ out_scores,
+                                                 std::uint32_t end_lb,
+                                                 std::uint32_t num_q_heads,
+                                                 std::uint32_t num_kv_heads,
+                                                 std::uint32_t head_dim,
+                                                 std::size_t meta_stride_bytes) {
+    const std::uint32_t lb = blockIdx.x;
+    if (lb >= end_lb) {
+        return;
+    }
+    const std::uint8_t* m = layer_meta_base + static_cast<std::size_t>(lb) * meta_stride_bytes;
+    const half* off_f16 = reinterpret_cast<const half*>(m);
+    const half* step_f16 = off_f16 + num_kv_heads;
+    const std::uint8_t* min_q = m + static_cast<std::size_t>(num_kv_heads) * 2ULL * sizeof(half);
+    const std::uint8_t* max_q = min_q + static_cast<std::size_t>(num_kv_heads) * head_dim;
+
+    const std::uint32_t warp_id = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t gqa = (num_q_heads >= num_kv_heads && num_kv_heads > 0U)
+                                  ? (num_q_heads / num_kv_heads)
+                                  : 1U;
+
+    float best_warp = -1e30f;
+    for (std::uint32_t qh = warp_id; qh < num_q_heads; qh += 8U) {
+        const std::uint32_t kh = qh / gqa;
+        const half* q_ptr = q_rep_f16 + static_cast<std::size_t>(qh) * head_dim;
+        const std::uint8_t* mn_ptr = min_q + static_cast<std::size_t>(kh) * head_dim;
+        const std::uint8_t* mx_ptr = max_q + static_cast<std::size_t>(kh) * head_dim;
+
+        float q_sum = 0.0f;
+        float acc = 0.0f;
+        for (std::uint32_t d = lane; d < head_dim; d += 32U) {
+            const float qv = __half2float(__ldg(q_ptr + d));
+            const std::uint8_t bmin = __ldg(mn_ptr + d);
+            const std::uint8_t bmax = __ldg(mx_ptr + d);
+            q_sum += qv;
+            acc += qv * static_cast<float>((qv >= 0.0f) ? bmax : bmin);
+        }
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            q_sum += __shfl_down_sync(0xFFFFFFFFU, q_sum, delta);
+            acc += __shfl_down_sync(0xFFFFFFFFU, acc, delta);
+        }
+        if (lane == 0U) {
+            const float off_q = __half2float(__ldg(off_f16 + kh));
+            const float step_q = __half2float(__ldg(step_f16 + kh));
+            const float s = off_q * q_sum + step_q * acc;
+            if (s > best_warp) {
+                best_warp = s;
+            }
+        }
+    }
+
+    __shared__ float smem_warp_max[8];
+    if (lane == 0U) {
+        smem_warp_max[warp_id] = best_warp;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        const std::uint32_t active_w = (num_q_heads < 8U) ? num_q_heads : 8U;
+        float best = -1e30f;
+        for (std::uint32_t w = 0U; w < active_w; ++w) {
+            if (smem_warp_max[w] > best) {
+                best = smem_warp_max[w];
+            }
+        }
+        out_scores[lb] = best;
+    }
+}
+
+void launch_score_mode_b_metadata_f16(const void* q_rep_f16,
+                                     const std::uint8_t* layer_meta_base,
+                                     float* out_scores_f32,
+                                     std::uint32_t end_lb,
+                                     std::uint32_t num_q_heads,
+                                     std::uint32_t num_kv_heads,
+                                     std::uint32_t head_dim,
+                                     std::size_t meta_stride_bytes,
+                                     cudaStream_t stream) {
+    if (end_lb == 0U || num_q_heads == 0U || num_kv_heads == 0U || head_dim == 0U) {
+        return;
+    }
+    score_mode_b_metadata_f16_kernel<<<end_lb, 256, 0, stream>>>(
+        static_cast<const half*>(q_rep_f16), layer_meta_base, out_scores_f32, end_lb,
+        num_q_heads, num_kv_heads, head_dim, meta_stride_bytes);
+}
+
 void launch_sample_unified_f32(float* logits_f32,
                                const CudaSampleDynamicMeta* dyn_meta,
                                const std::int32_t* rep_histories,
