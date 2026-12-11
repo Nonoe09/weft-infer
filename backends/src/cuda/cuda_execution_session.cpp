@@ -910,6 +910,7 @@ public:
             tiered_kv_.active ? tiered_kv_.total_phys_slots : kv_plan_.num_blocks;
         arena_kv_handles_.assign(
             static_cast<std::size_t>(cfg_.num_hidden_layers) * arena_kv_slots_per_layer_, -1);
+        phys_blk_refcnt_.assign(arena_kv_slots_per_layer_, 0);
         slot_bound_blocks_.assign(
             static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
 
@@ -1296,8 +1297,9 @@ public:
                 max_slot = std::max(max_slot, static_cast<std::uint32_t>(token_seq_slots[t]));
             }
             const std::size_t pos_b = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
-            const std::size_t bt_b = static_cast<std::size_t>(max_slot + 1U) *
-                                     max_blocks_per_seq * sizeof(std::int32_t);
+            const std::size_t bt_rows = capturing_body_ ? kv_plan_.max_seqs : (max_slot + 1U);
+            const std::size_t bt_b =
+                bt_rows * static_cast<std::size_t>(max_blocks_per_seq) * sizeof(std::int32_t);
             std::memcpy(meta_host_ptr(meta_layout_.positions_off), positions, pos_b);
             std::memcpy(meta_host_ptr(meta_layout_.token_seq_slots_off), token_seq_slots, pos_b);
 
@@ -1393,8 +1395,9 @@ public:
             return abort_with(core::Status::NotSupported("CUDA paged attention supports head_dim <= 256"));
         }
         if (cur_layer_idx_ == 0) {
-            const std::size_t sl_b =
-                static_cast<std::size_t>(kv_max_seq_slots_this_step_) * sizeof(std::int32_t);
+            const std::size_t sl_rows =
+                capturing_body_ ? kv_plan_.max_seqs : kv_max_seq_slots_this_step_;
+            const std::size_t sl_b = sl_rows * sizeof(std::int32_t);
             std::memcpy(meta_host_ptr(meta_layout_.seq_lens_off), seq_lens, sl_b);
             if (!replaying_body_) {
                 cudaMemcpyAsync(d_meta_ + meta_layout_.seq_lens_off,
@@ -3364,10 +3367,76 @@ private:
                 }
             }
         }
+        std::fill(phys_blk_refcnt_.begin(), phys_blk_refcnt_.end(), 0);
         std::fill(slot_bound_blocks_.begin(), slot_bound_blocks_.end(), -1);
         if (tiered_kv_.active) {
             tiered_kv_.reset_all_sequences();
         }
+    }
+
+    void retain_kv_blocks(const std::int32_t* phys_blocks, std::uint32_t count) noexcept override {
+        if (!phys_blocks || tiered_kv_.active) {
+            return;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::int32_t blk = phys_blocks[i];
+            if (blk >= 0 && static_cast<std::size_t>(blk) < phys_blk_refcnt_.size()) {
+                ++phys_blk_refcnt_[static_cast<std::size_t>(blk)];
+            }
+        }
+    }
+
+    void release_kv_blocks(const std::int32_t* phys_blocks, std::uint32_t count) noexcept override {
+        if (!phys_blocks || tiered_kv_.active) {
+            return;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::int32_t blk = phys_blocks[i];
+            if (blk >= 0 && static_cast<std::size_t>(blk) < phys_blk_refcnt_.size()) {
+                auto& rc = phys_blk_refcnt_[static_cast<std::size_t>(blk)];
+                if (rc > 0) {
+                    --rc;
+                }
+                if (rc == 0) {
+                    free_phys_block_arena_handles(blk);
+                }
+            }
+        }
+    }
+
+    void unbind_kv_sequence_slot(std::uint32_t seq_slot) noexcept override {
+        if (seq_slot < kv_plan_.max_seqs) {
+            arena_free_slot_kv(seq_slot);
+        }
+    }
+
+    void rebind_kv_block(std::uint32_t seq_slot,
+                         std::uint32_t lb,
+                         std::int32_t new_phys_blk) noexcept override {
+        if (tiered_kv_.active || seq_slot >= kv_plan_.max_seqs ||
+            lb >= kv_plan_.max_blocks_per_seq) {
+            return;
+        }
+        const std::size_t slot_idx =
+            static_cast<std::size_t>(seq_slot) * kv_plan_.max_blocks_per_seq + lb;
+        const std::int32_t old_blk = slot_bound_blocks_[slot_idx];
+        if (old_blk == new_phys_blk) {
+            return;
+        }
+        if (old_blk >= 0 && static_cast<std::size_t>(old_blk) < phys_blk_refcnt_.size()) {
+            auto& rc = phys_blk_refcnt_[static_cast<std::size_t>(old_blk)];
+            if (rc > 0) {
+                --rc;
+            }
+            if (rc == 0) {
+                free_phys_block_arena_handles(old_blk);
+            }
+        }
+        if (new_phys_blk >= 0 &&
+            static_cast<std::size_t>(new_phys_blk) < phys_blk_refcnt_.size()) {
+            ++phys_blk_refcnt_[static_cast<std::size_t>(new_phys_blk)];
+        }
+        slot_bound_blocks_[slot_idx] = new_phys_blk;
     }
 
     void arena_free_slot_kv(std::uint32_t slot) noexcept {
@@ -3381,8 +3450,18 @@ private:
         for (std::uint32_t lb = 0; lb < kv_plan_.max_blocks_per_seq; ++lb) {
             const std::int32_t blk = slot_bound_blocks_[row_off + lb];
             if (blk >= 0) {
-                free_phys_block_arena_handles(blk);
                 slot_bound_blocks_[row_off + lb] = -1;
+                if (static_cast<std::size_t>(blk) < phys_blk_refcnt_.size()) {
+                    auto& rc = phys_blk_refcnt_[static_cast<std::size_t>(blk)];
+                    if (rc > 0) {
+                        --rc;
+                    }
+                    if (rc == 0) {
+                        free_phys_block_arena_handles(blk);
+                    }
+                } else {
+                    free_phys_block_arena_handles(blk);
+                }
             }
         }
     }
@@ -3477,13 +3556,26 @@ private:
             }
             const std::size_t slot_idx =
                 static_cast<std::size_t>(slot) * kv_plan_.max_blocks_per_seq + lb;
-            if (arena_kv_handles_[static_cast<std::uint32_t>(logical_blk)] < 0) {
-                if (auto st = alloc_phys_block_arena_handles(logical_blk); !st.ok()) {
-                    return st;
+            const std::int32_t old_blk = slot_bound_blocks_[slot_idx];
+            if (old_blk != logical_blk) {
+                if (old_blk >= 0 && static_cast<std::size_t>(old_blk) < phys_blk_refcnt_.size()) {
+                    auto& old_rc = phys_blk_refcnt_[static_cast<std::size_t>(old_blk)];
+                    if (old_rc > 0) {
+                        --old_rc;
+                    }
+                    if (old_rc == 0) {
+                        free_phys_block_arena_handles(old_blk);
+                    }
                 }
+                if (arena_kv_handles_[static_cast<std::uint32_t>(logical_blk)] < 0) {
+                    if (auto st = alloc_phys_block_arena_handles(logical_blk); !st.ok()) {
+                        return st;
+                    }
+                }
+                ++phys_blk_refcnt_[static_cast<std::size_t>(logical_blk)];
+                slot_bound_blocks_[slot_idx] = logical_blk;
                 out_dirty = true;
             }
-            slot_bound_blocks_[slot_idx] = logical_blk;
         }
         return core::Status::Ok();
     }
@@ -3629,6 +3721,7 @@ private:
         hetero_cpu_cold_evals_ = 0;
         hetero_pcie_cold_h2d_bytes_ = 0;
         arena_kv_handles_.clear();
+        phys_blk_refcnt_.clear();
         slot_bound_blocks_.clear();
         allocated_vram_bytes_ = 0;
         host_kv_latched_ = false;
@@ -3743,6 +3836,7 @@ private:
     std::size_t h_meta_scores_cap_floats_ = 0;
     std::uint32_t arena_kv_slots_per_layer_ = 0;
     std::vector<std::int32_t> arena_kv_handles_;
+    std::vector<std::int32_t> phys_blk_refcnt_;
     std::vector<std::int32_t> slot_bound_blocks_;
     std::uint8_t* d_meta_ = nullptr;
     void* h_meta_pinned_ = nullptr;

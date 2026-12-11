@@ -6,9 +6,11 @@ add_library(udf_core STATIC
     src/kv_tier_manager.cpp
     src/paged_kv_layout.cpp
     src/profile_schema.cpp
+    src/radix_cache.cpp
     src/roofline.cpp
     src/safetensors.cpp
     src/sampler.cpp
+    src/scheduler.cpp
     src/scratchpad.cpp
     src/tokenizer.cpp
     src/vram_arena.cpp

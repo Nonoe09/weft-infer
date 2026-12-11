@@ -42,6 +42,7 @@ Status PagedKvBlockAllocator::initialize(const PagedKvPoolPlan& plan) {
     block_size_ = plan.block_size;
 
     free_stack_.resize(plan.num_blocks);
+    block_refcounts_.assign(plan.num_blocks, 0U);
     block_table_.assign(static_cast<std::size_t>(max_seqs_) * max_blocks_per_seq_, -1);
     seq_lens_.assign(max_seqs_, 0);
     allocated_blocks_per_seq_.assign(max_seqs_, 0);
@@ -55,6 +56,7 @@ void PagedKvBlockAllocator::reset() {
         free_stack_[i] = static_cast<std::int32_t>(total - 1 - i);
     }
     free_top_ = total;
+    std::fill(block_refcounts_.begin(), block_refcounts_.end(), 0U);
     std::fill(block_table_.begin(), block_table_.end(), -1);
     std::fill(seq_lens_.begin(), seq_lens_.end(), 0);
     std::fill(allocated_blocks_per_seq_.begin(), allocated_blocks_per_seq_.end(), 0);
@@ -68,20 +70,97 @@ Status PagedKvBlockAllocator::ensure_capacity(std::uint32_t seq_slot, std::uint3
     if (needed_blocks > max_blocks_per_seq_) {
         return Status::InvalidArgument("Sequence exceeds max_blocks_per_seq");
     }
-    std::uint32_t cur_blocks = allocated_blocks_per_seq_[seq_slot];
-    if (needed_blocks <= cur_blocks) {
-        return Status::Ok();
+    std::int32_t* row = block_table_.data() + static_cast<std::size_t>(seq_slot) * max_blocks_per_seq_;
+    std::uint32_t missing = 0;
+    for (std::uint32_t lb = 0; lb < needed_blocks; ++lb) {
+        if (row[lb] < 0) {
+            ++missing;
+        }
     }
-    const std::uint32_t add = needed_blocks - cur_blocks;
-    if (add > free_top_) {
+    if (missing > free_top_) {
         return Status::NotFound("Out of paged KV physical blocks");
     }
-    std::int32_t* row = block_table_.data() + static_cast<std::size_t>(seq_slot) * max_blocks_per_seq_;
-    for (std::uint32_t i = 0; i < add; ++i) {
-        row[cur_blocks + i] = free_stack_[--free_top_];
+    for (std::uint32_t lb = 0; lb < needed_blocks; ++lb) {
+        if (row[lb] < 0) {
+            const std::int32_t phys = free_stack_[--free_top_];
+            row[lb] = phys;
+            if (phys >= 0 && static_cast<std::size_t>(phys) < block_refcounts_.size()) {
+                block_refcounts_[static_cast<std::size_t>(phys)] = 1U;
+            }
+        }
     }
-    allocated_blocks_per_seq_[seq_slot] = needed_blocks;
+    allocated_blocks_per_seq_[seq_slot] =
+        std::max(allocated_blocks_per_seq_[seq_slot], needed_blocks);
     return Status::Ok();
+}
+
+Status PagedKvBlockAllocator::attach_shared_block(std::uint32_t seq_slot,
+                                                  std::uint32_t logical_blk,
+                                                  std::int32_t shared_phys_blk) {
+    if (seq_slot >= max_seqs_ || logical_blk >= max_blocks_per_seq_ || shared_phys_blk < 0 ||
+        static_cast<std::size_t>(shared_phys_blk) >= block_refcounts_.size()) {
+        return Status::InvalidArgument("Invalid attach_shared_block arguments");
+    }
+    std::int32_t* row = block_table_.data() + static_cast<std::size_t>(seq_slot) * max_blocks_per_seq_;
+    if (row[logical_blk] == shared_phys_blk) {
+        return Status::Ok();
+    }
+    if (row[logical_blk] >= 0) {
+        (void)release_phys_block(row[logical_blk]);
+    }
+    row[logical_blk] = shared_phys_blk;
+    ++block_refcounts_[static_cast<std::size_t>(shared_phys_blk)];
+    allocated_blocks_per_seq_[seq_slot] =
+        std::max(allocated_blocks_per_seq_[seq_slot], logical_blk + 1U);
+    return Status::Ok();
+}
+
+Status PagedKvBlockAllocator::swap_block_to_shared(std::uint32_t seq_slot,
+                                                   std::uint32_t logical_blk,
+                                                   std::int32_t shared_phys_blk,
+                                                   std::int32_t& out_freed_dup_phys) {
+    out_freed_dup_phys = -1;
+    if (seq_slot >= max_seqs_ || logical_blk >= max_blocks_per_seq_ || shared_phys_blk < 0 ||
+        static_cast<std::size_t>(shared_phys_blk) >= block_refcounts_.size()) {
+        return Status::InvalidArgument("Invalid swap_block_to_shared arguments");
+    }
+    std::int32_t* row = block_table_.data() + static_cast<std::size_t>(seq_slot) * max_blocks_per_seq_;
+    const std::int32_t old_blk = row[logical_blk];
+    if (old_blk == shared_phys_blk) {
+        return Status::Ok();
+    }
+    if (old_blk >= 0 && release_phys_block(old_blk)) {
+        out_freed_dup_phys = old_blk;
+    }
+    row[logical_blk] = shared_phys_blk;
+    ++block_refcounts_[static_cast<std::size_t>(shared_phys_blk)];
+    allocated_blocks_per_seq_[seq_slot] =
+        std::max(allocated_blocks_per_seq_[seq_slot], logical_blk + 1U);
+    return Status::Ok();
+}
+
+void PagedKvBlockAllocator::retain_phys_block(std::int32_t phys_blk) noexcept {
+    if (phys_blk >= 0 && static_cast<std::size_t>(phys_blk) < block_refcounts_.size()) {
+        ++block_refcounts_[static_cast<std::size_t>(phys_blk)];
+    }
+}
+
+bool PagedKvBlockAllocator::release_phys_block(std::int32_t phys_blk) noexcept {
+    if (phys_blk < 0 || static_cast<std::size_t>(phys_blk) >= block_refcounts_.size()) {
+        return false;
+    }
+    auto& rc = block_refcounts_[static_cast<std::size_t>(phys_blk)];
+    if (rc == 0U) {
+        return false;
+    }
+    --rc;
+    if (rc == 0U) {
+        if (free_top_ < free_stack_.size()) {
+            free_stack_[free_top_++] = phys_blk;
+        }
+        return true;
+    }
+    return false;
 }
 
 void PagedKvBlockAllocator::set_seq_len(std::uint32_t seq_slot, std::uint32_t seq_len) noexcept {
@@ -91,19 +170,46 @@ void PagedKvBlockAllocator::set_seq_len(std::uint32_t seq_slot, std::uint32_t se
 }
 
 void PagedKvBlockAllocator::free_sequence(std::uint32_t seq_slot) noexcept {
+    std::uint32_t dummy_count = 0;
+    free_sequence_releasing(seq_slot, nullptr, 0U, dummy_count);
+}
+
+void PagedKvBlockAllocator::free_sequence_releasing(std::uint32_t seq_slot,
+                                                    std::int32_t* out_freed_zero_ref,
+                                                    std::uint32_t max_out,
+                                                    std::uint32_t& out_count) noexcept {
+    out_count = 0;
     if (seq_slot >= max_seqs_) {
         return;
     }
     std::int32_t* row = block_table_.data() + static_cast<std::size_t>(seq_slot) * max_blocks_per_seq_;
     const std::uint32_t count = allocated_blocks_per_seq_[seq_slot];
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (row[i] >= 0 && free_top_ < free_stack_.size()) {
-            free_stack_[free_top_++] = row[i];
-            row[i] = -1;
+        const std::int32_t blk = row[i];
+        row[i] = -1;
+        if (blk >= 0 && release_phys_block(blk)) {
+            if (out_freed_zero_ref && out_count < max_out) {
+                out_freed_zero_ref[out_count++] = blk;
+            }
         }
     }
     allocated_blocks_per_seq_[seq_slot] = 0;
     seq_lens_[seq_slot] = 0;
+}
+
+std::int32_t PagedKvBlockAllocator::block_id(std::uint32_t seq_slot,
+                                             std::uint32_t logical_blk) const noexcept {
+    if (seq_slot >= max_seqs_ || logical_blk >= max_blocks_per_seq_) {
+        return -1;
+    }
+    return block_table_[static_cast<std::size_t>(seq_slot) * max_blocks_per_seq_ + logical_blk];
+}
+
+std::uint32_t PagedKvBlockAllocator::block_refcount(std::int32_t phys_blk) const noexcept {
+    if (phys_blk < 0 || static_cast<std::size_t>(phys_blk) >= block_refcounts_.size()) {
+        return 0U;
+    }
+    return block_refcounts_[static_cast<std::size_t>(phys_blk)];
 }
 
 std::uint32_t PagedKvBlockAllocator::seq_len(std::uint32_t seq_slot) const noexcept {

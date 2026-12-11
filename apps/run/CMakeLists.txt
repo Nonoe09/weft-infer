@@ -4,9 +4,7 @@ add_executable(udf-run
 
 target_link_libraries(udf-run
     PRIVATE
-        udf::core
-        udf::pal
-        udf::backends
+        weft_cli
 )
 
 target_compile_features(udf-run PRIVATE cxx_std_20)

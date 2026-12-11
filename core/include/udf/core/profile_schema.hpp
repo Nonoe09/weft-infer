@@ -224,6 +224,7 @@ struct HostInfo {
 struct HardwareProfile {
     std::string schema_version = "1.0.0";
     std::string generated_at_utc;
+    std::string hardware_fingerprint;
     HostInfo host;
     CpuTopology cpu_topology;
     HostMemoryInfo host_memory;
@@ -241,6 +242,8 @@ struct HardwareProfile {
 [[nodiscard]] std::string to_string(MediaType v);
 [[nodiscard]] std::string to_string(TierPolicy v);
 
+[[nodiscard]] std::string compute_hardware_fingerprint(const HardwareProfile& profile);
+[[nodiscard]] std::string extract_json_string_field(std::string_view json, std::string_view key);
 [[nodiscard]] std::string serialize_profile_to_json(const HardwareProfile& profile, bool pretty = true);
 [[nodiscard]] Status validate_hardware_profile(const HardwareProfile& profile);
 

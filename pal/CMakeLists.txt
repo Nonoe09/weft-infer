@@ -1,4 +1,5 @@
 set(PAL_SOURCES
+    src/common/http_server.cpp
     src/common/pal_factory.cpp
     src/common/tcp_transport.cpp
 )

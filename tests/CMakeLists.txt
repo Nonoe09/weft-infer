@@ -69,3 +69,10 @@ add_executable(test_kv_tiering
 target_link_libraries(test_kv_tiering PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_kv_tiering)
 add_test(NAME kv_tiering COMMAND test_kv_tiering)
+
+add_executable(test_serve_and_radix
+    test_serve_and_radix.cpp
+)
+target_link_libraries(test_serve_and_radix PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_serve_and_radix)
+add_test(NAME serve_and_radix COMMAND test_serve_and_radix)

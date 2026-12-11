@@ -19,12 +19,11 @@
 ```text
 core/
 ├── include/udf/core/
-│   ├── radix_cache.hpp         # 纯 C++20 Prefix Radix Tree（Block=16 物理块引用计数 + LRU 驱逐 + 与 Tier-1/2 联动）
-│   ├── scheduler.hpp           # 连续批处理调度器（Waiting/Running/Prefill-Chunk/Decode 状态机 + 动态 CUDA Bucket 对齐）
-│   ├── speculative.hpp         # 置信度自适应变长投机策略 + MTP/Draft 校验状态机 + KV 回滚原语
-│   └── grammar_mask.hpp        # 轻量流式 JSON Schema / 正则语法掩码状态机（Host 侧跨步预计算）
+│   ├── radix_cache.hpp         # 纯 C++20 Prefix Radix Tree（Block=16 不可变满块引用计数 + LRU 驱逐 + 与 Tier-1/2 联动）
+│   ├── scheduler.hpp           # Decode 优先交错分块连续批处理调度器（Waiting/PrefillChunk/RunningDecode + CUDA Bucket 对齐）
+│   └── speculative.hpp         # [4B] 置信度自适应变长投机策略 + Draft/MTP 校验状态机 + KV 回滚原语
 pal/
-├── include/udf/pal/http_server.hpp   # 轻量非阻塞 Socket / kqueue / epoll / WSAPoll 抽象（零第三方重库依赖）
+├── include/udf/pal/http_server.hpp   # 轻量非阻塞 Socket / kqueue / epoll / WSAPoll HTTP/1.1 + SSE Reactor 抽象
 apps/
 └── weft/                             # 统一单二进制入口：`weft {profile, run, serve, bench}`
     ├── main.cpp
@@ -32,6 +31,8 @@ apps/
     ├── cmd_run.cpp
     ├── cmd_serve.cpp                 # OpenAI Chat/Completions + SSE 流式适配 + SPSC 无锁桥接
     └── cmd_bench.cpp                 # Roofline / 64K KV / 异构 MoE 一键压测子命令
+
+> 说明：`grammar_mask.hpp`（JSON Schema / 正则约束解码）与通用 Jinja 引擎延后至 **Post-4B**，避免阻塞 4A 主线落地。
 ```
 
 ---
@@ -57,37 +58,35 @@ apps/
 ### 3.1 线程模型与无锁 SPSC 桥接
 
 ```text
-[ HTTP I/O Thread (kqueue/epoll) ]
+[ HTTP I/O Thread (kqueue/epoll/WSAPoll) ]
    │  解析 JSON 请求 → C++20 BPE Tokenizer 编码为 token_id[]
    ├──(SPSC RequestRing)──▶ [ Engine Scheduler Loop Thread ]
-   │                              ├── Continuous Batching + Radix 前缀匹配
-   │                              ├── 组装 StepBatchInput (Prefill Chunk + Decode B∈{1,2,4,8})
-   │                              ├── GPU 执行 Step N  ||  Host 并行准备 Step N+1 元数据/Grammar Mask
+   │                              ├── Decode 优先交错分块调度 + Block=16 满块 Radix 匹配
+   │                              ├── 纯 PrefillChunk (B=chunk) 或 纯 Decode 批 (B∈{1,2,4,8})
+   │                              ├── GPU 执行 Step N  ||  Host 并行编码/推进 Step N-1 SSE 增量输出
    │◀─(SPSC TokenStreamRing)──┘
    └── UTF-8 流式边界拼接 → SSE `data: {"choices":[{"delta":{"content":...}}]}\n\n`
 ```
 
 - **热路径 `0 malloc` 保障**：Scheduler 预分配最大并发槽位池（`max_seqs = 16` 或 `--max-concurrency`）；`RequestRing` / `TokenStreamRing` 采用固定槽位无锁环形队列，**禁止动态构造 JSON DOM 传输 Token**，SSE 响应头采用固定格式化缓冲区模板拼接。
-- **OpenAI API 覆盖面**：
-  - `POST /v1/chat/completions`（自动应用 HuggingFace `tokenizer_config.json` 中的 Jinja 子集 / Qwen ChatML 模板，支持 `stream: true/false`、`temperature`、`top_p`、`top_k`、`max_tokens`、`stop`、`response_format` JSON Schema 约束）
+- **OpenAI API 覆盖面（4A 聚焦核心路径，拒绝范围膨胀）**：
+  - `POST /v1/chat/completions`（4A 直接内置标准 **Qwen ChatML** 模板 `<|im_start|>{role}\n{content}<|im_end|>\n` 格式化，通用 Jinja 引擎延后至 Post-4B；支持 `stream: true/false`、`temperature`、`top_p`、`top_k`、`max_tokens`、`stop` 截断、客户端断开自动中止并释放 KV 槽位）
   - `POST /v1/completions`
-  - `GET /v1/models`、`GET /health`（返回实测显存水位、Arena 状态与 KV 分层命中率指标）
+  - `GET /v1/models`、`GET /health`（返回实测显存水位、Arena 状态、Radix 命中与 KV 分层遥测）
 
-### 3.2 Block=16 Radix 前缀树（打通 Arena 与冷 KV 分层）
+### 3.2 Block=16 Radix 前缀树：不可变满块纪律
 
-- **结构设计**：`core::RadixPrefixTree` 按 `Block=16` 个 `token_id` 哈希切片建树（非单 Token 节点，树高降 `16×`，查表微秒级）：
-  - 每个树节点映射一条 `LogicalBlockRef`：`{phys_slot_or_tier_id, refcount, last_access_step, content_hash}`；
-  - 匹配共享前缀（如多轮对话历史或共同 System Prompt）时直接增加沿途节点 `refcount` 并挂载进 `logical_to_phys` / `TieredKvRuntime`，**Prefix Prefill 耗时归零**；
-  - **两级退让策略**：当 Arena 需要新 KV 块或 `Tier-0` 达到水位时，仅允许驱逐 `refcount == 0` 的非活跃树叶节点——高复用热点叶节点先降级刷入 Mode A 磁盘快照（NVMe/SSD），旋转介质则自动丢弃并依托代价模型判定下次重算或顺序恢复。
+- **严格不可变满块纪律（零 Copy-on-Write）**：`core::RadixPrefixTree` **仅对已填满 `Block=16` 个 Token 的不可变整块建树共享**。尾部未满 16 个 Token 的残块（`partial tail block`）严格由单个活跃序列独占、继续追加写入；当某序列把尾部残块填满第 16 个 Token 时，再即时计算该 16-token 切片的内容哈希，晋升并去重归入前缀树（若树中已存在相同哈希路径则安全释放当前冗余物理槽位并改挂共享只读块），彻底杜绝跨并发写脏与 CoW 锁开销。
+- **结构设计**：以 `16` 个 `token_id` 为边的基数树节点映射 `{phys_slot_or_tier_id, refcount, last_access_step, content_hash}`；新请求匹配共享满块前缀时递增沿途节点 `refcount` 并直接挂载进序列的 `block_table`，**跳过已缓存满块的 Prefill 计算**。
+- **两级退让策略**：当 Arena 需要新 KV 块或 `Tier-0` 达到水位时，仅允许驱逐 `refcount == 0` 的非活跃树叶节点；未命中并发保护且支持与 Mode A/B 磁盘快照联动。
 
-### 3.3 连续批处理与跨步重叠调度（Zero-Bubble Loop）
+### 3.3 Decode 优先的交错分块连续批处理（Interleaved Chunked Prefill）
 
-1. **Chunked Prefill + Piggyback Decode 混部**：长 Prompt 按 `--prefill-chunk`（默认 `512`）切块，与高优先级正在生成的 Decode 请求共批执行，避免 32K Prompt 阻塞在线流式请求导致百毫秒 TTFT/TPOT 尖峰。
-2. **CUDA Graph 分桶对齐**：Decode 活跃请求数 $N_{\text{active}}$ 自动向上填充至 $\{1, 2, 4, 8\}$ 最小捕获桶（空槽位 mask 置零），保证任意并发下均走已捕获 CUDA Graph。
-3. **跨步 Host/GPU 重叠**：在 GPU 计算当前步 `Step t`（CUDA async launch / Metal commandBuffer commit 后未 wait 前）的空档窗口，CPU Scheduler 线程并行完成：
-   - 对 `Step t-1` 采样的 Token 推入 SPSC 流式队列并推进 BPE 增量解码；
-   - 若启用 `response_format: json_object/schema`，在 Host 侧计算下一步有效词表位掩码（`vocab_size / 32` 个 `uint32_t`），随 `Step t+1` 元数据下发设备端 `logits` 掩码核（避免生成完成前阻塞 GPU）；
-   - 预计算 `Step t+1` 的 Compact Block Table 与异构热点计数衰减。
+1. **取消 Ragged 混部，采用纯批交错调度**：取消“同一步内将 Prefill Chunk 与 Decode 混排（Ragged Batch）”的设计，改为 **Decode 优先的交错分块调度（Interleaved Chunked Prefill）**：
+   - 当存在待推进的 `RunningDecode` 序列时，优先组装纯 Decode 批（每序列 1 个 Token，`num_tokens = B`）；
+   - 长 Prompt 按 `--prefill-chunk`（默认 `512`）切块，调度器以“数步 Decode → 1 步纯 Prefill Chunk → 数步 Decode”交错推进，既避免大 Prompt 阻塞在线流式请求尾延迟，又保证 **三端现有 `paged_attention` 核零重写**。
+2. **CUDA Graph 分桶 100% 命中**：所有纯 Decode 步将活跃请求数 $N_{\text{active}}$ 向上对齐填充至 $\{1, 2, 4, 8\}$ 最小捕获桶（padding 槽位仅占位不推进真实序列长度），确保所有并发 Decode 步 100% 命中已捕获 CUDA Graph。
+3. **跨步 Host/GPU 重叠**：在 GPU 执行当前步的异步窗口内，Host 侧调度线程并行完成上一步采样 Token 推入 SPSC 流式队列、BPE 增量解码、stop 词检测与下一步交错槽位表组装；`grammar_mask` 延后至 Post-4B。
 
 ---
 
@@ -99,22 +98,21 @@ apps/
 1. **Milestone 3B 单机异构冷专家**：CPU RAM 就地计算 1 个专家矩阵对 $B=1$ 与 $B=4$ 仅相差激活量化耗时，权重读取完全相同（实测 Xeon AVX2 下 1 次读取可白嫖 4 个 Token 验证）；
 2. **Milestone 3C Mode B 64K 长上下文**：单步 Metadata 打分、SSD 缺失页 I/O 等待（实测 `4.8–5.5 ms/tok`）与 Compact Attention 建表开销对每步执行一次，验证 $K+1=5$ 个 Token 时可将 **Mode B SSD/打分固定延迟直接摊薄至原来的 $1/3 \text{--} 1/4$**！
 
-### 4.2 双来源统一抽象：`IDraftProposer`
+### 4.2 双来源统一抽象：`IDraftProposer`（4B 优先落地 Source B）
 
-- **Source A：原生 MTP（Multi-Token Prediction）头**：面向自带 `mtp_heads` 权重的模型，主干推理最后一层 Hidden State 直接连续轻量吐出 $k=1 \dots K$ 步候选 Token，零额外 KV/模型显存膨胀；
-- **Source B：独立轻量 Draft 模型（如 0.5B Draft 配 7B/14B/30B-MoE Target）**：共享相同 Tokenizer 词表，`weft serve` 启动时由 `HeteroPlanner` 将 Draft 模型常驻高带宽 Tier-0 VRAM，并分配独立的轻量 Paged KV 槽位。
+- **Source B（4B 优先落地）：独立轻量 Draft 模型**：例如以本框架实测 745 tok/s（RTX 3090）/ 116+ tok/s（Apple M3）的 `Qwen2.5-0.5B-AWQ` 搭配 `7B/14B/30B-MoE` Target；共享相同 Tokenizer 词表，启动时由 `HeteroPlanner` 将 Draft 常驻高带宽 Tier-0 VRAM，并分配独立轻量 Paged KV 槽位，零侵入验证投机收益闭环。
+- **Source A（同步预留接口）：原生 MTP（Multi-Token Prediction）头**：在 `IDraftProposer` 与模型配置中预留 `mtp_heads` 挂载接口，供后续支持 DeepSeek/Qwen3-MTP 架构平滑接入。
 
-### 4.3 置信度自适应步长控制器（Dynamic Lookahead）
+### 4.3 Target 校验契约、多 Token 因果掩码与置信度自适应步长
 
-固定 `K=5` 在高熵创作段落会导致 4 次无效 Draft 开销；因此设计纯 C++20 在线 EMA 控制器：
-
-1. **草稿阶段动态早停**：生成草稿第 $i$ 步时记录 Draft/MTP 最大概率 $p_i = \max_v \text{softmax}(z_i)_v$（或累计连乘置信度 $\Pi_{j=1}^i p_j$）。一旦累计置信度低于阈值 $\tau_{\text{stop}}$（如 `0.35`）或达到当前上限 $K_{\max}$，立即截断 Draft 并提交验证；
-2. **滑动接受率驱动窗口**：维护指数滑动平均接受长度 $\bar{a}_t = 0.85 \bar{a}_{t-1} + 0.15 a_t$：
+1. **后端校验契约（`return_all_logits` + 因果掩码）**：
+   - Target 模型单步验证 `num_tokens = m + 1`（原确定 Token + $m$ 个候选 Token）时，执行器需扩展支持 `return_all_logits = true`（输出全部 $m + 1$ 个位点的 Logits，而非当前 `last_token_indices` 仅取最后一位），并确保 CUDA/Metal/CPU 端多 Token 并行注意力核（`paged_attention`）在单序列连续多位置查询下严格执行因果掩码（`pos_k <= pos_q`）。
+2. **草稿阶段动态早停**：生成草稿第 $i$ 步时记录 Draft/MTP 最大概率 $p_i = \max_v \text{softmax}(z_i)_v$（或累计连乘置信度 $\Pi_{j=1}^i p_j$）。一旦累计置信度低于阈值 $\tau_{\text{stop}}$（如 `0.35`）或达到当前上限 $K_{\max}$，立即截断 Draft 并提交验证。
+3. **滑动接受率驱动窗口**：维护指数滑动平均接受长度 $\bar{a}_t = 0.85 \bar{a}_{t-1} + 0.15 a_t$：
    - $\bar{a}_t > 3.2$（代码模板、JSON 结构、固定前缀）：放大 $K_{\max} \leftarrow \min(6, K_{\max} + 1)$；
    - $\bar{a}_t < 1.2$（高创造性发散文本）：收缩 $K_{\max} \leftarrow \max(1, K_{\max} - 1)$，零浪费回退至普通自回归；
-3. **无损单步校验与 KV 回滚**：
-   - Target 模型一次性以 `num_tokens = m + 1`（原确定 Token + $m$ 个候选 Token）跑通单次前向验证（恰好覆盖 GPU 权重单次读取）；
-   - 通过独立采样 / 拒绝采样（`temperature == 0` 时严格逐位置对比 `argmax` 等价，`temperature > 0` 时严格满足标准投机无偏分布检验）；
+4. **无损校验与 KV 回滚**：
+   - `temperature == 0` 时逐位对比 `argmax` 等价，`temperature > 0` 时按标准投机拒绝采样保证无偏分布；
    - 设前 $c$ 个匹配成功，立刻发出 `c + 1` 个 Token（最多 $m+1$ 个），并通过 `KvTierManager::rollback_seq_to(seq_slot, accepted_pos)` O(1) 释放尾部未命中占位 KV 块（不触发任何磁盘回写）。
 
 ---

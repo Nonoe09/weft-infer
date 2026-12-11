@@ -1,0 +1,633 @@
+#include "udf/core/scheduler.hpp"
+
+#include <algorithm>
+
+namespace udf::core {
+
+namespace {
+
+std::uint32_t round_up_cuda_decode_bucket(std::uint32_t n) noexcept {
+    if (n <= 1U) return 1U;
+    if (n <= 2U) return 2U;
+    if (n <= 4U) return 4U;
+    if (n <= 8U) return 8U;
+    return n;
+}
+
+} // namespace
+
+Status ContinuousScheduler::initialize(const SchedulerConfig& cfg, MvpEngine* engine) {
+    if (!engine || cfg.max_active_seqs == 0U || cfg.engine_max_seqs < cfg.max_active_seqs ||
+        cfg.max_waiting_requests == 0U || cfg.max_seq_len == 0U ||
+        cfg.prefill_chunk_size == 0U) {
+        return Status::InvalidArgument("Invalid ContinuousScheduler configuration");
+    }
+    cfg_ = cfg;
+    engine_ = engine;
+    dedicated_pad_slot_ =
+        (cfg.engine_max_seqs > cfg.max_active_seqs)
+            ? static_cast<std::int32_t>(cfg.max_active_seqs)
+            : -1;
+
+    const std::uint32_t total_kv_blocks = engine_->total_kv_block_count();
+    radix_enabled_ = cfg.enable_radix_cache && (total_kv_blocks > 0U);
+    if (radix_enabled_) {
+        const std::uint32_t radix_nodes =
+            std::max<std::uint32_t>(64U, total_kv_blocks * 2U);
+        if (auto st = radix_.initialize(radix_nodes); !st.ok()) {
+            return st;
+        }
+    }
+
+    const std::uint32_t max_blk_per_seq = (cfg.max_seq_len + kKvBlockTokens - 1U) / kKvBlockTokens;
+    slots_.resize(cfg.max_active_seqs);
+    for (auto& sl : slots_) {
+        sl = SeqSlotState{};
+        sl.all_tokens.reserve(static_cast<std::size_t>(cfg.max_seq_len) + 16ULL);
+        sl.stop_tokens.reserve(16U);
+    }
+
+    waiting_ring_.resize(cfg.max_waiting_requests);
+    for (auto& w : waiting_ring_) {
+        w = WaitingEntry{};
+        w.prompt_tokens.reserve(cfg.max_seq_len);
+        w.stop_tokens.reserve(16U);
+    }
+    wait_head_ = 0;
+    wait_tail_ = 0;
+    wait_count_ = 0;
+
+    const std::uint32_t max_tok =
+        std::max<std::uint32_t>(cfg.prefill_chunk_size, cfg.engine_max_seqs + 8U);
+    matched_phys_tmp_.assign(max_blk_per_seq, -1);
+    active_decode_slots_tmp_.reserve(cfg.max_active_seqs);
+    batch_tokens_tmp_.assign(max_tok, 0);
+    batch_pos_tmp_.assign(max_tok, 0);
+    batch_seq_slots_tmp_.assign(max_tok, 0);
+    batch_last_idx_tmp_.assign(cfg.engine_max_seqs, 0);
+    batch_active_slots_tmp_.assign(cfg.engine_max_seqs, 0);
+    batch_hist_ptrs_tmp_.assign(cfg.engine_max_seqs, nullptr);
+    batch_hist_lens_tmp_.assign(cfg.engine_max_seqs, 0U);
+    batch_sampled_tmp_.assign(cfg.engine_max_seqs, 0);
+
+    consecutive_decode_steps_ = 0;
+    rr_prefill_cursor_ = 0;
+    total_steps_ = 0;
+    total_decode_steps_ = 0;
+    total_prefill_steps_ = 0;
+    total_bucket_padded_steps_ = 0;
+    initialized_ = true;
+    return Status::Ok();
+}
+
+Status ContinuousScheduler::enqueue_request(const ScheduledRequestSpec& spec) {
+    if (!initialized_) {
+        return Status::InvalidArgument("ContinuousScheduler not initialized");
+    }
+    if (spec.prompt_tokens.empty()) {
+        return Status::InvalidArgument("Prompt tokens must not be empty");
+    }
+    if (spec.prompt_tokens.size() >= cfg_.max_seq_len) {
+        return Status::InvalidArgument("Prompt length exceeds scheduler max_seq_len");
+    }
+    if (wait_count_ >= cfg_.max_waiting_requests) {
+        return Status::NotFound("Waiting queue is full");
+    }
+    auto& w = waiting_ring_[wait_tail_];
+    w.occupied = true;
+    w.aborted = false;
+    w.request_id = spec.request_id;
+    w.max_new_tokens = spec.max_new_tokens;
+    w.sampling = spec.sampling;
+    w.prompt_tokens.assign(spec.prompt_tokens.begin(), spec.prompt_tokens.end());
+    w.stop_tokens.assign(spec.stop_token_ids.begin(), spec.stop_token_ids.end());
+    wait_tail_ = (wait_tail_ + 1U) % cfg_.max_waiting_requests;
+    ++wait_count_;
+    return Status::Ok();
+}
+
+bool ContinuousScheduler::abort_request(std::uint64_t request_id) {
+    for (auto& sl : slots_) {
+        if (sl.phase != SlotPhase::Idle && sl.request_id == request_id) {
+            sl.aborted = true;
+            return true;
+        }
+    }
+    for (std::uint32_t i = 0; i < wait_count_; ++i) {
+        const std::uint32_t idx = (wait_head_ + i) % cfg_.max_waiting_requests;
+        if (waiting_ring_[idx].occupied && waiting_ring_[idx].request_id == request_id) {
+            waiting_ring_[idx].aborted = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ContinuousScheduler::has_pending_work() const noexcept {
+    if (wait_count_ > 0U) {
+        return true;
+    }
+    for (const auto& sl : slots_) {
+        if (sl.phase != SlotPhase::Idle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+SchedulerStats ContinuousScheduler::stats() const noexcept {
+    SchedulerStats s;
+    s.waiting_count = wait_count_;
+    for (const auto& sl : slots_) {
+        if (sl.phase == SlotPhase::PrefillChunk) {
+            ++s.prefill_slots;
+        } else if (sl.phase == SlotPhase::RunningDecode) {
+            ++s.decode_slots;
+        }
+    }
+    s.total_steps = total_steps_;
+    s.total_decode_steps = total_decode_steps_;
+    s.total_prefill_steps = total_prefill_steps_;
+    s.total_bucket_padded_steps = total_bucket_padded_steps_;
+    if (radix_enabled_) {
+        s.radix = radix_.stats();
+    }
+    return s;
+}
+
+bool ContinuousScheduler::is_stop_token(const SeqSlotState& slot,
+                                        std::int32_t tok) const noexcept {
+    if (cfg_.eos_token_id >= 0 && tok == cfg_.eos_token_id) {
+        return true;
+    }
+    if (cfg_.im_end_token_id >= 0 && tok == cfg_.im_end_token_id) {
+        return true;
+    }
+    for (std::int32_t st : slot.stop_tokens) {
+        if (tok == st) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ContinuousScheduler::ensure_kv_headroom(std::uint32_t needed_blocks) noexcept {
+    if (engine_->free_kv_block_count() >= needed_blocks) {
+        return true;
+    }
+    if (!radix_enabled_) {
+        return false;
+    }
+    while (engine_->free_kv_block_count() < needed_blocks) {
+        std::int32_t freed_phys = -1;
+        if (!radix_.evict_lru_one(freed_phys)) {
+            break;
+        }
+        if (freed_phys >= 0) {
+            engine_->release_cached_kv_block(freed_phys);
+        }
+    }
+    return engine_->free_kv_block_count() >= needed_blocks;
+}
+
+void ContinuousScheduler::promote_completed_blocks(std::uint32_t seq_slot) noexcept {
+    if (!radix_enabled_) {
+        return;
+    }
+    auto& sl = slots_[seq_slot];
+    const std::uint32_t cur_seq_len = engine_->seq_len(seq_slot);
+    // Strict immutable full-block rule: only promote blocks holding all 16 tokens.
+    const std::uint32_t full_blocks = cur_seq_len / kKvBlockTokens;
+    while (sl.promoted_blocks < full_blocks) {
+        const std::uint32_t lb = sl.promoted_blocks;
+        const std::int32_t cand_phys = engine_->seq_block_id(seq_slot, lb);
+        if (cand_phys < 0) {
+            break;
+        }
+        if (radix_.free_node_count() == 0U) {
+            std::int32_t evicted_phys = -1;
+            if (!radix_.evict_lru_one(evicted_phys)) {
+                break;
+            }
+            if (evicted_phys >= 0) {
+                engine_->release_cached_kv_block(evicted_phys);
+            }
+        }
+        std::int32_t new_node = sl.radix_tail_node;
+        std::int32_t shared_phys = cand_phys;
+        bool need_retain_cache = false;
+        bool dedup_dup = false;
+        const Status st = radix_.promote_full_block(
+            sl.radix_tail_node,
+            sl.all_tokens.data() + static_cast<std::size_t>(lb) * kKvBlockTokens, cand_phys,
+            new_node, shared_phys, need_retain_cache, dedup_dup);
+        if (!st.ok()) {
+            break;
+        }
+        sl.radix_tail_node = new_node;
+        if (dedup_dup) {
+            (void)engine_->replace_block_with_shared(seq_slot, lb, shared_phys);
+        } else if (need_retain_cache) {
+            engine_->retain_cached_kv_block(cand_phys);
+        }
+        ++sl.promoted_blocks;
+    }
+}
+
+void ContinuousScheduler::release_slot_and_emit(std::uint32_t seq_slot,
+                                                StepEventKind kind,
+                                                bool stopped_by_eos,
+                                                const Status& err,
+                                                StepEvent* out_events,
+                                                std::uint32_t max_events,
+                                                std::uint32_t& out_count) noexcept {
+    auto& sl = slots_[seq_slot];
+    if (radix_enabled_ && sl.radix_tail_node > 0) {
+        radix_.detach_sequence(sl.radix_tail_node);
+    }
+    engine_->release_sequence(seq_slot);
+    if (out_events && out_count < max_events) {
+        StepEvent ev;
+        ev.kind = kind;
+        ev.request_id = sl.request_id;
+        ev.prompt_tokens_total = sl.prompt_len;
+        ev.prefix_cached_tokens = sl.prefix_cached_tokens;
+        ev.generated_tokens = sl.generated_count;
+        ev.stopped_by_eos = stopped_by_eos;
+        ev.error_status = err;
+        out_events[out_count++] = ev;
+    }
+    sl.phase = SlotPhase::Idle;
+    sl.aborted = false;
+    sl.request_id = 0;
+    sl.prompt_len = 0;
+    sl.prefill_cursor = 0;
+    sl.prefix_cached_tokens = 0;
+    sl.generated_count = 0;
+    sl.promoted_blocks = 0;
+    sl.radix_tail_node = 0;
+    sl.pending_token = -1;
+    sl.all_tokens.clear();
+    sl.stop_tokens.clear();
+}
+
+void ContinuousScheduler::admit_waiting_requests(StepEvent* out_events,
+                                                 std::uint32_t max_events,
+                                                 std::uint32_t& out_count) noexcept {
+    while (wait_count_ > 0U) {
+        auto& w = waiting_ring_[wait_head_];
+        if (w.aborted) {
+            if (out_events && out_count < max_events) {
+                StepEvent ev;
+                ev.kind = StepEventKind::Aborted;
+                ev.request_id = w.request_id;
+                out_events[out_count++] = ev;
+            }
+            w.occupied = false;
+            w.aborted = false;
+            wait_head_ = (wait_head_ + 1U) % cfg_.max_waiting_requests;
+            --wait_count_;
+            continue;
+        }
+
+        std::int32_t free_slot = -1;
+        for (std::uint32_t s = 0; s < cfg_.max_active_seqs; ++s) {
+            if (slots_[s].phase == SlotPhase::Idle) {
+                free_slot = static_cast<std::int32_t>(s);
+                break;
+            }
+        }
+        if (free_slot < 0) {
+            break;
+        }
+
+        const std::uint32_t prompt_len = static_cast<std::uint32_t>(w.prompt_tokens.size());
+        const std::uint32_t first_chunk = std::min(prompt_len, cfg_.prefill_chunk_size);
+        const std::uint32_t est_blocks = (first_chunk + kKvBlockTokens - 1U) / kKvBlockTokens;
+        if (!ensure_kv_headroom(std::max<std::uint32_t>(2U, est_blocks))) {
+            break;
+        }
+
+        const std::uint32_t s = static_cast<std::uint32_t>(free_slot);
+        auto& sl = slots_[s];
+        sl.phase = SlotPhase::PrefillChunk;
+        sl.aborted = false;
+        sl.request_id = w.request_id;
+        sl.prompt_len = prompt_len;
+        sl.prefill_cursor = 0;
+        sl.prefix_cached_tokens = 0;
+        sl.generated_count = 0;
+        sl.max_new_tokens = w.max_new_tokens;
+        sl.promoted_blocks = 0;
+        sl.radix_tail_node = 0;
+        sl.pending_token = -1;
+        sl.sampling = w.sampling;
+        sl.stop_tokens.assign(w.stop_tokens.begin(), w.stop_tokens.end());
+        sl.all_tokens.assign(w.prompt_tokens.begin(), w.prompt_tokens.end());
+
+        if (radix_enabled_) {
+            std::int32_t tail_node = 0;
+            const std::uint32_t matched_blks = radix_.match_prefix(
+                w.prompt_tokens.data(), prompt_len, matched_phys_tmp_.data(),
+                static_cast<std::uint32_t>(matched_phys_tmp_.size()), tail_node);
+            if (matched_blks > 0U) {
+                const std::uint32_t cached_len = matched_blks * kKvBlockTokens;
+                if (engine_->attach_shared_prefix_blocks(
+                        s, matched_phys_tmp_.data(), matched_blks, cached_len)
+                        .ok()) {
+                    sl.radix_tail_node = tail_node;
+                    sl.promoted_blocks = matched_blks;
+                    sl.prefix_cached_tokens = cached_len;
+                    sl.prefill_cursor = cached_len;
+                } else {
+                    radix_.detach_sequence(tail_node);
+                }
+            }
+        }
+
+        w.occupied = false;
+        wait_head_ = (wait_head_ + 1U) % cfg_.max_waiting_requests;
+        --wait_count_;
+    }
+}
+
+Status ContinuousScheduler::run_prefill_chunk(std::uint32_t seq_slot,
+                                              StepEvent* out_events,
+                                              std::uint32_t max_events,
+                                              std::uint32_t& out_count) {
+    auto& sl = slots_[seq_slot];
+    const std::uint32_t remaining = sl.prompt_len - sl.prefill_cursor;
+    const std::uint32_t chunk = std::min(remaining, cfg_.prefill_chunk_size);
+    const std::uint32_t new_end = sl.prefill_cursor + chunk;
+    const std::uint32_t prev_blks =
+        (sl.prefill_cursor + kKvBlockTokens - 1U) / kKvBlockTokens;
+    const std::uint32_t end_blks = (new_end + kKvBlockTokens - 1U) / kKvBlockTokens;
+    const std::uint32_t delta_blks = (end_blks > prev_blks) ? (end_blks - prev_blks) : 0U;
+
+    if (delta_blks > 0U && !ensure_kv_headroom(delta_blks)) {
+        release_slot_and_emit(
+            seq_slot, StepEventKind::Error, false,
+            Status::NotFound("Out of paged KV physical blocks during prefill"),
+            out_events, max_events, out_count);
+        return Status::Ok();
+    }
+
+    for (std::uint32_t i = 0; i < chunk; ++i) {
+        const std::uint32_t p = sl.prefill_cursor + i;
+        batch_tokens_tmp_[i] = sl.all_tokens[p];
+        batch_pos_tmp_[i] = static_cast<std::int32_t>(p);
+        batch_seq_slots_tmp_[i] = static_cast<std::int32_t>(seq_slot);
+    }
+    const std::int32_t last_idx = static_cast<std::int32_t>(chunk - 1U);
+    const std::int32_t s_i32 = static_cast<std::int32_t>(seq_slot);
+    batch_hist_ptrs_tmp_[0] = sl.all_tokens.data();
+    batch_hist_lens_tmp_[0] = new_end;
+
+    StepBatchInput in;
+    in.token_ids = batch_tokens_tmp_.data();
+    in.positions = batch_pos_tmp_.data();
+    in.token_seq_slots = batch_seq_slots_tmp_.data();
+    in.num_tokens = chunk;
+    in.last_token_indices = &last_idx;
+    in.active_seq_slots = &s_i32;
+    in.num_seqs = 1;
+    in.history_ptrs = batch_hist_ptrs_tmp_.data();
+    in.history_lens = batch_hist_lens_tmp_.data();
+
+    StepBatchOutput out{batch_sampled_tmp_.data(), 1U};
+    if (auto st = engine_->step(in, sl.sampling, out); !st.ok()) {
+        release_slot_and_emit(seq_slot, StepEventKind::Error, false, st, out_events, max_events,
+                              out_count);
+        return Status::Ok();
+    }
+
+    sl.prefill_cursor = new_end;
+    promote_completed_blocks(seq_slot);
+    ++total_steps_;
+    ++total_prefill_steps_;
+    consecutive_decode_steps_ = 0;
+
+    if (sl.prefill_cursor >= sl.prompt_len) {
+        const std::int32_t first_tok = batch_sampled_tmp_[0];
+        if (sl.max_new_tokens == 0U) {
+            release_slot_and_emit(seq_slot, StepEventKind::Finished, false, Status::Ok(),
+                                  out_events, max_events, out_count);
+            return Status::Ok();
+        }
+        if (is_stop_token(sl, first_tok)) {
+            release_slot_and_emit(seq_slot, StepEventKind::Finished, true, Status::Ok(),
+                                  out_events, max_events, out_count);
+            return Status::Ok();
+        }
+        ++sl.generated_count;
+        sl.pending_token = first_tok;
+        if (out_events && out_count < max_events) {
+            StepEvent ev;
+            ev.kind = StepEventKind::Token;
+            ev.request_id = sl.request_id;
+            ev.token_id = first_tok;
+            ev.prompt_tokens_total = sl.prompt_len;
+            ev.prefix_cached_tokens = sl.prefix_cached_tokens;
+            ev.generated_tokens = sl.generated_count;
+            out_events[out_count++] = ev;
+        }
+        if (sl.generated_count >= sl.max_new_tokens) {
+            release_slot_and_emit(seq_slot, StepEventKind::Finished, false, Status::Ok(),
+                                  out_events, max_events, out_count);
+            return Status::Ok();
+        }
+        sl.phase = SlotPhase::RunningDecode;
+    }
+    return Status::Ok();
+}
+
+Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
+                                             std::uint32_t max_events,
+                                             std::uint32_t& out_count) {
+    const std::uint32_t real_n = static_cast<std::uint32_t>(active_decode_slots_tmp_.size());
+    std::uint32_t new_blk_needed = 0;
+    for (std::uint32_t i = 0; i < real_n; ++i) {
+        const std::uint32_t s = active_decode_slots_tmp_[i];
+        const std::uint32_t pos = static_cast<std::uint32_t>(slots_[s].all_tokens.size());
+        if ((pos % kKvBlockTokens) == 0U) {
+            ++new_blk_needed;
+        }
+    }
+    if (new_blk_needed > 0U) {
+        (void)ensure_kv_headroom(new_blk_needed);
+    }
+
+    for (std::uint32_t i = 0; i < real_n; ++i) {
+        const std::uint32_t s = active_decode_slots_tmp_[i];
+        auto& sl = slots_[s];
+        const std::int32_t tok = sl.pending_token;
+        const std::int32_t pos = static_cast<std::int32_t>(sl.all_tokens.size());
+        sl.all_tokens.push_back(tok);
+
+        batch_tokens_tmp_[i] = tok;
+        batch_pos_tmp_[i] = pos;
+        batch_seq_slots_tmp_[i] = static_cast<std::int32_t>(s);
+        batch_last_idx_tmp_[i] = static_cast<std::int32_t>(i);
+        batch_active_slots_tmp_[i] = static_cast<std::int32_t>(s);
+        batch_hist_ptrs_tmp_[i] = sl.all_tokens.data();
+        batch_hist_lens_tmp_[i] = static_cast<std::uint32_t>(sl.all_tokens.size());
+    }
+
+    // Pad pure Decode batch up to {1, 2, 4, 8} CUDA Graph bucket if an idle/pad slot exists.
+    std::uint32_t batch_tokens = real_n;
+    std::int32_t pad_slot = -1;
+    if (cfg_.align_decode_buckets && real_n <= 8U) {
+        const std::uint32_t target_b = round_up_cuda_decode_bucket(real_n);
+        if (target_b > real_n) {
+            for (std::uint32_t s = 0; s < cfg_.max_active_seqs; ++s) {
+                if (slots_[s].phase == SlotPhase::Idle) {
+                    pad_slot = static_cast<std::int32_t>(s);
+                    break;
+                }
+            }
+            if (pad_slot < 0 && dedicated_pad_slot_ >= 0) {
+                pad_slot = dedicated_pad_slot_;
+            }
+            if (pad_slot >= 0) {
+                batch_tokens = target_b;
+                for (std::uint32_t i = real_n; i < batch_tokens; ++i) {
+                    batch_tokens_tmp_[i] = 0;
+                    batch_pos_tmp_[i] = 0;
+                    batch_seq_slots_tmp_[i] = pad_slot;
+                }
+                ++total_bucket_padded_steps_;
+            }
+        }
+    }
+
+    StepBatchInput in;
+    in.token_ids = batch_tokens_tmp_.data();
+    in.positions = batch_pos_tmp_.data();
+    in.token_seq_slots = batch_seq_slots_tmp_.data();
+    in.num_tokens = batch_tokens;
+    in.last_token_indices = batch_last_idx_tmp_.data();
+    in.active_seq_slots = batch_active_slots_tmp_.data();
+    in.num_seqs = real_n;
+    in.history_ptrs = batch_hist_ptrs_tmp_.data();
+    in.history_lens = batch_hist_lens_tmp_.data();
+
+    StepBatchOutput out{batch_sampled_tmp_.data(), real_n};
+    const SamplingParams& step_sp = slots_[active_decode_slots_tmp_[0]].sampling;
+    Status st = engine_->step(in, step_sp, out);
+    if (pad_slot >= 0) {
+        engine_->release_sequence(static_cast<std::uint32_t>(pad_slot));
+    }
+    if (!st.ok()) {
+        for (std::uint32_t i = 0; i < real_n; ++i) {
+            release_slot_and_emit(active_decode_slots_tmp_[i], StepEventKind::Error, false, st,
+                                  out_events, max_events, out_count);
+        }
+        return Status::Ok();
+    }
+
+    ++total_steps_;
+    ++total_decode_steps_;
+    ++consecutive_decode_steps_;
+
+    for (std::uint32_t i = 0; i < real_n; ++i) {
+        const std::uint32_t s = active_decode_slots_tmp_[i];
+        auto& sl = slots_[s];
+        promote_completed_blocks(s);
+
+        const std::int32_t tok = batch_sampled_tmp_[i];
+        if (sl.aborted) {
+            release_slot_and_emit(s, StepEventKind::Aborted, false, Status::Ok(), out_events,
+                                  max_events, out_count);
+            continue;
+        }
+        if (is_stop_token(sl, tok)) {
+            release_slot_and_emit(s, StepEventKind::Finished, true, Status::Ok(), out_events,
+                                  max_events, out_count);
+            continue;
+        }
+        if (sl.all_tokens.size() + 1ULL >= cfg_.max_seq_len) {
+            ++sl.generated_count;
+            if (out_events && out_count < max_events) {
+                StepEvent ev;
+                ev.kind = StepEventKind::Token;
+                ev.request_id = sl.request_id;
+                ev.token_id = tok;
+                ev.prompt_tokens_total = sl.prompt_len;
+                ev.prefix_cached_tokens = sl.prefix_cached_tokens;
+                ev.generated_tokens = sl.generated_count;
+                out_events[out_count++] = ev;
+            }
+            release_slot_and_emit(s, StepEventKind::Finished, false, Status::Ok(), out_events,
+                                  max_events, out_count);
+            continue;
+        }
+
+        ++sl.generated_count;
+        sl.pending_token = tok;
+        if (out_events && out_count < max_events) {
+            StepEvent ev;
+            ev.kind = StepEventKind::Token;
+            ev.request_id = sl.request_id;
+            ev.token_id = tok;
+            ev.prompt_tokens_total = sl.prompt_len;
+            ev.prefix_cached_tokens = sl.prefix_cached_tokens;
+            ev.generated_tokens = sl.generated_count;
+            out_events[out_count++] = ev;
+        }
+        if (sl.generated_count >= sl.max_new_tokens) {
+            release_slot_and_emit(s, StepEventKind::Finished, false, Status::Ok(), out_events,
+                                  max_events, out_count);
+        }
+    }
+    return Status::Ok();
+}
+
+Status ContinuousScheduler::step_once(StepEvent* out_events,
+                                      std::uint32_t max_events,
+                                      std::uint32_t& out_count) {
+    out_count = 0;
+    if (!initialized_) {
+        return Status::InvalidArgument("ContinuousScheduler not initialized");
+    }
+
+    // 1. Flush any in-flight abort flags first to reclaim KV blocks immediately.
+    for (std::uint32_t s = 0; s < cfg_.max_active_seqs; ++s) {
+        if (slots_[s].phase != SlotPhase::Idle && slots_[s].aborted) {
+            release_slot_and_emit(s, StepEventKind::Aborted, false, Status::Ok(), out_events,
+                                  max_events, out_count);
+        }
+    }
+
+    // 2. Admit waiting requests into idle slots (matches Radix prefix immediately).
+    admit_waiting_requests(out_events, max_events, out_count);
+
+    // 3. Collect Decode-ready & PrefillChunk-pending slots.
+    active_decode_slots_tmp_.clear();
+    std::int32_t prefill_slot = -1;
+    for (std::uint32_t offset = 0; offset < cfg_.max_active_seqs; ++offset) {
+        const std::uint32_t s = (rr_prefill_cursor_ + offset) % cfg_.max_active_seqs;
+        if (slots_[s].phase == SlotPhase::PrefillChunk && prefill_slot < 0) {
+            prefill_slot = static_cast<std::int32_t>(s);
+        }
+        if (slots_[offset].phase == SlotPhase::RunningDecode) {
+            active_decode_slots_tmp_.push_back(offset);
+        }
+    }
+
+    // 4. Decode-first Interleaved Chunked Prefill policy (RFC-004 §3.3).
+    const bool run_decode =
+        !active_decode_slots_tmp_.empty() &&
+        (prefill_slot < 0 ||
+         consecutive_decode_steps_ < cfg_.decode_steps_per_prefill_chunk);
+    if (run_decode) {
+        return run_decode_batch(out_events, max_events, out_count);
+    }
+    if (prefill_slot >= 0) {
+        rr_prefill_cursor_ = (static_cast<std::uint32_t>(prefill_slot) + 1U) % cfg_.max_active_seqs;
+        return run_prefill_chunk(static_cast<std::uint32_t>(prefill_slot), out_events, max_events,
+                                 out_count);
+    }
+    return Status::Ok();
+}
+
+} // namespace udf::core

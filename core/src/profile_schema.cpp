@@ -2,6 +2,9 @@
 
 #include "udf/core/json_writer.hpp"
 
+#include <cctype>
+#include <cstdio>
+
 namespace udf::core {
 
 std::string to_string(MemoryArchitecture v) {
@@ -210,12 +213,81 @@ void write_storage_devices(JsonWriter& jw, const std::vector<StorageDeviceReport
 
 } // namespace
 
+std::string compute_hardware_fingerprint(const HardwareProfile& profile) {
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFU);
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mix_str = [&](std::string_view s) {
+        mix_u64(s.size());
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+    };
+    mix_str(profile.host.os);
+    mix_str(profile.host.arch);
+    mix_u64(static_cast<std::uint64_t>(profile.host.memory_architecture));
+    mix_str(profile.cpu_topology.model_name);
+    mix_u64(profile.cpu_topology.physical_cores);
+    mix_u64(profile.cpu_topology.logical_cores);
+    mix_u64(profile.host_memory.total_ram_bytes);
+    mix_u64(profile.gpu_devices.size());
+    for (const auto& g : profile.gpu_devices) {
+        mix_u64(static_cast<std::uint64_t>(g.info.backend));
+        mix_str(g.info.name);
+        mix_u64(g.info.total_vram_bytes);
+    }
+    char buf[17] = {};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
+
+std::string extract_json_string_field(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    std::size_t pos = json.find(needle);
+    while (pos != std::string_view::npos) {
+        std::size_t cur = json.find(':', pos + needle.size());
+        if (cur == std::string_view::npos) {
+            return {};
+        }
+        ++cur;
+        while (cur < json.size() && std::isspace(static_cast<unsigned char>(json[cur]))) {
+            ++cur;
+        }
+        if (cur < json.size() && json[cur] == '"') {
+            ++cur;
+            std::string out;
+            while (cur < json.size()) {
+                const char c = json[cur++];
+                if (c == '\\' && cur < json.size()) {
+                    out.push_back(json[cur++]);
+                } else if (c == '"') {
+                    return out;
+                } else {
+                    out.push_back(c);
+                }
+            }
+            return {};
+        }
+        pos = json.find(needle, pos + needle.size());
+    }
+    return {};
+}
+
 std::string serialize_profile_to_json(const HardwareProfile& profile, bool pretty) {
     JsonWriter jw(pretty);
     jw.begin_object();
 
     jw.field("schema_version", profile.schema_version);
     jw.field("generated_at_utc", profile.generated_at_utc);
+    const std::string fp = profile.hardware_fingerprint.empty()
+                               ? compute_hardware_fingerprint(profile)
+                               : profile.hardware_fingerprint;
+    jw.field("hardware_fingerprint", fp);
 
     jw.key("host");
     jw.begin_object();

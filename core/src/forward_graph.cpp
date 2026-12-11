@@ -56,6 +56,7 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
     gen_history_.reserve(max_seq_len + 16);
     gen_positions_.reserve(max_batch_tokens);
     gen_seq_slots_.reserve(max_batch_tokens);
+    release_scratch_blocks_.assign(kv_plan_.max_blocks_per_seq, -1);
 
     initialized_ = true;
     return Status::Ok();
@@ -280,6 +281,75 @@ Status MvpEngine::step(const StepBatchInput& input,
     }
     output.num_seqs = input.num_seqs;
     return Status::Ok();
+}
+
+Status MvpEngine::attach_shared_prefix_blocks(std::uint32_t seq_slot,
+                                              const std::int32_t* phys_blocks,
+                                              std::uint32_t num_blocks,
+                                              std::uint32_t cached_seq_len) {
+    if (!initialized_) {
+        return Status::InvalidArgument("MvpEngine is not initialized");
+    }
+    for (std::uint32_t lb = 0; lb < num_blocks; ++lb) {
+        if (auto st = kv_allocator_.attach_shared_block(seq_slot, lb, phys_blocks[lb]); !st.ok()) {
+            return st;
+        }
+    }
+    if (cached_seq_len > 0U) {
+        kv_allocator_.set_seq_len(seq_slot, cached_seq_len);
+    }
+    return Status::Ok();
+}
+
+Status MvpEngine::replace_block_with_shared(std::uint32_t seq_slot,
+                                            std::uint32_t logical_blk,
+                                            std::int32_t shared_phys_blk) {
+    if (!initialized_) {
+        return Status::InvalidArgument("MvpEngine is not initialized");
+    }
+    std::int32_t freed_dup = -1;
+    if (auto st = kv_allocator_.swap_block_to_shared(
+            seq_slot, logical_blk, shared_phys_blk, freed_dup);
+        !st.ok()) {
+        return st;
+    }
+    (void)freed_dup;
+    if (executor_) {
+        executor_->rebind_kv_block(seq_slot, logical_blk, shared_phys_blk);
+    }
+    return Status::Ok();
+}
+
+void MvpEngine::retain_cached_kv_block(std::int32_t phys_blk) noexcept {
+    kv_allocator_.retain_phys_block(phys_blk);
+    if (executor_ && phys_blk >= 0) {
+        executor_->retain_kv_blocks(&phys_blk, 1U);
+    }
+}
+
+void MvpEngine::release_cached_kv_block(std::int32_t phys_blk) noexcept {
+    if (phys_blk < 0) {
+        return;
+    }
+    if (kv_allocator_.release_phys_block(phys_blk) && executor_) {
+        executor_->release_kv_blocks(&phys_blk, 1U);
+    }
+}
+
+void MvpEngine::release_sequence(std::uint32_t seq_slot) noexcept {
+    if (!initialized_) {
+        return;
+    }
+    std::uint32_t freed_count = 0;
+    kv_allocator_.free_sequence_releasing(
+        seq_slot, release_scratch_blocks_.data(),
+        static_cast<std::uint32_t>(release_scratch_blocks_.size()), freed_count);
+    if (executor_) {
+        if (freed_count > 0U) {
+            executor_->release_kv_blocks(release_scratch_blocks_.data(), freed_count);
+        }
+        executor_->unbind_kv_sequence_slot(seq_slot);
+    }
 }
 
 Result<std::vector<std::int32_t>> MvpEngine::generate_tokens(

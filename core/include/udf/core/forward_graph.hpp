@@ -211,6 +211,16 @@ public:
                                 const SamplingParams& params,
                                 std::uint64_t* rng_states,
                                 std::int32_t* sampled_ids_out) = 0;
+
+    /// Optional refcount hooks for zero-copy Radix prefix KV block sharing across concurrent slots.
+    virtual void retain_kv_blocks(const std::int32_t* /*phys_blocks*/,
+                                  std::uint32_t /*count*/) noexcept {}
+    virtual void release_kv_blocks(const std::int32_t* /*phys_blocks*/,
+                                   std::uint32_t /*count*/) noexcept {}
+    virtual void rebind_kv_block(std::uint32_t /*seq_slot*/,
+                                 std::uint32_t /*logical_blk*/,
+                                 std::int32_t /*new_phys_blk*/) noexcept {}
+    virtual void unbind_kv_sequence_slot(std::uint32_t /*seq_slot*/) noexcept {}
 };
 
 /// Pure C++20 single-node MVP forward execution engine (zero dynamic allocations in step()).
@@ -227,6 +237,32 @@ public:
     Status step(const StepBatchInput& input,
                 const SamplingParams& sampling,
                 StepBatchOutput& output);
+
+    /// Prefix/Radix KV block coordination (zero dynamic allocation).
+    Status attach_shared_prefix_blocks(std::uint32_t seq_slot,
+                                       const std::int32_t* phys_blocks,
+                                       std::uint32_t num_blocks,
+                                       std::uint32_t cached_seq_len);
+    Status replace_block_with_shared(std::uint32_t seq_slot,
+                                     std::uint32_t logical_blk,
+                                     std::int32_t shared_phys_blk);
+    void retain_cached_kv_block(std::int32_t phys_blk) noexcept;
+    void release_cached_kv_block(std::int32_t phys_blk) noexcept;
+    void release_sequence(std::uint32_t seq_slot) noexcept;
+
+    [[nodiscard]] std::int32_t seq_block_id(std::uint32_t seq_slot,
+                                            std::uint32_t logical_blk) const noexcept {
+        return kv_allocator_.block_id(seq_slot, logical_blk);
+    }
+    [[nodiscard]] std::uint32_t seq_len(std::uint32_t seq_slot) const noexcept {
+        return kv_allocator_.seq_len(seq_slot);
+    }
+    [[nodiscard]] std::uint32_t free_kv_block_count() const noexcept {
+        return kv_allocator_.free_block_count();
+    }
+    [[nodiscard]] std::uint32_t total_kv_block_count() const noexcept {
+        return kv_allocator_.total_block_count();
+    }
 
     /// Runs full prefill + autoregressive decode loop for sequence slot 0.
     Result<std::vector<std::int32_t>> generate_tokens(
@@ -263,6 +299,7 @@ private:
     std::vector<std::int32_t> gen_history_;
     std::vector<std::int32_t> gen_positions_;
     std::vector<std::int32_t> gen_seq_slots_;
+    std::vector<std::int32_t> release_scratch_blocks_;
     bool initialized_ = false;
 };
 

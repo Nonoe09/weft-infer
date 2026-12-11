@@ -1,0 +1,301 @@
+#include "udf/core/radix_cache.hpp"
+
+#include <cstring>
+
+namespace udf::core {
+
+std::uint64_t RadixPrefixTree::hash_edge(std::int32_t parent_node,
+                                         const std::int32_t* tokens_16) noexcept {
+    std::uint64_t h = 14695981039346656037ULL ^ static_cast<std::uint64_t>(parent_node + 1);
+    h *= 1099511628211ULL;
+    for (std::uint32_t i = 0; i < kKvBlockTokens; ++i) {
+        std::uint64_t x = static_cast<std::uint32_t>(tokens_16[i]);
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        h ^= x;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+Status RadixPrefixTree::initialize(std::uint32_t max_nodes) {
+    if (max_nodes == 0U) {
+        return Status::InvalidArgument("RadixPrefixTree max_nodes must be > 0");
+    }
+    max_nodes_ = max_nodes;
+    nodes_.assign(static_cast<std::size_t>(max_nodes) + 1ULL, Node{});
+    free_stack_.resize(max_nodes);
+
+    std::uint32_t bcap = 16U;
+    while (bcap < max_nodes * 2U) {
+        bcap <<= 1U;
+    }
+    hash_mask_ = bcap - 1U;
+    hash_buckets_.assign(bcap, -1);
+    reset();
+    return Status::Ok();
+}
+
+void RadixPrefixTree::reset() noexcept {
+    for (auto& n : nodes_) {
+        n = Node{};
+    }
+    if (!nodes_.empty()) {
+        nodes_[0].in_use = true;
+        nodes_[0].parent = -1;
+        nodes_[0].active_seq_refcount = 1U; // Root is immortal
+    }
+    for (std::uint32_t i = 0; i < max_nodes_; ++i) {
+        free_stack_[i] = static_cast<std::int32_t>(max_nodes_ - i);
+    }
+    free_top_ = max_nodes_;
+    std::fill(hash_buckets_.begin(), hash_buckets_.end(), -1);
+    lru_head_ = -1;
+    lru_tail_ = -1;
+    stats_ = RadixCacheStats{};
+}
+
+std::int32_t RadixPrefixTree::find_child(std::int32_t parent_node,
+                                         std::uint64_t h,
+                                         const std::int32_t* tokens_16) const noexcept {
+    const std::uint32_t b = static_cast<std::uint32_t>(h) & hash_mask_;
+    std::int32_t cur = hash_buckets_[b];
+    while (cur >= 0) {
+        const auto& n = nodes_[static_cast<std::size_t>(cur)];
+        if (n.in_use && n.parent == parent_node && n.edge_hash == h &&
+            std::memcmp(n.tokens.data(), tokens_16, kKvBlockTokens * sizeof(std::int32_t)) == 0) {
+            return cur;
+        }
+        cur = n.hash_next;
+    }
+    return -1;
+}
+
+void RadixPrefixTree::hash_insert(std::int32_t node_idx) noexcept {
+    auto& n = nodes_[static_cast<std::size_t>(node_idx)];
+    const std::uint32_t b = static_cast<std::uint32_t>(n.edge_hash) & hash_mask_;
+    n.hash_next = hash_buckets_[b];
+    hash_buckets_[b] = node_idx;
+}
+
+void RadixPrefixTree::hash_remove(std::int32_t node_idx) noexcept {
+    const auto& target = nodes_[static_cast<std::size_t>(node_idx)];
+    const std::uint32_t b = static_cast<std::uint32_t>(target.edge_hash) & hash_mask_;
+    std::int32_t prev = -1;
+    std::int32_t cur = hash_buckets_[b];
+    while (cur >= 0) {
+        if (cur == node_idx) {
+            if (prev < 0) {
+                hash_buckets_[b] = target.hash_next;
+            } else {
+                nodes_[static_cast<std::size_t>(prev)].hash_next = target.hash_next;
+            }
+            nodes_[static_cast<std::size_t>(node_idx)].hash_next = -1;
+            return;
+        }
+        prev = cur;
+        cur = nodes_[static_cast<std::size_t>(cur)].hash_next;
+    }
+}
+
+void RadixPrefixTree::lru_push_back(std::int32_t node_idx) noexcept {
+    if (node_idx <= 0) {
+        return;
+    }
+    auto& n = nodes_[static_cast<std::size_t>(node_idx)];
+    if (n.in_lru) {
+        return;
+    }
+    n.in_lru = true;
+    n.lru_prev = lru_tail_;
+    n.lru_next = -1;
+    if (lru_tail_ >= 0) {
+        nodes_[static_cast<std::size_t>(lru_tail_)].lru_next = node_idx;
+    } else {
+        lru_head_ = node_idx;
+    }
+    lru_tail_ = node_idx;
+    ++stats_.evictable_leaf_blocks;
+}
+
+void RadixPrefixTree::lru_remove(std::int32_t node_idx) noexcept {
+    if (node_idx <= 0) {
+        return;
+    }
+    auto& n = nodes_[static_cast<std::size_t>(node_idx)];
+    if (!n.in_lru) {
+        return;
+    }
+    if (n.lru_prev >= 0) {
+        nodes_[static_cast<std::size_t>(n.lru_prev)].lru_next = n.lru_next;
+    } else {
+        lru_head_ = n.lru_next;
+    }
+    if (n.lru_next >= 0) {
+        nodes_[static_cast<std::size_t>(n.lru_next)].lru_prev = n.lru_prev;
+    } else {
+        lru_tail_ = n.lru_prev;
+    }
+    n.lru_prev = -1;
+    n.lru_next = -1;
+    n.in_lru = false;
+    if (stats_.evictable_leaf_blocks > 0U) {
+        --stats_.evictable_leaf_blocks;
+    }
+}
+
+std::uint32_t RadixPrefixTree::match_prefix(const std::int32_t* tokens,
+                                            std::uint32_t num_tokens,
+                                            std::int32_t* out_phys_blocks,
+                                            std::uint32_t max_out_blocks,
+                                            std::int32_t& out_tail_node) noexcept {
+    out_tail_node = 0;
+    ++stats_.prefix_lookups;
+    if (!tokens || num_tokens <= kKvBlockTokens || !out_phys_blocks || max_nodes_ == 0U) {
+        return 0U;
+    }
+    // Always leave >= 1 trailing token for forward pass so logits are produced.
+    const std::uint32_t matchable_blocks =
+        std::min((num_tokens - 1U) / kKvBlockTokens, max_out_blocks);
+    std::int32_t cur = 0;
+    std::uint32_t matched = 0;
+    for (std::uint32_t lb = 0; lb < matchable_blocks; ++lb) {
+        const std::int32_t* blk_toks = tokens + static_cast<std::size_t>(lb) * kKvBlockTokens;
+        const std::uint64_t h = hash_edge(cur, blk_toks);
+        const std::int32_t child = find_child(cur, h, blk_toks);
+        if (child <= 0) {
+            break;
+        }
+        auto& cn = nodes_[static_cast<std::size_t>(child)];
+        if (cn.in_lru) {
+            lru_remove(child);
+        }
+        ++cn.active_seq_refcount;
+        out_phys_blocks[matched++] = cn.phys_block;
+        cur = child;
+        out_tail_node = cur;
+    }
+    if (matched > 0U) {
+        ++stats_.prefix_hits;
+        stats_.cached_tokens_reused += static_cast<std::uint64_t>(matched) * kKvBlockTokens;
+    }
+    return matched;
+}
+
+Status RadixPrefixTree::promote_full_block(std::int32_t parent_node,
+                                           const std::int32_t* tokens_16,
+                                           std::int32_t cand_phys_block,
+                                           std::int32_t& out_node_idx,
+                                           std::int32_t& out_shared_phys_block,
+                                           bool& out_need_retain_cache,
+                                           bool& out_dedup_duplicate) noexcept {
+    out_node_idx = parent_node;
+    out_shared_phys_block = cand_phys_block;
+    out_need_retain_cache = false;
+    out_dedup_duplicate = false;
+
+    if (!tokens_16 || parent_node < 0 ||
+        static_cast<std::size_t>(parent_node) >= nodes_.size() ||
+        !nodes_[static_cast<std::size_t>(parent_node)].in_use) {
+        return Status::InvalidArgument("Invalid parent node for RadixPrefixTree::promote_full_block");
+    }
+
+    const std::uint64_t h = hash_edge(parent_node, tokens_16);
+    const std::int32_t existing = find_child(parent_node, h, tokens_16);
+    if (existing > 0) {
+        auto& en = nodes_[static_cast<std::size_t>(existing)];
+        if (en.in_lru) {
+            lru_remove(existing);
+        }
+        ++en.active_seq_refcount;
+        out_node_idx = existing;
+        out_shared_phys_block = en.phys_block;
+        if (en.phys_block != cand_phys_block) {
+            out_dedup_duplicate = true;
+            ++stats_.deduplications;
+        }
+        return Status::Ok();
+    }
+
+    if (cand_phys_block < 0) {
+        return Status::InvalidArgument("Invalid physical KV block for Radix promotion");
+    }
+    if (free_top_ == 0U) {
+        return Status::NotFound("RadixPrefixTree node pool exhausted");
+    }
+
+    const std::int32_t idx = free_stack_[--free_top_];
+    auto& pn = nodes_[static_cast<std::size_t>(parent_node)];
+    if (parent_node > 0 && pn.in_lru) {
+        lru_remove(parent_node);
+    }
+    ++pn.child_count;
+
+    auto& nn = nodes_[static_cast<std::size_t>(idx)];
+    nn = Node{};
+    nn.in_use = true;
+    nn.parent = parent_node;
+    nn.phys_block = cand_phys_block;
+    nn.edge_hash = h;
+    std::memcpy(nn.tokens.data(), tokens_16, kKvBlockTokens * sizeof(std::int32_t));
+    nn.active_seq_refcount = 1U;
+    nn.child_count = 0U;
+    hash_insert(idx);
+
+    ++stats_.promotions;
+    ++stats_.cached_blocks;
+    out_node_idx = idx;
+    out_shared_phys_block = cand_phys_block;
+    out_need_retain_cache = true;
+    return Status::Ok();
+}
+
+void RadixPrefixTree::detach_sequence(std::int32_t tail_node) noexcept {
+    std::int32_t cur = tail_node;
+    while (cur > 0 && static_cast<std::size_t>(cur) < nodes_.size()) {
+        auto& n = nodes_[static_cast<std::size_t>(cur)];
+        if (!n.in_use) {
+            break;
+        }
+        if (n.active_seq_refcount > 0U) {
+            --n.active_seq_refcount;
+        }
+        const std::int32_t next_parent = n.parent;
+        if (n.active_seq_refcount == 0U && n.child_count == 0U && !n.in_lru) {
+            lru_push_back(cur);
+        }
+        cur = next_parent;
+    }
+}
+
+bool RadixPrefixTree::evict_lru_one(std::int32_t& out_freed_phys_block) noexcept {
+    out_freed_phys_block = -1;
+    if (lru_head_ <= 0) {
+        return false;
+    }
+    const std::int32_t victim = lru_head_;
+    lru_remove(victim);
+    hash_remove(victim);
+
+    auto& vn = nodes_[static_cast<std::size_t>(victim)];
+    out_freed_phys_block = vn.phys_block;
+    const std::int32_t p = vn.parent;
+    vn = Node{};
+    free_stack_[free_top_++] = victim;
+    if (stats_.cached_blocks > 0U) {
+        --stats_.cached_blocks;
+    }
+    ++stats_.evictions;
+
+    if (p > 0 && static_cast<std::size_t>(p) < nodes_.size()) {
+        auto& pn = nodes_[static_cast<std::size_t>(p)];
+        if (pn.child_count > 0U) {
+            --pn.child_count;
+        }
+        if (pn.in_use && pn.active_seq_refcount == 0U && pn.child_count == 0U && !pn.in_lru) {
+            lru_push_back(p);
+        }
+    }
+    return true;
+}
+
+} // namespace udf::core

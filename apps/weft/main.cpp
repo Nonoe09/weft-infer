@@ -1,0 +1,47 @@
+#include "weft_commands.hpp"
+
+#include <iostream>
+#include <string>
+
+namespace {
+
+void print_root_usage() {
+    std::cout << "weft - hardware-aware tiered heterogeneous LLM inference engine\n\n"
+              << "Usage: weft <command> [options]\n\n"
+              << "Commands:\n"
+              << "  profile   Run Auto-Profiler hardware probes and update ~/.cache/weft/profile.json\n"
+              << "  run       Run interactive / single-shot local inference\n"
+              << "  serve     Start OpenAI-compatible HTTP/SSE server with continuous batching & Radix cache\n"
+              << "  bench     Run standardized hardware & model bandwidth checkup\n\n"
+              << "Run 'weft <command> --help' for command-specific options.\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_root_usage();
+        return 1;
+    }
+    const std::string sub = argv[1];
+    if (sub == "--help" || sub == "-h" || sub == "help") {
+        print_root_usage();
+        return 0;
+    }
+    // Subcommand parsers receive argv+1 so argv[0] is the subcommand name.
+    if (sub == "profile") {
+        return weft::cmd_profile(argc - 1, argv + 1, false);
+    }
+    if (sub == "run") {
+        return weft::cmd_run(argc - 1, argv + 1, "weft");
+    }
+    if (sub == "serve") {
+        return weft::cmd_serve(argc - 1, argv + 1);
+    }
+    if (sub == "bench") {
+        return weft::cmd_bench(argc - 1, argv + 1);
+    }
+    std::cerr << "Unknown weft subcommand '" << sub << "'\n\n";
+    print_root_usage();
+    return 1;
+}

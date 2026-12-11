@@ -75,6 +75,7 @@ message(STATUS "  Tests enabled  : ${UDF_BUILD_TESTS}")
 add_subdirectory(core)
 add_subdirectory(pal)
 add_subdirectory(backends)
+add_subdirectory(apps/weft)
 add_subdirectory(apps/profiler)
 add_subdirectory(apps/run)
 
