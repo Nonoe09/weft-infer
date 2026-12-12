@@ -2028,6 +2028,224 @@ void launch_linear_w4a16_fused_multi(const std::uint32_t* w_u32,
     }
 }
 
+
+// =============================================================================
+// Tensor-core W4A16 GEMM for a small query window (verification / batched decode)
+// -----------------------------------------------------------------------------
+// A = dequantized weights (16 output rows x 16 K), B = activations (16 K x 8
+// tokens). One weight read/dequant feeds up to eight query rows. K may be split
+// across blocks; partials go to a preallocated buffer and are merged by a tiny
+// kernel in a fixed order, so results are bit-repeatable run to run.
+// =============================================================================
+
+__device__ __forceinline__ float tc_deq(std::uint32_t word, int shift, float sc, float zp) {
+    return sc * (static_cast<float>((word >> shift) & 0xFU) - zp);
+}
+
+__device__ __forceinline__ void tc_mma(float c[4], const half2 a[4], const half2 b[2]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(*reinterpret_cast<const std::uint32_t*>(&a[0])),
+          "r"(*reinterpret_cast<const std::uint32_t*>(&a[1])),
+          "r"(*reinterpret_cast<const std::uint32_t*>(&a[2])),
+          "r"(*reinterpret_cast<const std::uint32_t*>(&a[3])),
+          "r"(*reinterpret_cast<const std::uint32_t*>(&b[0])),
+          "r"(*reinterpret_cast<const std::uint32_t*>(&b[1])));
+#endif
+}
+
+__global__ void linear_w4a16_tc_kernel(const std::uint32_t* __restrict__ w_u32,
+                                       const half* __restrict__ scales_f16,
+                                       const std::uint8_t* __restrict__ qzeros_u8,
+                                       const float* __restrict__ bias_f32,
+                                       const half* __restrict__ x,
+                                       half* __restrict__ y,
+                                       float* __restrict__ partial,
+                                       CudaTcLinearParams p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int group = lane >> 2;   // output row within the warp tile / token column
+    const int tid = lane & 3;      // k pair inside a 16-wide k block
+
+    constexpr int kTile = 64;      // four m16n8k16 steps per staged tile
+    constexpr int kSteps = kTile / 16;
+
+    const int n0 = static_cast<int>(blockIdx.x) * 128 + warp * 16;
+    const int split = static_cast<int>(blockIdx.y);
+
+    const int k_tiles = static_cast<int>(p.k) / kTile;
+    const int per_split = (k_tiles + static_cast<int>(p.split_k) - 1) /
+                          static_cast<int>(p.split_k);
+    const int t_begin = split * per_split;
+    const int t_end = min(k_tiles, t_begin + per_split);
+
+    __shared__ half sb[8 * kTile];
+    // Raw packed weight words for the 128 output rows this block owns (64 k each):
+    // staged coalesced so per-lane fetches are shared-memory reads instead of
+    // 8 scattered 8-byte global transactions.
+    __shared__ std::uint32_t sw[128 * (kTile / 8)];
+    const int row_base = static_cast<int>(blockIdx.x) * 128;
+
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int r0 = n0 + group;
+    const int r1 = n0 + group + 8;
+    const bool ok0 = r0 < static_cast<int>(p.n);
+    const bool ok1 = r1 < static_cast<int>(p.n);
+
+    for (int t = t_begin; t < t_end; ++t) {
+        const int k0 = t * kTile;
+        // Stage eight token rows x 64 halves with uint4 copies (64 per tile).
+        for (int idx = static_cast<int>(threadIdx.x); idx < 8 * (kTile / 8);
+             idx += static_cast<int>(blockDim.x)) {
+            const int tok = idx / (kTile / 8);
+            const int seg = idx % (kTile / 8);
+            uint4 v = make_uint4(0U, 0U, 0U, 0U);
+            if (tok < static_cast<int>(p.rows)) {
+                v = *reinterpret_cast<const uint4*>(
+                    x + static_cast<std::size_t>(tok) * p.k + k0 + seg * 8);
+            }
+            *reinterpret_cast<uint4*>(&sb[tok * kTile + seg * 8]) = v;
+        }
+        for (int idx = static_cast<int>(threadIdx.x); idx < 128 * (kTile / 8);
+             idx += static_cast<int>(blockDim.x)) {
+            const int rrow = idx / (kTile / 8);
+            const int wq = idx % (kTile / 8);
+            const int gr = row_base + rrow;
+            sw[idx] = (gr < static_cast<int>(p.n))
+                          ? __ldg(&w_u32[static_cast<std::size_t>(gr) * p.k_packs +
+                                        (k0 >> 3) + wq])
+                          : 0U;
+        }
+        __syncthreads();
+
+        const std::uint32_t* wr0 = ok0 ? (w_u32 + static_cast<std::size_t>(r0) * p.k_packs)
+                                       : nullptr;
+        const std::uint32_t* wr1 = ok1 ? (w_u32 + static_cast<std::size_t>(r1) * p.k_packs)
+                                       : nullptr;
+
+        for (int i = 0; i < kSteps; ++i) {
+            const int kb = k0 + i * 16;
+            const int w_idx = kb >> 3;          // packed word covering the first 8 k
+            const int g = kb / static_cast<int>(p.group_size);
+
+            const int lw = i * 2;
+            const std::uint32_t w00 = sw[group * (kTile / 8) + lw];
+            const std::uint32_t w01 = sw[group * (kTile / 8) + lw + 1];
+            const std::uint32_t w10 = sw[(group + 8) * (kTile / 8) + lw];
+            const std::uint32_t w11 = sw[(group + 8) * (kTile / 8) + lw + 1];
+            float sc0 = 0.0f, sc1 = 0.0f, zp0 = 8.0f, zp1 = 8.0f;
+            if (ok0) {
+                sc0 = __half2float(
+                    __ldg(&scales_f16[static_cast<std::size_t>(r0) * p.num_groups + g]));
+                if (p.asymmetric) {
+                    zp0 = static_cast<float>(
+                        __ldg(&qzeros_u8[static_cast<std::size_t>(r0) * p.num_groups + g]));
+                }
+            }
+            if (ok1) {
+                sc1 = __half2float(
+                    __ldg(&scales_f16[static_cast<std::size_t>(r1) * p.num_groups + g]));
+                if (p.asymmetric) {
+                    zp1 = static_cast<float>(
+                        __ldg(&qzeros_u8[static_cast<std::size_t>(r1) * p.num_groups + g]));
+                }
+            }
+
+            const int sh0 = tid * 8;
+            half2 a[4];
+            a[0] = __floats2half2_rn(tc_deq(w00, sh0, sc0, zp0), tc_deq(w00, sh0 + 4, sc0, zp0));
+            a[1] = __floats2half2_rn(tc_deq(w01, sh0, sc0, zp0), tc_deq(w01, sh0 + 4, sc0, zp0));
+            a[2] = __floats2half2_rn(tc_deq(w10, sh0, sc1, zp1), tc_deq(w10, sh0 + 4, sc1, zp1));
+            a[3] = __floats2half2_rn(tc_deq(w11, sh0, sc1, zp1), tc_deq(w11, sh0 + 4, sc1, zp1));
+
+            const int bcol = i * 16 + tid * 2;
+            half2 b[2];
+            b[0] = *reinterpret_cast<const half2*>(&sb[group * kTile + bcol]);
+            b[1] = *reinterpret_cast<const half2*>(&sb[group * kTile + bcol + 8]);
+
+            tc_mma(c, a, b);
+        }
+        __syncthreads();
+    }
+
+    const int t0 = tid * 2;
+    const int t1 = tid * 2 + 1;
+    if (p.split_k == 1U) {
+        const float b0 = (p.has_bias && ok0) ? bias_f32[r0] : 0.0f;
+        const float b1 = (p.has_bias && ok1) ? bias_f32[r1] : 0.0f;
+        if (ok0 && t0 < static_cast<int>(p.rows))
+            y[static_cast<std::size_t>(t0) * p.n + r0] = __float2half_rn(c[0] + b0);
+        if (ok0 && t1 < static_cast<int>(p.rows))
+            y[static_cast<std::size_t>(t1) * p.n + r0] = __float2half_rn(c[1] + b0);
+        if (ok1 && t0 < static_cast<int>(p.rows))
+            y[static_cast<std::size_t>(t0) * p.n + r1] = __float2half_rn(c[2] + b1);
+        if (ok1 && t1 < static_cast<int>(p.rows))
+            y[static_cast<std::size_t>(t1) * p.n + r1] = __float2half_rn(c[3] + b1);
+    } else {
+        const std::size_t stride = static_cast<std::size_t>(p.rows) * p.n;
+        float* base = partial + static_cast<std::size_t>(split) * stride;
+        if (ok0 && t0 < static_cast<int>(p.rows)) base[static_cast<std::size_t>(t0) * p.n + r0] = c[0];
+        if (ok0 && t1 < static_cast<int>(p.rows)) base[static_cast<std::size_t>(t1) * p.n + r0] = c[1];
+        if (ok1 && t0 < static_cast<int>(p.rows)) base[static_cast<std::size_t>(t0) * p.n + r1] = c[2];
+        if (ok1 && t1 < static_cast<int>(p.rows)) base[static_cast<std::size_t>(t1) * p.n + r1] = c[3];
+    }
+#endif
+}
+
+// Fixed-order merge of split-K partials (+ bias), always deterministic.
+__global__ void linear_w4a16_tc_reduce_kernel(const float* __restrict__ partial,
+                                              const float* __restrict__ bias_f32,
+                                              half* __restrict__ y,
+                                              std::uint32_t rows,
+                                              std::uint32_t n,
+                                              std::uint32_t split_k,
+                                              std::uint32_t has_bias) {
+    const std::size_t total = static_cast<std::size_t>(rows) * n;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        float acc = 0.0f;
+        for (std::uint32_t s = 0; s < split_k; ++s) {
+            acc += partial[static_cast<std::size_t>(s) * total + i];
+        }
+        if (has_bias) {
+            const std::uint32_t row = static_cast<std::uint32_t>(i % n);
+            acc += bias_f32[row];
+        }
+        y[i] = __float2half_rn(acc);
+    }
+}
+
+
+void launch_linear_w4a16_tc(const std::uint32_t* w_u32,
+                            const void* scales_f16,
+                            const std::uint8_t* qzeros_u8,
+                            const float* bias_f32,
+                            const void* x_f16,
+                            void* y_f16,
+                            float* split_partial,
+                            const CudaTcLinearParams& p,
+                            cudaStream_t stream) {
+    const std::uint32_t blocks_n = (p.n + 127U) / 128U;
+    dim3 grid(blocks_n, p.split_k);
+    linear_w4a16_tc_kernel<<<grid, 256, 0, stream>>>(
+        w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+        static_cast<const half*>(x_f16), static_cast<half*>(y_f16), split_partial, p);
+    if (p.split_k > 1U) {
+        const std::size_t total = static_cast<std::size_t>(p.rows) * p.n;
+        const std::uint32_t threads = 256U;
+        std::uint32_t blocks = static_cast<std::uint32_t>((total + threads - 1U) / threads);
+        if (blocks > 2048U) blocks = 2048U;
+        linear_w4a16_tc_reduce_kernel<<<blocks, threads, 0, stream>>>(
+            split_partial, bias_f32, static_cast<half*>(y_f16), p.rows, p.n, p.split_k,
+            p.has_bias);
+    }
+}
+
 void launch_qk_norm_rope_and_append_kv_f16(void* q_f16,
                                            void* k_f16,
                                            const void* v_f16,

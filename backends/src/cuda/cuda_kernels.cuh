@@ -145,6 +145,30 @@ void launch_linear_w4a16_fused_multi(const std::uint32_t* w_u32,
                                      const CudaFusedMultiLinearParams& p,
                                      cudaStream_t stream);
 
+
+// Deterministic tensor-core 4-bit GEMM for a small query window (2..8 tokens).
+struct CudaTcLinearParams {
+    std::uint32_t k_packs;     // packed 4-bit words per output row (K / 8)
+    std::uint32_t num_groups;  // quant groups per output row
+    std::uint32_t group_size;
+    std::uint32_t n;           // output features
+    std::uint32_t rows;        // active query rows (1..8)
+    std::uint32_t asymmetric;  // 1 => AWQ qzeros, 0 => GPTQ zp = 8
+    std::uint32_t has_bias;
+    std::uint32_t k;           // in features
+    std::uint32_t split_k;
+};
+
+void launch_linear_w4a16_tc(const std::uint32_t* w_u32,
+                            const void* scales_f16,
+                            const std::uint8_t* qzeros_u8,
+                            const float* bias_f32,
+                            const void* x_f16,
+                            void* y_f16,
+                            float* split_partial,  // [split_k][rows][n] scratch
+                            const CudaTcLinearParams& p,
+                            cudaStream_t stream);
+
 void launch_qk_norm_rope_and_append_kv_f16(void* q_f16,
                                            void* k_f16,
                                            const void* v_f16,

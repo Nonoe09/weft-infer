@@ -466,6 +466,18 @@ public:
         } else if (opts_.vram_budget_bytes > 0) {
             vram_budget_bytes_ = opts_.vram_budget_bytes;
         }
+        int cc_major = 0;
+        if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor,
+                                   static_cast<int>(opts_.device_index)) == cudaSuccess) {
+            // Experimental tensor-core verify path: opt-in only until it beats the
+            // scalar kernels on real prompts (see Milestone 4B-Prime notes).
+            tc_ok_ = cc_major >= 8 && std::getenv("WEFT_TC_VERIFY") != nullptr;
+        }
+        if (tc_ok_) {
+            // Preallocate the split-K partial buffer: it must exist before the first
+            // CUDA Graph capture, since cudaMalloc is illegal while capturing.
+            (void)ensure_tc_partial(static_cast<std::size_t>(8U) * 8U * 40960U);
+        }
         device_ready_ = true;
     }
 
@@ -1238,6 +1250,28 @@ public:
             std::size_t out_off = 0;
             if (!resolve_scratch_offset(x_ptr, x_off) || !resolve_scratch_offset(out_ptr, out_off)) {
                 return abort_with(core::Status::InvalidArgument("Out-of-bounds linear_quant ptr"));
+            }
+
+            // Multi-row windows (2..8) go through the tensor-core path: one weight
+            // read/dequant feeds every query row. Row-concatenated QKV/GateUp fusion
+            // is unnecessary there (a single mma covers 8 tokens), so components are
+            // dispatched individually with identical per-row arithmetic.
+            if (tc_ok_ && batch_rows >= 2U && batch_rows <= 8U && tc_eligible(cw)) {
+                if (pending_fuse_.active) {
+                    const auto* held = pending_fuse_.head;
+                    bool held_done = false;
+                    if (held && tc_eligible(held)) {
+                        held_done = launch_tc_linear(held, d_scratch_ + pending_fuse_.x_off,
+                                                    d_scratch_ + pending_fuse_.y0_off,
+                                                    pending_fuse_.batch_rows);
+                    }
+                    if (!held_done) flush_pending_fuse();
+                    pending_fuse_.reset();
+                }
+                if (launch_tc_linear(cw, d_scratch_ + x_off, d_scratch_ + out_off, batch_rows)) {
+                    return core::Status::Ok();
+                }
+                // fall through to the scalar kernels when the TC scratch is unavailable
             }
 
             // Try Q/K/V or Gate/Up row-concatenation fusion transparently.
@@ -2821,6 +2855,58 @@ private:
             stream_);
     }
 
+    bool tc_eligible(const CudaQuantLinearWeight* cw) const noexcept {
+        return cw && cw->in_features % 16U == 0U && cw->in_features % 8U == 0U &&
+               cw->group_size >= 16U && cw->group_size % 16U == 0U &&
+               cw->in_features % cw->group_size == 0U && cw->out_features > 0U;
+    }
+
+    // Pick a K-split that keeps small-N projections (Down / O) busy without
+    // changing the summation order between runs.
+    static std::uint32_t tc_split_for(std::uint32_t n, std::uint32_t k) noexcept {
+        const std::uint32_t blocks_n = (n + 63U) / 64U;
+        if (k % 512U != 0U) return 1U;
+        if (blocks_n < 160U) return 8U;
+        if (blocks_n < 320U && k >= 2048U) return 4U;
+        return 1U;
+    }
+
+    float* ensure_tc_partial(std::size_t floats) {
+        if (floats > d_tc_partial_floats_) {
+            void* p = alloc_device_bytes(floats * sizeof(float));
+            if (!p) return nullptr;
+            d_tc_partial_ = static_cast<float*>(p);
+            d_tc_partial_floats_ = floats;
+        }
+        return d_tc_partial_;
+    }
+
+    bool launch_tc_linear(const CudaQuantLinearWeight* cw,
+                          const void* d_x,
+                          void* d_y,
+                          std::uint32_t rows) {
+        const std::uint32_t split_k = tc_split_for(cw->out_features, cw->in_features);
+        cuda_kernels::CudaTcLinearParams p{
+            cw->in_features / 8U,
+            cw->in_features / cw->group_size,
+            cw->group_size,
+            cw->out_features,
+            rows,
+            (cw->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
+            cw->has_bias ? 1U : 0U,
+            cw->in_features,
+            split_k,
+        };
+        float* scratch = nullptr;
+        if (split_k > 1U) {
+            scratch = ensure_tc_partial(static_cast<std::size_t>(split_k) * rows * p.n);
+            if (!scratch) return false;  // caller falls back to the scalar path
+        }
+        cuda_kernels::launch_linear_w4a16_tc(cw->d_w_u32, cw->d_scales_f16, cw->d_qzeros_u8,
+                                             cw->d_bias_f32, d_x, d_y, scratch, p, stream_);
+        return true;
+    }
+
     void flush_pending_fuse() {
         if (!pending_fuse_.active) {
             return;
@@ -4162,6 +4248,9 @@ private:
 
     cudaStream_t stream_ = nullptr;
     cudaStream_t stream_xfer_ = nullptr;
+    float* d_tc_partial_ = nullptr;
+    std::size_t d_tc_partial_floats_ = 0;
+    bool tc_ok_ = false;
     cudaEvent_t ev_router_ready_ = nullptr;
     cudaEvent_t ev_cpu_done_ = nullptr;
     cudaEvent_t ev_trackb_ready_[2] = {nullptr, nullptr};
