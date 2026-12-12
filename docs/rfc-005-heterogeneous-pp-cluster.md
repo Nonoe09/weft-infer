@@ -12,7 +12,7 @@
   3. 阶段间激活可选 **FP16 / INT8 / FP8-E4M3** 压缩传输，默认 FP16 且必须可回退；
   4. 节点断线时**只丢未提交工作**，已提交 Token 不重复、不丢失，能降级或给出明确错误。
 
-> **证据边界（必须如实标注）**：机器事实来自 `profile.json`（Apple M3：8 核 4P+4E、24 GiB 统一内存、Metal 安全工作集 ≈17.76 GiB、实测 Metal 带宽 72.18 GB/s、host STREAM 63.93 GB/s）与 RFC-003 记录的 RTX 3090 历史实测（24 GB、H2D 12.23 GB/s、CPU GEMV 17.40 GB/s）。**当前 profile 的 `network_probe.executed=false`，`payload_curves` 为空**——链路 RTT/带宽尚未测量；RTX 3090 主机 `192.168.1.102` 在本轮实施期间 SSH 多次连接超时，其现状清单未复核。因此下文任何链路数字只能由 5A 实测补齐，不得预先写入验收结论。
+> **证据边界（必须如实标注）**：机器事实来自 `profile.json`（Apple M3：8 核 4P+4E、24 GiB 统一内存、Metal 安全工作集约 17.7–18.2 GiB、近期实测 Metal 带宽约 68.7–72.2 GB/s、host STREAM 约 76.2 GB/s（不同测量批次有波动））与 RFC-003 记录的 RTX 3090 历史实测（24 GB、H2D 12.23 GB/s、CPU GEMV 17.40 GB/s）。**当前 profile 的 `network_probe.executed=false`，`payload_curves` 为空**——链路 RTT/带宽尚未测量；RTX 3090 主机 `192.168.1.102` 在本轮实施期间 SSH 多次连接超时，其现状清单未复核。因此下文任何链路数字只能由 5A 实测补齐，不得预先写入验收结论。
 
 ---
 
