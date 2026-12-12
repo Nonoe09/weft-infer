@@ -2,6 +2,7 @@ add_library(udf_core STATIC
     src/speculative.cpp
     src/cluster_protocol.cpp
     src/stage_executor.cpp
+    src/stage_contract_io.cpp
     src/forward_graph.cpp
     src/hetero_planner.cpp
     src/hf_model_loader.cpp

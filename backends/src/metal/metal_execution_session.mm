@@ -622,21 +622,21 @@ public:
                     !st.ok()) {
                     return st;
                 }
-                if (!cfg.tie_word_embeddings) {
-                    if (loader.find_tensor("lm_head.weight") == nullptr) {
-                        return core::Status::NotFound(
-                            "Untied model is missing lm_head.weight; refusing to alias embeddings");
-                    }
+                if (loader.find_tensor("lm_head.weight") != nullptr) {
+                    // An explicit head always wins, even on a model flagged tied.
                     if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w);
                         !st.ok()) {
                         return st;
                     }
-                } else {
+                } else if (cfg.tie_word_embeddings) {
                     if (!handles_.embed_tokens.ptr) {
                         return core::Status::NotFound(
                             "Tied lm_head needs model.embed_tokens.weight");
                     }
                     handles_.lm_head_w = handles_.embed_tokens;
+                } else {
+                    return core::Status::NotFound(
+                        "Untied model is missing lm_head.weight; refusing to alias embeddings");
                 }
             }
 

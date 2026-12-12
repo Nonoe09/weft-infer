@@ -39,6 +39,7 @@
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/roofline.hpp"
+#include "udf/core/stage_contract_io.hpp"
 #include "udf/core/stage_executor.hpp"
 #include "udf/pal/async_transport.hpp"
 #include "udf/pal/mapped_file.hpp"
@@ -790,6 +791,53 @@ void test_split_loopback(const std::filesystem::path& dir) {
 }
 
 // ---------------------------------------------------------------------------
+// Contract wire format: the exact bytes two `weft pp` nodes exchange.
+// ---------------------------------------------------------------------------
+void test_stage_contract_wire() {
+    udf::core::StageContract c{};
+    c.model_digest[0] = 0x11;
+    c.model_digest[15] = 0xEE;
+    c.tokenizer_digest[2] = 0x33;
+    c.quant_method = "awq";
+    c.bits = 4;
+    c.group_size = 128;
+    c.wire_codec = 1;
+    c.hidden_size = 896;
+    c.total_layers = 24;
+    c.stage_begin = 12;
+    c.stage_end = 24;
+
+    const auto bytes = udf::core::encode_stage_contract(c);
+    udf::core::StageContract decoded{};
+    expect(udf::core::decode_stage_contract(bytes.data(), bytes.size(), decoded),
+           "contract: encoded bytes decode");
+    expect(decoded.model_digest == c.model_digest &&
+               decoded.tokenizer_digest == c.tokenizer_digest &&
+               decoded.quant_method == c.quant_method && decoded.bits == c.bits &&
+               decoded.group_size == c.group_size && decoded.wire_codec == c.wire_codec &&
+               decoded.hidden_size == c.hidden_size && decoded.total_layers == c.total_layers &&
+               decoded.stage_begin == c.stage_begin && decoded.stage_end == c.stage_end,
+           "contract: every field survives the roundtrip");
+
+    expect(!udf::core::decode_stage_contract(bytes.data(), bytes.size() - 1, decoded),
+           "contract: truncated bytes are rejected");
+    auto tampered = bytes;
+    tampered[0] = 'X';
+    expect(!udf::core::decode_stage_contract(tampered.data(), tampered.size(), decoded),
+           "contract: bad magic is rejected");
+
+    // The head [0,12) and tail [12,24) contracts pair; a shifted cut does not.
+    udf::core::StageContract head = c;
+    head.stage_begin = 0;
+    head.stage_end = 12;
+    expect(udf::core::verify_stage_contract(head, c).ok(), "contract: head/tail pair");
+    auto shifted = c;
+    shifted.stage_begin = 11;
+    expect(!udf::core::verify_stage_contract(head, shifted).ok(),
+           "contract: mismatched cut is rejected");
+}
+
+// ---------------------------------------------------------------------------
 // 4. Optional cross-backend split: CPU head -> CUDA tail vs CUDA full.
 // ---------------------------------------------------------------------------
 void test_cross_backend_split(const std::filesystem::path& dir) {
@@ -911,6 +959,7 @@ int main() {
 
     test_layer_slice_contract(tied_dir, untied_dir, untied_headless_dir);
     test_planner_places_lm_head_on_gpu();
+    test_stage_contract_wire();
     test_split_loopback(tied_dir);
     test_cross_backend_split(tied_dir);
 

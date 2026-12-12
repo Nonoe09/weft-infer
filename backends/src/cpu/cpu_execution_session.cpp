@@ -589,20 +589,20 @@ public:
             if (auto st = add_float_slice("model.norm.weight", handles_.final_norm_w); !st.ok()) {
                 return st;
             }
-            if (!cfg.tie_word_embeddings) {
-                if (loader.find_tensor("lm_head.weight") == nullptr) {
-                    return core::Status::NotFound(
-                        "Untied model is missing lm_head.weight; refusing to alias embeddings");
-                }
+            if (loader.find_tensor("lm_head.weight") != nullptr) {
+                // An explicit head always wins, even on a model flagged tied (some
+                // AWQ exports ship a duplicate table).
                 if (auto st = add_fp16_slice("lm_head.weight", handles_.lm_head_w); !st.ok()) {
                     return st;
                 }
-            } else {
-                // Tied models share the embedding table; no second copy is allocated.
+            } else if (cfg.tie_word_embeddings) {
                 if (!handles_.embed_tokens.ptr) {
                     return core::Status::NotFound("Tied lm_head needs model.embed_tokens.weight");
                 }
                 handles_.lm_head_w = handles_.embed_tokens;
+            } else {
+                return core::Status::NotFound(
+                    "Untied model is missing lm_head.weight; refusing to alias embeddings");
             }
         }
 
