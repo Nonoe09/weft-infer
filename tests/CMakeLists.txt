@@ -91,6 +91,15 @@ target_link_libraries(test_cluster_transport PRIVATE udf::core udf::pal ${CMAKE_
 udf_configure_test(test_cluster_transport)
 add_test(NAME cluster_transport COMMAND test_cluster_transport)
 
+# 5B-1 step 4: layer slicing, 2-node planner oracle and a sealed-frame Head/Tail
+# loopback that must match the single-node model with zero step allocations.
+add_executable(test_pp_stage_execution
+    test_pp_stage_execution.cpp
+)
+target_link_libraries(test_pp_stage_execution PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_pp_stage_execution)
+add_test(NAME pp_stage_execution COMMAND test_pp_stage_execution)
+
 # Loopback integration check for the authenticated calibration CLI: one process
 # plays both endpoints and must complete the PSK handshake plus both directions.
 add_test(NAME cluster_net_selftest
