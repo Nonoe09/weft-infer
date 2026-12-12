@@ -83,3 +83,10 @@ add_executable(test_speculative_decoding
 target_link_libraries(test_speculative_decoding PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_speculative_decoding)
 add_test(NAME speculative_decoding COMMAND test_speculative_decoding)
+
+add_executable(test_cluster_transport
+    test_cluster_transport.cpp
+)
+target_link_libraries(test_cluster_transport PRIVATE udf::core udf::pal ${CMAKE_DL_LIBS})
+udf_configure_test(test_cluster_transport)
+add_test(NAME cluster_transport COMMAND test_cluster_transport)

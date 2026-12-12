@@ -165,3 +165,9 @@ apps/
 | 工程风险 | 低：底层计算与分层存储均已在 3A/3B/3C-Prime 验证完毕，工作重心清晰集中在请求调度与校验状态机 | 中高：需同步调试 TCP/mDNS 自组网、异构激活 FP8 量化压缩及断线降级状态机 |
 
 **建议路线**：按原生路线图 **优先实施 Milestone 4A（`weft` CLI 收口 + `weft serve` + Radix 前缀树）→ Milestone 4B（动态投机解码 + 64K 投机联动实测）**，随后顺滑衔接 **RFC-005（Stage 5 局域网 RTX 3090 + Apple M3 Heterogeneous PP）**。若用户当前更迫切希望先验证“RTX 3090 + Apple M3 跨机拼机跑大模型”，亦可直接跳过 4A/4B 先切入 `RFC-005`（`pal::ITransport` 底座已在 Stage 1 预置完成）。
+
+### 4B-Prime 收口结论（Tensor Core 验证核）
+
+实测 `mma.sync.aligned.m16n8k16` + 确定性 split-K 已消除 M 维线性退化（M=2→8 仅 +2.4 ms，原朴素核同区间 +17 ms），但固定开销停在 ~19.9 ms（3.0× 单步 AR），未达 1.25× 门禁，故默认关闭（`WEFT_TC_VERIFY=1` 才启用）。
+
+根因：手写核被迫适配 `core/` 与 CPU 共享的行主序 `[N, K/2]` 打包布局，逐 tile 反量化 + block 同步的常数成本无法摊薄。后续不再从零手写：纯 GPU 常驻路径将直接集成开源 Marlin 瓦片核（Marlin 的 `[K/16, N]` 交错布局 + 异步拷贝流水），布局转换在加载期一次性完成。
