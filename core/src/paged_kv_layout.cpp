@@ -169,6 +169,29 @@ void PagedKvBlockAllocator::set_seq_len(std::uint32_t seq_slot, std::uint32_t se
     }
 }
 
+Status PagedKvBlockAllocator::truncate_sequence(std::uint32_t seq_slot,
+    std::uint32_t total_tokens, std::int32_t* freed, std::uint32_t capacity,
+    std::uint32_t& freed_count) {
+    freed_count = 0;
+    if (seq_slot >= max_seqs_ || total_tokens > seq_len(seq_slot)) {
+        return Status::InvalidArgument("Invalid KV rollback length");
+    }
+    const auto keep = (total_tokens + block_size_ - 1U) / block_size_;
+    const auto allocated = allocated_blocks_per_seq_[seq_slot];
+    if (allocated - keep > capacity || (allocated > keep && !freed)) {
+        return Status::InvalidArgument("Insufficient rollback release storage");
+    }
+    auto* row = block_table_.data() + static_cast<std::size_t>(seq_slot) * max_blocks_per_seq_;
+    for (auto i = keep; i < allocated; ++i) {
+        const auto block = row[i];
+        row[i] = -1;
+        if (release_phys_block(block)) freed[freed_count++] = block;
+    }
+    allocated_blocks_per_seq_[seq_slot] = keep;
+    set_seq_len(seq_slot, total_tokens);
+    return Status::Ok();
+}
+
 void PagedKvBlockAllocator::free_sequence(std::uint32_t seq_slot) noexcept {
     std::uint32_t dummy_count = 0;
     free_sequence_releasing(seq_slot, nullptr, 0U, dummy_count);

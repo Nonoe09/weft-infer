@@ -2,6 +2,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cub/device/device_radix_sort.cuh>
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
 #  include <mma.h>
@@ -765,6 +766,7 @@ __global__ void paged_attention_f16_vec_kernel(const half* __restrict__ q_buf,
                                                const half* __restrict__ kv_v,
                                                const std::int32_t* __restrict__ block_table,
                                                const std::int32_t* __restrict__ seq_lens,
+                                               const std::int32_t* __restrict__ true_seq_lens,
                                                const std::int32_t* __restrict__ positions,
                                                const std::int32_t* __restrict__ token_seq_slots,
                                                const std::uint32_t* __restrict__ arena_kv_off256,
@@ -803,8 +805,13 @@ __global__ void paged_attention_f16_vec_kernel(const half* __restrict__ q_buf,
         return;
     }
 
-    const std::uint32_t max_attend_pos =
-        min(static_cast<std::uint32_t>(seq_len - 1), pos);
+    // Sparse tables compact old blocks but retain the complete recent suffix.
+    // Remove future suffix tokens in compact coordinates for each query row.
+    const std::uint32_t future = true_seq_lens
+        ? static_cast<std::uint32_t>(max(0, true_seq_lens[seq_slot] - static_cast<std::int32_t>(pos + 1U))) : 0U;
+    const std::uint32_t max_attend_pos = true_seq_lens
+        ? static_cast<std::uint32_t>(max(0, seq_len - 1 - static_cast<std::int32_t>(future)))
+        : min(static_cast<std::uint32_t>(seq_len - 1), pos);
     const std::uint32_t num_blocks = max_attend_pos / block_size + 1U;
 
     const uint4 q4 = __ldg(reinterpret_cast<const uint4*>(q_buf + out_base + d_base));
@@ -943,6 +950,7 @@ __global__ void paged_attention_f16_kernel(const half* __restrict__ q_buf,
                                            const half* __restrict__ kv_v,
                                            const std::int32_t* __restrict__ block_table,
                                            const std::int32_t* __restrict__ seq_lens,
+                                           const std::int32_t* __restrict__ true_seq_lens,
                                            const std::int32_t* __restrict__ positions,
                                            const std::int32_t* __restrict__ token_seq_slots,
                                            const std::uint32_t* __restrict__ arena_kv_off256,
@@ -977,8 +985,13 @@ __global__ void paged_attention_f16_kernel(const half* __restrict__ q_buf,
         return;
     }
 
-    const std::uint32_t max_attend_pos =
-        min(static_cast<std::uint32_t>(seq_len - 1), pos);
+    // Sparse tables compact old blocks but retain the complete recent suffix.
+    // Remove future suffix tokens in compact coordinates for each query row.
+    const std::uint32_t future = true_seq_lens
+        ? static_cast<std::uint32_t>(max(0, true_seq_lens[seq_slot] - static_cast<std::int32_t>(pos + 1U))) : 0U;
+    const std::uint32_t max_attend_pos = true_seq_lens
+        ? static_cast<std::uint32_t>(max(0, seq_len - 1 - static_cast<std::int32_t>(future)))
+        : min(static_cast<std::uint32_t>(seq_len - 1), pos);
     const std::uint32_t num_blocks = max_attend_pos / block_size + 1U;
 
     const half* q_ptr = q_buf + out_base;
@@ -1568,6 +1581,36 @@ __global__ void lm_head_fp16_kernel(const half* __restrict__ lm_head_w,
     }
 }
 
+// Each warp loads one weight row once and reuses it across verification rows.
+__global__ void lm_head_fp16_multirow_kernel(const half* __restrict__ weights,
+                                            const half* __restrict__ hidden,
+                                            float* __restrict__ logits,
+                                            std::uint32_t vocab, std::uint32_t dim,
+                                            std::uint32_t rows) {
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned output = blockIdx.x * 8U + (threadIdx.x >> 5);
+    if (output >= vocab) return;
+    float accum[8] = {};
+    const half* w = weights + static_cast<std::size_t>(output) * dim;
+    for (unsigned k = lane; k < dim / 2U; k += 32U) {
+        const float2 weight = __half22float2(reinterpret_cast<const half2*>(w)[k]);
+        for (unsigned r = 0; r < rows; ++r) {
+            const float2 x = __half22float2(reinterpret_cast<const half2*>(
+                hidden + static_cast<std::size_t>(r) * dim)[k]);
+            accum[r] += weight.x * x.x + weight.y * x.y;
+        }
+    }
+    if ((dim & 1U) && lane == 0U) {
+        const float weight = __half2float(w[dim - 1U]);
+        for (unsigned r = 0; r < rows; ++r)
+            accum[r] += weight * __half2float(hidden[static_cast<std::size_t>(r) * dim + dim - 1U]);
+    }
+    for (unsigned r = 0; r < rows; ++r) {
+        const float value = warp_reduce_sum(accum[r]);
+        if (lane == 0U) logits[static_cast<std::size_t>(r) * vocab + output] = value;
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 9. On-Device Unified Sampling (Graph-safe via CudaSampleDynamicMeta in device mem)
 // -----------------------------------------------------------------------------
@@ -1921,37 +1964,14 @@ void launch_linear_w4a16(const std::uint32_t* w_u32,
             ((reinterpret_cast<std::uintptr_t>(w_u32) & 15U) == 0U) &&
             ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U);
         if (vec128) {
-            if (p.batch_rows == 1U) {
-                if (p.out_features <= 8192U) {
-                    if (p.k_packs >= 1024U) {
-                        const std::uint32_t blocks = (p.out_features + 3U) / 4U;
-                        linear_w4a16_decode_v4_kernel<false, 32U, 4U, true>
-                            <<<blocks, 128, 0, stream>>>(
-                                w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-                                static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr,
-                                nullptr, mp);
-                    } else {
-                        const std::uint32_t blocks = (p.out_features + 3U) / 4U;
-                        linear_w4a16_decode_v4_kernel<false, 16U, 4U, true>
-                            <<<blocks, 64, 0, stream>>>(
-                                w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-                                static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr,
-                                nullptr, mp);
-                    }
-                } else {
-                    const std::uint32_t blocks = (p.out_features + 7U) / 8U;
-                    linear_w4a16_decode_v4_kernel<false, 16U, 8U, true><<<blocks, 128, 0, stream>>>(
-                        w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-                        static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr,
-                        nullptr, mp);
-                }
-            } else {
-                const std::uint32_t blocks = (p.out_features + 7U) / 8U;
-                linear_w4a16_decode_v4_kernel<false, 16U, 8U, false><<<blocks, 128, 0, stream>>>(
-                    w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-                    static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr, nullptr,
-                    mp);
-            }
+            // Single unified multi-row decode kernel for 1..8 rows. A verification row
+            // and a one-token autoregressive decode must be bit-identical, so both are
+            // produced by the same template instantiation and reduction order.
+            const std::uint32_t blocks = (p.out_features + 7U) / 8U;
+            linear_w4a16_decode_v4_kernel<false, 16U, 8U, false><<<blocks, 128, 0, stream>>>(
+                w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                static_cast<const half*>(x_f16), static_cast<half*>(y_f16), nullptr, nullptr,
+                mp);
         } else {
             const std::uint32_t blocks = (p.out_features + 7U) / 8U;
             linear_w4a16_decode_kernel<false><<<blocks, 256, 0, stream>>>(
@@ -1983,27 +2003,13 @@ void launch_linear_w4a16_fused_multi(const std::uint32_t* w_u32,
             ((reinterpret_cast<std::uintptr_t>(w_u32) & 15U) == 0U) &&
             ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U);
         if (vec128) {
-            if (p.batch_rows == 1U) {
-                if (p.total_out_features <= 8192U) {
-                    const std::uint32_t blocks = (p.total_out_features + 3U) / 4U;
-                    linear_w4a16_decode_v4_kernel<true, 16U, 4U, true><<<blocks, 64, 0, stream>>>(
-                        w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-                        static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
-                        static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
-                } else {
-                    const std::uint32_t blocks = (p.total_out_features + 7U) / 8U;
-                    linear_w4a16_decode_v4_kernel<true, 16U, 8U, true><<<blocks, 128, 0, stream>>>(
-                        w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-                        static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
-                        static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
-                }
-            } else {
-                const std::uint32_t blocks = (p.total_out_features + 7U) / 8U;
-                linear_w4a16_decode_v4_kernel<true, 16U, 8U, false><<<blocks, 128, 0, stream>>>(
-                    w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
-                    static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
-                    static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
-            }
+            // Same unified multi-row decode kernel for 1..8 rows; verification rows and
+            // single-token decode must be bit-identical (same template instantiation).
+            const std::uint32_t blocks = (p.total_out_features + 7U) / 8U;
+            linear_w4a16_decode_v4_kernel<true, 16U, 8U, false><<<blocks, 128, 0, stream>>>(
+                w_u32, static_cast<const half*>(scales_f16), qzeros_u8, bias_f32,
+                static_cast<const half*>(x_f16), static_cast<half*>(y0_f16),
+                static_cast<half*>(y1_f16), static_cast<half*>(y2_f16), p);
         } else {
             const std::uint32_t blocks = (p.total_out_features + 7U) / 8U;
             linear_w4a16_decode_kernel<true><<<blocks, 256, 0, stream>>>(
@@ -2070,7 +2076,8 @@ void launch_paged_attention_f16(const void* q_f16,
                                 float inv_sqrt_d,
                                 cudaStream_t stream,
                                 const std::uint32_t* arena_kv_off256,
-                                std::uint32_t arena_v_half_elems) {
+                                std::uint32_t arena_v_half_elems,
+                                const std::int32_t* true_seq_lens) {
     dim3 grid(num_q_heads, num_tokens);
     const bool aligned16 =
         ((reinterpret_cast<std::uintptr_t>(q_f16) & 15U) == 0U) &&
@@ -2080,19 +2087,19 @@ void launch_paged_attention_f16(const void* q_f16,
     if (aligned16 && head_dim == 64U && block_size >= 4U && (block_size & 3U) == 0U) {
         paged_attention_f16_vec_kernel<64U, 8U><<<grid, 256, 0, stream>>>(
             static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
-            static_cast<const half*>(kv_v_f16), block_table, seq_lens, positions, token_seq_slots,
+            static_cast<const half*>(kv_v_f16), block_table, seq_lens, true_seq_lens, positions, token_seq_slots,
             arena_kv_off256, arena_v_half_elems, static_cast<half*>(out_f16), num_tokens,
             num_q_heads, num_kv_heads, block_size, max_blocks_per_seq, inv_sqrt_d);
     } else if (aligned16 && head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U) {
         paged_attention_f16_vec_kernel<128U, 16U><<<grid, 256, 0, stream>>>(
             static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
-            static_cast<const half*>(kv_v_f16), block_table, seq_lens, positions, token_seq_slots,
+            static_cast<const half*>(kv_v_f16), block_table, seq_lens, true_seq_lens, positions, token_seq_slots,
             arena_kv_off256, arena_v_half_elems, static_cast<half*>(out_f16), num_tokens,
             num_q_heads, num_kv_heads, block_size, max_blocks_per_seq, inv_sqrt_d);
     } else {
         paged_attention_f16_kernel<<<grid, 256, 0, stream>>>(
             static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
-            static_cast<const half*>(kv_v_f16), block_table, seq_lens, positions, token_seq_slots,
+            static_cast<const half*>(kv_v_f16), block_table, seq_lens, true_seq_lens, positions, token_seq_slots,
             arena_kv_off256, arena_v_half_elems, static_cast<half*>(out_f16), num_tokens,
             num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq, inv_sqrt_d);
     }
@@ -2257,6 +2264,12 @@ void launch_lm_head_fp16(const void* lm_head_w_f16,
                          std::uint32_t hidden_size,
                          std::uint32_t num_seqs,
                          cudaStream_t stream) {
+    if (num_seqs >= 2U && num_seqs <= 8U && (hidden_size & 1U) == 0U) {
+        lm_head_fp16_multirow_kernel<<<(vocab_size + 7U) / 8U, 256, 0, stream>>>(
+            static_cast<const half*>(lm_head_w_f16), static_cast<const half*>(hidden_f16),
+            logits_out_f32, vocab_size, hidden_size, num_seqs);
+        return;
+    }
     dim3 grid((vocab_size + 7U) / 8U, num_seqs);
     lm_head_fp16_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const half*>(lm_head_w_f16), static_cast<const half*>(hidden_f16),
@@ -2376,6 +2389,263 @@ void launch_sample_unified_f32(float* logits_f32,
     dim3 grid_s2(1U, num_seqs);
     sample_unified_stage2_kernel<<<grid_s2, 256, 0, stream>>>(
         partials, dyn_meta, out_tokens, rng_states, max_stages);
+}
+
+namespace {
+__device__ double spec_uniform(std::uint64_t& state) {
+    state += 0x9E3779B97F4A7C15ULL;
+    std::uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return static_cast<double>(z >> 11) / 9007199254740992.0;
+}
+__global__ void spec_prepare(const float* logits, float* probabilities, float* keys,
+                             std::int32_t* ids, std::uint32_t vocab,
+                             const std::int32_t* history, std::uint32_t history_len,
+                             float penalty) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vocab) return;
+    float value = logits[i];
+    // Apply once per history occurrence, matching the core sampler.
+    if (penalty != 1.0f) {
+        for (std::uint32_t h = 0; h < history_len; ++h) {
+            if (history[h] == static_cast<std::int32_t>(i))
+                value = value > 0.0f ? value / penalty : value * penalty;
+        }
+    }
+    keys[i] = value;
+    ids[i] = static_cast<std::int32_t>(i);
+    probabilities[i] = 0.0f;
+}
+__global__ void spec_greedy_partials(const float* keys, std::uint32_t vocab,
+                                     float* values, std::int32_t* ids) {
+    __shared__ float best[256];
+    __shared__ std::int32_t which[256];
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    best[threadIdx.x] = i < vocab ? keys[i] : -CUDART_INF_F;
+    which[threadIdx.x] = i < vocab ? static_cast<std::int32_t>(i) : 0x7fffffff;
+    __syncthreads();
+    for (unsigned s = 128; s; s >>= 1) {
+        if (threadIdx.x < s) {
+            const unsigned a = threadIdx.x, b = a + s;
+            if (best[b] > best[a] || (best[b] == best[a] && which[b] < which[a])) {
+                best[a] = best[b]; which[a] = which[b];
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) { values[blockIdx.x] = best[0]; ids[blockIdx.x] = which[0]; }
+}
+__global__ void spec_greedy_finish(const float* values, const std::int32_t* ids,
+                                   std::uint32_t count, float* probabilities) {
+    float best = -CUDART_INF_F;
+    std::int32_t id = 0x7fffffff;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (values[i] > best || (values[i] == best && ids[i] < id)) {
+            best = values[i]; id = ids[i];
+        }
+    }
+    probabilities[id] = 1.0f;
+}
+// Both stages process all verification rows in one dispatch apiece.
+__global__ void spec_verify_greedy_partials(const float* logits, std::uint32_t vocab,
+                                           std::uint32_t row_stride,
+                                           const std::int32_t* history, std::uint32_t history_len,
+                                           const std::uint32_t* history_lens, std::uint32_t history_stride,
+                                           float penalty, float* values, std::int32_t* ids) {
+    __shared__ float best[256];
+    __shared__ std::int32_t which[256];
+    const unsigned row = blockIdx.y;
+    const unsigned length = history_lens ? history_lens[row] : history_len + row;
+    const std::int32_t* row_history = history + (history_lens ? static_cast<std::size_t>(row) * history_stride : 0U);
+    const unsigned i = blockIdx.x * 256U + threadIdx.x;
+    float value = i < vocab ? logits[static_cast<std::size_t>(row) * row_stride + i] : -CUDART_INF_F;
+    if (i < vocab && penalty != 1.0f) {
+        for (unsigned h = 0; h < length; ++h) {
+            if (row_history[h] == static_cast<std::int32_t>(i))
+                value = value > 0.0f ? value / penalty : value * penalty;
+        }
+    }
+    best[threadIdx.x] = value;
+    which[threadIdx.x] = i < vocab ? static_cast<std::int32_t>(i) : 0x7fffffff;
+    __syncthreads();
+    for (unsigned step = 128U; step; step >>= 1) {
+        if (threadIdx.x < step) {
+            const unsigned a = threadIdx.x, b = a + step;
+            if (best[b] > best[a] || (best[b] == best[a] && which[b] < which[a])) {
+                best[a] = best[b]; which[a] = which[b];
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0U) {
+        const std::size_t index = static_cast<std::size_t>(row) * gridDim.x + blockIdx.x;
+        values[index] = best[0]; ids[index] = which[0];
+    }
+}
+__global__ void spec_verify_greedy_finish(const float* values, const std::int32_t* ids,
+                                         std::uint32_t chunks, std::int32_t* out_ids) {
+    __shared__ float best[256];
+    __shared__ std::int32_t which[256];
+    float value = -CUDART_INF_F;
+    std::int32_t id = 0x7fffffff;
+    for (unsigned chunk = threadIdx.x; chunk < chunks; chunk += 256U) {
+        const std::size_t index = static_cast<std::size_t>(blockIdx.x) * chunks + chunk;
+        if (values[index] > value || (values[index] == value && ids[index] < id)) {
+            value = values[index]; id = ids[index];
+        }
+    }
+    best[threadIdx.x] = value; which[threadIdx.x] = id;
+    __syncthreads();
+    for (unsigned step = 128U; step; step >>= 1) {
+        if (threadIdx.x < step) {
+            const unsigned a = threadIdx.x, b = a + step;
+            if (best[b] > best[a] || (best[b] == best[a] && which[b] < which[a])) {
+                best[a] = best[b]; which[a] = which[b];
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0U) out_ids[blockIdx.x] = which[0];
+}
+
+__global__ void spec_normalize(const float* keys, const std::int32_t* ids,
+                               float* probabilities, std::uint32_t vocab,
+                               std::uint32_t top_k, float top_p, float inv_temp) {
+    const std::uint32_t k = top_k == 0 || top_k > vocab ? vocab : top_k;
+    double sum = 0.0;
+    for (std::uint32_t i = 0; i < k; ++i)
+        sum += exp(static_cast<double>(keys[i] - keys[0]) * inv_temp);
+    const double threshold = fmin(1.0, fmax(1e-6, static_cast<double>(top_p)));
+    double kept = 0.0;
+    std::uint32_t cutoff = 0;
+    for (; cutoff < k; ++cutoff) {
+        kept += exp(static_cast<double>(keys[cutoff] - keys[0]) * inv_temp);
+        // Same minimum-two convention as sample_next_token's top-p filter.
+        if (kept / sum >= threshold && cutoff > 0) { ++cutoff; break; }
+    }
+    for (std::uint32_t i = 0; i < cutoff; ++i)
+        probabilities[ids[i]] = static_cast<float>(
+            exp(static_cast<double>(keys[i] - keys[0]) * inv_temp) / kept);
+}
+__device__ std::int32_t spec_draw(const float* p, const float* q,
+                                 std::uint32_t vocab, bool greedy, std::uint64_t& rng) {
+    if (greedy) {
+        std::int32_t best = 0;
+        for (std::uint32_t i = 1; i < vocab; ++i) if (p[i] > p[best]) best = i;
+        return best;
+    }
+    double total = 0.0;
+    for (std::uint32_t i = 0; i < vocab; ++i)
+        total += q ? fmaxf(p[i] - q[i], 0.0f) : p[i];
+    // A zero residual can only arise through rounding; fall back to p.
+    if (!(total > 0.0)) { q = nullptr; for (std::uint32_t i = 0; i < vocab; ++i) total += p[i]; }
+    const double u = spec_uniform(rng) * total;
+    double cumulative = 0.0;
+    std::int32_t last = 0;
+    for (std::uint32_t i = 0; i < vocab; ++i) {
+        const float mass = q ? fmaxf(p[i] - q[i], 0.0f) : p[i];
+        if (mass <= 0.0f) continue;
+        last = static_cast<std::int32_t>(i);
+        cumulative += mass;
+        if (u < cumulative) return last;
+    }
+    return last;
+}
+__global__ void spec_sample(const float* p, const float* scores, std::uint32_t vocab, bool greedy,
+                            std::uint64_t rng, CudaSpecResult* result) {
+    const std::int32_t token = spec_draw(p, nullptr, vocab, greedy, rng);
+    float confidence = p[token];
+    if (greedy) {
+        double sum = 0.0;
+        for (std::uint32_t i = 0; i < vocab; ++i)
+            sum += exp(static_cast<double>(scores[i] - scores[token]));
+        confidence = static_cast<float>(1.0 / sum);
+    }
+    *result = {rng, 0U, token, confidence};
+}
+__global__ void spec_verify(const float* target, const float* const* drafts,
+                            const std::int32_t* ids, std::uint32_t count,
+                            std::uint32_t vocab, std::uint32_t row_stride, bool greedy, std::uint64_t rng,
+                            CudaSpecResult* result) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const float* p = target + static_cast<std::size_t>(i) * row_stride;
+        const float* q = drafts[i];
+        const std::int32_t id = ids[i];
+        bool accept;
+        if (greedy) accept = p[id] == 1.0f;
+        else {
+            const double ratio = q[id] > 0.0f ? fmin(1.0, static_cast<double>(p[id]) / q[id]) : 0.0;
+            accept = spec_uniform(rng) < ratio;
+        }
+        if (!accept) {
+            const std::int32_t token = spec_draw(p, q, vocab, greedy, rng);
+            *result = {rng, i, token, p[token]};
+            return;
+        }
+    }
+    const float* bonus = target + static_cast<std::size_t>(count) * row_stride;
+    const std::int32_t token = spec_draw(bonus, nullptr, vocab, greedy, rng);
+    *result = {rng, count, token, bonus[token]};
+}
+} // namespace
+
+std::size_t speculative_sort_scratch_bytes(std::uint32_t vocab) {
+    std::size_t bytes = 0;
+    cub::DeviceRadixSort::SortPairsDescending(nullptr, bytes,
+        static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
+        static_cast<const std::int32_t*>(nullptr), static_cast<std::int32_t*>(nullptr), vocab);
+    return bytes;
+}
+void launch_spec_distribution(const float* logits, float* probabilities,
+                              std::uint32_t vocab, const std::int32_t* history,
+                              std::uint32_t history_len, float temperature,
+                              std::uint32_t top_k, float top_p, float repetition_penalty,
+                              const CudaSpecWorkspace& w, cudaStream_t stream) {
+    const unsigned blocks = (vocab + 255U) / 256U;
+    spec_prepare<<<blocks, 256, 0, stream>>>(logits, probabilities, w.keys_in,
+        w.ids_in, vocab, history, history_len, repetition_penalty);
+    if (temperature <= 0.0f) {
+        spec_greedy_partials<<<blocks, 256, 0, stream>>>(w.keys_in, vocab, w.keys_out, w.ids_out);
+        spec_greedy_finish<<<1, 1, 0, stream>>>(w.keys_out, w.ids_out, blocks, probabilities);
+    } else {
+        std::size_t bytes = w.sort_bytes;
+        cub::DeviceRadixSort::SortPairsDescending(w.sort_temp, bytes, w.keys_in, w.keys_out,
+            w.ids_in, w.ids_out, vocab, 0, 8 * sizeof(float), stream);
+        spec_normalize<<<1, 1, 0, stream>>>(w.keys_out, w.ids_out, probabilities,
+            vocab, top_k, top_p, 1.0f / temperature);
+    }
+}
+void launch_spec_sample(const float* p, const float* scores, std::uint32_t vocab, bool greedy,
+                        std::uint64_t rng, CudaSpecResult* result, cudaStream_t stream) {
+    spec_sample<<<1, 1, 0, stream>>>(p, scores, vocab, greedy, rng, result);
+}
+void launch_sample_greedy(const float* logits, std::uint32_t rows,
+                           std::uint32_t vocab, std::uint32_t row_stride,
+                           const std::int32_t* history, const std::uint32_t* history_lens,
+                           std::uint32_t history_stride, float repetition_penalty,
+                           const CudaSpecWorkspace& w, std::int32_t* out_ids, cudaStream_t stream) {
+    const unsigned chunks = (vocab + 255U) / 256U;
+    spec_verify_greedy_partials<<<dim3(chunks, rows), 256, 0, stream>>>(logits,
+        vocab, row_stride, history, 0U, history_lens, history_stride,
+        repetition_penalty, w.keys_out, w.ids_out);
+    spec_verify_greedy_finish<<<rows, 256, 0, stream>>>(w.keys_out, w.ids_out, chunks, out_ids);
+}
+void launch_spec_verify_greedy(const float* logits, std::uint32_t rows,
+                               std::uint32_t vocab, std::uint32_t row_stride,
+                               const std::int32_t* history, std::uint32_t history_len,
+                               float repetition_penalty, const CudaSpecWorkspace& w,
+                               std::int32_t* out_ids, cudaStream_t stream) {
+    const unsigned chunks = (vocab + 255U) / 256U;
+    spec_verify_greedy_partials<<<dim3(chunks, rows), 256, 0, stream>>>(logits,
+        vocab, row_stride, history, history_len, nullptr, 0U, repetition_penalty, w.keys_out, w.ids_out);
+    spec_verify_greedy_finish<<<rows, 256, 0, stream>>>(w.keys_out, w.ids_out, chunks, out_ids);
+}
+void launch_spec_verify(const float* target, const float* const* drafts,
+                        const std::int32_t* ids, std::uint32_t count, std::uint32_t vocab,
+                        std::uint32_t row_stride, bool greedy, std::uint64_t rng, CudaSpecResult* result, cudaStream_t stream) {
+    spec_verify<<<1, 1, 0, stream>>>(target, drafts, ids, count, vocab, row_stride, greedy, rng, result);
 }
 
 } // namespace udf::backends::cuda_kernels

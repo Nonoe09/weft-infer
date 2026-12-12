@@ -3,6 +3,7 @@
 
 #include "../cpu/cpu_thread_team.hpp"
 #include "metal_kernels_embedded.hpp"
+#include "udf/backends/speculative_distribution.hpp"
 #include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
@@ -131,6 +132,24 @@ struct SampleParams {
     float top_p;
     float rep_penalty;
     std::uint32_t history_len;
+};
+
+struct SpecParams {
+    std::uint32_t vocab, padded, history_len, top_k;
+    float inv_temp, top_p, rep_penalty;
+    std::uint32_t greedy, sort_width, sort_stride, proposed, mode;
+};
+struct GreedyVerifyParams {
+    std::uint32_t vocab, row_stride, rows, stages;
+    std::uint32_t history_len, draft_count;
+    float rep_penalty;
+    std::uint32_t pad;
+};
+struct SpecResult {
+    std::uint64_t rng;
+    std::int32_t token;
+    std::uint32_t accepted;
+    float probability;
 };
 
 std::uint16_t f32_to_fp16(float v) noexcept {
@@ -401,7 +420,13 @@ public:
                 make_pso(@"udf_sample_greedy_stage1_f32", pso_sample_greedy_s1_) &&
                 make_pso(@"udf_sample_greedy_stage2_f32", pso_sample_greedy_s2_) &&
                 make_pso(@"udf_sample_topk_stage1_f32", pso_sample_topk_s1_) &&
-                make_pso(@"udf_sample_topk_topp_stage2_f32", pso_sample_topk_topp_s2_);
+                make_pso(@"udf_sample_topk_topp_stage2_f32", pso_sample_topk_topp_s2_) &&
+                make_pso(@"udf_spec_prepare", pso_spec_prepare_) &&
+                make_pso(@"udf_spec_sort", pso_spec_sort_) &&
+                make_pso(@"udf_spec_distribution", pso_spec_distribution_) &&
+                make_pso(@"udf_spec_decide", pso_spec_decide_) &&
+                make_pso(@"udf_spec_greedy_verify_stage1", pso_spec_greedy_s1_) &&
+                make_pso(@"udf_spec_greedy_verify_stage2", pso_spec_greedy_s2_);
             if (!ok) {
                 return;
             }
@@ -487,12 +512,14 @@ public:
         stats_ = WeightMemoryStats{};
 
         const std::uint32_t max_seqs = std::max<std::uint32_t>(2U, opts_.max_seqs);
+        const std::uint32_t row_capacity = std::max<std::uint32_t>(8U, max_seqs);
+        const std::uint32_t token_capacity = std::max<std::uint32_t>(8U, max_batch_tokens);
         const std::uint32_t max_seq_len = std::max<std::uint32_t>(
             max_batch_tokens + 16U, std::max<std::uint32_t>(128U, opts_.max_seq_len));
 
         // 1. Pre-plan scratchpad, KV pool, and step metadata shared Metal buffers.
         auto sp_res = core::ActivationScratchpadPlan::build(
-            cfg, std::max<std::uint32_t>(1U, max_batch_tokens), max_seqs, sizeof(std::uint16_t));
+            cfg, token_capacity, row_capacity, sizeof(std::uint16_t));
         if (!sp_res.ok()) {
             return sp_res.status();
         }
@@ -519,19 +546,19 @@ public:
                 cur = off + static_cast<NSUInteger>(std::max<std::size_t>(bytes, 16));
                 return off;
             };
-            meta_layout_.token_ids_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
-            meta_layout_.positions_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
-            meta_layout_.token_seq_slots_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
-            meta_layout_.last_token_indices_off = alloc_meta(max_seqs * sizeof(std::int32_t));
+            meta_layout_.token_ids_off = alloc_meta(token_capacity * sizeof(std::int32_t));
+            meta_layout_.positions_off = alloc_meta(token_capacity * sizeof(std::int32_t));
+            meta_layout_.token_seq_slots_off = alloc_meta(token_capacity * sizeof(std::int32_t));
+            meta_layout_.last_token_indices_off = alloc_meta(row_capacity * sizeof(std::int32_t));
             meta_layout_.block_table_off =
                 alloc_meta(static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq *
                            sizeof(std::int32_t));
-            meta_layout_.seq_lens_off = alloc_meta(max_seqs * sizeof(std::int32_t));
-            meta_layout_.out_tokens_off = alloc_meta(max_seqs * sizeof(std::int32_t));
-            meta_layout_.rng_states_off = alloc_meta(max_seqs * sizeof(std::uint64_t));
+            meta_layout_.seq_lens_off = alloc_meta(row_capacity * sizeof(std::int32_t));
+            meta_layout_.out_tokens_off = alloc_meta(row_capacity * sizeof(std::int32_t));
+            meta_layout_.rng_states_off = alloc_meta(row_capacity * sizeof(std::uint64_t));
             meta_layout_.rep_history_cap_ints = static_cast<NSUInteger>(max_seq_len + 64U);
             meta_layout_.rep_history_off =
-                alloc_meta(meta_layout_.rep_history_cap_ints * sizeof(std::int32_t));
+                alloc_meta(static_cast<std::size_t>(row_capacity) * meta_layout_.rep_history_cap_ints * sizeof(std::int32_t));
             const std::uint32_t meta_stage_extra =
                 2U * std::min(kv_plan_.max_blocks_per_seq,
                               std::max<std::uint32_t>(opts_.kv_tier.kv_sparse_topk, 256U));
@@ -557,6 +584,18 @@ public:
             sample_stage_buf_ = alloc_shared_buffer(64ULL * 128ULL * sizeof(SampleCandidate));
             if (!step_meta_buf_ || !sample_stage_buf_) {
                 return core::Status::NotSupported("Metal step metadata exceeds wired budget");
+            }
+
+            spec_padded_vocab_ = 1U;
+            while (spec_padded_vocab_ < cfg.vocab_size) spec_padded_vocab_ <<= 1U;
+            spec_work_ = alloc_shared_buffer(static_cast<std::size_t>(spec_padded_vocab_) * sizeof(SampleCandidate));
+            spec_result_ = alloc_shared_buffer(sizeof(SpecResult));
+            if (!spec_work_ || !spec_result_) return core::Status::NotSupported("Metal speculative workspace exceeds wired budget");
+            for (std::uint32_t i = 0; i < spec_buffers_.size(); ++i) {
+                spec_buffers_[i] = alloc_shared_buffer(static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
+                if (!spec_buffers_[i]) return core::Status::NotSupported("Metal speculative snapshots exceed wired budget");
+                if (i < spec_distributions_.size()) spec_distributions_[i] = {SpeculativeDistribution::kMagic, SpeculativeDistribution::Metal,
+                    cfg.vocab_size, (__bridge void*)spec_buffers_[i], (__bridge void*)dev_};
             }
 
             // 2. Load embeddings & tied LM head as unified FP16 shared MTLBuffer.
@@ -1007,23 +1046,10 @@ public:
         auto encode_linear = [&](id<MTLComputeCommandEncoder> enc,
                                  id<MTLBuffer> x_buf, NSUInteger x_off,
                                  id<MTLBuffer> y_buf, NSUInteger y_off) {
-            if (batch_rows == 1) {
-                [enc setComputePipelineState:pso_linear_w4a16_m1_];
-                [enc setBuffer:mw->w_u32 offset:mw->w_off atIndex:0];
-                [enc setBuffer:mw->scales_f16 offset:mw->scales_off atIndex:1];
-                [enc setBuffer:(mw->qzeros_u8 ? mw->qzeros_u8 : dummy_buf_)
-                        offset:mw->qzeros_off
-                       atIndex:2];
-                [enc setBuffer:(mw->bias_f32 ? mw->bias_f32 : dummy_buf_)
-                        offset:mw->bias_off
-                       atIndex:3];
-                [enc setBuffer:x_buf offset:x_off atIndex:4];
-                [enc setBuffer:y_buf offset:y_off atIndex:5];
-                [enc setBytes:&p length:sizeof(p) atIndex:6];
-                const NSUInteger tgs = (mw->out_features + 15U) / 16U;
-                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else if (batch_rows <= 8) {
+            // One unified decode kernel for 1..8 rows. Verification rows must be
+            // bit-identical to a one-token autoregressive decode, so both use the
+            // same compiled pipeline while weights are still read once per group.
+            if (batch_rows <= 8) {
                 [enc setComputePipelineState:pso_linear_w4a16_mb_];
                 [enc setBuffer:mw->w_u32 offset:mw->w_off atIndex:0];
                 [enc setBuffer:mw->scales_f16 offset:mw->scales_off atIndex:1];
@@ -1036,7 +1062,7 @@ public:
                 [enc setBuffer:x_buf offset:x_off atIndex:4];
                 [enc setBuffer:y_buf offset:y_off atIndex:5];
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
-                const NSUInteger tgs = (mw->out_features + 7U) / 8U;
+                const NSUInteger tgs = (mw->out_features + 15U) / 16U;
                 [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
@@ -1274,10 +1300,12 @@ public:
                     return abort_with(st);
                 }
                 const std::uint32_t q_elems = num_q_heads * head_dim;
+                const std::uint32_t query_rows = num_tokens <= 8U ? num_tokens : 1U;
+                const std::uint32_t query_start = query_rows == 1U ? num_tokens - 1U : 0U;
                 const auto* q_h16 = reinterpret_cast<const std::uint16_t*>(
                     static_cast<const std::uint8_t*>(scratch_buf_.contents) + q_off +
-                    static_cast<std::size_t>(num_tokens - 1U) * q_elems * sizeof(std::uint16_t));
-                fp16_row_to_f32(q_h16, tiered_kv_.q_f32_tmp.data(), q_elems);
+                    static_cast<std::size_t>(query_start) * q_elems * sizeof(std::uint16_t));
+                fp16_row_to_f32(q_h16, tiered_kv_.q_f32_tmp.data(), q_elems * query_rows);
                 tiered_kv_.prof_q_sync_ns += static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - t_q0)
@@ -1298,7 +1326,7 @@ public:
                 const std::uint8_t* layer_meta =
                     tiered_kv_.mgr.layer_page_meta_ptr(cur_layer_idx_);
                 const std::size_t meta_stride = tiered_kv_.mgr.page_meta_bytes_per_block();
-                if (layer_meta && meta_stride > 0U && end_lb > 0U && mode_b_team_) {
+                if (query_rows == 1U && layer_meta && meta_stride > 0U && end_lb > 0U && mode_b_team_) {
                     const auto t_sc0 = std::chrono::steady_clock::now();
                     prepare_mode_b_query_split(tiered_kv_.q_f32_tmp.data(), num_q_heads, head_dim,
                                                mode_b_q_sum_.data(), mode_b_q_pos_.data(),
@@ -1333,7 +1361,7 @@ public:
                         seq_slot, cur_layer_idx_, total_blks, tiered_kv_.q_f32_tmp.data(),
                         num_q_heads, tiered_kv_.stage_k_ptrs_tmp.data(),
                         tiered_kv_.stage_v_ptrs_tmp.data(), tiered_kv_.selected_lbs_tmp.data(),
-                        topk_cnt, nullptr, dirty_cnt, ext_scores);
+                        topk_cnt, nullptr, dirty_cnt, ext_scores, query_rows);
                     !st.ok()) {
                     return abort_with(st);
                 }
@@ -1436,7 +1464,7 @@ public:
             1.0f / std::sqrt(static_cast<float>(head_dim)),
             v_half_elems,
             1U,
-            0U,
+            sl_off != meta_layout_.seq_lens_off ? 1U : 0U,
         };
 
         const NSUInteger q_bytes =
@@ -1463,6 +1491,7 @@ public:
         [active_enc_ setBuffer:scratch_buf_ offset:out_off atIndex:7];
         [active_enc_ setBytes:&p length:sizeof(p) atIndex:8];
         [active_enc_ setBuffer:step_meta_buf_ offset:layer_off256_off atIndex:9];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.seq_lens_off atIndex:10];
         [active_enc_ dispatchThreadgroups:MTLSizeMake(num_q_heads, num_tokens, 1)
                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -1764,7 +1793,7 @@ public:
             !resolve_scratch_offset(dst_ptr, dst_off)) {
             return abort_with(core::Status::InvalidArgument("Out-of-bounds gather_rows ptr"));
         }
-        if (num_rows > opts_.max_seqs && num_rows * sizeof(std::int32_t) > 256U) {
+        if (num_rows > scratch_plan_.max_seqs) {
             return abort_with(core::Status::InvalidArgument("gather_rows exceeds meta capacity"));
         }
         std::memcpy(reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents) +
@@ -1858,148 +1887,353 @@ public:
     }
 
     core::Status sample_batch(const float* logits,
-                              std::uint32_t num_seqs,
-                              std::uint32_t vocab_size,
-                              const std::int32_t* const* history_ptrs,
-                              const std::uint32_t* history_lens,
-                              const core::SamplingParams& params,
-                              std::uint64_t* rng_states,
-                              std::int32_t* sampled_ids_out) override {
-        if (!step_active_) {
+                               std::uint32_t num_seqs,
+                               std::uint32_t vocab_size,
+                               const std::int32_t* const* history_ptrs,
+                               const std::uint32_t* history_lens,
+                               const core::SamplingParams& params,
+                               std::uint64_t* rng_states,
+                               std::int32_t* sampled_ids_out) override {
+        if (!step_active_)
             return core::Status::NotSupported("Standalone sample_batch outside step");
+        if (params.temperature <= 0.0f)
+            return sample_greedy_batch(logits, num_seqs, vocab_size, history_ptrs,
+                                       history_lens, params, sampled_ids_out);
+        // Exact stochastic filtering preserves raw logits for later snapshots.
+        if (!num_seqs || num_seqs > scratch_plan_.max_seqs || !rng_states || !sampled_ids_out)
+            return abort_with(core::Status::InvalidArgument("Invalid Metal sampling batch"));
+        for (std::uint32_t row = 0; row < num_seqs; ++row) {
+            SpecResult result{};
+            const auto* history = history_ptrs ? history_ptrs[row] : nullptr;
+            const auto history_len = history_lens && history ? history_lens[row] : 0U;
+            auto st = run_spec_distribution(logits, row, vocab_size, history, history_len,
+                                            nullptr, 0, params, 6, nil, 0, false,
+                                            rng_states[row], result);
+            if (!st.ok()) return st;
+            rng_states[row] = result.rng;
+            sampled_ids_out[row] = result.token;
         }
-        NSUInteger logits_off = 0;
-        if (!resolve_scratch_offset(logits, logits_off)) {
-            return abort_with(core::Status::InvalidArgument("Out-of-bounds logits ptr"));
-        }
-
-        auto* meta_base = reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents);
-        std::memcpy(meta_base + meta_layout_.rng_states_off, rng_states,
-                    static_cast<std::size_t>(num_seqs) * sizeof(std::uint64_t));
-
-        for (std::uint32_t s = 0; s < num_seqs; ++s) {
-            const NSUInteger seq_logits_off =
-                logits_off + static_cast<NSUInteger>(s) * vocab_size * sizeof(float);
-            const NSUInteger seq_logits_bytes =
-                static_cast<NSUInteger>(vocab_size) * sizeof(float);
-
-            if (params.repetition_penalty != 1.0f && history_ptrs && history_ptrs[s] &&
-                history_lens && history_lens[s] > 0) {
-                const std::uint32_t hlen = std::min<std::uint32_t>(
-                    history_lens[s], static_cast<std::uint32_t>(meta_layout_.rep_history_cap_ints));
-                std::memcpy(meta_base + meta_layout_.rep_history_off, history_ptrs[s],
-                            static_cast<std::size_t>(hlen) * sizeof(std::int32_t));
-                const BufferSpan rep_rw[1] = {{kBufScratch, seq_logits_off, seq_logits_bytes}};
-                sync_and_record(active_enc_, rep_rw, 1, rep_rw, 1);
-                SampleParams rp{
-                    vocab_size, 1U, 1U, s, 1.0f, 1.0f, params.repetition_penalty, hlen};
-                [active_enc_ setComputePipelineState:pso_apply_rep_penalty_];
-                [active_enc_ setBuffer:scratch_buf_ offset:logits_off atIndex:0];
-                [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.rep_history_off atIndex:1];
-                [active_enc_ setBytes:&rp length:sizeof(rp) atIndex:2];
-                [active_enc_ dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                           threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            }
-
-            if (params.temperature <= 0.0f) {
-                const std::uint32_t stages =
-                    std::clamp<std::uint32_t>((vocab_size + 255U) / 256U, 1U, 256U);
-                SampleParams sp{vocab_size, stages, 1U, s, 0.0f, 1.0f, 1.0f, 0U};
-
-                const BufferSpan s1_r[1] = {{kBufScratch, seq_logits_off, seq_logits_bytes}};
-                const BufferSpan s1_w[1] = {{kBufSampleStage, 0, sample_stage_buf_.length}};
-                sync_and_record(active_enc_, s1_r, 1, s1_w, 1);
-                [active_enc_ setComputePipelineState:pso_sample_greedy_s1_];
-                [active_enc_ setBuffer:scratch_buf_ offset:logits_off atIndex:0];
-                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:1];
-                [active_enc_ setBytes:&sp length:sizeof(sp) atIndex:2];
-                [active_enc_ dispatchThreadgroups:MTLSizeMake(stages, 1, 1)
-                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                const BufferSpan s2_r[1] = {{kBufSampleStage, 0, sample_stage_buf_.length}};
-                const BufferSpan s2_w[1] = {
-                    {kBufStepMeta,
-                     meta_layout_.out_tokens_off + static_cast<NSUInteger>(s) * sizeof(std::int32_t),
-                     sizeof(std::int32_t)}};
-                sync_and_record(active_enc_, s2_r, 1, s2_w, 1);
-                [active_enc_ setComputePipelineState:pso_sample_greedy_s2_];
-                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:0];
-                [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.out_tokens_off atIndex:1];
-                [active_enc_ setBytes:&sp length:sizeof(sp) atIndex:2];
-                [active_enc_ dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                const std::uint32_t k_eff = std::min<std::uint32_t>(
-                    vocab_size,
-                    (params.top_k == 0 || params.top_k > 128U) ? 128U : params.top_k);
-                const std::uint32_t stages =
-                    std::clamp<std::uint32_t>(vocab_size / 256U, 1U, 64U);
-                SampleParams sp{
-                    vocab_size, stages, k_eff, s, 1.0f / params.temperature, params.top_p, 1.0f, 0U};
-
-                const BufferSpan s1_r[1] = {{kBufScratch, seq_logits_off, seq_logits_bytes}};
-                const BufferSpan s1_w[1] = {{kBufSampleStage, 0, sample_stage_buf_.length}};
-                sync_and_record(active_enc_, s1_r, 1, s1_w, 1);
-                [active_enc_ setComputePipelineState:pso_sample_topk_s1_];
-                [active_enc_ setBuffer:scratch_buf_ offset:logits_off atIndex:0];
-                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:1];
-                [active_enc_ setBytes:&sp length:sizeof(sp) atIndex:2];
-                [active_enc_ dispatchThreadgroups:MTLSizeMake(stages, 1, 1)
-                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                const BufferSpan s2_r[2] = {
-                    {kBufSampleStage, 0, sample_stage_buf_.length},
-                    {kBufStepMeta,
-                     meta_layout_.rng_states_off + static_cast<NSUInteger>(s) * sizeof(std::uint64_t),
-                     sizeof(std::uint64_t)}};
-                const BufferSpan s2_w[2] = {
-                    {kBufStepMeta,
-                     meta_layout_.out_tokens_off + static_cast<NSUInteger>(s) * sizeof(std::int32_t),
-                     sizeof(std::int32_t)},
-                    {kBufStepMeta,
-                     meta_layout_.rng_states_off + static_cast<NSUInteger>(s) * sizeof(std::uint64_t),
-                     sizeof(std::uint64_t)}};
-                sync_and_record(active_enc_, s2_r, 2, s2_w, 2);
-                [active_enc_ setComputePipelineState:pso_sample_topk_topp_s2_];
-                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:0];
-                [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.out_tokens_off atIndex:1];
-                [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.rng_states_off atIndex:2];
-                [active_enc_ setBytes:&sp length:sizeof(sp) atIndex:3];
-                [active_enc_ dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-        }
-
-        // Single commit + wait for the entire model step + sampling!
-        core::Status final_st = core::Status::Ok();
-        @autoreleasepool {
-            [active_enc_ endEncoding];
-            [active_cmd_ commit];
-            [active_cmd_ waitUntilCompleted];
-            if (active_cmd_.status != MTLCommandBufferStatusCompleted) {
-                std::string msg = "Metal command buffer failed";
-                if (active_cmd_.error) {
-                    msg += std::string(": ") + active_cmd_.error.localizedDescription.UTF8String;
-                }
-                final_st = core::Status::InternalError(msg);
-            }
-            active_enc_ = nil;
-            active_cmd_ = nil;
-        }
-        step_active_ = false;
-        if (!final_st.ok()) {
-            return final_st;
-        }
-
-        // Read back ONLY B * 4 bytes token_ids (+ updated rng_states) from unified shared buffer.
-        std::memcpy(sampled_ids_out, meta_base + meta_layout_.out_tokens_off,
-                    static_cast<std::size_t>(num_seqs) * sizeof(std::int32_t));
-        std::memcpy(rng_states, meta_base + meta_layout_.rng_states_off,
-                    static_cast<std::size_t>(num_seqs) * sizeof(std::uint64_t));
         return core::Status::Ok();
     }
 
+    core::Status snapshot_distribution(const float* logits, std::uint32_t row,
+                                        std::uint32_t vocab, const std::int32_t* history,
+                                        std::uint32_t history_len, const core::SamplingParams& params,
+                                        std::uint32_t snapshot_slot, core::DeviceSlice& out,
+                                        float& sampled_probability, std::int32_t& sampled_id,
+                                        std::uint64_t& rng) override {
+        if (snapshot_slot >= spec_distributions_.size())
+            return core::Status::InvalidArgument("Metal snapshot slot exceeds preallocated capacity");
+        SpecResult result{};
+        auto st = run_spec_distribution(logits, row, vocab, history, history_len, nullptr, 0,
+                                        params, snapshot_slot, nil, 0, false, rng, result);
+        if (!st.ok()) return st;
+        spec_distributions_[snapshot_slot].vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
+        out = {&spec_distributions_[snapshot_slot], sizeof(SpeculativeDistribution)};
+        sampled_probability = result.probability;
+        sampled_id = result.token;
+        rng = result.rng;
+        return core::Status::Ok();
+    }
+
+    core::Status verify_speculative(const float* target_logits, std::uint32_t rows,
+                                    std::uint32_t vocab, const core::DeviceSlice* draft_distributions,
+                                    const std::int32_t* draft_ids, std::uint32_t draft_count,
+                                    const std::int32_t* history, std::uint32_t history_len,
+                                    const core::SamplingParams& params, std::uint64_t& rng,
+                                    std::uint32_t& accepted, std::int32_t& correction) override {
+        accepted = 0;
+        correction = -1;
+        const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
+        if (draft_count > 6 || rows < draft_count + 1 ||
+            (draft_count && (!draft_distributions || !draft_ids)))
+            return core::Status::InvalidArgument("Invalid Metal speculative verification shape");
+        // Validate every descriptor before changing the RNG or publishing acceptance.
+        for (std::uint32_t i = 0; i < draft_count; ++i) {
+            const auto& slice = draft_distributions[i];
+            if (!slice.ptr || slice.byte_size != sizeof(SpeculativeDistribution) ||
+                draft_ids[i] < 0 || static_cast<std::uint32_t>(draft_ids[i]) >= active_vocab)
+                return core::Status::InvalidArgument("Invalid Metal draft distribution");
+            const auto& desc = *static_cast<const SpeculativeDistribution*>(slice.ptr);
+            if (desc.magic != SpeculativeDistribution::kMagic || desc.backend != SpeculativeDistribution::Metal ||
+                desc.vocab != active_vocab || desc.device != (__bridge void*)dev_ || !desc.probabilities)
+                return core::Status::InvalidArgument("Incompatible Metal draft distribution device or vocabulary");
+        }
+        if (params.temperature <= 0.0f)
+            return verify_greedy_rows(target_logits, vocab, active_vocab, draft_ids, draft_count,
+                                      history, history_len, params.repetition_penalty, accepted, correction);
+        for (std::uint32_t row = 0; row <= draft_count; ++row) {
+            id<MTLBuffer> q = nil;
+            if (row < draft_count) {
+                const auto& desc = *static_cast<const SpeculativeDistribution*>(draft_distributions[row].ptr);
+                q = (__bridge id<MTLBuffer>)desc.probabilities;
+                if (q.length < static_cast<NSUInteger>(active_vocab) * sizeof(float))
+                    return core::Status::InvalidArgument("Metal draft probability buffer is too small");
+            }
+            SpecResult result{};
+            auto st = run_spec_distribution(target_logits, row, vocab, history, history_len,
+                                            draft_ids, row, params, 6, q,
+                                            row < draft_count ? static_cast<std::uint32_t>(draft_ids[row]) : 0,
+                                            row < draft_count, rng, result);
+            if (!st.ok()) return st;
+            rng = result.rng;
+            if (row == draft_count || !result.accepted) {
+                correction = result.token;
+                return core::Status::Ok();
+            }
+            ++accepted;
+        }
+        return core::Status::InternalError("Metal verifier did not produce a correction");
+    }
+
+    void rollback_kv_sequence(std::uint32_t slot, std::uint32_t total_tokens) noexcept override {
+        if (slot >= kv_plan_.max_seqs) return;
+        // Verification has completed all device work before this hook is called.
+        if (tiered_kv_.active) {
+            tiered_kv_.rollback_sequence(slot, total_tokens, [this](std::int32_t phys) {
+                free_phys_block_arena_handles(phys);
+            });
+            return;
+        }
+        const std::uint32_t keep_blocks = (total_tokens + kv_plan_.block_size - 1) / kv_plan_.block_size;
+        const std::size_t row = static_cast<std::size_t>(slot) * kv_plan_.max_blocks_per_seq;
+        for (std::uint32_t lb = keep_blocks; lb < kv_plan_.max_blocks_per_seq; ++lb) {
+            const std::int32_t blk = slot_bound_blocks_[row + lb];
+            if (blk < 0) continue;
+            slot_bound_blocks_[row + lb] = -1;
+            release_kv_blocks(&blk, 1);
+        }
+    }
+
 private:
+    core::Status sample_greedy_batch(const float* logits, std::uint32_t rows,
+                                     std::uint32_t row_stride,
+                                     const std::int32_t* const* histories,
+                                     const std::uint32_t* history_lens,
+                                     const core::SamplingParams& params,
+                                     std::int32_t* sampled_ids) {
+        const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, row_stride) : row_stride;
+        if (!logits || !sampled_ids || !host_scratch_base_ || !scratch_buf_ ||
+            row_stride != cfg_.vocab_size || !active_vocab || !rows || rows > scratch_plan_.max_seqs ||
+            !(params.repetition_penalty > 0.0f))
+            return core::Status::InvalidArgument("Invalid Metal greedy sampling arguments");
+        const auto base = reinterpret_cast<std::uintptr_t>(host_scratch_base_);
+        const auto address = reinterpret_cast<std::uintptr_t>(logits);
+        if (address < base) return core::Status::InvalidArgument("Invalid Metal greedy sampling logits sentinel");
+        const std::uint64_t offset = address - base;
+        const std::uint64_t bytes = static_cast<std::uint64_t>(rows) * row_stride * sizeof(float);
+        if (offset < last_lm_logits_off_ || offset + bytes > scratch_buf_.length ||
+            offset + bytes > last_lm_logits_off_ + last_lm_logits_floats_ * sizeof(float))
+            return core::Status::InvalidArgument("Metal greedy sampling rows exceed valid LM output");
+        for (std::uint32_t row = 0; row < rows; ++row) {
+            if (params.repetition_penalty != 1.0f && histories && histories[row] && history_lens &&
+                history_lens[row] > meta_layout_.rep_history_cap_ints)
+                return core::Status::InvalidArgument("Metal greedy sampling history exceeds capacity");
+        }
+        auto* meta_base = static_cast<std::uint8_t*>(step_meta_buf_.contents);
+        GreedyVerifyParams p{active_vocab, row_stride, 1U,
+            std::clamp<std::uint32_t>((active_vocab + 255U) / 256U, 1U, 256U),
+            0U, 0U, params.repetition_penalty, 0U};
+        const std::int32_t no_draft = 0;
+        @autoreleasepool {
+            if (!active_cmd_) active_cmd_ = [queue_ commandBuffer];
+            if (!active_enc_) active_enc_ = [active_cmd_ computeCommandEncoder];
+            if (!active_cmd_ || !active_enc_)
+                return abort_with(core::Status::InternalError("Cannot encode Metal greedy sampling"));
+            for (std::uint32_t row = 0; row < rows; ++row) {
+                p.history_len = params.repetition_penalty != 1.0f && histories && histories[row] && history_lens
+                    ? history_lens[row] : 0U;
+                const NSUInteger history_offset = meta_layout_.rep_history_off +
+                    static_cast<NSUInteger>(row) * meta_layout_.rep_history_cap_ints * sizeof(std::int32_t);
+                if (p.history_len) std::memcpy(meta_base + history_offset, histories[row],
+                                              static_cast<std::size_t>(p.history_len) * sizeof(std::int32_t));
+                // Reuse partials only after the previous row's final reduction.
+                // All row reductions and model work still share a single wait.
+                [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [active_enc_ setComputePipelineState:pso_spec_greedy_s1_];
+                [active_enc_ setBuffer:scratch_buf_
+                    offset:static_cast<NSUInteger>(offset + static_cast<std::uint64_t>(row) * row_stride * sizeof(float)) atIndex:0];
+                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:1];
+                [active_enc_ setBuffer:step_meta_buf_ offset:history_offset atIndex:2];
+                [active_enc_ setBytes:&no_draft length:sizeof(no_draft) atIndex:3];
+                [active_enc_ setBytes:&p length:sizeof(p) atIndex:4];
+                [active_enc_ dispatchThreadgroups:MTLSizeMake(p.stages, 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [active_enc_ setComputePipelineState:pso_spec_greedy_s2_];
+                [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:0];
+                [active_enc_ setBuffer:step_meta_buf_
+                    offset:meta_layout_.out_tokens_off + static_cast<NSUInteger>(row) * sizeof(std::int32_t) atIndex:1];
+                [active_enc_ setBytes:&p length:sizeof(p) atIndex:2];
+                [active_enc_ dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            [active_enc_ endEncoding];
+            active_enc_ = nil;
+            [active_cmd_ commit];
+            [active_cmd_ waitUntilCompleted];
+            const bool completed = active_cmd_.status == MTLCommandBufferStatusCompleted;
+            active_cmd_ = nil;
+            abort_active_command_buffer();
+            if (!completed) return core::Status::InternalError("Metal greedy sampling command failed");
+        }
+        std::memcpy(sampled_ids, meta_base + meta_layout_.out_tokens_off,
+                    static_cast<std::size_t>(rows) * sizeof(std::int32_t));
+        return core::Status::Ok();
+    }
+
+    core::Status verify_greedy_rows(const float* logits, std::uint32_t row_stride,
+                                    std::uint32_t active_vocab, const std::int32_t* draft_ids,
+                                    std::uint32_t draft_count, const std::int32_t* history,
+                                    std::uint32_t history_len, float rep_penalty,
+                                    std::uint32_t& accepted, std::int32_t& correction) {
+        const std::uint32_t rows = draft_count + 1U;
+        if (!logits || !host_scratch_base_ || !scratch_buf_ || row_stride != cfg_.vocab_size ||
+            !active_vocab || rows > scratch_plan_.max_seqs ||
+            history_len > meta_layout_.rep_history_cap_ints || (history_len && !history) || !(rep_penalty > 0.0f))
+            return core::Status::InvalidArgument("Invalid Metal batched greedy verification arguments");
+        const auto base = reinterpret_cast<std::uintptr_t>(host_scratch_base_);
+        const auto address = reinterpret_cast<std::uintptr_t>(logits);
+        if (address < base) return core::Status::InvalidArgument("Invalid Metal greedy logits sentinel");
+        const std::uint64_t offset = address - base;
+        const std::uint64_t bytes = static_cast<std::uint64_t>(rows) * row_stride * sizeof(float);
+        if (offset < last_lm_logits_off_ || offset + bytes > scratch_buf_.length ||
+            offset + bytes > last_lm_logits_off_ + last_lm_logits_floats_ * sizeof(float))
+            return core::Status::InvalidArgument("Metal batched greedy rows exceed valid LM output");
+        auto* meta_base = static_cast<std::uint8_t*>(step_meta_buf_.contents);
+        if (history_len) std::memcpy(meta_base + meta_layout_.rep_history_off, history,
+                                     static_cast<std::size_t>(history_len) * sizeof(std::int32_t));
+        std::array<std::int32_t, 6> proposals{};
+        if (draft_count) std::copy_n(draft_ids, draft_count, proposals.data());
+        GreedyVerifyParams p{active_vocab, row_stride, rows,
+            std::clamp<std::uint32_t>((active_vocab + 255U) / 256U, 1U, 256U),
+            history_len, draft_count, rep_penalty, 0U};
+        @autoreleasepool {
+            // Append both reductions to the still-pending model command, so
+            // model execution and all M verification rows incur one wait total.
+            if (!active_cmd_) active_cmd_ = [queue_ commandBuffer];
+            if (!active_enc_) active_enc_ = [active_cmd_ computeCommandEncoder];
+            if (!active_cmd_ || !active_enc_)
+                return abort_with(core::Status::InternalError("Cannot encode Metal greedy verifier"));
+            [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [active_enc_ setComputePipelineState:pso_spec_greedy_s1_];
+            [active_enc_ setBuffer:scratch_buf_ offset:static_cast<NSUInteger>(offset) atIndex:0];
+            [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:1];
+            [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.rep_history_off atIndex:2];
+            [active_enc_ setBytes:proposals.data() length:sizeof(proposals) atIndex:3];
+            [active_enc_ setBytes:&p length:sizeof(p) atIndex:4];
+            [active_enc_ dispatchThreadgroups:MTLSizeMake(p.stages, rows, 1)
+                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [active_enc_ setComputePipelineState:pso_spec_greedy_s2_];
+            [active_enc_ setBuffer:sample_stage_buf_ offset:0 atIndex:0];
+            [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.out_tokens_off atIndex:1];
+            [active_enc_ setBytes:&p length:sizeof(p) atIndex:2];
+            [active_enc_ dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [active_enc_ endEncoding];
+            active_enc_ = nil;
+            [active_cmd_ commit];
+            [active_cmd_ waitUntilCompleted];
+            const bool completed = active_cmd_.status == MTLCommandBufferStatusCompleted;
+            active_cmd_ = nil;
+            abort_active_command_buffer();
+            if (!completed) return core::Status::InternalError("Metal greedy verification command failed");
+        }
+        // This is the entire host readback: at most M integer token IDs.
+        const auto* ids = reinterpret_cast<const std::int32_t*>(meta_base + meta_layout_.out_tokens_off);
+        accepted = 0;
+        while (accepted < draft_count && ids[accepted] == draft_ids[accepted]) ++accepted;
+        correction = ids[accepted];
+        return core::Status::Ok();
+    }
+
+    core::Status run_spec_distribution(const float* logits, std::uint32_t row,
+                                        std::uint32_t vocab, const std::int32_t* history,
+                                        std::uint32_t history_len, const std::int32_t* suffix,
+                                        std::uint32_t suffix_len, const core::SamplingParams& params,
+                                        std::uint32_t slot, id<MTLBuffer> draft,
+                                        std::uint32_t proposed, bool verify, std::uint64_t rng,
+                                        SpecResult& result) {
+        if (!logits || !host_scratch_base_ || !spec_work_ || vocab != cfg_.vocab_size || !vocab ||
+            (history_len && !history) || (suffix_len && !suffix) ||
+            static_cast<std::uint64_t>(history_len) + suffix_len > meta_layout_.rep_history_cap_ints ||
+            !(params.repetition_penalty > 0.0f))
+            return core::Status::InvalidArgument("Invalid Metal speculative distribution arguments");
+        // The core's logits pointer is a host scratch sentinel. The actual logits
+        // remain in our Metal buffer even after sample_batch closes the step.
+        const auto base = reinterpret_cast<std::uintptr_t>(host_scratch_base_);
+        const auto address = reinterpret_cast<std::uintptr_t>(logits);
+        if (address < base) return core::Status::InvalidArgument("Invalid Metal logits sentinel");
+        const std::uint64_t offset = address - base + static_cast<std::uint64_t>(row) * vocab * sizeof(float);
+        if (offset + static_cast<std::uint64_t>(vocab) * sizeof(float) > scratch_buf_.length ||
+            offset < last_lm_logits_off_ ||
+            offset + static_cast<std::uint64_t>(vocab) * sizeof(float) >
+                last_lm_logits_off_ + last_lm_logits_floats_ * sizeof(float))
+            return core::Status::InvalidArgument("Metal speculative logits row exceeds valid LM output");
+        if (active_cmd_) {
+            // Finish the concurrent model encoder before touching shared metadata.
+            if (auto st = flush_and_reopen_command_buffer(); !st.ok()) return st;
+            abort_active_command_buffer();
+        }
+        auto* history_dst = reinterpret_cast<std::int32_t*>(
+            static_cast<std::uint8_t*>(step_meta_buf_.contents) + meta_layout_.rep_history_off);
+        if (history_len) std::memcpy(history_dst, history, static_cast<std::size_t>(history_len) * sizeof(std::int32_t));
+        if (suffix_len) std::memcpy(history_dst + history_len, suffix, static_cast<std::size_t>(suffix_len) * sizeof(std::int32_t));
+        result = {rng, -1, 0, 0.0f};
+        std::memcpy(spec_result_.contents, &result, sizeof(result));
+        // Keep the physical LM row stride separate from the shared active token
+        // domain, since compatible models may pad their output heads differently.
+        const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
+        SpecParams p{active_vocab, spec_padded_vocab_, history_len + suffix_len, params.top_k,
+                     params.temperature > 0.0f ? 1.0f / params.temperature : 0.0f,
+                     params.top_p, params.repetition_penalty,
+                     params.temperature <= 0.0f ? 1U : 0U, 0, 0, proposed, verify ? 1U : 0U};
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            if (!cmd || !enc) return core::Status::InternalError("Cannot encode Metal speculative sampling");
+            [enc setComputePipelineState:pso_spec_prepare_];
+            [enc setBuffer:scratch_buf_ offset:static_cast<NSUInteger>(offset) atIndex:0];
+            [enc setBuffer:step_meta_buf_ offset:meta_layout_.rep_history_off atIndex:1];
+            [enc setBuffer:spec_work_ offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(p.padded, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (!p.greedy) {
+                [enc setComputePipelineState:pso_spec_sort_];
+                [enc setBuffer:spec_work_ offset:0 atIndex:0];
+                for (std::uint32_t width = 2; width <= p.padded; width <<= 1) {
+                    p.sort_width = width;
+                    for (std::uint32_t stride = width >> 1; stride; stride >>= 1) {
+                        p.sort_stride = stride;
+                        [enc setBytes:&p length:sizeof(p) atIndex:1];
+                        [enc dispatchThreads:MTLSizeMake(p.padded, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                }
+            }
+            [enc setComputePipelineState:pso_spec_distribution_];
+            [enc setBuffer:spec_work_ offset:0 atIndex:0];
+            [enc setBuffer:spec_buffers_[slot] offset:0 atIndex:1];
+            [enc setBytes:&p length:sizeof(p) atIndex:2];
+            [enc setBuffer:spec_result_ offset:0 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc setComputePipelineState:pso_spec_decide_];
+            [enc setBuffer:spec_buffers_[slot] offset:0 atIndex:0];
+            [enc setBuffer:(draft ? draft : spec_buffers_[slot]) offset:0 atIndex:1];
+            [enc setBuffer:spec_result_ offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted)
+                return core::Status::InternalError("Metal speculative sampling command failed");
+        }
+        // No vocabulary-sized host copy or host scan: this is the complete readback.
+        std::memcpy(&result, spec_result_.contents, sizeof(result));
+        return core::Status::Ok();
+    }
+
     id<MTLBuffer> alloc_shared_buffer(std::size_t bytes) {
         const std::size_t alloc_sz = std::max<std::size_t>(16, align_up(bytes, 16));
         if (allocated_bytes_ + alloc_sz > wired_budget_bytes_) {
@@ -2656,9 +2890,9 @@ private:
                     }
                     tiered_kv_.logical_to_phys[row + lb] = phys;
                     tiered_kv_.append_block_table[row + lb] = phys;
-                    tiered_kv_.mgr.register_tier0_block(slot, lb, phys, tiered_kv_.step_id);
+                    tiered_kv_.register_tier0_block(slot, lb, phys, tiered_kv_.step_id);
                 } else {
-                    tiered_kv_.mgr.register_tier0_block(slot, lb, phys, tiered_kv_.step_id);
+                    tiered_kv_.register_tier0_block(slot, lb, phys, tiered_kv_.step_id);
                 }
             }
             if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8 &&
@@ -2742,6 +2976,10 @@ private:
         slot_bound_blocks_.clear();
         step_meta_buf_ = nil;
         sample_stage_buf_ = nil;
+        spec_work_ = nil;
+        spec_result_ = nil;
+        for (auto& buf : spec_buffers_) buf = nil;
+        spec_distributions_ = {};
         allocated_bytes_ = 0;
         host_kv_latched_ = false;
         last_lm_logits_off_ = 0;
@@ -2772,7 +3010,6 @@ private:
     static constexpr std::uint8_t kBufScratch = 0;
     static constexpr std::uint8_t kBufArena = 1;
     static constexpr std::uint8_t kBufStepMeta = 2;
-    static constexpr std::uint8_t kBufSampleStage = 3;
 
     struct HazardTracker {
         static constexpr std::size_t kMaxSpans = 32;
@@ -2907,6 +3144,17 @@ private:
     std::vector<std::int32_t> slot_bound_blocks_;
     id<MTLBuffer> step_meta_buf_ = nil;
     id<MTLBuffer> sample_stage_buf_ = nil;
+    id<MTLBuffer> spec_work_ = nil;
+    id<MTLBuffer> spec_result_ = nil;
+    std::array<id<MTLBuffer>, 7> spec_buffers_{};
+    std::array<SpeculativeDistribution, 6> spec_distributions_{};
+    std::uint32_t spec_padded_vocab_ = 0;
+    id<MTLComputePipelineState> pso_spec_prepare_ = nil;
+    id<MTLComputePipelineState> pso_spec_sort_ = nil;
+    id<MTLComputePipelineState> pso_spec_distribution_ = nil;
+    id<MTLComputePipelineState> pso_spec_decide_ = nil;
+    id<MTLComputePipelineState> pso_spec_greedy_s1_ = nil;
+    id<MTLComputePipelineState> pso_spec_greedy_s2_ = nil;
 
     const core::SafetensorsWeightLoader* active_loader_ = nullptr;
 

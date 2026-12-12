@@ -259,77 +259,66 @@ kernel void udf_linear_w4a16_decode_m1(device const uint* w_u32 [[buffer(0)]],
 }
 
 kernel void udf_linear_w4a16_decode_mb(device const uint* w_u32 [[buffer(0)]],
-                                        device const half* scales_f16 [[buffer(1)]],
-                                        device const uchar* qzeros_u8 [[buffer(2)]],
-                                        device const float* bias_f32 [[buffer(3)]],
-                                        device const half* x [[buffer(4)]],
-                                        device half* y [[buffer(5)]],
-                                        constant QuantLinearParams& p [[buffer(6)]],
-                                        uint tg_id [[threadgroup_position_in_grid]],
-                                        uint lane [[thread_index_in_simdgroup]],
-                                        uint sg_id [[simdgroup_index_in_threadgroup]]) {
-    const uint r_base = (tg_id * 4u + sg_id) * 2u;
-    if (r_base >= p.out_features) {
-        return;
-    }
-    const bool has1 = (r_base + 1u) < p.out_features;
-    float acc0[8];
-    float acc1[8];
-    for (uint b = 0u; b < p.batch_rows; ++b) {
-        acc0[b] = 0.0f;
-        acc1[b] = 0.0f;
-    }
-
-    for (uint k_pk = lane; k_pk < p.k_packs; k_pk += 32u) {
-        const uint k0 = k_pk * 8u;
-        const uint g = k0 / p.group_size;
-
-        const uint w0_u = w_u32[ulong(r_base) * p.k_packs + k_pk];
-        const float s0 = float(scales_f16[ulong(r_base) * p.num_groups + g]);
-        const float z0 = p.asymmetric ? float(qzeros_u8[ulong(r_base) * p.num_groups + g]) : 8.0f;
-        const float4 qw0_lo = s0 * (float4(float(w0_u & 0xFu), float((w0_u >> 4) & 0xFu),
-                                           float((w0_u >> 8) & 0xFu), float((w0_u >> 12) & 0xFu)) -
-                                    z0);
-        const float4 qw0_hi = s0 * (float4(float((w0_u >> 16) & 0xFu), float((w0_u >> 20) & 0xFu),
-                                           float((w0_u >> 24) & 0xFu), float((w0_u >> 28) & 0xFu)) -
-                                    z0);
-
-        float4 qw1_lo = float4(0.0f);
-        float4 qw1_hi = float4(0.0f);
-        if (has1) {
-            const ulong r1 = r_base + 1u;
-            const uint w1_u = w_u32[r1 * p.k_packs + k_pk];
-            const float s1 = float(scales_f16[r1 * p.num_groups + g]);
-            const float z1 = p.asymmetric ? float(qzeros_u8[r1 * p.num_groups + g]) : 8.0f;
-            qw1_lo = s1 * (float4(float(w1_u & 0xFu), float((w1_u >> 4) & 0xFu),
-                                  float((w1_u >> 8) & 0xFu), float((w1_u >> 12) & 0xFu)) -
-                           z1);
-            qw1_hi = s1 * (float4(float((w1_u >> 16) & 0xFu), float((w1_u >> 20) & 0xFu),
-                                  float((w1_u >> 24) & 0xFu), float((w1_u >> 28) & 0xFu)) -
-                           z1);
-        }
-
-        for (uint b = 0u; b < p.batch_rows; ++b) {
-            device const half* xb = x + ulong(b) * p.in_features + k0;
-            const float4 fx0 = float4(*(reinterpret_cast<device const half4*>(xb)));
-            const float4 fx1 = float4(*(reinterpret_cast<device const half4*>(xb + 4u)));
-            acc0[b] += dot(qw0_lo, fx0) + dot(qw0_hi, fx1);
-            if (has1) {
-                acc1[b] += dot(qw1_lo, fx0) + dot(qw1_hi, fx1);
+                                      device const half* scales_f16 [[buffer(1)]],
+                                      device const uchar* qzeros_u8 [[buffer(2)]],
+                                      device const float* bias_f32 [[buffer(3)]],
+                                      device const half* x [[buffer(4)]],
+                                      device half* y [[buffer(5)]],
+                                      constant QuantLinearParams& p [[buffer(6)]],
+                                      uint tg_id [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    // Match M1's half arithmetic, group traversal and 16-lane reduction exactly,
+    // while loading each packed weight/scale/zero only once for all batch rows.
+    const uint sub = lane >> 4;
+    const uint sl = lane & 15u;
+    const uint r0 = (tg_id * 4u + sg_id) * 4u + sub * 2u;
+    if (r0 >= p.out_features) return;
+    const bool has1 = (r0 + 1u) < p.out_features;
+    const uint packs_per_group = p.group_size / 8u;
+    float a0[8], a1[8];
+    for (uint b = 0u; b < p.batch_rows; ++b) { a0[b] = 0.0f; a1[b] = 0.0f; }
+    for (uint g = 0u; g < p.num_groups; ++g) {
+        const half sc0 = scales_f16[ulong(r0) * p.num_groups + g];
+        const half zp0 = p.asymmetric ? half(qzeros_u8[ulong(r0) * p.num_groups + g]) : half(8.0h);
+        const half sc1 = has1 ? scales_f16[ulong(r0 + 1u) * p.num_groups + g] : half(0.0h);
+        const half zp1 = (has1 && p.asymmetric) ? half(qzeros_u8[ulong(r0 + 1u) * p.num_groups + g]) : half(8.0h);
+        for (uint p_in_g = sl; p_in_g < packs_per_group; p_in_g += 16u) {
+            const uint k_pk = g * packs_per_group + p_in_g;
+            const uint k0 = k_pk * 8u;
+            const uint word0 = w_u32[ulong(r0) * p.k_packs + k_pk];
+            const uint word1 = has1 ? w_u32[ulong(r0 + 1u) * p.k_packs + k_pk] : 0u;
+            const half4 wa0 = half4(half(word0 & 0xFu), half((word0 >> 4) & 0xFu),
+                                    half((word0 >> 8) & 0xFu), half((word0 >> 12) & 0xFu));
+            const half4 wa1 = half4(half((word0 >> 16) & 0xFu), half((word0 >> 20) & 0xFu),
+                                    half((word0 >> 24) & 0xFu), half((word0 >> 28) & 0xFu));
+            const half4 wb0 = half4(half(word1 & 0xFu), half((word1 >> 4) & 0xFu),
+                                    half((word1 >> 8) & 0xFu), half((word1 >> 12) & 0xFu));
+            const half4 wb1 = half4(half((word1 >> 16) & 0xFu), half((word1 >> 20) & 0xFu),
+                                    half((word1 >> 24) & 0xFu), half((word1 >> 28) & 0xFu));
+            for (uint b = 0u; b < p.batch_rows; ++b) {
+                device const half* xb = x + ulong(b) * p.in_features + k0;
+                const half4 hx0 = *(reinterpret_cast<device const half4*>(xb));
+                const half4 hx1 = *(reinterpret_cast<device const half4*>(xb + 4u));
+                const half sx = (hx0.x + hx0.y + hx0.z + hx0.w) + (hx1.x + hx1.y + hx1.z + hx1.w);
+                a0[b] += float(sc0) * float(dot(wa0, hx0) + dot(wa1, hx1) - zp0 * sx);
+                if (has1) a1[b] += float(sc1) * float(dot(wb0, hx0) + dot(wb1, hx1) - zp1 * sx);
             }
         }
     }
-
     for (uint b = 0u; b < p.batch_rows; ++b) {
-        const float sum0 = simd_sum(acc0[b]);
-        const float sum1 = has1 ? simd_sum(acc1[b]) : 0.0f;
-        if (lane == 0u) {
-            y[ulong(b) * p.out_features + r_base] =
-                half(sum0 + (p.has_bias ? bias_f32[r_base] : 0.0f));
-            if (has1) {
-                y[ulong(b) * p.out_features + r_base + 1u] =
-                    half(sum1 + (p.has_bias ? bias_f32[r_base + 1u] : 0.0f));
-            }
+        float sum0 = a0[b], sum1 = a1[b];
+        sum0 += simd_shuffle_xor(sum0, 8);
+        sum0 += simd_shuffle_xor(sum0, 4);
+        sum0 += simd_shuffle_xor(sum0, 2);
+        sum0 += simd_shuffle_xor(sum0, 1);
+        sum1 += simd_shuffle_xor(sum1, 8);
+        sum1 += simd_shuffle_xor(sum1, 4);
+        sum1 += simd_shuffle_xor(sum1, 2);
+        sum1 += simd_shuffle_xor(sum1, 1);
+        if (sl == 0u) {
+            y[ulong(b) * p.out_features + r0] = half(sum0 + (p.has_bias ? bias_f32[r0] : 0.0f));
+            if (has1) y[ulong(b) * p.out_features + r0 + 1u] = half(sum1 + (p.has_bias ? bias_f32[r0 + 1u] : 0.0f));
         }
     }
 }
@@ -549,6 +538,7 @@ kernel void udf_paged_attention_f16(device const half* q_buf [[buffer(0)]],
                                     device half* attn_out [[buffer(7)]],
                                     constant PagedAttnParams& p [[buffer(8)]],
                                     device const uint* arena_kv_off256 [[buffer(9)]],
+                                    device const int* true_seq_lens [[buffer(10)]],
                                     uint2 tgid [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg_id [[simdgroup_index_in_threadgroup]]) {
@@ -565,7 +555,13 @@ kernel void udf_paged_attention_f16(device const half* q_buf [[buffer(0)]],
 
     const uint seq_slot = uint(token_seq_slots[t]);
     const uint q_pos = uint(positions[t]);
-    const uint max_kv = min(uint(seq_lens[seq_slot]), q_pos + 1u);
+    const uint compact_len = uint(seq_lens[seq_slot]);
+    const uint true_len = uint(true_seq_lens[seq_slot]);
+    // Sparse compaction preserves the contiguous recent suffix, including all
+    // verification rows. Hide that suffix separately for each causal query.
+    const uint future_suffix = true_len - min(true_len, q_pos + 1u);
+    const uint max_kv = p.pad0 ? compact_len - min(compact_len, future_suffix)
+                               : min(compact_len, q_pos + 1u);
     device const int* seq_blocks = block_table + ulong(seq_slot) * p.max_blocks_per_seq;
     device const half* q_head = q_buf + ulong(t) * q_dim + ulong(qh) * p.head_dim;
     device half* o_head = attn_out + ulong(t) * q_dim + ulong(qh) * p.head_dim;
@@ -1251,5 +1247,229 @@ kernel void udf_sample_topk_topp_stage2_f32(device const SampleCandidate* stage_
             }
         }
         out_tokens[p.seq_idx] = chosen;
+    }
+}
+
+// Exact speculative distributions. Sorting stays on the device, including the
+// unbounded top-k case; only a token, probability and RNG state reach the host.
+struct SpecParams {
+    uint vocab, padded, history_len, top_k;
+    float inv_temp, top_p, rep_penalty;
+    uint greedy, sort_width, sort_stride, proposed, mode;
+};
+struct SpecResult { ulong rng; int token; uint accepted; float probability; };
+inline float spec_uniform(thread ulong& state) {
+    state += 0x9E3779B97F4A7C15ULL;
+    ulong z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return float(z >> 40) * (1.0f / 16777216.0f);
+}
+kernel void udf_spec_prepare(device const float* logits [[buffer(0)]],
+                             device const int* history [[buffer(1)]],
+                             device SampleCandidate* work [[buffer(2)]],
+                             constant SpecParams& p [[buffer(3)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i >= p.padded) return;
+    float v = -INFINITY;
+    if (i < p.vocab) {
+        v = logits[i];
+        if (p.rep_penalty != 1.0f) {
+            for (uint h = 0; h < p.history_len; ++h) {
+                if (history[h] == int(i)) {
+                    v = v < 0.0f ? v * p.rep_penalty : v / p.rep_penalty;
+                }
+            }
+        }
+        if (isnan(v)) v = -INFINITY;
+    }
+    work[i] = {v, int(i)};
+}
+inline bool spec_before(SampleCandidate a, SampleCandidate b) {
+    return a.val > b.val || (a.val == b.val && a.idx < b.idx);
+}
+kernel void udf_spec_sort(device SampleCandidate* work [[buffer(0)]],
+                          constant SpecParams& p [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+    uint j = i ^ p.sort_stride;
+    if (i >= p.padded || j <= i || j >= p.padded) return;
+    SampleCandidate a = work[i], b = work[j];
+    bool descending = (i & p.sort_width) == 0;
+    if (spec_before(b, a) == descending) { work[i] = b; work[j] = a; }
+}
+kernel void udf_spec_distribution(device SampleCandidate* work [[buffer(0)]],
+                                  device float* probabilities [[buffer(1)]],
+                                  constant SpecParams& p [[buffer(2)]],
+                                  device SpecResult* result [[buffer(3)]]) {
+    for (uint i = 0; i < p.vocab; ++i) probabilities[i] = 0.0f;
+    if (p.greedy) {
+        SampleCandidate best = work[0];
+        for (uint i = 1; i < p.vocab; ++i)
+            if (spec_before(work[i], best)) best = work[i];
+        probabilities[best.idx] = 1.0f;
+        float confidence_mass = 0.0f;
+        for (uint i = 0; i < p.vocab; ++i)
+            confidence_mass += isinf(best.val) ? float(work[i].val == best.val) : exp(work[i].val - best.val);
+        result->probability = 1.0f / confidence_mass;
+        return;
+    }
+    uint count = p.top_k ? min(p.top_k, p.vocab) : p.vocab;
+    float maximum = work[0].val, sum = 0.0f;
+    for (uint i = 0; i < count; ++i) {
+        // Handle equal infinite logits without generating NaNs.
+        float w = isinf(maximum) ? float(work[i].val == maximum) : exp((work[i].val - maximum) * p.inv_temp);
+        work[i].val = w;
+        sum += w;
+    }
+    uint keep = count;
+    if (p.top_p < 1.0f) {
+        float cumulative = 0.0f;
+        float top_p = clamp(p.top_p, 1e-6f, 1.0f);
+        for (uint i = 0; i < count; ++i) {
+            cumulative += work[i].val;
+            if (i > 0 && cumulative >= top_p * sum) { keep = i + 1; break; }
+        }
+    }
+    float kept_sum = 0.0f;
+    for (uint i = 0; i < keep; ++i) kept_sum += work[i].val;
+    for (uint i = 0; i < keep; ++i)
+        probabilities[work[i].idx] = work[i].val / kept_sum;
+}
+kernel void udf_spec_decide(device const float* target [[buffer(0)]],
+                            device const float* draft [[buffer(1)]],
+                            device SpecResult* result [[buffer(2)]],
+                            constant SpecParams& p [[buffer(3)]]) {
+    ulong rng = result->rng;
+    result->accepted = 0;
+    if (p.mode == 1) {
+        float q = draft[p.proposed], probability = target[p.proposed];
+        bool accept = p.greedy ? probability == 1.0f :
+            (q > 0.0f && spec_uniform(rng) < min(1.0f, probability / q));
+        if (accept) {
+            result->accepted = 1;
+            result->token = int(p.proposed);
+            result->probability = probability;
+            result->rng = rng;
+            return;
+        }
+    }
+    float sum = 0.0f;
+    for (uint i = 0; i < p.vocab; ++i)
+        sum += p.mode == 1 ? max(0.0f, target[i] - draft[i]) : target[i];
+    bool residual = p.mode == 1 && sum > 0.0f;
+    if (!(sum > 0.0f)) sum = 1.0f;
+    float cutoff = p.greedy ? 0.0f : spec_uniform(rng) * sum;
+    float cumulative = 0.0f;
+    int chosen = 0;
+    for (uint i = 0; i < p.vocab; ++i) {
+        float w = residual ? max(0.0f, target[i] - draft[i]) : target[i];
+        if (w > 0.0f) chosen = int(i);
+        cumulative += w;
+        if (w > 0.0f && cutoff < cumulative) break;
+    }
+    result->rng = rng;
+    result->token = chosen;
+    if (!(p.greedy && p.mode == 0)) result->probability = target[chosen];
+}
+
+// Batched greedy verification: all rows reduce on device in one submission.
+struct GreedyVerifyParams {
+    uint vocab, row_stride, rows, stages;
+    uint history_len, draft_count;
+    float rep_penalty;
+    uint pad;
+};
+
+kernel void udf_spec_greedy_verify_stage1(device const float* logits [[buffer(0)]],
+                                         device SampleCandidate* partials [[buffer(1)]],
+                                         device const int* history [[buffer(2)]],
+                                          constant int* drafts [[buffer(3)]],
+                                          constant GreedyVerifyParams& p [[buffer(4)]],
+                                         uint2 grid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    const uint tg_id = grid.x;
+    const uint row_id = grid.y;
+    if (tg_id >= p.stages || row_id >= p.rows) {
+        return;
+    }
+    device const float* row = logits + ulong(row_id) * p.row_stride;
+    float best_v = -INFINITY;
+    int best_i = -1;
+    const uint stride = p.stages * 256u;
+    for (uint i = tg_id * 256u + tid; i < p.vocab; i += stride) {
+        float value = row[i];
+        if (p.rep_penalty != 1.0f) {
+            for (uint h = 0; h < p.history_len; ++h)
+                if (history[h] == int(i)) value = value > 0.0f ? value / p.rep_penalty : value * p.rep_penalty;
+            for (uint h = 0; h < min(row_id, p.draft_count); ++h)
+                if (drafts[h] == int(i)) value = value > 0.0f ? value / p.rep_penalty : value * p.rep_penalty;
+        }
+        if (isnan(value)) value = -INFINITY;
+        pick_better_max(value, int(i), best_v, best_i);
+    }
+
+    threadgroup float tg_v[8];
+    threadgroup int tg_i[8];
+
+    const float sg_max = simd_max(best_v);
+    const bool is_winner = (best_i >= 0 && best_v == sg_max);
+    const int winner_idx = is_winner ? best_i : int(p.vocab);
+    const int min_idx = simd_min(winner_idx);
+    if (lane == 0u) {
+        tg_v[sg_id] = sg_max;
+        tg_i[sg_id] = (min_idx < int(p.vocab)) ? min_idx : -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        const float lv = (lane < 8u && tg_i[lane] >= 0) ? tg_v[lane] : -INFINITY;
+        const int li = (lane < 8u) ? tg_i[lane] : -1;
+        const float g_max = simd_max(lv);
+        const int g_cand = (li >= 0 && lv == g_max) ? li : int(p.vocab);
+        const int g_min = simd_min(g_cand);
+        if (lane == 0u) {
+            partials[ulong(row_id) * p.stages + tg_id] = SampleCandidate{g_max, (g_min < int(p.vocab)) ? g_min : 0};
+        }
+    }
+}
+
+kernel void udf_spec_greedy_verify_stage2(device const SampleCandidate* partials [[buffer(0)]],
+                                         device int* out_tokens [[buffer(1)]],
+                                         constant GreedyVerifyParams& p [[buffer(2)]],
+                                          uint row_id [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    float best_v = -INFINITY;
+    int best_i = -1;
+    for (uint i = tid; i < p.stages; i += 256u) {
+        const SampleCandidate c = partials[ulong(row_id) * p.stages + i];
+        pick_better_max(c.val, c.idx, best_v, best_i);
+    }
+
+    threadgroup float tg_v[8];
+    threadgroup int tg_i[8];
+
+    const float sg_max = simd_max(best_v);
+    const int winner_idx = (best_i >= 0 && best_v == sg_max) ? best_i : int(p.vocab);
+    const int min_idx = simd_min(winner_idx);
+    if (lane == 0u) {
+        tg_v[sg_id] = sg_max;
+        tg_i[sg_id] = (min_idx < int(p.vocab)) ? min_idx : -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        const float lv = (lane < 8u && tg_i[lane] >= 0) ? tg_v[lane] : -INFINITY;
+        const int li = (lane < 8u) ? tg_i[lane] : -1;
+        const float g_max = simd_max(lv);
+        const int g_cand = (li >= 0 && lv == g_max) ? li : int(p.vocab);
+        const int g_min = simd_min(g_cand);
+        if (lane == 0u) {
+            out_tokens[row_id] = (g_min < int(p.vocab)) ? g_min : 0;
+        }
     }
 }

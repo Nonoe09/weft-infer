@@ -1,4 +1,5 @@
 #include "weft_commands.hpp"
+#include "speculative_support.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -27,6 +28,7 @@ namespace weft {
 namespace {
 
 struct RunCliOptions {
+    SpeculativeOptions speculative;
     std::string model_dir;
     std::string prompt;
     std::string prompt_file;
@@ -55,6 +57,7 @@ struct RunCliOptions {
 
 void print_run_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " --model <hf_model_dir> --prompt <text> [options]\n"
+              << speculative_usage
               << "  --model <dir>         HuggingFace model directory (config.json, tokenizer.json, safetensors)\n"
               << "  --prompt <text>       Input prompt string\n"
               << "  --prompt-file <path>  Read prompt text from file\n"
@@ -83,6 +86,9 @@ void print_run_usage(const char* argv0) {
 bool parse_run_cli(int argc, char** argv, RunCliOptions& opts) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        const int spec_arg = parse_speculative_option(i, argc, argv, opts.speculative);
+        if (spec_arg < 0) return false;
+        if (spec_arg > 0) continue;
         if (arg == "--help" || arg == "-h") { opts.show_help = true; return true; }
         if (arg == "--chat") { opts.chat_template = true; continue; }
         if (arg == "--tokenize-only") { opts.tokenize_only = true; continue; }
@@ -246,12 +252,25 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         std::cerr << "Failed to load HF model: " << st.message() << "\n";
         return 1;
     }
+    if (tokenizer.vocab_id_limit() > loader.config().vocab_size) {
+        std::cerr << "Model logits do not cover tokenizer IDs\n";
+        return 1;
+    }
     const std::uint32_t prompt_len = static_cast<std::uint32_t>(prompt_tokens.size());
     if (prompt_len + opts.max_tokens > opts.max_seq_len) {
         opts.max_seq_len = prompt_len + opts.max_tokens + 16;
     }
 
+    const std::uint32_t batch_capacity = std::max(prompt_len, 7U);
+    DraftRuntime draft;
+    if (auto st = draft.load(opts.speculative, opts.model_dir, loader.config(), opts.backend,
+                             opts.profile_path, opts.max_seq_len, 1U, batch_capacity,
+                             opts.vram_budget_bytes, opts.threads); !st.ok()) {
+        std::cerr << "Draft load failed: " << st.message() << "\n";
+        return 1;
+    }
     udf::backends::KvTierOptions kv_tier_opts;
+    kv_tier_opts.speculative_enabled = !opts.speculative.draft_model.empty();
     kv_tier_opts.kv_cache_dir = opts.kv_cache_dir;
     kv_tier_opts.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
     kv_tier_opts.kv_sparse_offload = opts.kv_sparse_offload;
@@ -266,7 +285,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         session_opts.max_seqs = 1;
         session_opts.kv_tier = kv_tier_opts;
         session = udf::backends::create_cpu_execution_session(session_opts);
-        if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
+        if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), batch_capacity);
             !st.ok()) {
             std::cerr << "Failed to load CPU model weights: " << st.message() << "\n";
             return false;
@@ -289,7 +308,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         copts.cpu_threads_override = opts.threads;
         copts.kv_tier = kv_tier_opts;
         session = udf::backends::create_cuda_execution_session(copts);
-        if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
+        if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), batch_capacity);
             !st.ok()) {
             std::cerr << "Failed to load CUDA model weights: " << st.message() << "\n";
             return 1;
@@ -306,7 +325,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         mopts.vram_budget_bytes = opts.vram_budget_bytes;
         mopts.kv_tier = kv_tier_opts;
         session = udf::backends::create_metal_execution_session(mopts);
-        if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), prompt_len);
+        if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), batch_capacity);
             !st.ok()) {
             std::cerr << "Failed to load Metal model weights: " << st.message() << "\n";
             return 1;
@@ -322,7 +341,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         copts.cpu_threads_override = opts.threads;
         copts.kv_tier = kv_tier_opts;
         auto c_sess = udf::backends::create_cuda_execution_session(copts);
-        auto c_st = c_sess ? c_sess->load_from_safetensors(loader.config(), loader.weights(), prompt_len)
+        auto c_st = c_sess ? c_sess->load_from_safetensors(loader.config(), loader.weights(), batch_capacity)
                            : udf::core::Status::NotSupported("CUDA unavailable");
         if (c_st.ok()) {
             session = std::move(c_sess);
@@ -344,7 +363,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         mopts.vram_budget_bytes = opts.vram_budget_bytes;
         mopts.kv_tier = kv_tier_opts;
         auto m_sess = udf::backends::create_metal_execution_session(mopts);
-        auto m_st = m_sess ? m_sess->load_from_safetensors(loader.config(), loader.weights(), prompt_len)
+        auto m_st = m_sess ? m_sess->load_from_safetensors(loader.config(), loader.weights(), batch_capacity)
                            : udf::core::Status::NotSupported("Metal unavailable");
         if (m_st.ok()) {
             session = std::move(m_sess);
@@ -366,13 +385,19 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
 
     udf::core::MvpEngine engine;
     if (auto st = engine.initialize(
-            loader.config(), session->model_weights(), session.get(), prompt_len, 1,
+            loader.config(), session->model_weights(), session.get(), batch_capacity, 1,
             opts.max_seq_len);
         !st.ok()) {
         std::cerr << "Failed to initialize MvpEngine: " << st.message() << "\n";
         return 1;
     }
 
+    if (draft.session) {
+        if (auto st = draft.bind(&engine, opts.speculative); !st.ok()) {
+            std::cerr << "Speculative initialization failed: " << st.message() << "\n";
+            return 1;
+        }
+    }
     const auto t_load1 = std::chrono::steady_clock::now();
     const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
@@ -387,7 +412,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
               << " layers=" << cfg.num_hidden_layers
               << " hidden=" << cfg.hidden_size;
     if (is_gpu) {
-        const auto arena = session->arena_telemetry();
+    const auto arena = session->arena_telemetry();
         std::cerr << (active_bname == "cuda" ? " vram_used_mb=" : " wired_used_mb=")
                   << std::fixed << std::setprecision(1)
                   << (static_cast<double>(session->allocated_device_bytes()) / (1024.0 * 1024.0))
@@ -413,6 +438,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
     sampling.top_p = opts.top_p;
     sampling.repetition_penalty = opts.rep_penalty;
     sampling.seed = opts.seed;
+    sampling.vocab_limit = static_cast<std::uint32_t>(tokenizer.vocab_id_limit());
 
     std::vector<std::int32_t> history = prompt_tokens;
     history.reserve(prompt_len + opts.max_tokens);
@@ -445,6 +471,14 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         std::cerr << "Prefill failed: " << st.message() << "\n";
         return 1;
     }
+    if (draft.session) {
+        std::int32_t ignored = 0;
+        udf::core::StepBatchOutput draft_out{&ignored, 1};
+        if (auto st = draft.engine.step(prefill_in, sampling, draft_out); !st.ok()) {
+            std::cerr << "Draft prefill failed: " << st.message() << "\n";
+            return 1;
+        }
+    }
     const auto t_prefill1 = std::chrono::steady_clock::now();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
 
@@ -456,6 +490,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
     udf::core::BpeTokenizer::StreamingDecoder decoder(&tokenizer, true);
     std::uint32_t generated_count = 0;
     std::uint32_t decode_steps = 0;
+    std::uint64_t spec_proposed = 0, spec_accepted = 0, spec_rounds = 0;
     double decode_total_ms = 0.0;
     std::uint64_t kv_read_bytes_total = 0;
     const std::uint64_t kv_bytes_per_token_all_layers =
@@ -466,7 +501,37 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         std::cout << decoder.push_token(next_tok) << std::flush;
         ++generated_count;
 
-        for (std::uint32_t s = 1; s < opts.max_tokens; ++s) {
+        if (draft.session) {
+            while (generated_count < opts.max_tokens) {
+                history.push_back(next_tok);
+                udf::core::SpeculativeRoundInput input;
+                input.pending_token = next_tok;
+                input.history = history.data();
+                input.history_len = static_cast<std::uint32_t>(history.size());
+                input.max_output_tokens = std::min(opts.max_tokens - generated_count,
+                    opts.max_seq_len - static_cast<std::uint32_t>(history.size()));
+                if (input.max_output_tokens == 0) break;
+                udf::core::SpeculativeRoundOutput output;
+                const auto start = std::chrono::steady_clock::now();
+                if (auto st = draft.controller.round(input, sampling, output); !st.ok()) {
+                    std::cerr << "Speculative decode failed: " << st.message() << "\n";
+                    return 1;
+                }
+                decode_total_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+                ++spec_rounds; spec_proposed += output.proposed; spec_accepted += output.accepted;
+                bool stopped = false;
+                for (std::uint32_t j = 0; j < output.num_tokens; ++j) {
+                    next_tok = output.token_ids[j];
+                    ++decode_steps;
+                    if (is_stop_token(next_tok)) { stopped = true; break; }
+                    std::cout << decoder.push_token(next_tok) << std::flush;
+                    ++generated_count;
+                    if (j + 1 < output.num_tokens) history.push_back(next_tok);
+                }
+                if (stopped || output.num_tokens == 0) break;
+            }
+        } else for (std::uint32_t s = 1; s < opts.max_tokens; ++s) {
             const std::int32_t pos = static_cast<std::int32_t>(history.size());
             history.push_back(next_tok);
             hist_ptr = history.data();
@@ -521,11 +586,19 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
               << "ttft_ms           : " << ttft_ms << " ms\n"
               << "generated_tokens  : " << generated_count << " (decode_steps=" << decode_steps << ")\n"
               << "decode_tpot_ms    : " << tpot_ms << " ms/tok\n"
-              << "decode_throughput : " << tok_per_sec << " tok/s\n"
+              << "decode_throughput : " << tok_per_sec << " tok/s\n";
+    if (!draft.session) std::cerr
               << "active_read_step  : " << (bytes_per_decode_step / (1024.0 * 1024.0)) << " MiB/tok\n"
               << "achieved_bw_gbps  : " << achieved_bw_gbps << " GB/s\n"
               << "baseline_bw_gbps  : " << baseline_bw_gbps << " GB/s\n"
               << "eta_bw            : " << eta_bw_pct << " %\n";
+    if (draft.session) {
+        std::cerr << "mean_accepted     : " << (spec_rounds ? double(spec_accepted) / spec_rounds : 0.0)
+                  << "\nacceptance        : " << (spec_proposed ? double(spec_accepted) / spec_proposed : 0.0)
+                  << "\ndraft_steps       : " << spec_proposed
+                  << "\nverify_steps      : " << spec_rounds
+                  << "\nspeedup_vs_ar     : unavailable (no measured AR baseline)\n";
+    }
     const auto arena = session->arena_telemetry();
     if (is_gpu) {
         std::cerr << "arena_page_kib         : " << (arena.page_bytes / 1024ULL) << " KiB ("

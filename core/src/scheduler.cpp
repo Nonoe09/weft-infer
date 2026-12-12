@@ -24,6 +24,8 @@ Status ContinuousScheduler::initialize(const SchedulerConfig& cfg, MvpEngine* en
     }
     cfg_ = cfg;
     engine_ = engine;
+    draft_engine_ = nullptr;
+    spec_proposed_ = spec_accepted_ = spec_verify_steps_ = spec_bypassed_steps_ = 0;
     dedicated_pad_slot_ =
         (cfg.engine_max_seqs > cfg.max_active_seqs)
             ? static_cast<std::int32_t>(cfg.max_active_seqs)
@@ -77,6 +79,17 @@ Status ContinuousScheduler::initialize(const SchedulerConfig& cfg, MvpEngine* en
     total_prefill_steps_ = 0;
     total_bucket_padded_steps_ = 0;
     initialized_ = true;
+    return Status::Ok();
+}
+
+Status ContinuousScheduler::enable_speculation(MvpEngine* draft_engine,
+                                                   const SpeculativeConfig& config) {
+    if (!initialized_ || !draft_engine || has_pending_work())
+        return Status::InvalidArgument("Enable speculation after initialization and before admission");
+    if (auto st = draft_proposer_.initialize(draft_engine); !st.ok()) return st;
+    if (auto st = speculative_controller_.initialize(engine_, &draft_proposer_, config); !st.ok()) return st;
+    draft_engine_ = draft_engine;
+    spec_proposed_ = spec_accepted_ = spec_verify_steps_ = spec_bypassed_steps_ = 0;
     return Status::Ok();
 }
 
@@ -137,6 +150,12 @@ bool ContinuousScheduler::has_pending_work() const noexcept {
 
 SchedulerStats ContinuousScheduler::stats() const noexcept {
     SchedulerStats s;
+    s.spec_proposed = spec_proposed_;
+    s.spec_accepted = spec_accepted_;
+    s.spec_verify_steps = spec_verify_steps_;
+    s.spec_bypassed_steps = spec_bypassed_steps_;
+    s.mean_accepted = spec_verify_steps_ ? double(spec_accepted_) / spec_verify_steps_ : 0.0;
+    s.acceptance = spec_proposed_ ? double(spec_accepted_) / spec_proposed_ : 0.0;
     s.waiting_count = wait_count_;
     for (const auto& sl : slots_) {
         if (sl.phase == SlotPhase::PrefillChunk) {
@@ -197,7 +216,11 @@ void ContinuousScheduler::promote_completed_blocks(std::uint32_t seq_slot) noexc
     auto& sl = slots_[seq_slot];
     const std::uint32_t cur_seq_len = engine_->seq_len(seq_slot);
     // Strict immutable full-block rule: only promote blocks holding all 16 tokens.
-    const std::uint32_t full_blocks = cur_seq_len / kKvBlockTokens;
+    const std::uint32_t verified_len =
+        draft_engine_ ? std::min(cur_seq_len,
+                                 static_cast<std::uint32_t>(sl.all_tokens.size()))
+                      : cur_seq_len;
+    const std::uint32_t full_blocks = verified_len / kKvBlockTokens;
     while (sl.promoted_blocks < full_blocks) {
         const std::uint32_t lb = sl.promoted_blocks;
         const std::int32_t cand_phys = engine_->seq_block_id(seq_slot, lb);
@@ -246,6 +269,7 @@ void ContinuousScheduler::release_slot_and_emit(std::uint32_t seq_slot,
         radix_.detach_sequence(sl.radix_tail_node);
     }
     engine_->release_sequence(seq_slot);
+    if (draft_engine_) draft_engine_->release_sequence(seq_slot);
     if (out_events && out_count < max_events) {
         StepEvent ev;
         ev.kind = kind;
@@ -441,10 +465,109 @@ Status ContinuousScheduler::run_prefill_chunk(std::uint32_t seq_slot,
     return Status::Ok();
 }
 
+// Draft KV is never borrowed from the target Radix tree. Replay every missing token,
+// including cached target prefixes and tokens generated while speculation was bypassed.
+Status ContinuousScheduler::sync_draft(std::uint32_t seq_slot) {
+    const auto& sl = slots_[seq_slot];
+    const std::uint32_t desired = static_cast<std::uint32_t>(sl.all_tokens.size());
+    std::uint32_t cursor = draft_engine_->seq_len(seq_slot);
+    // Full acceptance eagerly consumes the new pending token in Draft and retains logits.
+    if (cursor == desired + 1U) return Status::Ok();
+    if (cursor > desired) return Status::InternalError("Draft KV exceeds committed history");
+    while (cursor < desired) {
+        const auto count = std::min(cfg_.prefill_chunk_size, desired - cursor);
+        for (std::uint32_t j = 0; j < count; ++j) {
+            batch_tokens_tmp_[j] = sl.all_tokens[cursor + j];
+            batch_pos_tmp_[j] = static_cast<std::int32_t>(cursor + j);
+            batch_seq_slots_tmp_[j] = static_cast<std::int32_t>(seq_slot);
+        }
+        const std::int32_t last = static_cast<std::int32_t>(count - 1);
+        const std::int32_t slot = static_cast<std::int32_t>(seq_slot);
+        const std::int32_t* history = sl.all_tokens.data();
+        const auto length = cursor + count;
+        StepBatchInput in{batch_tokens_tmp_.data(), batch_pos_tmp_.data(),
+            batch_seq_slots_tmp_.data(), count, &last, &slot, 1, &history, &length};
+        std::int32_t ignored = 0;
+        StepBatchOutput out{&ignored, 1};
+        if (auto st = draft_engine_->step(in, sl.sampling, out); !st.ok()) return st;
+        cursor += count;
+    }
+    return Status::Ok();
+}
+
+Status ContinuousScheduler::run_speculative_batch(StepEvent* events, std::uint32_t capacity,
+                                                  std::uint32_t& count) {
+    for (auto seq_slot : active_decode_slots_tmp_) {
+        auto& sl = slots_[seq_slot];
+        // Every returned token and its possible finish event must fit the caller's buffer.
+        if (!events || capacity - count < 2U) break;
+        if (auto st = sync_draft(seq_slot); !st.ok()) {
+            release_slot_and_emit(seq_slot, StepEventKind::Error, false, st, events, capacity, count);
+            continue;
+        }
+        const auto remaining = std::min(sl.max_new_tokens - sl.generated_count,
+            cfg_.max_seq_len - static_cast<std::uint32_t>(sl.all_tokens.size()) - 1U);
+        const auto limit = std::min(remaining, capacity - count - 1U);
+        if (limit == 0) {
+            release_slot_and_emit(seq_slot, StepEventKind::Finished, false, Status::Ok(), events, capacity, count);
+            continue;
+        }
+        // Reserve target blocks before any tentative writes; only verified blocks are promoted.
+        (void)ensure_kv_headroom(2U);
+        sl.all_tokens.push_back(sl.pending_token);
+        SpeculativeRoundInput input;
+        input.pending_token = sl.pending_token;
+        input.seq_slot = seq_slot;
+        input.history = sl.all_tokens.data();
+        input.history_len = static_cast<std::uint32_t>(sl.all_tokens.size());
+        input.max_output_tokens = limit;
+        SpeculativeRoundOutput output;
+        const auto st = speculative_controller_.round(input, sl.sampling, output);
+        if (!st.ok()) {
+            release_slot_and_emit(seq_slot, StepEventKind::Error, false, st, events, capacity, count);
+            continue;
+        }
+        ++spec_verify_steps_;
+        spec_proposed_ += output.proposed;
+        spec_accepted_ += output.accepted;
+        for (std::uint32_t j = 0; j < output.num_tokens; ++j) {
+            const auto tok = output.token_ids[j];
+            if (is_stop_token(sl, tok)) {
+                release_slot_and_emit(seq_slot, StepEventKind::Finished, true, Status::Ok(), events, capacity, count);
+                break;
+            }
+            ++sl.generated_count;
+            sl.pending_token = tok;
+            StepEvent ev;
+            ev.kind = StepEventKind::Token;
+            ev.request_id = sl.request_id;
+            ev.token_id = tok;
+            ev.prompt_tokens_total = sl.prompt_len;
+            ev.prefix_cached_tokens = sl.prefix_cached_tokens;
+            ev.generated_tokens = sl.generated_count;
+            events[count++] = ev;
+            if (sl.generated_count >= sl.max_new_tokens || sl.all_tokens.size() + 1U >= cfg_.max_seq_len) {
+                release_slot_and_emit(seq_slot, StepEventKind::Finished, false, Status::Ok(), events, capacity, count);
+                break;
+            }
+            if (j + 1U < output.num_tokens) sl.all_tokens.push_back(tok);
+        }
+        // The final output token remains pending, so all_tokens matches the committed KV.
+        if (sl.phase != SlotPhase::Idle) promote_completed_blocks(seq_slot);
+    }
+    ++total_steps_;
+    ++total_decode_steps_;
+    ++consecutive_decode_steps_;
+    return Status::Ok();
+}
+
 Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
                                              std::uint32_t max_events,
                                              std::uint32_t& out_count) {
     const std::uint32_t real_n = static_cast<std::uint32_t>(active_decode_slots_tmp_.size());
+    if (draft_engine_ && real_n <= 2U)
+        return run_speculative_batch(out_events, max_events, out_count);
+    if (draft_engine_) ++spec_bypassed_steps_; // B=3 and above use ordinary batching.
     std::uint32_t new_blk_needed = 0;
     for (std::uint32_t i = 0; i < real_n; ++i) {
         const std::uint32_t s = active_decode_slots_tmp_[i];

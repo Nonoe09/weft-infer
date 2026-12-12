@@ -55,6 +55,9 @@ public:
     /// Releases 1 refcount; pushes `phys_blk` to free stack and returns `true` only when refcount==0.
     bool release_phys_block(std::int32_t phys_blk) noexcept;
     void set_seq_len(std::uint32_t seq_slot, std::uint32_t seq_len) noexcept;
+    /// Releases only blocks beyond retained length; work is proportional to removed tail.
+    Status truncate_sequence(std::uint32_t seq_slot, std::uint32_t total_tokens,
+        std::int32_t* freed, std::uint32_t capacity, std::uint32_t& freed_count);
     void free_sequence(std::uint32_t seq_slot) noexcept;
     void free_sequence_releasing(std::uint32_t seq_slot,
                                  std::int32_t* out_freed_zero_ref,

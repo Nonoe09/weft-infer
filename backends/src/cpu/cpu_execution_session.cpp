@@ -2,6 +2,8 @@
 #include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
+#include "udf/backends/speculative_distribution.hpp"
+#include <array>
 #include "udf/pal/sys_probe.hpp"
 
 #include <algorithm>
@@ -744,8 +746,17 @@ public:
             }
         }
 
+        max_batch_tokens = std::max(8U, max_batch_tokens);
         prealloc_qx_.reserve_for(max_batch_tokens, max_in_features, cfg.group_size);
         prealloc_sampler_.reserve(cfg.vocab_size);
+        speculative_probabilities_.resize(static_cast<std::size_t>(7U) * cfg.vocab_size);
+        speculative_history_.resize(std::max(opts_.max_seq_len, max_batch_tokens + 64U) + 8U);
+        for (std::uint32_t i = 0; i < speculative_snapshots_.size(); ++i) {
+            speculative_snapshots_[i] = {SpeculativeDistribution::kMagic,
+                SpeculativeDistribution::Cpu, cfg.vocab_size,
+                speculative_probabilities_.data() + static_cast<std::size_t>(i) * cfg.vocab_size,
+                nullptr};
+        }
         prealloc_router_probs_.resize(
             static_cast<std::size_t>(max_batch_tokens) * std::max<std::uint32_t>(1, cfg.num_experts));
 
@@ -1028,9 +1039,9 @@ public:
                     }
                     tiered_kv_.logical_to_phys[row + lb] = phys;
                     tiered_kv_.append_block_table[row + lb] = phys;
-                    tiered_kv_.mgr.register_tier0_block(seq_slot, lb, phys, tiered_kv_.step_id);
+                    tiered_kv_.register_tier0_block(seq_slot, lb, phys, tiered_kv_.step_id);
                 } else {
-                    tiered_kv_.mgr.register_tier0_block(seq_slot, lb, phys, tiered_kv_.step_id);
+                    tiered_kv_.register_tier0_block(seq_slot, lb, phys, tiered_kv_.step_id);
                 }
             }
             if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8 &&
@@ -1157,15 +1168,16 @@ public:
                     tiered_kv_.stage_k_ptrs_tmp[s] = kc_mut + phys_s * cpu_kv_half_block_floats_;
                     tiered_kv_.stage_v_ptrs_tmp[s] = vc_mut + phys_s * cpu_kv_half_block_floats_;
                 }
-                const float* q_rep = q_buf + static_cast<std::size_t>(num_tokens - 1U) *
-                                                 num_q_heads * head_dim;
+                const std::uint32_t query_rows = num_tokens <= 8U ? num_tokens : 1U;
+                const float* q_rep = query_rows > 1U ? q_buf :
+                    q_buf + static_cast<std::size_t>(num_tokens - 1U) * num_q_heads * head_dim;
                 const std::uint32_t end_lb =
                     std::min(total_blks, tiered_kv_.cfg.max_blocks_per_seq);
                 const float* ext_scores = nullptr;
                 const std::uint8_t* layer_meta =
                     tiered_kv_.mgr.layer_page_meta_ptr(cur_layer_idx_);
                 const std::size_t meta_stride = tiered_kv_.mgr.page_meta_bytes_per_block();
-                if (layer_meta && meta_stride > 0U && end_lb > 0U) {
+                if (query_rows == 1U && layer_meta && meta_stride > 0U && end_lb > 0U) {
                     const auto t_sc0 = std::chrono::steady_clock::now();
                     prepare_mode_b_query_split(q_rep, num_q_heads, head_dim,
                                                mode_b_q_sum_.data(), mode_b_q_pos_.data(),
@@ -1200,7 +1212,7 @@ public:
                         seq_slot, cur_layer_idx_, total_blks, q_rep, num_q_heads,
                         tiered_kv_.stage_k_ptrs_tmp.data(), tiered_kv_.stage_v_ptrs_tmp.data(),
                         tiered_kv_.selected_lbs_tmp.data(), topk_cnt, nullptr, dirty_cnt,
-                        ext_scores);
+                        ext_scores, query_rows);
                     !st.ok()) {
                     return st;
                 }
@@ -1280,8 +1292,13 @@ public:
         auto run_attn_head = [&](std::uint32_t t, std::uint32_t qh) {
             const std::uint32_t seq_slot = static_cast<std::uint32_t>(token_seq_slots[t]);
             const std::uint32_t q_pos = static_cast<std::uint32_t>(positions[t]);
-            const std::uint32_t max_kv = std::min<std::uint32_t>(
-                static_cast<std::uint32_t>(active_seq_lens[seq_slot]), q_pos + 1);
+            const std::uint32_t visible_true = std::min<std::uint32_t>(
+                static_cast<std::uint32_t>(seq_lens[seq_slot]), q_pos + 1U);
+            const std::uint32_t active_len = static_cast<std::uint32_t>(active_seq_lens[seq_slot]);
+            const std::uint32_t true_len = static_cast<std::uint32_t>(seq_lens[seq_slot]);
+            const std::uint32_t hidden_suffix = true_len - visible_true;
+            const std::uint32_t max_kv = active_seq_lens == seq_lens ? visible_true :
+                (active_len > hidden_suffix ? active_len - hidden_suffix : 0U);
             const std::int32_t* seq_blocks =
                 active_bt + static_cast<std::size_t>(seq_slot) * active_bt_stride;
 
@@ -1662,7 +1679,165 @@ public:
         return core::Status::Ok();
     }
 
+    core::Status snapshot_distribution(const float* logits, std::uint32_t row,
+        std::uint32_t vocab, const std::int32_t* history, std::uint32_t history_len,
+        const core::SamplingParams& params, std::uint32_t slot, core::DeviceSlice& out,
+        float& probability, std::int32_t& sampled_id, std::uint64_t& rng) override {
+        if (!logits || vocab == 0U || vocab != cfg_.vocab_size ||
+            slot >= speculative_snapshots_.size())
+            return core::Status::InvalidArgument("Invalid CPU speculative snapshot");
+        const std::uint32_t active = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
+        auto& snapshot = speculative_snapshots_[slot];
+        snapshot.vocab = active;
+        auto* probs = static_cast<float*>(snapshot.probabilities);
+        speculative_distribution(logits + static_cast<std::size_t>(row) * vocab,
+                                 active, history, history_len, params, probs);
+        sampled_id = speculative_draw(probs, active, rng, params.temperature <= 0.0f);
+        probability = probs[sampled_id];
+        if (params.temperature <= 0.0f) {
+            // Confidence is the actual penalized model softmax, while the
+            // proposal distribution stays one-hot for exact greedy verification.
+            const float* work = prealloc_sampler_.logits_copy.data();
+            double denominator = 0.0;
+            for (std::uint32_t v = 0; v < active; ++v)
+                denominator += std::exp(static_cast<double>(work[v] - work[sampled_id]));
+            probability = static_cast<float>(1.0 / denominator);
+        }
+        out = {&snapshot, sizeof(snapshot)};
+        return core::Status::Ok();
+    }
+
+    core::Status verify_speculative(const float* logits, std::uint32_t rows,
+        std::uint32_t vocab, const core::DeviceSlice* drafts, const std::int32_t* ids,
+        std::uint32_t count, const std::int32_t* history, std::uint32_t history_len,
+        const core::SamplingParams& params, std::uint64_t& rng,
+        std::uint32_t& accepted, std::int32_t& correction) override {
+        accepted = 0;
+        if (!logits || vocab == 0U || vocab != cfg_.vocab_size || count > 6U ||
+            rows < count + 1U || (count && (!drafts || !ids)) ||
+            history_len + count > speculative_history_.size() || (history_len && !history))
+            return core::Status::InvalidArgument("Invalid CPU speculative verification");
+        const std::uint32_t active = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (!drafts[i].ptr || drafts[i].byte_size != sizeof(SpeculativeDistribution))
+                return core::Status::InvalidArgument("Invalid speculative distribution descriptor");
+            const auto& q = *static_cast<const SpeculativeDistribution*>(drafts[i].ptr);
+            if (q.magic != SpeculativeDistribution::kMagic || q.backend != SpeculativeDistribution::Cpu ||
+                q.vocab != active || !q.probabilities)
+                return core::Status::NotSupported("Speculative distribution backend mismatch");
+            if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= active)
+                return core::Status::InvalidArgument("Invalid speculative draft token");
+        }
+        if (history_len) std::copy_n(history, history_len, speculative_history_.data());
+        auto* p = speculative_probabilities_.data() + static_cast<std::size_t>(6U) * vocab;
+        for (std::uint32_t i = 0; i <= count; ++i) {
+            speculative_distribution(logits + static_cast<std::size_t>(i) * vocab, active,
+                speculative_history_.data(), history_len + i, params, p);
+            if (i == count) {
+                correction = speculative_draw(p, active, rng, params.temperature <= 0.0f);
+                return core::Status::Ok();
+            }
+            const auto* q = static_cast<const float*>(
+                static_cast<const SpeculativeDistribution*>(drafts[i].ptr)->probabilities);
+            const auto id = ids[i];
+            const bool accept = params.temperature <= 0.0f
+                ? p[id] == 1.0f
+                : q[id] > 0.0f && speculative_uniform(rng) < std::min(1.0, static_cast<double>(p[id]) / q[id]);
+            if (!accept) {
+                if (params.temperature > 0.0f) {
+                    double mass = 0.0;
+                    for (std::uint32_t v = 0; v < active; ++v) {
+                        p[v] = std::max(0.0f, p[v] - q[v]);
+                        mass += p[v];
+                    }
+                    if (mass <= 0.0) return core::Status::InternalError("Empty speculative residual");
+                    for (std::uint32_t v = 0; v < active; ++v) p[v] = static_cast<float>(p[v] / mass);
+                }
+                correction = speculative_draw(p, active, rng, params.temperature <= 0.0f);
+                return core::Status::Ok();
+            }
+            speculative_history_[history_len + i] = id;
+            ++accepted;
+        }
+        return core::Status::InternalError("Unreachable speculative verification state");
+    }
+
+    void rollback_kv_sequence(std::uint32_t slot, std::uint32_t total_tokens) noexcept override {
+        tiered_kv_.rollback_sequence(slot, total_tokens, [](std::int32_t) {});
+        kv_ensured_this_step_ = false;
+    }
+
 private:
+    static double speculative_uniform(std::uint64_t& state) noexcept {
+        state += 0x9E3779B97F4A7C15ULL;
+        std::uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return static_cast<double>((z ^ (z >> 31)) >> 11) / 9007199254740992.0;
+    }
+
+    void speculative_distribution(const float* logits, std::uint32_t vocab,
+        const std::int32_t* history, std::uint32_t history_len,
+        const core::SamplingParams& params, float* probs) {
+        std::fill_n(probs, vocab, 0.0f);
+        std::copy_n(logits, vocab, prealloc_sampler_.logits_copy.data());
+        float* work = prealloc_sampler_.logits_copy.data();
+        if (params.repetition_penalty != 1.0f && history) {
+            for (std::uint32_t h = 0; h < history_len; ++h) {
+                const auto id = history[h];
+                if (id >= 0 && static_cast<std::uint32_t>(id) < vocab) {
+                    work[id] = work[id] > 0.0f ? work[id] / params.repetition_penalty
+                                             : work[id] * params.repetition_penalty;
+                }
+            }
+        }
+        if (params.temperature <= 0.0f) {
+            const auto best = std::max_element(work, work + vocab) - work;
+            probs[best] = 1.0f;
+            return;
+        }
+        auto* candidates = prealloc_sampler_.candidates.data();
+        for (std::uint32_t v = 0; v < vocab; ++v)
+            candidates[v] = {work[v], static_cast<std::int32_t>(v)};
+        const auto k = params.top_k == 0U ? vocab : std::min(params.top_k, vocab);
+        const auto greater = [](const auto& a, const auto& b) {
+            return a.logit > b.logit || (a.logit == b.logit && a.token_id < b.token_id);
+        };
+        if (k < vocab) std::nth_element(candidates, candidates + k, candidates + vocab, greater);
+        std::sort(candidates, candidates + k, greater);
+        const float max_logit = candidates[0].logit;
+        double sum = 0.0;
+        for (std::uint32_t i = 0; i < k; ++i) {
+            candidates[i].logit = static_cast<float>(std::exp(
+                static_cast<double>(candidates[i].logit - max_logit) / params.temperature));
+            sum += candidates[i].logit;
+        }
+        double mass = 0.0;
+        std::uint32_t cutoff = 0;
+        const double top_p = std::clamp<double>(params.top_p, 1e-6, 1.0);
+        for (; cutoff < k; ++cutoff) {
+            mass += candidates[cutoff].logit / sum;
+            // Match sample_next_token's minimum-two nucleus support for k > 1.
+            if (mass >= top_p && cutoff > 0U) { ++cutoff; break; }
+        }
+        for (std::uint32_t i = 0; i < cutoff; ++i)
+            probs[candidates[i].token_id] = static_cast<float>(candidates[i].logit / (sum * mass));
+    }
+
+    static std::int32_t speculative_draw(const float* probs, std::uint32_t vocab,
+        std::uint64_t& rng, bool greedy) noexcept {
+        if (greedy) return static_cast<std::int32_t>(std::max_element(probs, probs + vocab) - probs);
+        const double u = speculative_uniform(rng);
+        double cumulative = 0.0;
+        std::int32_t last = 0;
+        for (std::uint32_t v = 0; v < vocab; ++v) {
+            if (probs[v] > 0.0f) last = static_cast<std::int32_t>(v);
+            cumulative += probs[v];
+            if (u < cumulative) return static_cast<std::int32_t>(v);
+        }
+        return last;
+    }
+
     CpuSessionOptions opts_;
     core::CpuTopology topo_;
     core::ModelConfig cfg_;
@@ -1686,6 +1861,9 @@ private:
 
     PreparedW4A8Input prealloc_qx_;
     core::SamplerScratch prealloc_sampler_;
+    std::array<SpeculativeDistribution, 6> speculative_snapshots_{};
+    std::vector<float> speculative_probabilities_;
+    std::vector<std::int32_t> speculative_history_;
     std::vector<float> prealloc_router_probs_;
     std::vector<float> prealloc_inv_freq_;
     std::vector<float> mode_b_q_sum_;

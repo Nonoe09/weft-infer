@@ -1,4 +1,5 @@
 #include "weft_commands.hpp"
+#include "speculative_support.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -44,6 +45,7 @@ extern "C" void weft_serve_sig_handler(int) {
 }
 
 struct ServeCliOptions {
+    SpeculativeOptions speculative;
     std::string model_dir;
     std::string served_model_name;
     std::string host = "127.0.0.1";
@@ -67,6 +69,7 @@ struct ServeCliOptions {
 
 void print_serve_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " --model <hf_model_dir> [options]\n"
+              << speculative_usage
               << "  --model <dir>         HuggingFace model directory\n"
               << "  --served-model-name <n> Model ID reported in /v1/models (default: dir name)\n"
               << "  --host <ip>           Listen address (default: 127.0.0.1)\n"
@@ -91,6 +94,9 @@ void print_serve_usage(const char* argv0) {
 bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        const int spec_arg = parse_speculative_option(i, argc, argv, opts.speculative);
+        if (spec_arg < 0) return false;
+        if (spec_arg > 0) continue;
         if (arg == "--help" || arg == "-h") { opts.show_help = true; return true; }
         if (arg == "--no-cuda-graph") { opts.enable_cuda_graphs = false; continue; }
         if (arg == "--no-radix-cache") { opts.enable_radix_cache = false; continue; }
@@ -585,6 +591,12 @@ public:
                     << ",\"radix_evictions\":" << health_.sched.radix.evictions
                     << ",\"scheduler_steps\":" << health_.sched.total_steps
                     << ",\"decode_steps\":" << health_.sched.total_decode_steps
+                    << ",\"mean_accepted\":" << health_.sched.mean_accepted
+                    << ",\"acceptance\":" << health_.sched.acceptance
+                    << ",\"draft_steps\":" << health_.sched.spec_proposed
+                    << ",\"verify_steps\":" << health_.sched.spec_verify_steps
+                    << ",\"spec_bypassed_steps\":" << health_.sched.spec_bypassed_steps
+                    << ",\"speedup_vs_ar\":null"
                     << ",\"prefill_steps\":" << health_.sched.total_prefill_steps
                     << ",\"bucket_padded_steps\":" << health_.sched.total_bucket_padded_steps
                     << "}";
@@ -666,6 +678,7 @@ public:
         slot.spec.sampling.top_p = parsed.top_p;
         slot.spec.sampling.repetition_penalty = parsed.rep_penalty;
         slot.spec.sampling.seed = parsed.seed;
+        slot.spec.sampling.vocab_limit = static_cast<std::uint32_t>(tokenizer_.vocab_id_limit());
         slot.spec.stop_token_ids.clear();
         slot.in_use.store(true, std::memory_order_release);
 
@@ -947,12 +960,24 @@ int cmd_serve(int argc, char** argv) {
         return 1;
     }
 
+    if (tokenizer.vocab_id_limit() > loader.config().vocab_size) {
+        std::cerr << "Model logits do not cover tokenizer IDs\n";
+        return 1;
+    }
     const std::uint32_t engine_max_seqs =
         (opts.max_concurrency < 8U) ? (opts.max_concurrency + 1U) : opts.max_concurrency;
     const std::uint32_t max_batch_tokens =
-        std::max<std::uint32_t>(opts.prefill_chunk, engine_max_seqs);
+        std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
 
+    DraftRuntime draft;
+    if (auto st = draft.load(opts.speculative, opts.model_dir, loader.config(), opts.backend,
+                             opts.profile_path, opts.max_seq_len, engine_max_seqs,
+                             max_batch_tokens, opts.vram_budget_bytes, opts.threads); !st.ok()) {
+        std::cerr << "Draft load failed: " << st.message() << "\n";
+        return 1;
+    }
     udf::backends::KvTierOptions kv_tier_opts;
+    kv_tier_opts.speculative_enabled = !opts.speculative.draft_model.empty();
     kv_tier_opts.kv_cache_dir = opts.kv_cache_dir;
     kv_tier_opts.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
     kv_tier_opts.kv_sparse_offload = opts.kv_sparse_offload;
@@ -1041,6 +1066,15 @@ int cmd_serve(int argc, char** argv) {
         return 1;
     }
 
+    if (draft.session) {
+        udf::core::SpeculativeConfig config;
+        config.max_draft_tokens = opts.speculative.max_draft;
+        config.confidence_threshold = opts.speculative.stop_prob;
+        if (auto st = scheduler.enable_speculation(&draft.engine, config); !st.ok()) {
+            std::cerr << "Speculative scheduler init failed: " << st.message() << "\n";
+            return 1;
+        }
+    }
     auto http_server = udf::pal::create_http_server();
     if (!http_server) {
         std::cerr << "Failed to create HTTP server\n";
@@ -1058,9 +1092,9 @@ int cmd_serve(int argc, char** argv) {
     health.backend = session->backend_name();
     health.model = model_id;
     health.vram_used_mb =
-        static_cast<double>(session->allocated_device_bytes()) / (1024.0 * 1024.0);
+        static_cast<double>(session->allocated_device_bytes() + draft.reserved_device_bytes) / (1024.0 * 1024.0);
     health.vram_budget_mb =
-        static_cast<double>(session->wired_budget_bytes()) / (1024.0 * 1024.0);
+        static_cast<double>(draft.session && draft.joint_device_budget_bytes ? draft.joint_device_budget_bytes : session->wired_budget_bytes()) / (1024.0 * 1024.0);
     health.kv_blocks_free = engine.free_kv_block_count();
     health.kv_blocks_total = engine.total_kv_block_count();
 
@@ -1073,7 +1107,7 @@ int cmd_serve(int argc, char** argv) {
     std::condition_variable wake_cv;
 
     std::thread engine_thread([&]() {
-        std::vector<udf::core::StepEvent> step_evs(engine_max_seqs * 2U + 16U);
+        std::vector<udf::core::StepEvent> step_evs(engine_max_seqs * 8U + 16U);
         while (!stop_engine.load(std::memory_order_acquire)) {
             ServeInboundCmd cmd;
             while (req_ring.try_pop(cmd)) {

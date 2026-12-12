@@ -13,6 +13,8 @@ struct SamplingParams {
     float top_p = 0.95f;
     float repetition_penalty = 1.0f;
     std::uint64_t seed = 42;
+    // Ignore padded model logit columns at and beyond this token ID; zero means full vocabulary.
+    std::uint32_t vocab_limit = 0;
 };
 
 /// Pre-allocated workspace used by host/CPU sampling without dynamic allocation in step().

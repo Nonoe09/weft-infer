@@ -1,0 +1,166 @@
+# RFC-005：局域网零配置异构不均匀流水线（RTX 3090 + Apple M3）
+
+- **状态**：Draft（Milestone 4B 投机解码闭环后起草，待评审后启动阶段 5 编码）
+- **前置依赖**：
+  - [RFC-001 Auto-Profiler](rfc-001-auto-profiler.md)（`profile.json` 与 `network_probe` 载荷曲线）
+  - [RFC-002 MVP 引擎](rfc-002-mvp-engine.md)（零分配执行图、三端 `IExecutionSession`）
+  - [RFC-003 异构 Arena 与冷 KV 分层](rfc-003-heterogeneous-arena-and-kv-tiering.md)（Roofline 规划、Arena、Tier-0/1/2）
+  - [RFC-004 Serve / 投机解码 / CLI](rfc-004-serve-speculative-and-cli.md)（`ContinuousScheduler`、Radix、`weft` 单入口）
+- **阶段 5 目标**：把“单机分层”扩展为“**跨机不均匀流水线并行（PP）**”，在现有两台真实机器上做到：
+  1. 局域网**零配置发现与显式配对**后自动组队；
+  2. 由 Roofline 按**实测算力/显存/链路**切层（`capacity` 优先装得下，`balanced` 优先最慢级最短）；
+  3. 阶段间激活可选 **FP16 / INT8 / FP8-E4M3** 压缩传输，默认 FP16 且必须可回退；
+  4. 节点断线时**只丢未提交工作**，已提交 Token 不重复、不丢失，能降级或给出明确错误。
+
+> **证据边界（必须如实标注）**：机器事实来自 `profile.json`（Apple M3：8 核 4P+4E、24 GiB 统一内存、Metal 安全工作集 ≈17.76 GiB、实测 Metal 带宽 72.18 GB/s、host STREAM 63.93 GB/s）与 RFC-003 记录的 RTX 3090 历史实测（24 GB、H2D 12.23 GB/s、CPU GEMV 17.40 GB/s）。**当前 profile 的 `network_probe.executed=false`，`payload_curves` 为空**——链路 RTT/带宽尚未测量；RTX 3090 主机 `192.168.1.102` 在本轮实施期间 SSH 多次连接超时，其现状清单未复核。因此下文任何链路数字只能由 5A 实测补齐，不得预先写入验收结论。
+
+---
+
+## 1. 架构守则（与 Day 1 一致）
+
+```text
+core/                     纯 C++20：协议值类型与校验、层切规划、编解码 CPU 参考实现、分布式状态机
+pal/                      Socket / mDNS / TLS / 时钟 / 文件系统等 OS 设施（core 不可见）
+backends/                 设备拷贝、事件、编解码 Kernel（CUDA / Metal / CPU）
+apps/weft/                discover / pair / join / status 命令与凭据持久化
+```
+
+- `core/` **不得**出现 `<dns_sd.h>`、`<avahi-client/…>`、`<winsock2.h>`、`<sys/socket.h>`、`<openssl/…>`、CUDA/Metal 头文件；跨机协议在 `core/` 只以 POD + `Status` 表达，I/O 由 `pal::ITransport` 注入。
+- 现有 `pal/include/udf/pal/transport.hpp` 只是**阻塞字节流**（`listen/accept/connect/send_bytes/recv_bytes/close`），无帧格式、无读写超时、无取消；`TcpTransport` 绑定 `INADDR_ANY` IPv4，`supports_remote_ep=false`。阶段 5 先补 PAL 能力，不把语义塞进 core。
+
+## 2. 发现、配对与身份（发现 ≠ 授权）
+
+1. **发现**：可选 mDNS 服务 `_weft._tcp.local`（macOS 用 Bonjour/DNS-SD，Linux 用 Avahi，Windows 用 DNS-SD API），仅广播 `protocol_version`、`node_id`、`port`、**能力摘要哈希**（模型/分词器/量化布局/后端/编解码集合）。也可用显式 `host:port` 手工加入。TTL 过期只代表“不可达”，**绝不构成执行授权**。
+2. **配对**：首次连接必须由用户显式确认，使用一次性口令或对端身份指纹核对；之后固定（pin）对端长期身份公钥。会话用 **TLS 1.3 / mTLS / PSK** 等标准库实现（由 PAL 封装），禁止自研密码学。控制面与激活数据都必须完整性保护；TCP 校验和不算认证。
+3. **准入校验**：在分配任何阶段前校验模型摘要、分词器语义、权重量化布局、层数、KV 布局、协议版本与编解码交集；不匹配立即拒绝，不进入“先跑起来再说”。
+4. **资源保护**：未认证握手限速、限长度、带截止时间；所有帧有上限，避免半开连接耗尽内存。
+
+## 3. 协议与 PAL 扩展
+
+### 3.1 帧格式（版本化、可校验、可重放检测）
+
+```text
+WeftFrame {
+  magic, version,
+  session_epoch,            // 重连/降级即递增，旧 epoch 一律丢弃
+  plan_digest, model_digest,
+  request_id, seq_generation,
+  microbatch_id,
+  token_range_begin, token_range_end,
+  stage_begin, stage_end,
+  dtype, shape[], codec, codec_scale_meta,
+  payload_bytes,
+  crc/认证标签
+}
+```
+
+- **控制面**与**数据面**分离处理：心跳、ACK、credit、abort 不得被大块激活传输饿死。
+- 语义校验：epoch 过期、重复帧、乱序、超范围 Token 一律丢弃并上报；EOF/半帧必须可恢复为明确错误。
+- **信用（credit）流控**：每个方向按“字节数 + 微批槽位”发放 credit；无 credit 不发送，保证有界内存。
+
+### 3.2 PAL 新增接口（示意）
+
+```cpp
+class IAsyncTransport {           // 非阻塞、带截止时间、可取消
+  virtual Status connect(Endpoint, Deadline) = 0;
+  virtual Status send_frame(const FrameView&, Deadline) = 0;
+  virtual Status recv_frame(FrameBuffer&, Deadline) = 0;   // 超时/取消/EOF 都有明确 Status
+  virtual void   cancel(uint64_t op_id) noexcept = 0;
+};
+```
+
+补齐 POSIX/Windows 的 connect 超时差异（现状 Windows 忽略 connect 超时）、部分读写、断线检测与优雅关闭。
+
+## 4. 不均匀层切规划（Roofline 扩展）
+
+复用 `core/include/udf/core/roofline.hpp` 的 `PpNodeSpec` / `PpStageAssignment` / `plan_heterogeneous_pp_layers`，但**成本模型必须细于当前“每层同字节 + 标量每层耗时”**：
+
+1. **内存可行性**（每级独立核算，M3 统一内存只算一次）：
+   `weights(layer∈[b,e)) + KV(max_context × 并发) + scratch + 编解码缓冲 + embed/head + 运行时余量 ≤ 可用预算`。
+2. **时间模型**：
+   `T_stage = Σ layer_cost(phase, batch, context) + 设备拷贝 + 编解码`；
+   `T_link = RTT(p50/p99) + bytes / measured_bandwidth + 两端拷贝`。
+   注意：**单请求 Decode 的延迟 ≈ Σ 各级服务时间 + Σ 链路延迟**，PP 不会让单条流变快；PP 提升的是**总吞吐/容量**。
+3. **策略**：
+   - `capacity`：先保证装得下（每级预算硬约束），再在可行解中选总时间最短；允许单机方案胜出时直接退回单机。
+   - `balanced`：最小化最慢级的预测服务时间（含链路），避免“快机等慢机”。
+   - 两台机器时可用**穷举切点**作为最优性 Oracle，与启发式结果对比（5B 验收项）。
+4. **测量驱动**：用 5A 的 `payload_curves`（8/16/32/64 KiB 与 MiB 级 Prefill）标定；规划器预测与实测偏差目标 **≤20%**（校准后）。
+
+## 5. 阶段执行接口（不破坏现有引擎）
+
+- 现有 `MvpEngine::step` 执行**完整模型**。阶段 5 新增窄接口：
+
+```cpp
+class IStageExecutor {
+  virtual Status run_stage(range<layer>, const StageInput&, StageOutput&) = 0; // 输入输出均是残差激活
+};
+```
+
+- 单机时用 `LocalStageAdapter` 包装现有 `MvpEngine`，行为不变；跨机时由协调节点保留**统一的准入、采样与有序输出**，其他节点只算各自层段与本地 KV。
+- `ContinuousScheduler` 现在直接持有 `MvpEngine*`：改为持有窄执行接口，保留其 Decode 优先交错分块、Radix 与桶对齐逻辑。
+- **流水线填充**：多请求微批 + 有界队列；单条自回归流无法填满流水线（除非叠加投机解码，推迟到 PP 稳定之后）。
+
+## 6. 激活压缩（FP16 基线，INT8/FP8 可选）
+
+1. **默认 FP16**，必须可无损回退；压缩只有在“编码 + 解码 + 更小线上字节”的总成本确实更优时才启用。
+2. **INT8**：对称、按 Token 或按组量化，显式定义 scale 格式（fp16 或 fp32）与舍入规则；CPU 参考实现 + Metal/CUDA Kernel 必须逐字节一致。
+3. **FP8-E4M3**：软件定义编码（RTX 3090 无原生 FP8 Tensor Core，**支持编解码 ≠ 原生 FP8 算力**）；解码后转回后端原生激活类型计算。需定义 NaN/Inf/饱和/舍入规则，并有质量门（如相对困惑度回退 ≤1%）。
+4. **协商**：取两端“编码器 ∩ 解码器”的交集，只在约定的微批边界切换 codec；小载荷（如单 Token 解码）通常 FP16 更划算。
+
+## 7. 断线与降级（只丢未提交）
+
+1. **提交点**：协调节点保存 `prompt + 已提交输出 Token + RNG/采样计数 + 请求代号 + 计划 epoch + 已提交位置`。
+   ⚠️ 现有调度器在“采样出 Token”后、下一步才把该 Token 的 KV 写入，因此**“已发出 Token”与“已处理 KV 前缀”不是同一概念**，不能用 `generated_count` 当 KV 长度。
+2. **失败处理**：检测到超时/断线 → 递增 epoch、停止新准入、取消未提交阶段工作、回收 credit；
+   - 重建可行计划（可能降级为单机），把**已提交转录**在新计划上 teacher-forcing 重放以重建 KV；
+   - 从下一个未提交 Token 继续（RNG 可复现）；
+   - 幸存节点内存/后端不足时，明确返回“无法降级”的结构化错误或可重连暂停，**不得假装无缝**。
+3. `MvpEngine::rollback_sequence` 只能回滚本地尾部 KV，**不能凭空合成失败节点的 KV**；重连必须重新握手与计划校验，不得仅凭 `seq_id` 复用旧 KV。
+4. 故障注入点必须覆盖：Prefill 中、采样后未发出、发出后未写 KV、半帧、ACK 丢失。
+
+## 8. 里程碑与验收
+
+### 5A 发现 + 配对 + 有界认证传输 + 链路标定
+- 回环与两台真机握手；畸形/超长/重放/版本不符/指纹不符全部拒绝；超时与内存有上界。
+- `profile.json` 写入 `network_probe.executed=true` 与 `payload_curves`（双向 p50/p99、带宽）。
+- 验收：**在此步骤之前，本 RFC 不写任何链路性能结论**。
+
+### 5B FP16 阶段执行 + 不均匀规划
+- 所有层恰好执行一次、连续、非空、无预算溢出；
+- 两节点穷举切点与启发式 `capacity/balanced` 对比（最优性 Oracle）；
+- CPU/Metal/CUDA 分层切分 logits 在声明的后端容差内一致；贪心基线逐字可复现。
+
+### 5C 有界微批 + INT8（可选 FP8）
+- 10k 微批压力下队列深度不超过配置 credit，稳态**零堆分配**、不 OOM；
+- 数值/困惑度门通过（如 ≤1% 相对回退）才允许压缩模式上线；
+- 只有实测净收益为正才启用压缩。
+
+### 5D 断线 / 重规划 / KV 重放
+- 每个故障边界注入：**已提交 Token 索引零重复、零跳过**，已提交前缀逐字节一致；
+- 恢复时间受“检测时间 + 实测权重加载/重放成本”约束，或返回明确的“无容量”错误。
+
+### 5E 真机验收（M3 + RTX 3090）
+- 归档真实机器清单与载荷曲线（当前 3090 未复核，必须先补）；
+- **容量测试**：两个节点各自单独装不下、合起来装得下的模型/上下文；
+- 两种策略都报告；在并发 1/4/8 下报告 TTFT/TPOT 的 p50/p99 与聚合 tok/s，与各自可行的**单机基线**对比；
+- 规划器预测 vs 实测 ≤20% 偏差；
+- **不承诺“局域网一定更快”**：PP 只承诺容量与聚合吞吐，并如实报告单流延迟可能变差。
+
+## 9. 风险与开放问题
+
+| 风险 | 说明 | 缓解 |
+| --- | --- | --- |
+| 链路未实测 | 当前 `network_probe` 为空，3090 主机本轮不可达 | 5A 先测；未测不得调参与宣称 |
+| M3 统一内存预算 | 24 GiB 共享，不能与显存相加 | 每级单独核算，M3 只算一次 |
+| 3090 无原生 FP8 | 编解码可用但无加速 | 解码回 FP16 计算，压缩只在链路瓶颈时启用 |
+| PP 单流延迟 | 级间串行 + 链路 RTT | 明确指标边界；用微批提升总吞吐 |
+| 单流填不满流水线 | 自回归逐 Token | 先多请求微批，投机叠加延后 |
+| 断线一致性 | 发出 ≠ KV 已写 | 以“已提交转录”为准，重放重建 |
+
+## 10. 下一步
+
+1. 补齐 PAL：有界帧、读写超时、取消、Windows connect 超时、mDNS 适配器；
+2. 5A 在两台机器上跑通配对与链路标定，把真实曲线写回 `profile.json`；
+3. 5B 引入 `IStageExecutor` 与穷举切点 Oracle，先做 FP16 正确性；
+4. 之后才评估 INT8/FP8 压缩与断线降级的收益。

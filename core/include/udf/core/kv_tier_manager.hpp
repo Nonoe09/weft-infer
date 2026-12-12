@@ -94,6 +94,7 @@ struct KvTierTelemetry {
 
     std::uint64_t vram_stage_hits = 0;
     std::uint64_t ram_warm_hits = 0;
+    std::uint64_t mode_b_resolve_calls = 0;
     std::uint64_t prof_score_ns = 0;
     std::uint64_t prof_disk_io_ns = 0;
     std::uint64_t prof_dequant_ns = 0;
@@ -235,6 +236,11 @@ public:
     /// Frees all Tier-0/Tier-1/Tier-2 state tracked for `seq_slot` (zero leak).
     void free_sequence(std::uint32_t seq_slot) noexcept;
 
+    /// Discards speculative suffix blocks without writing them to disk. The partial retained
+    /// block stays resident and is overwritten by the next append. Work is proportional to
+    /// discarded blocks (at most one for a <=7-token speculative transaction), not context length.
+    void rollback_seq_to(std::uint32_t seq_slot, std::uint32_t total_tokens) noexcept;
+
     // -------------------------------------------------------------------------
     // Mode B Cross-Layer Speculative Prefetch & Exact Top-K Assembly
     // -------------------------------------------------------------------------
@@ -271,7 +277,8 @@ public:
                                        std::uint32_t& out_topk_count,
                                        std::uint32_t* out_dirty_stage_slots,
                                        std::uint32_t& out_dirty_count,
-                                       const float* external_lb_scores = nullptr);
+                                       const float* external_lb_scores = nullptr,
+                                       std::uint32_t num_query_rows = 1);
 
     /// Contiguous `[layer][uid]` Mode B PageMetadata inspection helpers for SIMD / GPU scoring.
     [[nodiscard]] const std::uint8_t* layer_page_meta_ptr(std::uint32_t layer) const noexcept;
@@ -339,10 +346,12 @@ private:
     void ram_warm_insert(std::uint32_t layer, std::size_t uid, const std::uint8_t* src_payload) noexcept;
     void ram_warm_erase_uid(std::size_t uid) noexcept;
 
-    void prepare_q_split(const float* q_heads_f32, std::uint32_t num_q_heads) const noexcept;
+    void prepare_q_split(const float* q_heads_f32, std::uint32_t num_q_heads,
+                         std::uint32_t query_row = 0) const noexcept;
     [[nodiscard]] float score_uid_prepared(std::size_t uid,
                                              std::uint32_t layer,
-                                             std::uint32_t num_q_heads) const noexcept;
+                                             std::uint32_t num_q_heads,
+                                             std::uint32_t query_row = 0) const noexcept;
     void decompress_payload(const std::uint8_t* src,
                             void* out_k,
                             void* out_v) const noexcept;
@@ -378,6 +387,7 @@ private:
     std::uint32_t total_uids_ = 0;
 
     std::vector<BlockRecord> records_; // [max_seqs * max_blocks_per_seq]
+    std::vector<std::uint32_t> sequence_block_highwater_; // bounds suffix-only rollback
 
     // Pre-allocated 4 KiB-aligned Tier-1 RAM slab & free list.
     std::uint32_t ram_capacity_slots_ = 0;

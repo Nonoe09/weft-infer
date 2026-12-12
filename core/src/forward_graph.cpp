@@ -14,12 +14,14 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
     if (auto st = validate_model_config(cfg); !st.ok()) {
         return st;
     }
-    if (!executor || weights.layers.size() != cfg.num_hidden_layers) {
+    if (!executor || max_batch_tokens == 0 || max_seqs == 0 ||
+        weights.layers.size() != cfg.num_hidden_layers) {
         return Status::InvalidArgument("Executor and layer weight count must match ModelConfig");
     }
 
     const std::size_t elem_bytes = executor->activation_elem_bytes();
-    auto sp_res = ActivationScratchpadPlan::build(cfg, max_batch_tokens, max_seqs, elem_bytes);
+    auto sp_res = ActivationScratchpadPlan::build(cfg, std::max(max_batch_tokens, 8U),
+                                                    std::max(max_seqs, 8U), elem_bytes);
     if (!sp_res.ok()) {
         return sp_res.status();
     }
@@ -52,6 +54,9 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
         kv_cache_v_.assign(kv_half_bytes, 0);
     }
     rng_states_.assign(max_seqs, 42);
+    all_row_indices_.resize(scratch_plan_.max_tokens);
+    for (std::uint32_t i = 0; i < scratch_plan_.max_tokens; ++i)
+        all_row_indices_[i] = static_cast<std::int32_t>(i);
 
     gen_history_.reserve(max_seq_len + 16);
     gen_positions_.reserve(max_batch_tokens);
@@ -71,12 +76,26 @@ Status MvpEngine::step(const StepBatchInput& input,
     if (input.num_tokens == 0 || input.num_tokens > scratch_plan_.max_tokens ||
         input.num_seqs == 0 || input.num_seqs > scratch_plan_.max_seqs ||
         !input.token_ids || !input.positions || !input.token_seq_slots ||
-        !input.last_token_indices || !input.active_seq_slots || !output.sampled_token_ids) {
+        !input.last_token_indices || !input.active_seq_slots ||
+        (!input.return_all_logits && !output.sampled_token_ids)) {
         return Status::InvalidArgument("Invalid StepBatchInput or StepBatchOutput");
     }
 
+    for (std::uint32_t s = 0; s < input.num_seqs; ++s) {
+        if (input.active_seq_slots[s] < 0 ||
+            static_cast<std::uint32_t>(input.active_seq_slots[s]) >= rng_states_.size() ||
+            input.last_token_indices[s] < 0 ||
+            static_cast<std::uint32_t>(input.last_token_indices[s]) >= input.num_tokens)
+            return Status::InvalidArgument("Invalid active sequence or last-token index");
+    }
+    ++forward_epoch_;
+    output.logits = nullptr;
+    output.logits_rows = 0;
+
     // Update KV block capacity and current sequence lengths without allocating heap memory.
     for (std::uint32_t t = 0; t < input.num_tokens; ++t) {
+        if (input.token_seq_slots[t] < 0 || input.positions[t] < 0)
+            return Status::InvalidArgument("Negative token sequence or position");
         const std::uint32_t slot = static_cast<std::uint32_t>(input.token_seq_slots[t]);
         const std::uint32_t pos = static_cast<std::uint32_t>(input.positions[t]);
         if (auto st = kv_allocator_.ensure_capacity(slot, pos + 1); !st.ok()) {
@@ -246,25 +265,34 @@ Status MvpEngine::step(const StepBatchInput& input,
     }
 
     // 7. Gather last token hidden per active sequence -> Final RMSNorm -> LM Head -> Sample.
+    const std::uint32_t rows = input.return_all_logits ? input.num_tokens : input.num_seqs;
     void* last_hidden = scratch_ptr(scratch_plan_.last_hidden);
+    const auto* row_indices = input.return_all_logits ? all_row_indices_.data() : input.last_token_indices;
     if (auto st = executor_->gather_rows(
-            residual, input.last_token_indices, last_hidden, input.num_seqs, cfg_.hidden_size);
+            residual, row_indices, last_hidden, rows, cfg_.hidden_size);
         !st.ok()) {
         return st;
     }
     if (auto st = executor_->rmsnorm_residual(
             last_hidden, nullptr, weights_.final_norm_w, last_hidden, cfg_.rms_norm_eps,
-            input.num_seqs, cfg_.hidden_size);
+            rows, cfg_.hidden_size);
         !st.ok()) {
         return st;
     }
 
     auto* logits = scratch_ptr<float>(scratch_plan_.lm_logits);
     if (auto st = executor_->lm_head_logits(
-            last_hidden, weights_.lm_head_w, logits, input.num_seqs, cfg_.hidden_size,
+            last_hidden, weights_.lm_head_w, logits, rows, cfg_.hidden_size,
             cfg_.vocab_size);
         !st.ok()) {
         return st;
+    }
+
+    output.logits = logits;
+    output.logits_rows = rows;
+    if (input.return_all_logits) {
+        output.num_seqs = input.num_seqs;
+        return Status::Ok();
     }
 
     for (std::uint32_t s = 0; s < input.num_seqs; ++s) {
@@ -281,6 +309,44 @@ Status MvpEngine::step(const StepBatchInput& input,
     }
     output.num_seqs = input.num_seqs;
     return Status::Ok();
+}
+
+Status MvpEngine::rollback_sequence(std::uint32_t slot, std::uint32_t length) {
+    if (!initialized_) return Status::InvalidArgument("Engine not initialized");
+    std::uint32_t count = 0;
+    auto st = kv_allocator_.truncate_sequence(slot, length, release_scratch_blocks_.data(),
+        static_cast<std::uint32_t>(release_scratch_blocks_.size()), count);
+    if (!st.ok()) return st;
+    if (count) executor_->release_kv_blocks(release_scratch_blocks_.data(), count);
+    executor_->rollback_kv_sequence(slot, length);
+    return Status::Ok();
+}
+
+Status MvpEngine::snapshot_distribution(const StepBatchOutput& output, std::uint32_t row,
+    const std::int32_t* history, std::uint32_t history_len, const SamplingParams& sampling,
+    std::uint32_t snapshot_slot, DeviceSlice& distribution, float& probability,
+    std::int32_t& token, std::uint64_t& rng) {
+    if (!initialized_ || !output.logits || row >= output.logits_rows || snapshot_slot >= 6)
+        return Status::InvalidArgument("Invalid distribution snapshot");
+    return executor_->snapshot_distribution(output.logits, row, cfg_.vocab_size, history,
+        history_len, sampling, snapshot_slot, distribution, probability, token, rng);
+}
+
+Status MvpEngine::verify_tokens(const StepBatchInput& input,
+    const DeviceSlice* draft_distributions, const std::int32_t* draft_ids,
+    std::uint32_t draft_count, const std::int32_t* history, std::uint32_t history_len,
+    const SamplingParams& sampling, std::uint64_t& rng,
+    std::uint32_t& accepted, std::int32_t& correction) {
+    if (draft_count > 6 || input.num_tokens != draft_count + 1 || input.num_seqs != 1 ||
+        (draft_count && (!draft_distributions || !draft_ids)))
+        return Status::InvalidArgument("Invalid speculative verification batch");
+    auto all = input;
+    all.return_all_logits = true;
+    StepBatchOutput output;
+    if (auto st = step(all, sampling, output); !st.ok()) return st;
+    return executor_->verify_speculative(output.logits, output.logits_rows, cfg_.vocab_size,
+        draft_distributions, draft_ids, draft_count, history, history_len, sampling, rng,
+        accepted, correction);
 }
 
 Status MvpEngine::attach_shared_prefix_blocks(std::uint32_t seq_slot,
@@ -337,6 +403,7 @@ void MvpEngine::release_cached_kv_block(std::int32_t phys_blk) noexcept {
 }
 
 void MvpEngine::release_sequence(std::uint32_t seq_slot) noexcept {
+    ++forward_epoch_;
     if (!initialized_) {
         return;
     }

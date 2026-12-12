@@ -75,11 +75,16 @@ struct StepBatchInput {
     // Optional history pointer per active sequence for repetition penalty.
     const std::int32_t* const* history_ptrs = nullptr;
     const std::uint32_t* history_lens = nullptr;
+
+    // Return all token rows without sampling; logits remain backend resident.
+    bool return_all_logits = false;
 };
 
 struct StepBatchOutput {
     std::int32_t* sampled_token_ids = nullptr; // [num_seqs]
     std::uint32_t num_seqs = 0;
+    const float* logits = nullptr;
+    std::uint32_t logits_rows = 0;
 };
 
 /// Backend-agnostic kernel execution interface implemented by CPU/CUDA/Metal sessions.
@@ -212,6 +217,21 @@ public:
                                 std::uint64_t* rng_states,
                                 std::int32_t* sampled_ids_out) = 0;
 
+    /// Snapshot normalized, filtered q on device; slots 0..5 survive subsequent forwards.
+    virtual Status snapshot_distribution(const float*, std::uint32_t, std::uint32_t,
+        const std::int32_t*, std::uint32_t, const SamplingParams&, std::uint32_t,
+        DeviceSlice&, float&, std::int32_t&, std::uint64_t&) {
+        return Status::NotSupported("Distribution snapshots unavailable");
+    }
+    /// Rows [0,M] score proposals [0,M); return accepted prefix plus residual/bonus ID.
+    /// history includes pending token; extend it with draft_ids[:row] for penalties.
+    virtual Status verify_speculative(const float*, std::uint32_t, std::uint32_t,
+        const DeviceSlice*, const std::int32_t*, std::uint32_t, const std::int32_t*,
+        std::uint32_t, const SamplingParams&, std::uint64_t&, std::uint32_t&, std::int32_t&) {
+        return Status::NotSupported("Speculative rejection unavailable");
+    }
+    virtual void rollback_kv_sequence(std::uint32_t, std::uint32_t) noexcept {}
+
     /// Optional refcount hooks for zero-copy Radix prefix KV block sharing across concurrent slots.
     virtual void retain_kv_blocks(const std::int32_t* /*phys_blocks*/,
                                   std::uint32_t /*count*/) noexcept {}
@@ -238,6 +258,17 @@ public:
                 const SamplingParams& sampling,
                 StepBatchOutput& output);
 
+    Status rollback_sequence(std::uint32_t seq_slot, std::uint32_t total_tokens);
+    Status snapshot_distribution(const StepBatchOutput& output, std::uint32_t row,
+        const std::int32_t* history, std::uint32_t history_len, const SamplingParams& sampling,
+        std::uint32_t snapshot_slot, DeviceSlice& distribution, float& probability,
+        std::int32_t& token, std::uint64_t& rng);
+    Status verify_tokens(const StepBatchInput& input, const DeviceSlice* draft_distributions,
+        const std::int32_t* draft_ids, std::uint32_t draft_count,
+        const std::int32_t* history, std::uint32_t history_len,
+        const SamplingParams& sampling, std::uint64_t& rng,
+        std::uint32_t& accepted, std::int32_t& correction);
+
     /// Prefix/Radix KV block coordination (zero dynamic allocation).
     Status attach_shared_prefix_blocks(std::uint32_t seq_slot,
                                        const std::int32_t* phys_blocks,
@@ -249,6 +280,8 @@ public:
     void retain_cached_kv_block(std::int32_t phys_blk) noexcept;
     void release_cached_kv_block(std::int32_t phys_blk) noexcept;
     void release_sequence(std::uint32_t seq_slot) noexcept;
+
+    [[nodiscard]] std::uint64_t forward_epoch() const noexcept { return forward_epoch_; }
 
     [[nodiscard]] std::int32_t seq_block_id(std::uint32_t seq_slot,
                                             std::uint32_t logical_blk) const noexcept {
@@ -282,6 +315,8 @@ private:
         return reinterpret_cast<T*>(scratch_storage_.data() + offset);
     }
 
+    std::uint64_t forward_epoch_ = 0;
+    std::vector<std::int32_t> all_row_indices_;
     ModelConfig cfg_;
     ModelWeightHandles weights_;
     IKernelExecutor* executor_ = nullptr;

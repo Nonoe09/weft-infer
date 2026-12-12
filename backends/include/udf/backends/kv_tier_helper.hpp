@@ -31,6 +31,7 @@ struct TieredKvRuntime {
     std::vector<std::int32_t> logical_to_phys;   // [max_seqs * max_blocks_per_seq] -> -1 or [0..tier0_pool_slots-1]
     std::vector<std::int32_t> free_phys_stack;   // [tier0_pool_slots]
     std::uint32_t free_phys_top = 0;
+    std::vector<std::uint32_t> sequence_block_highwater;
 
     // Staging physical slot IDs appended after tier0_pool_slots: [2][stage_cap_per_bank].
     std::vector<std::int32_t> stage_phys_slots;
@@ -83,7 +84,9 @@ struct TieredKvRuntime {
             return st;
         }
 
-        const std::uint32_t min_pinned = opts.sink_blocks + opts.recent_window_blocks + 1U;
+        const std::uint32_t recent_blocks = opts.speculative_enabled
+            ? std::max(2U, opts.recent_window_blocks) : opts.recent_window_blocks;
+        const std::uint32_t min_pinned = opts.sink_blocks + recent_blocks + 1U;
         tier0_pool_slots = std::max(min_pinned, computed_tier0_pool_slots);
         stage_cap_per_bank = std::max<std::uint32_t>(
             1U, (opts.kv_sparse_offload == core::KvSparseOffloadMode::Int8)
@@ -106,7 +109,7 @@ struct TieredKvRuntime {
         cfg.sparse_mode = opts.kv_sparse_offload;
         cfg.sparse_topk_blocks = opts.kv_sparse_topk;
         cfg.sink_blocks = opts.sink_blocks;
-        cfg.recent_window_blocks = opts.recent_window_blocks;
+        cfg.recent_window_blocks = recent_blocks;
         cfg.disk_tier_policy = disk_adapter.disk_tier_policy();
 
         if (auto st = mgr.initialize(cfg, &disk_adapter); !st.ok()) {
@@ -116,6 +119,7 @@ struct TieredKvRuntime {
         const std::size_t total_logical =
             static_cast<std::size_t>(max_seqs) * max_blocks_per_seq;
         logical_to_phys.assign(total_logical, -1);
+        sequence_block_highwater.assign(max_seqs, 0U);
         append_block_table.assign(total_logical, -1);
 
         free_phys_stack.resize(tier0_pool_slots);
@@ -157,7 +161,7 @@ struct TieredKvRuntime {
             stage_v_ptrs_tmp[s] = stage_kv_raw_buf.data() + (s * 2ULL + 1ULL) * half_b;
         }
 
-        q_f32_tmp.assign(static_cast<std::size_t>(num_q_heads) * head_dim, 0.0f);
+        q_f32_tmp.assign(static_cast<std::size_t>(8U) * num_q_heads * head_dim, 0.0f);
         step_id = 0;
         prof_q_sync_ns = 0;
         prof_h2d_ns = 0;
@@ -169,6 +173,7 @@ struct TieredKvRuntime {
         mgr.reset();
         disk_adapter.close_and_cleanup();
         logical_to_phys.clear();
+        sequence_block_highwater.clear();
         free_phys_stack.clear();
         free_phys_top = 0;
         stage_phys_slots.clear();
@@ -189,6 +194,7 @@ struct TieredKvRuntime {
         if (!active) {
             return;
         }
+        std::fill(sequence_block_highwater.begin(), sequence_block_highwater.end(), 0U);
         std::fill(logical_to_phys.begin(), logical_to_phys.end(), -1);
         std::fill(append_block_table.begin(), append_block_table.end(), -1);
         for (std::uint32_t i = 0; i < tier0_pool_slots; ++i) {
@@ -213,7 +219,39 @@ struct TieredKvRuntime {
             }
             append_block_table[row + lb] = -1;
         }
+        sequence_block_highwater[seq_slot] = 0;
         mgr.free_sequence(seq_slot);
+    }
+
+    void register_tier0_block(std::uint32_t slot, std::uint32_t block,
+                             std::int32_t physical, std::uint64_t step) noexcept {
+        if (slot < sequence_block_highwater.size())
+            sequence_block_highwater[slot] = std::max(sequence_block_highwater[slot], block + 1U);
+        mgr.register_tier0_block(slot, block, physical, step);
+    }
+
+    // Drop speculative suffix ownership without offloading rejected KV to disk.
+    template <typename FreePhysFn>
+    void rollback_sequence(std::uint32_t seq_slot, std::uint32_t total_tokens,
+                           FreePhysFn&& on_free_phys) noexcept {
+        if (!active || seq_slot >= cfg.max_seqs) return;
+        const std::uint32_t keep = (total_tokens + cfg.block_size - 1U) / cfg.block_size;
+        const std::size_t row = static_cast<std::size_t>(seq_slot) * cfg.max_blocks_per_seq;
+        const std::uint32_t end = std::min(sequence_block_highwater[seq_slot], cfg.max_blocks_per_seq);
+        for (std::uint32_t lb = keep; lb < end; ++lb) {
+            const std::int32_t phys = logical_to_phys[row + lb];
+            if (phys >= 0) {
+                on_free_phys(phys);
+                free_phys_stack[free_phys_top++] = phys;
+                logical_to_phys[row + lb] = -1;
+            }
+            append_block_table[row + lb] = -1;
+        }
+        sequence_block_highwater[seq_slot] = std::min(keep, end);
+        compact_seq_lens[seq_slot] = 0;
+        // The compact table is rebuilt before use; invalidate its length without
+        // scanning context-sized storage on every speculative rollback.
+        mgr.rollback_seq_to(seq_slot, total_tokens);
     }
 
     std::uint32_t build_mode_b_compact_table_from_slots(std::uint32_t seq_slot,
@@ -306,6 +344,7 @@ struct TieredKvRuntime {
         t.kv_sparse_active = s.sparse_active;
         t.kv_vram_stage_hits = s.vram_stage_hits;
         t.kv_ram_warm_hits = s.ram_warm_hits;
+        t.kv_mode_b_resolve_calls = s.mode_b_resolve_calls;
         t.kv_prof_q_sync_ms = static_cast<double>(prof_q_sync_ns) / 1e6;
         t.kv_prof_score_ms = static_cast<double>(s.prof_score_ns) / 1e6;
         t.kv_prof_disk_io_ms = static_cast<double>(s.prof_disk_io_ns) / 1e6;

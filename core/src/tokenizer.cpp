@@ -670,6 +670,26 @@ Status BpeTokenizer::load_from_json_bytes(std::string_view tokenizer_json,
     return Status::Ok();
 }
 
+bool BpeTokenizer::compatible_with(const BpeTokenizer& other) const {
+    if (vocab_to_id_ != other.vocab_to_id_ || id_to_token_ != other.id_to_token_ ||
+        merge_ranks_ != other.merge_ranks_ || special_ids_ != other.special_ids_ ||
+        added_id_to_content_ != other.added_id_to_content_ ||
+        eos_token_id_ != other.eos_token_id_ || bos_token_id_ != other.bos_token_id_ ||
+        pad_token_id_ != other.pad_token_id_ || unk_token_id_ != other.unk_token_id_ ||
+        im_start_token_id_ != other.im_start_token_id_ || im_end_token_id_ != other.im_end_token_id_ ||
+        added_tokens_.size() != other.added_tokens_.size()) return false;
+    for (const auto& token : added_tokens_) {
+        const auto match = std::find_if(other.added_tokens_.begin(), other.added_tokens_.end(),
+            [&](const AddedTokenEntry& entry) {
+                return token.id == entry.id && token.content == entry.content &&
+                    token.special == entry.special && token.lstrip == entry.lstrip &&
+                    token.rstrip == entry.rstrip && token.single_word == entry.single_word;
+            });
+        if (match == other.added_tokens_.end()) return false;
+    }
+    return true;
+}
+
 std::vector<std::string> BpeTokenizer::pretokenize_qwen2(std::string_view text) const {
     std::vector<std::string> pieces;
     std::size_t pos = 0;

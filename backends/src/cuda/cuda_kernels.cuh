@@ -62,6 +62,45 @@ struct CudaSampleDynamicMeta {
     std::uint32_t pad0;
 };
 
+// Speculative distributions remain on the device. Only this compact result crosses D2H.
+struct CudaSpecResult {
+    std::uint64_t rng;
+    std::uint32_t accepted;
+    std::int32_t token;
+    float probability;
+};
+struct CudaSpecWorkspace {
+    float* keys_in;
+    float* keys_out;
+    std::int32_t* ids_in;
+    std::int32_t* ids_out;
+    void* sort_temp;
+    std::size_t sort_bytes;
+};
+std::size_t speculative_sort_scratch_bytes(std::uint32_t vocab);
+void launch_spec_distribution(const float* logits, float* probabilities,
+                              std::uint32_t vocab, const std::int32_t* history,
+                              std::uint32_t history_len, float temperature,
+                              std::uint32_t top_k, float top_p, float repetition_penalty,
+                              const CudaSpecWorkspace& scratch, cudaStream_t stream);
+void launch_spec_sample(const float* probabilities, const float* scores, std::uint32_t vocab,
+                        bool greedy, std::uint64_t rng, CudaSpecResult* result,
+                        cudaStream_t stream);
+void launch_sample_greedy(const float* logits, std::uint32_t rows,
+                           std::uint32_t vocab, std::uint32_t row_stride,
+                           const std::int32_t* history, const std::uint32_t* history_lens,
+                           std::uint32_t history_stride, float repetition_penalty,
+                           const CudaSpecWorkspace& workspace, std::int32_t* out_ids, cudaStream_t stream);
+void launch_spec_verify_greedy(const float* logits, std::uint32_t rows,
+                               std::uint32_t vocab, std::uint32_t row_stride,
+                               const std::int32_t* history, std::uint32_t history_len,
+                               float repetition_penalty, const CudaSpecWorkspace& workspace,
+                               std::int32_t* out_ids, cudaStream_t stream);
+void launch_spec_verify(const float* target, const float* const* drafts,
+                        const std::int32_t* draft_ids, std::uint32_t draft_count,
+                        std::uint32_t vocab, std::uint32_t row_stride, bool greedy, std::uint64_t rng,
+                        CudaSpecResult* result, cudaStream_t stream);
+
 void launch_embed_tokens_f16(const void* embed_table_f16,
                              const std::int32_t* token_ids,
                              void* hidden_out_f16,
@@ -141,7 +180,8 @@ void launch_paged_attention_f16(const void* q_f16,
                                 float inv_sqrt_d,
                                 cudaStream_t stream,
                                 const std::uint32_t* arena_kv_off256 = nullptr,
-                                std::uint32_t arena_v_half_elems = 0);
+                                std::uint32_t arena_v_half_elems = 0,
+                                const std::int32_t* true_seq_lens = nullptr);
 
 void launch_swiglu_f16(const void* gate_f16,
                        const void* up_f16,

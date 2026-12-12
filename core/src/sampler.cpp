@@ -27,6 +27,7 @@ std::int32_t sample_next_token(const float* logits,
                                const SamplingParams& params,
                                std::uint64_t& rng_state,
                                SamplerScratch& scratch) noexcept {
+    if (params.vocab_limit) vocab_size = std::min(vocab_size, params.vocab_limit);
     if (!logits || vocab_size == 0) {
         return 0;
     }
@@ -82,10 +83,10 @@ std::int32_t sample_next_token(const float* logits,
     auto* end = begin + vocab_size;
     if (k < vocab_size) {
         std::nth_element(begin, kth, end, [](const auto& a, const auto& b) {
-            return a.logit > b.logit;
+            return a.logit > b.logit || (a.logit == b.logit && a.token_id < b.token_id);
         });
     }
-    std::sort(begin, kth, [](const auto& a, const auto& b) { return a.logit > b.logit; });
+    std::sort(begin, kth, [](const auto& a, const auto& b) { return a.logit > b.logit || (a.logit == b.logit && a.token_id < b.token_id); });
 
     const float inv_temp = 1.0f / params.temperature;
     const float max_logit = begin[0].logit;

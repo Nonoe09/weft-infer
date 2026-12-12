@@ -47,6 +47,8 @@ struct WeightMemoryStats {
 };
 
 struct KvTierOptions {
+    // Protect the two blocks that can contain an in-flight speculative suffix.
+    bool speculative_enabled = false;
     std::string kv_cache_dir;
     std::uint64_t ram_kv_budget_bytes = 0;
     core::KvSparseOffloadMode kv_sparse_offload = core::KvSparseOffloadMode::Off;
@@ -96,6 +98,7 @@ struct ArenaTelemetry {
     bool kv_sparse_active = false;
     std::uint64_t kv_vram_stage_hits = 0;
     std::uint64_t kv_ram_warm_hits = 0;
+    std::uint64_t kv_mode_b_resolve_calls = 0;
     double kv_prof_q_sync_ms = 0.0;
     double kv_prof_score_ms = 0.0;
     double kv_prof_disk_io_ms = 0.0;

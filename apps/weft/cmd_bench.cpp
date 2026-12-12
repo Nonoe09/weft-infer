@@ -1,4 +1,5 @@
 #include "weft_commands.hpp"
+#include "speculative_support.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -23,6 +24,8 @@ namespace {
 
 void print_bench_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
+              << speculative_usage
+              << "  --vram-budget <spec> Joint draft + target GPU memory budget\n"
               << "  --model <dir>      Optional HuggingFace model dir for E2E decode benchmark\n"
               << "  --backend <mode>   auto | cpu | metal | cuda (default: auto)\n"
               << "  --steps <N>        Decode benchmark steps (default: 64)\n"
@@ -33,6 +36,8 @@ void print_bench_usage(const char* argv0) {
 } // namespace
 
 int cmd_bench(int argc, char** argv) {
+    SpeculativeOptions speculative;
+    std::uint64_t vram_budget_bytes = 0;
     std::string model_dir;
     std::string backend = "auto";
     std::string profile_path;
@@ -40,6 +45,15 @@ int cmd_bench(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        const int spec_arg = parse_speculative_option(i, argc, argv, speculative);
+        if (spec_arg < 0) return 1;
+        if (spec_arg > 0) continue;
+        if (arg == "--vram-budget" && i + 1 < argc) {
+            auto parsed = udf::core::parse_vram_budget_string(argv[++i]);
+            if (!parsed.ok()) { std::cerr << parsed.status().message() << "\n"; return 1; }
+            vram_budget_bytes = parsed.value();
+            continue;
+        }
         if (arg == "--help" || arg == "-h") {
             print_bench_usage(argv[0]);
             return 0;
@@ -93,13 +107,36 @@ int cmd_bench(int argc, char** argv) {
         return 1;
     }
 
+    std::string tokenizer_json, tokenizer_config_json;
+    if (!read_text_file(std::filesystem::path(model_dir) / "tokenizer.json", tokenizer_json)) {
+        std::cerr << "Missing tokenizer.json for benchmark sampling vocabulary\n";
+        return 1;
+    }
+    read_text_file(std::filesystem::path(model_dir) / "tokenizer_config.json", tokenizer_config_json);
+    udf::core::BpeTokenizer tokenizer;
+    if (auto st = tokenizer.load_from_json_bytes(tokenizer_json, tokenizer_config_json); !st.ok()) {
+        std::cerr << "Tokenizer load failed: " << st.message() << "\n";
+        return 1;
+    }
+    if (tokenizer.vocab_id_limit() > loader.config().vocab_size) {
+        std::cerr << "Model logits do not cover tokenizer IDs\n";
+        return 1;
+    }
     const std::uint32_t max_seq_len = steps + 64U;
+    DraftRuntime draft;
+    if (auto st = draft.load(speculative, model_dir, loader.config(), backend, profile_path,
+                             max_seq_len, 1U, 32U, vram_budget_bytes); !st.ok()) {
+        std::cerr << "Draft load failed: " << st.message() << "\n";
+        return 1;
+    }
     std::unique_ptr<udf::backends::IExecutionSession> session;
     if (backend == "cuda" || (backend == "auto" && udf::backends::is_cuda_device_available())) {
         udf::backends::CudaSessionOptions opts;
         opts.profile_path = profile_path;
         opts.max_seq_len = max_seq_len;
         opts.max_seqs = 1;
+        opts.vram_budget_bytes = vram_budget_bytes;
+        opts.kv_tier.speculative_enabled = !speculative.draft_model.empty();
         session = udf::backends::create_cuda_execution_session(opts);
     } else if (backend == "metal" ||
                (backend == "auto" && udf::backends::is_metal_device_available())) {
@@ -107,6 +144,8 @@ int cmd_bench(int argc, char** argv) {
         opts.profile_path = profile_path;
         opts.max_seq_len = max_seq_len;
         opts.max_seqs = 1;
+        opts.vram_budget_bytes = vram_budget_bytes;
+        opts.kv_tier.speculative_enabled = !speculative.draft_model.empty();
         session = udf::backends::create_metal_execution_session(opts);
     } else {
         udf::backends::CpuSessionOptions opts;
@@ -129,6 +168,12 @@ int cmd_bench(int argc, char** argv) {
         return 1;
     }
 
+    if (draft.session) {
+        if (auto st = draft.bind(&engine, speculative); !st.ok()) {
+            std::cerr << "Speculative initialization failed: " << st.message() << "\n";
+            return 1;
+        }
+    }
     const std::vector<std::int32_t> prompt(16, 1);
     std::vector<std::int32_t> ppos(16);
     std::vector<std::int32_t> pseq(16, 0);
@@ -137,6 +182,7 @@ int cmd_bench(int argc, char** argv) {
     std::int32_t next_tok = 1;
     udf::core::SamplingParams sp;
     sp.temperature = 0.0f;
+    sp.vocab_limit = static_cast<std::uint32_t>(tokenizer.vocab_id_limit());
 
     udf::core::StepBatchInput pin{
         prompt.data(), ppos.data(), pseq.data(), 16, &last_idx, &z, 1, nullptr, nullptr};
@@ -147,13 +193,21 @@ int cmd_bench(int argc, char** argv) {
     }
 
     // Warm up 4 decode steps (captures CUDA Graph if active).
+    std::vector<std::int32_t> warm_history = prompt;
     std::int32_t pos = 16;
     for (int w = 0; w < 4; ++w, ++pos) {
+        warm_history.push_back(next_tok);
         udf::core::StepBatchInput din{&next_tok, &pos, &z, 1, &z, &z, 1, nullptr, nullptr};
         udf::core::StepBatchOutput dout{&next_tok, 1};
-        (void)engine.step(din, sp, dout);
+        if (auto st = engine.step(din, sp, dout); !st.ok()) {
+            std::cerr << "Warmup failed: " << st.message() << "\n";
+            return 1;
+        }
     }
 
+    const std::int32_t ar_pending = next_tok;
+    std::vector<std::int32_t> ar_tokens;
+    ar_tokens.reserve(steps);
     const auto t0 = std::chrono::steady_clock::now();
     for (std::uint32_t s = 0; s < steps; ++s, ++pos) {
         udf::core::StepBatchInput din{&next_tok, &pos, &z, 1, &z, &z, 1, nullptr, nullptr};
@@ -162,9 +216,98 @@ int cmd_bench(int argc, char** argv) {
             std::cerr << "Decode failed: " << st.message() << "\n";
             return 1;
         }
+        ar_tokens.push_back(next_tok);
     }
     const double total_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    double speculative_ms = 0.0;
+    std::uint64_t proposed = 0, accepted = 0, rounds = 0;
+    if (draft.session) {
+        // Replay the same 16-token prefill and four one-token warmup forwards.
+        // Changing the prefill shape can change floating point accumulation paths.
+        engine.release_sequence(0);
+        draft.engine.release_sequence(0);
+        std::int32_t replay_token = 0, ignored = 0;
+        udf::core::StepBatchOutput target_replay{&replay_token, 1};
+        udf::core::StepBatchOutput draft_replay{&ignored, 1};
+        if (auto st = engine.step(pin, sp, target_replay); !st.ok()) {
+            std::cerr << "Target comparison prefill failed: " << st.message() << "\n";
+            return 1;
+        }
+        if (auto st = draft.engine.step(pin, sp, draft_replay); !st.ok()) {
+            std::cerr << "Draft comparison prefill failed: " << st.message() << "\n";
+            return 1;
+        }
+        for (std::uint32_t w = 0; w < 4; ++w) {
+            const std::int32_t expected = warm_history[16U + w];
+            if (replay_token != expected) {
+                std::cerr << "Target warmup replay differs before step " << w
+                          << ": expected=" << expected << " got=" << replay_token << "\n";
+                return 1;
+            }
+            const std::int32_t replay_pos = static_cast<std::int32_t>(16U + w);
+            udf::core::StepBatchInput replay_input{&expected, &replay_pos, &z, 1,
+                &z, &z, 1, nullptr, nullptr};
+            if (auto st = engine.step(replay_input, sp, target_replay); !st.ok()) {
+                std::cerr << "Target comparison warmup failed: " << st.message() << "\n";
+                return 1;
+            }
+            if (auto st = draft.engine.step(replay_input, sp, draft_replay); !st.ok()) {
+                std::cerr << "Draft comparison warmup failed: " << st.message() << "\n";
+                return 1;
+            }
+        }
+        if (replay_token != ar_pending) {
+            std::cerr << "Target warmup replay pending differs: expected=" << ar_pending
+                      << " got=" << replay_token << "\n";
+            return 1;
+        }
+        next_tok = ar_pending;
+        auto history = warm_history;
+        history.reserve(max_seq_len);
+        std::uint32_t emitted = 0;
+        const auto spec_start = std::chrono::steady_clock::now();
+        while (emitted < steps) {
+            history.push_back(next_tok);
+            udf::core::SpeculativeRoundInput round_input;
+            round_input.pending_token = next_tok;
+            round_input.history = history.data();
+            round_input.history_len = static_cast<std::uint32_t>(history.size());
+            round_input.max_output_tokens = steps - emitted;
+            udf::core::SpeculativeRoundOutput result;
+            if (auto st = draft.controller.round(round_input, sp, result); !st.ok()) {
+                std::cerr << "Speculative benchmark failed: " << st.message() << "\n";
+                return 1;
+            }
+            if (result.num_tokens == 0) {
+                std::cerr << "Speculative benchmark produced no tokens\n";
+                return 1;
+            }
+            ++rounds; proposed += result.proposed; accepted += result.accepted;
+            for (std::uint32_t j = 0; j < result.num_tokens; ++j) {
+                next_tok = result.token_ids[j];
+                if (next_tok != ar_tokens[emitted + j]) {
+                    std::cerr << "Greedy speculative output differs from measured AR baseline at token "
+                              << emitted + j << ": expected=" << ar_tokens[emitted + j]
+                              << " got=" << next_tok << " (round=" << rounds
+                              << ", proposed=" << result.proposed << ", accepted=" << result.accepted
+                              << ", offset=" << j << ")\n";
+                    return 1;
+                }
+                if (j + 1 < result.num_tokens) history.push_back(next_tok);
+            }
+            emitted += result.num_tokens;
+        }
+        speculative_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - spec_start).count();
+        std::cout << "mean_accepted     : " << (rounds ? double(accepted) / rounds : 0.0)
+                  << "\nacceptance        : " << (proposed ? double(accepted) / proposed : 0.0)
+                  << "\ndraft_steps       : " << proposed << "\nverify_steps      : " << rounds
+                  << "\nar_decode_ms      : " << total_ms
+                  << "\nspec_decode_ms    : " << speculative_ms
+                  << "\nspec_tokens_per_s : " << (speculative_ms > 0 ? steps * 1000.0 / speculative_ms : 0)
+                  << "\nspeedup_vs_ar     : " << (speculative_ms > 0 ? total_ms / speculative_ms : 0) << "\n";
+    }
     const double tpot_ms = total_ms / static_cast<double>(steps);
     const double tok_s = 1000.0 / tpot_ms;
     const double active_bytes = static_cast<double>(session->weight_stats().active_decode_weight_bytes);

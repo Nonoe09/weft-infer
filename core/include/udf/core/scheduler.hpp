@@ -7,6 +7,7 @@
 #include "udf/core/radix_cache.hpp"
 #include "udf/core/sampler.hpp"
 #include "udf/core/status.hpp"
+#include "udf/core/speculative.hpp"
 
 namespace udf::core {
 
@@ -57,6 +58,12 @@ struct SchedulerStats {
     std::uint64_t total_decode_steps = 0;
     std::uint64_t total_prefill_steps = 0;
     std::uint64_t total_bucket_padded_steps = 0;
+    std::uint64_t spec_proposed = 0;
+    std::uint64_t spec_accepted = 0;
+    std::uint64_t spec_verify_steps = 0;
+    std::uint64_t spec_bypassed_steps = 0;
+    double mean_accepted = 0.0;
+    double acceptance = 0.0;
     RadixCacheStats radix;
 };
 
@@ -66,6 +73,9 @@ struct SchedulerStats {
 class ContinuousScheduler {
 public:
     Status initialize(const SchedulerConfig& cfg, MvpEngine* engine);
+
+    /// Optional Source B draft engine. Both engines use the same sequence slot IDs.
+    Status enable_speculation(MvpEngine* draft_engine, const SpeculativeConfig& config = {});
 
     /// Enqueues a new request into the pre-allocated waiting queue.
     Status enqueue_request(const ScheduledRequestSpec& spec);
@@ -128,6 +138,9 @@ private:
     void admit_waiting_requests(StepEvent* out_events,
                                 std::uint32_t max_events,
                                 std::uint32_t& out_count) noexcept;
+    Status sync_draft(std::uint32_t seq_slot);
+    Status run_speculative_batch(StepEvent* out_events, std::uint32_t max_events,
+                                 std::uint32_t& out_count);
     Status run_decode_batch(StepEvent* out_events,
                             std::uint32_t max_events,
                             std::uint32_t& out_count);
@@ -138,6 +151,11 @@ private:
 
     SchedulerConfig cfg_{};
     MvpEngine* engine_ = nullptr;
+    MvpEngine* draft_engine_ = nullptr;
+    MvpDraftProposer draft_proposer_;
+    SpeculativeController speculative_controller_;
+    std::uint64_t spec_proposed_ = 0, spec_accepted_ = 0, spec_verify_steps_ = 0;
+    std::uint64_t spec_bypassed_steps_ = 0;
     RadixPrefixTree radix_;
     bool radix_enabled_ = false;
     bool initialized_ = false;

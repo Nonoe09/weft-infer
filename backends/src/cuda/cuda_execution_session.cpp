@@ -3,6 +3,7 @@
 #include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
+#include "udf/backends/speculative_distribution.hpp"
 #include "udf/core/hetero_planner.hpp"
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/core/safetensors.hpp"
@@ -547,13 +548,16 @@ public:
             return st;
         }
 
+        // Verification evaluates up to eight rows even for a single live sequence.
+        max_batch_tokens = std::max<std::uint32_t>(8U, max_batch_tokens);
+        const std::uint32_t head_capacity = std::max<std::uint32_t>(8U, opts_.max_seqs);
         // 1. Pre-allocate activation scratchpad, Paged KV pools, step metadata, and sample buffer.
         const std::uint32_t max_seqs = std::max<std::uint32_t>(1U, opts_.max_seqs);
         const std::uint32_t max_seq_len =
             std::max<std::uint32_t>(opts_.max_seq_len, max_batch_tokens + 64U);
 
         auto sp_res = core::ActivationScratchpadPlan::build(
-            cfg_, max_batch_tokens, max_seqs, sizeof(std::uint16_t));
+            cfg_, max_batch_tokens, head_capacity, sizeof(std::uint16_t));
         if (!sp_res.ok()) {
             return sp_res.status();
         }
@@ -583,19 +587,19 @@ public:
         meta_layout_.token_ids_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
         meta_layout_.positions_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
         meta_layout_.token_seq_slots_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
-        meta_layout_.last_token_indices_off = alloc_meta(max_seqs * sizeof(std::int32_t));
+        meta_layout_.last_token_indices_off = alloc_meta(head_capacity * sizeof(std::int32_t));
         meta_layout_.block_table_off =
             alloc_meta(static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq *
                        sizeof(std::int32_t));
         meta_layout_.seq_lens_off = alloc_meta(max_seqs * sizeof(std::int32_t));
-        meta_layout_.out_tokens_off = alloc_meta(max_seqs * sizeof(std::int32_t));
-        meta_layout_.rng_states_off = alloc_meta(max_seqs * sizeof(std::uint64_t));
+        meta_layout_.out_tokens_off = alloc_meta(head_capacity * sizeof(std::int32_t));
+        meta_layout_.rng_states_off = alloc_meta(head_capacity * sizeof(std::uint64_t));
         meta_layout_.sample_dyn_off =
             alloc_meta(sizeof(cuda_kernels::CudaSampleDynamicMeta));
-        meta_layout_.rep_history_lens_off = alloc_meta(max_seqs * sizeof(std::uint32_t));
+        meta_layout_.rep_history_lens_off = alloc_meta(head_capacity * sizeof(std::uint32_t));
         meta_layout_.rep_history_cap_ints = max_seq_len + 64U;
         meta_layout_.rep_history_off =
-            alloc_meta(static_cast<std::size_t>(max_seqs) * meta_layout_.rep_history_cap_ints *
+            alloc_meta(static_cast<std::size_t>(head_capacity) * meta_layout_.rep_history_cap_ints *
                        sizeof(std::int32_t));
         const std::uint32_t meta_stage_extra =
             2U * std::min(kv_plan_.max_blocks_per_seq,
@@ -625,12 +629,40 @@ public:
         d_meta_ = static_cast<std::uint8_t*>(alloc_device_bytes(meta_layout_.total_bytes));
 
         const std::size_t partials_bytes =
-            static_cast<std::size_t>(max_seqs) * kMaxSampleStages * 128ULL *
+            static_cast<std::size_t>(head_capacity) * kMaxSampleStages * 128ULL *
             sizeof(cuda_kernels::CudaSampleCandidate);
         d_sample_partials_ = static_cast<cuda_kernels::CudaSampleCandidate*>(
             alloc_device_bytes(partials_bytes));
         if (!d_meta_ || !d_sample_partials_) {
             return core::Status::NotSupported("CUDA metadata/sampling buffer exceeds VRAM budget");
+        }
+
+        // Six draft snapshots and eight target rows stay resident for the entire session.
+        const std::size_t row_bytes = static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float);
+        d_spec_probabilities_ = static_cast<float*>(alloc_device_bytes((6U + head_capacity) * row_bytes));
+        d_spec_workspace_.keys_in = static_cast<float*>(alloc_device_bytes(row_bytes));
+        const std::size_t partial_row_bytes = std::max(row_bytes,
+            static_cast<std::size_t>(head_capacity) * ((cfg_.vocab_size + 255U) / 256U) * sizeof(float));
+        d_spec_workspace_.keys_out = static_cast<float*>(alloc_device_bytes(partial_row_bytes));
+        d_spec_workspace_.ids_in = static_cast<std::int32_t*>(alloc_device_bytes(row_bytes));
+        d_spec_workspace_.ids_out = static_cast<std::int32_t*>(alloc_device_bytes(partial_row_bytes));
+        d_spec_workspace_.sort_bytes = cuda_kernels::speculative_sort_scratch_bytes(cfg_.vocab_size);
+        d_spec_workspace_.sort_temp = alloc_device_bytes(d_spec_workspace_.sort_bytes);
+        d_spec_drafts_ = static_cast<const float**>(alloc_device_bytes(6U * sizeof(float*)));
+        d_spec_ids_ = static_cast<std::int32_t*>(alloc_device_bytes(6U * sizeof(std::int32_t)));
+        d_spec_result_ = static_cast<cuda_kernels::CudaSpecResult*>(
+            alloc_device_bytes(sizeof(cuda_kernels::CudaSpecResult)));
+        if (!d_spec_probabilities_ || !d_spec_workspace_.keys_in || !d_spec_workspace_.keys_out ||
+            !d_spec_workspace_.ids_in || !d_spec_workspace_.ids_out ||
+            !d_spec_workspace_.sort_temp || !d_spec_drafts_ || !d_spec_ids_ || !d_spec_result_) {
+            return core::Status::NotSupported("CUDA speculative scratch exceeds VRAM budget");
+        }
+        for (std::uint32_t i = 0; i < spec_snapshots_.size(); ++i) {
+            auto& descriptor = spec_snapshots_[i];
+            descriptor.backend = SpeculativeDistribution::Cuda;
+            descriptor.vocab = cfg_.vocab_size;
+            descriptor.probabilities = d_spec_probabilities_ + static_cast<std::size_t>(i) * cfg_.vocab_size;
+            descriptor.device = reinterpret_cast<void*>(static_cast<std::uintptr_t>(opts_.device_index) + 1U);
         }
 
         // 2. Upload embeddings / tied lm_head and final norm via 64 MiB pinned staging ring.
@@ -911,6 +943,7 @@ public:
         arena_kv_handles_.assign(
             static_cast<std::size_t>(cfg_.num_hidden_layers) * arena_kv_slots_per_layer_, -1);
         phys_blk_refcnt_.assign(arena_kv_slots_per_layer_, 0);
+        slot_bound_highwater_.assign(max_seqs, 0U);
         slot_bound_blocks_.assign(
             static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
 
@@ -1430,6 +1463,7 @@ public:
         const std::int32_t* d_attn_seq_lens =
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.seq_lens_off);
         std::uint32_t attn_bt_stride = max_blocks_per_seq;
+        const std::int32_t* d_true_seq_lens = nullptr;
 
         if (tiered_kv_.active && tiered_kv_.has_offloaded_blocks()) {
             const std::uint32_t seq_slot = static_cast<std::uint32_t>(
@@ -1452,12 +1486,13 @@ public:
                 // per-layer q D2H + CPU scoring), fallback to pinned q D2H only if tight VRAM.
                 const std::uint32_t end_lb =
                     std::min(total_blks, tiered_kv_.cfg.max_blocks_per_seq);
-                const std::uint32_t q_elems = num_q_heads * head_dim;
-                const std::size_t q_rep_off =
-                    q_off + static_cast<std::size_t>(num_tokens - 1U) * q_elems *
+                const std::uint32_t q_rows = num_tokens <= 8U ? num_tokens : 1U;
+                const std::uint32_t q_elems = q_rows * num_q_heads * head_dim;
+                const std::size_t q_rep_off = q_rows > 1U ? q_off :
+                    q_off + static_cast<std::size_t>(num_tokens - 1U) * num_q_heads * head_dim *
                                 sizeof(std::uint16_t);
                 const float* ext_scores = nullptr;
-                if (d_page_meta_ && d_meta_scores_ && h_meta_scores_pinned_ &&
+                if (q_rows == 1U && d_page_meta_ && d_meta_scores_ && h_meta_scores_pinned_ &&
                     end_lb <= h_meta_scores_cap_floats_ && end_lb > 0U) {
                     const auto t_sc0 = std::chrono::steady_clock::now();
                     const std::size_t seq_meta_off =
@@ -1512,7 +1547,7 @@ public:
                         seq_slot, cur_layer_idx_, total_blks, tiered_kv_.q_f32_tmp.data(),
                         num_q_heads, tiered_kv_.stage_k_ptrs_tmp.data(),
                         tiered_kv_.stage_v_ptrs_tmp.data(), tiered_kv_.selected_lbs_tmp.data(),
-                        topk_cnt, tiered_kv_.dirty_stage_slots_tmp.data(), dirty_cnt, ext_scores);
+                        topk_cnt, tiered_kv_.dirty_stage_slots_tmp.data(), dirty_cnt, ext_scores, q_rows);
                     !st.ok()) {
                     return abort_with(st);
                 }
@@ -1564,6 +1599,7 @@ public:
                 d_attn_bt = reinterpret_cast<const std::int32_t*>(d_meta_ + layer_cbt_off);
                 d_attn_seq_lens = reinterpret_cast<const std::int32_t*>(d_meta_ + layer_csl_off);
                 attn_bt_stride = tiered_kv_.compact_max_blocks;
+                d_true_seq_lens = reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.seq_lens_off);
             } else {
                 // Mode A lossless restore + layer-ahead prefetch (L -> L+1).
                 const std::size_t row_l =
@@ -1643,7 +1679,7 @@ public:
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
             d_scratch_ + out_off, num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
-            attn_bt_stride, inv_sqrt_d, stream_, layer_kv_off256, v_half_elems);
+            attn_bt_stride, inv_sqrt_d, stream_, layer_kv_off256, v_half_elems, d_true_seq_lens);
         ++cur_layer_idx_;
         return core::Status::Ok();
     }
@@ -2183,7 +2219,7 @@ public:
         if (!step_active_) {
             return core::Status::NotSupported("Standalone gather_rows outside step");
         }
-        if (num_rows == 0 || num_rows > std::max<std::uint32_t>(1U, opts_.max_seqs)) {
+        if (num_rows == 0 || num_rows > std::max<std::uint32_t>(8U, opts_.max_seqs)) {
             return abort_with(core::Status::InvalidArgument("gather_rows num_rows out of bounds"));
         }
         flush_pending_fuse();
@@ -2300,6 +2336,66 @@ public:
             return abort_with(core::Status::InvalidArgument("Out-of-bounds logits ptr"));
         }
 
+        if (params.vocab_limit != 0U) {
+            // A shared tokenizer domain can be smaller than either model's padded
+            // LM head. Use the exact distribution path for both AR and speculation.
+            if (!num_seqs || num_seqs > std::max<std::uint32_t>(8U, opts_.max_seqs) ||
+                !rng_states || !sampled_ids_out)
+                return core::Status::InvalidArgument("Invalid capped CUDA sampling batch");
+            if (params.temperature <= 0.0f) {
+                if (vocab_size != cfg_.vocab_size || !vocab_size)
+                    return core::Status::InvalidArgument("Invalid capped CUDA vocabulary stride");
+                if (auto st = finish_speculative_head(); !st.ok()) return st;
+                auto* lengths = reinterpret_cast<std::uint32_t*>(meta_host_ptr(meta_layout_.rep_history_lens_off));
+                auto* histories = reinterpret_cast<std::int32_t*>(meta_host_ptr(meta_layout_.rep_history_off));
+                bool has_history = false;
+                for (std::uint32_t row = 0; row < num_seqs; ++row) {
+                    const auto* history = history_ptrs ? history_ptrs[row] : nullptr;
+                    const std::uint32_t length = history && history_lens && params.repetition_penalty != 1.0f
+                        ? history_lens[row] : 0U;
+                    if (length > meta_layout_.rep_history_cap_ints)
+                        return core::Status::InvalidArgument("CUDA greedy history exceeds capacity");
+                    lengths[row] = length;
+                    if (length) {
+                        has_history = true;
+                        std::memcpy(histories + static_cast<std::size_t>(row) * meta_layout_.rep_history_cap_ints,
+                                    history, static_cast<std::size_t>(length) * sizeof(std::int32_t));
+                    }
+                }
+                cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_lens_off, lengths,
+                    static_cast<std::size_t>(num_seqs) * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream_);
+                if (has_history)
+                    cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_off, histories,
+                        static_cast<std::size_t>(num_seqs) * meta_layout_.rep_history_cap_ints * sizeof(std::int32_t),
+                        cudaMemcpyHostToDevice, stream_);
+                auto* device_ids = reinterpret_cast<std::int32_t*>(d_meta_ + meta_layout_.out_tokens_off);
+                auto* host_ids = reinterpret_cast<std::int32_t*>(meta_host_ptr(meta_layout_.out_tokens_off));
+                cuda_kernels::launch_sample_greedy(reinterpret_cast<const float*>(d_scratch_ + logits_off),
+                    num_seqs, std::min(params.vocab_limit, vocab_size), vocab_size,
+                    reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
+                    reinterpret_cast<const std::uint32_t*>(d_meta_ + meta_layout_.rep_history_lens_off),
+                    meta_layout_.rep_history_cap_ints, params.repetition_penalty, d_spec_workspace_, device_ids, stream_);
+                const std::size_t bytes = static_cast<std::size_t>(num_seqs) * sizeof(std::int32_t);
+                const cudaError_t copied = cudaMemcpyAsync(host_ids, device_ids, bytes, cudaMemcpyDeviceToHost, stream_);
+                const cudaError_t synced = cudaStreamSynchronize(stream_);
+                unpin_step_pages();
+                step_active_ = false;
+                if (copied != cudaSuccess || synced != cudaSuccess)
+                    return core::Status::InternalError("CUDA capped greedy sampling failed");
+                std::memcpy(sampled_ids_out, host_ids, bytes);
+                return core::Status::Ok();
+            }
+            for (std::uint32_t row = 0; row < num_seqs; ++row) {
+                core::DeviceSlice distribution{};
+                float confidence = 0.0f;
+                const auto* history = history_ptrs ? history_ptrs[row] : nullptr;
+                const std::uint32_t length = history && history_lens ? history_lens[row] : 0U;
+                if (auto st = snapshot_distribution(logits, row, vocab_size, history, length,
+                        params, 0U, distribution, confidence, sampled_ids_out[row], rng_states[row]); !st.ok())
+                    return st;
+            }
+            return core::Status::Ok();
+        }
         const std::size_t rng_b = static_cast<std::size_t>(num_seqs) * sizeof(std::uint64_t);
         std::memcpy(meta_host_ptr(meta_layout_.rng_states_off), rng_states, rng_b);
 
@@ -2368,8 +2464,14 @@ public:
                                 cudaMemcpyHostToDevice, stream_);
             }
 
+            // Legacy sampling applies repetition penalties in-place. Preserve the
+            // original LM logits so a subsequent snapshot sees the same distribution.
+            float* sampling_logits = d_spec_probabilities_ + static_cast<std::size_t>(6U) * vocab_size;
+            cudaMemcpyAsync(sampling_logits, d_scratch_ + logits_off,
+                            static_cast<std::size_t>(num_seqs) * vocab_size * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream_);
             cuda_kernels::launch_sample_unified_f32(
-                reinterpret_cast<float*>(d_scratch_ + logits_off),
+                sampling_logits,
                 reinterpret_cast<const cuda_kernels::CudaSampleDynamicMeta*>(
                     d_meta_ + meta_layout_.sample_dyn_off),
                 reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
@@ -2419,7 +2521,166 @@ public:
         return core::Status::Ok();
     }
 
+    core::Status snapshot_distribution(const float* logits, std::uint32_t row,
+                                       std::uint32_t vocab, const std::int32_t* history,
+                                       std::uint32_t history_len, const core::SamplingParams& params,
+                                       std::uint32_t snapshot_slot, core::DeviceSlice& out,
+                                       float& sampled_probability, std::int32_t& sampled_id,
+                                       std::uint64_t& rng) override {
+        const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
+        std::size_t offset = 0;
+        if (snapshot_slot >= spec_snapshots_.size() || vocab != cfg_.vocab_size || !vocab ||
+            !resolve_scratch_offset(logits, offset) ||
+            offset + (static_cast<std::size_t>(row) + 1U) * vocab * sizeof(float) > scratch_plan_.total_bytes ||
+            history_len > meta_layout_.rep_history_cap_ints || (history_len && !history)) {
+            return core::Status::InvalidArgument("Invalid CUDA distribution snapshot arguments");
+        }
+        if (auto st = finish_speculative_head(); !st.ok()) return st;
+        if (history_len) {
+            std::memcpy(meta_host_ptr(meta_layout_.rep_history_off), history,
+                        static_cast<std::size_t>(history_len) * sizeof(std::int32_t));
+            cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_off,
+                meta_host_ptr(meta_layout_.rep_history_off),
+                static_cast<std::size_t>(history_len) * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream_);
+        }
+        spec_snapshots_[snapshot_slot].vocab = active_vocab;
+        auto* probabilities = static_cast<float*>(spec_snapshots_[snapshot_slot].probabilities);
+        cuda_kernels::launch_spec_distribution(reinterpret_cast<const float*>(d_scratch_ + offset) +
+            static_cast<std::size_t>(row) * vocab, probabilities, active_vocab,
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off), history_len,
+            params.temperature, params.top_k, params.top_p, params.repetition_penalty, d_spec_workspace_, stream_);
+        cuda_kernels::launch_spec_sample(probabilities, d_spec_workspace_.keys_in, active_vocab, params.temperature <= 0.0f, rng,
+                                        d_spec_result_, stream_);
+        cuda_kernels::CudaSpecResult result{};
+        if (auto st = read_speculative_result(result); !st.ok()) return st;
+        sampled_id = result.token;
+        sampled_probability = result.probability;
+        rng = result.rng;
+        out = {&spec_snapshots_[snapshot_slot], sizeof(SpeculativeDistribution)};
+        return core::Status::Ok();
+    }
+
+    core::Status verify_speculative(const float* target_logits, std::uint32_t rows,
+                                    std::uint32_t vocab, const core::DeviceSlice* draft_distributions,
+                                    const std::int32_t* draft_ids, std::uint32_t draft_count,
+                                    const std::int32_t* history, std::uint32_t history_len,
+                                    const core::SamplingParams& params, std::uint64_t& rng,
+                                    std::uint32_t& accepted, std::int32_t& correction) override {
+        const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
+        std::size_t offset = 0;
+        if (!vocab || vocab != cfg_.vocab_size || draft_count > 6U || rows != draft_count + 1U ||
+            !resolve_scratch_offset(target_logits, offset) ||
+            offset + static_cast<std::size_t>(rows) * vocab * sizeof(float) > scratch_plan_.total_bytes ||
+            history_len + static_cast<std::uint64_t>(draft_count) > meta_layout_.rep_history_cap_ints ||
+            (history_len && !history) || (draft_count && (!draft_ids ||
+                (params.temperature > 0.0f && !draft_distributions)))) {
+            return core::Status::InvalidArgument("Invalid CUDA speculative verification arguments");
+        }
+        std::array<const float*, 6> draft_pointers{};
+        for (std::uint32_t i = 0; i < draft_count; ++i) {
+            if (draft_ids[i] < 0 || static_cast<std::uint32_t>(draft_ids[i]) >= active_vocab)
+                return core::Status::InvalidArgument("Invalid CUDA draft token ID");
+            if (params.temperature <= 0.0f) continue;
+            const auto& slice = draft_distributions[i];
+            if (!slice.ptr || slice.byte_size != sizeof(SpeculativeDistribution))
+                return core::Status::InvalidArgument("Invalid CUDA draft distribution descriptor");
+            const auto& d = *static_cast<const SpeculativeDistribution*>(slice.ptr);
+            if (d.magic != SpeculativeDistribution::kMagic || d.backend != SpeculativeDistribution::Cuda ||
+                d.vocab != active_vocab || !d.probabilities ||
+                d.device != reinterpret_cast<void*>(static_cast<std::uintptr_t>(opts_.device_index) + 1U) ||
+                draft_ids[i] < 0 || static_cast<std::uint32_t>(draft_ids[i]) >= active_vocab) {
+                return core::Status::InvalidArgument("CUDA draft distribution backend/device mismatch");
+            }
+            draft_pointers[i] = static_cast<const float*>(d.probabilities);
+        }
+        if (auto st = finish_speculative_head(); !st.ok()) return st;
+        auto* h_history = reinterpret_cast<std::int32_t*>(meta_host_ptr(meta_layout_.rep_history_off));
+        if (history_len) std::memcpy(h_history, history, static_cast<std::size_t>(history_len) * sizeof(std::int32_t));
+        if (draft_count) std::memcpy(h_history + history_len, draft_ids, draft_count * sizeof(std::int32_t));
+        if (history_len + draft_count)
+            cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_off, h_history,
+                static_cast<std::size_t>(history_len + draft_count) * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream_);
+        if (params.temperature <= 0.0f) {
+            auto* device_ids = reinterpret_cast<std::int32_t*>(d_meta_ + meta_layout_.out_tokens_off);
+            auto* host_ids = reinterpret_cast<std::int32_t*>(meta_host_ptr(meta_layout_.out_tokens_off));
+            cuda_kernels::launch_spec_verify_greedy(reinterpret_cast<const float*>(d_scratch_ + offset),
+                rows, active_vocab, vocab,
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
+                history_len, params.repetition_penalty, d_spec_workspace_, device_ids, stream_);
+            const cudaError_t copied = cudaMemcpyAsync(host_ids, device_ids,
+                static_cast<std::size_t>(rows) * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream_);
+            const cudaError_t synced = cudaStreamSynchronize(stream_);
+            unpin_step_pages();
+            step_active_ = false;
+            if (copied != cudaSuccess || synced != cudaSuccess)
+                return core::Status::InternalError("CUDA batched greedy verification failed");
+            accepted = 0U;
+            while (accepted < draft_count && host_ids[accepted] == draft_ids[accepted]) ++accepted;
+            correction = host_ids[accepted];
+            return core::Status::Ok();
+        }
+        if (draft_count) {
+            cudaMemcpyAsync(d_spec_drafts_, draft_pointers.data(), draft_count * sizeof(float*), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_spec_ids_, draft_ids, draft_count * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream_);
+        }
+        float* target = d_spec_probabilities_ + static_cast<std::size_t>(6U) * vocab;
+        for (std::uint32_t row = 0; row < rows; ++row) {
+            cuda_kernels::launch_spec_distribution(reinterpret_cast<const float*>(d_scratch_ + offset) +
+                static_cast<std::size_t>(row) * vocab, target + static_cast<std::size_t>(row) * vocab,
+                active_vocab, reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
+                history_len + row, params.temperature, params.top_k, params.top_p,
+                params.repetition_penalty, d_spec_workspace_, stream_);
+        }
+        cuda_kernels::launch_spec_verify(target, d_spec_drafts_, d_spec_ids_, draft_count,
+            active_vocab, vocab, params.temperature <= 0.0f, rng, d_spec_result_, stream_);
+        cuda_kernels::CudaSpecResult result{};
+        if (auto st = read_speculative_result(result); !st.ok()) return st;
+        accepted = result.accepted;
+        correction = result.token;
+        rng = result.rng;
+        return core::Status::Ok();
+    }
+
 private:
+    // Snapshot/verify replace sample_batch as the end of a return-all-logits step.
+    // A captured head here contains gather/norm/LM only: do not cache it in the
+    // legacy head graph table, whose entries also include sampling.
+    core::Status finish_speculative_head() {
+        if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess)
+            return core::Status::InternalError("CUDA speculative device selection failed");
+        if (capturing_head_) {
+            cudaGraph_t graph = nullptr;
+            const cudaError_t end = cudaStreamEndCapture(stream_, &graph);
+            capturing_head_ = false;
+            if (end != cudaSuccess || !graph)
+                return core::Status::InternalError("CUDA speculative head capture failed");
+            cudaGraphExec_t exec = nullptr;
+            const cudaError_t instantiate = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            cudaGraphDestroy(graph);
+            if (instantiate != cudaSuccess)
+                return core::Status::InternalError("CUDA speculative head graph instantiate failed");
+            const cudaError_t launch = cudaGraphLaunch(exec, stream_);
+            cudaGraphExecDestroy(exec);
+            if (launch != cudaSuccess)
+                return core::Status::InternalError("CUDA speculative head graph launch failed");
+        } else if (replaying_head_) {
+            replaying_head_ = false;
+            if (cudaGraphLaunch(graph_head_[step_num_tokens_][head_seqs_], stream_) != cudaSuccess)
+                return core::Status::InternalError("CUDA speculative head graph replay failed");
+            ++graph_replays_;
+        }
+        return core::Status::Ok();
+    }
+    core::Status read_speculative_result(cuda_kernels::CudaSpecResult& result) {
+        const cudaError_t copied = cudaMemcpyAsync(&result, d_spec_result_, sizeof(result),
+                                                   cudaMemcpyDeviceToHost, stream_);
+        const cudaError_t synced = cudaStreamSynchronize(stream_);
+        unpin_step_pages();
+        step_active_ = false;
+        if (copied != cudaSuccess || synced != cudaSuccess)
+            return core::Status::InternalError("CUDA speculative sampling execution failed");
+        return core::Status::Ok();
+    }
     static constexpr std::uint32_t kMaxSampleStages = 256U;
 
     struct PendingFuse {
@@ -3368,6 +3629,7 @@ private:
             }
         }
         std::fill(phys_blk_refcnt_.begin(), phys_blk_refcnt_.end(), 0);
+        std::fill(slot_bound_highwater_.begin(), slot_bound_highwater_.end(), 0U);
         std::fill(slot_bound_blocks_.begin(), slot_bound_blocks_.end(), -1);
         if (tiered_kv_.active) {
             tiered_kv_.reset_all_sequences();
@@ -3404,6 +3666,36 @@ private:
         }
     }
 
+    void rollback_kv_sequence(std::uint32_t seq_slot, std::uint32_t total_tokens) noexcept override {
+        if (seq_slot >= kv_plan_.max_seqs) return;
+        cudaSetDevice(static_cast<int>(opts_.device_index));
+        // All tentative attention writes finish before arena handles can be recycled.
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return;
+        unpin_step_pages();
+        if (tiered_kv_.active) {
+            tiered_kv_.rollback_sequence(seq_slot, total_tokens, [this](std::int32_t phys) {
+                free_phys_block_arena_handles(phys);
+            });
+        } else {
+            const std::uint32_t keep = static_cast<std::uint32_t>(
+                (static_cast<std::uint64_t>(total_tokens) + kv_plan_.block_size - 1U) / kv_plan_.block_size);
+            const std::size_t row = static_cast<std::size_t>(seq_slot) * kv_plan_.max_blocks_per_seq;
+            const std::uint32_t end = slot_bound_highwater_[seq_slot];
+            for (std::uint32_t lb = keep; lb < end; ++lb) {
+                const std::int32_t phys = slot_bound_blocks_[row + lb];
+                if (phys < 0) continue;
+                slot_bound_blocks_[row + lb] = -1;
+                release_kv_blocks(&phys, 1U);
+            }
+            slot_bound_highwater_[seq_slot] = std::min(keep, end);
+        }
+        if (h_meta_pinned_) {
+            auto* seq_lens = reinterpret_cast<std::int32_t*>(meta_host_ptr(meta_layout_.seq_lens_off));
+            seq_lens[seq_slot] = static_cast<std::int32_t>(total_tokens);
+        }
+        kv_meta_copied_this_step_ = false;
+    }
+
     void unbind_kv_sequence_slot(std::uint32_t seq_slot) noexcept override {
         if (seq_slot < kv_plan_.max_seqs) {
             arena_free_slot_kv(seq_slot);
@@ -3437,6 +3729,7 @@ private:
             ++phys_blk_refcnt_[static_cast<std::size_t>(new_phys_blk)];
         }
         slot_bound_blocks_[slot_idx] = new_phys_blk;
+        if (new_phys_blk >= 0) slot_bound_highwater_[seq_slot] = std::max(slot_bound_highwater_[seq_slot], lb + 1U);
     }
 
     void arena_free_slot_kv(std::uint32_t slot) noexcept {
@@ -3464,6 +3757,7 @@ private:
                 }
             }
         }
+        slot_bound_highwater_[slot] = 0U;
     }
 
     core::Status ensure_arena_kv_for_step(const void* kv_cache_k_ptr,
@@ -3530,10 +3824,10 @@ private:
                     }
                     tiered_kv_.logical_to_phys[row + lb] = phys;
                     tiered_kv_.append_block_table[row + lb] = phys;
-                    tiered_kv_.mgr.register_tier0_block(slot, lb, phys, tiered_kv_.step_id);
+                    tiered_kv_.register_tier0_block(slot, lb, phys, tiered_kv_.step_id);
                     out_dirty = true;
                 } else {
-                    tiered_kv_.mgr.register_tier0_block(slot, lb, phys, tiered_kv_.step_id);
+                    tiered_kv_.register_tier0_block(slot, lb, phys, tiered_kv_.step_id);
                 }
             }
             if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8 &&
@@ -3574,6 +3868,7 @@ private:
                 }
                 ++phys_blk_refcnt_[static_cast<std::size_t>(logical_blk)];
                 slot_bound_blocks_[slot_idx] = logical_blk;
+                slot_bound_highwater_[slot] = std::max(slot_bound_highwater_[slot], lb + 1U);
                 out_dirty = true;
             }
         }
@@ -3702,6 +3997,12 @@ private:
         d_meta_ = nullptr;
         d_hetero_swap_ = nullptr;
         d_sample_partials_ = nullptr;
+        d_spec_probabilities_ = nullptr;
+        d_spec_workspace_ = {};
+        d_spec_drafts_ = nullptr;
+        d_spec_ids_ = nullptr;
+        d_spec_result_ = nullptr;
+        spec_snapshots_ = {};
         arena_ = core::UnifiedVramArena{};
         hetero_plan_ = core::HeteroPlan{};
         expert_blob_layout_ = core::ExpertBlobLayout{};
@@ -3723,6 +4024,7 @@ private:
         arena_kv_handles_.clear();
         phys_blk_refcnt_.clear();
         slot_bound_blocks_.clear();
+        slot_bound_highwater_.clear();
         allocated_vram_bytes_ = 0;
         host_kv_latched_ = false;
         last_lm_logits_off_ = 0;
@@ -3838,8 +4140,15 @@ private:
     std::vector<std::int32_t> arena_kv_handles_;
     std::vector<std::int32_t> phys_blk_refcnt_;
     std::vector<std::int32_t> slot_bound_blocks_;
+    std::vector<std::uint32_t> slot_bound_highwater_;
     std::uint8_t* d_meta_ = nullptr;
     void* h_meta_pinned_ = nullptr;
+    float* d_spec_probabilities_ = nullptr;
+    cuda_kernels::CudaSpecWorkspace d_spec_workspace_{};
+    const float** d_spec_drafts_ = nullptr;
+    std::int32_t* d_spec_ids_ = nullptr;
+    cuda_kernels::CudaSpecResult* d_spec_result_ = nullptr;
+    std::array<SpeculativeDistribution, 6> spec_snapshots_{};
     cuda_kernels::CudaSampleCandidate* d_sample_partials_ = nullptr;
 
     // Captured CUDA Graphs keyed by Decode bucket B in {1,2,4,8} and num_seqs in {1..8}.

@@ -36,7 +36,7 @@ Result<ActivationScratchpadPlan> ActivationScratchpadPlan::build(
     plan.elem_bytes = elem_bytes;
 
     const std::size_t T = max_tokens;
-    const std::size_t S = max_seqs;
+    const std::size_t S = std::max(max_seqs, max_tokens);
     const std::size_t H = cfg.hidden_size;
     const std::size_t Q_dim = static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim;
     const std::size_t KV_dim = static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;

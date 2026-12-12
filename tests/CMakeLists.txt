@@ -76,3 +76,10 @@ add_executable(test_serve_and_radix
 target_link_libraries(test_serve_and_radix PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_serve_and_radix)
 add_test(NAME serve_and_radix COMMAND test_serve_and_radix)
+
+add_executable(test_speculative_decoding
+    test_speculative_decoding.cpp
+)
+target_link_libraries(test_speculative_decoding PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_speculative_decoding)
+add_test(NAME speculative_decoding COMMAND test_speculative_decoding)

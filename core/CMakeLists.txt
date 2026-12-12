@@ -1,4 +1,5 @@
 add_library(udf_core STATIC
+    src/speculative.cpp
     src/forward_graph.cpp
     src/hetero_planner.cpp
     src/hf_model_loader.cpp
