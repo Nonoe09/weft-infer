@@ -10,6 +10,7 @@
 #include "udf/core/json_writer.hpp"
 #include "udf/core/profile_schema.hpp"
 #include "udf/core/roofline.hpp"
+#include "udf/core/stage_executor.hpp"
 
 namespace {
 
@@ -230,6 +231,54 @@ void test_pp_exhaustive_oracle() {
 }
 }  // namespace
 
+
+namespace {
+void test_stage_contract() {
+    udf::core::StageContract head;
+    head.model_digest[0] = 0xA1;
+    head.tokenizer_digest[0] = 0xB2;
+    head.quant_method = "awq";
+    head.bits = 4;
+    head.group_size = 128;
+    head.wire_codec = 1;
+    head.hidden_size = 896;
+    head.total_layers = 24;
+    head.stage_begin = 0;
+    head.stage_end = 12;
+
+    udf::core::StageContract tail = head;
+    tail.stage_begin = 12;
+    tail.stage_end = 24;
+    assert(udf::core::verify_stage_contract(head, tail).ok());
+
+    auto mutated = tail;
+    mutated.model_digest[0] ^= 0xFFU;
+    assert(!udf::core::verify_stage_contract(head, mutated).ok());
+    mutated = tail;
+    mutated.tokenizer_digest[3] ^= 0x01U;
+    assert(!udf::core::verify_stage_contract(head, mutated).ok());
+    mutated = tail;
+    mutated.quant_method = "gptq";
+    assert(!udf::core::verify_stage_contract(head, mutated).ok());
+    mutated = tail;
+    mutated.bits = 8;
+    assert(!udf::core::verify_stage_contract(head, mutated).ok());
+    mutated = tail;
+    mutated.group_size = 64;
+    assert(!udf::core::verify_stage_contract(head, mutated).ok());
+    mutated = tail;
+    mutated.wire_codec = 2;
+    assert(!udf::core::verify_stage_contract(head, mutated).ok());
+    mutated = tail;
+    mutated.hidden_size = 1024;
+    assert(!udf::core::verify_stage_contract(head, mutated).ok());
+    // A cut that does not line up must be rejected even with identical digests.
+    mutated = tail;
+    mutated.stage_begin = 13;
+    assert(!udf::core::verify_stage_contract(head, mutated).ok());
+}
+}  // namespace
+
 int main() {
     test_json_writer_safety();
     test_roofline_and_crossover();
@@ -238,6 +287,7 @@ int main() {
 
     test_heterogeneous_pp_policies();
     test_profile_validation_and_serialization();
+    test_stage_contract();
     test_pp_exhaustive_oracle();
     test_core_header_isolation();
     std::cout << "[PASS] test_core_schema_roofline\n";
