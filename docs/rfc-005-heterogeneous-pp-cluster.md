@@ -209,3 +209,53 @@ class IStageExecutor {
 2. p99 抖动极大（8–325 ms），小帧尤为明显 → **Stage 5 必须按「大帧 + 少往返」设计**：Decode 步（微批 KV/激活）走 256 KiB–1 MiB 聚合帧，避免逐 token 小帧 RTT。
 3. 软件 HMAC 占比随帧增大升到 **13–25%**，Xeon 侧（无 SHA-NI）更明显；4 MiB 帧在 3090 上 seal 41.6 ms，已超过链路本身的一半耗时 → **5C 的 INT8 压缩确有价值**（减半字节数即减半 HMAC 与链路时间），且应在 TLS/认证层之上考虑「会话级整段 MAC + 分段校验」降低每帧哈希成本。
 4. 单次 4 MiB 往返 210–232 ms 意味着 PP 不能按「每层一次往返」切分；5B 的切点规划器必须把**每 token 往返次数**压到个位数（例如 2 段切分、每 token 1 次跨节点往返）。
+
+## Milestone 5B-2 实测：M3 Metal head ↔ RTX 3090 CUDA tail 真机 PP
+
+模型 `Qwen2.5-0.5B-Instruct-AWQ`（tie=true，24 层，hidden 896，vocab 151936），两端目录的
+`config.json` / `tokenizer.json` 及权重首尾 1 MiB SHA-256 完全一致；切点 `--split 12`。
+
+```bash
+# 3090（tail：layers [12,24) + final norm + lm_head + sampling，CUDA）
+./build/apps/weft/weft pp --role tail --model models/Qwen2.5-0.5B-Instruct-AWQ \
+    --split 12 --backend cuda --port 47812 --psk ... --max-seq-len 512 --max-batch-tokens 128
+
+# M3（head：tokenizer + embed + layers [0,12)，Metal）
+./build/m4b/weft pp --role head --model models/Qwen2.5-0.5B-Instruct-AWQ \
+    --split 12 --backend metal --peer 192.168.1.102:47812 --psk ... \
+    --prompt 'Explain in three sentences why the sky is blue.' --max-tokens 32 --temp 0
+```
+
+链路：WFT1 Data 帧（HMAC-SHA256），head → tail 每步一帧激活，tail → head 一帧
+`{int32 token, f32 tail_step_ms}`；握手阶段交换 `StageContract` 并校验
+model/tokenizer digest、量化参数、codec、总层数与切点（两端的 `contract=89131538` 一致）。
+
+### 实测（temp=0，贪心）
+
+| 指标 | 32 tokens | 64 tokens |
+|---|---|---|
+| TTFT ms | 80.61 | 90.09 |
+| TPOT mean / p50 / p95 ms | 10.93 / 8.63 / 11.12 | 14.66 / 10.32 / 16.65 |
+| head 计算 ms/step | 5.48 | 6.59 |
+| 网络 send+recv ms/step | 5.44（49.8%） | 8.05（54.9%） |
+| tail 计算 ms/step | 1.27（11.6%） | 1.16（7.9%） |
+| seal / open HMAC ms | 0.018 / 0.007 | 0.020 / 0.008 |
+| prefill 激活 | 19,712 B（11×896×2） | 19,712 B |
+| decode 激活/step | 1,792 B | 1,792 B |
+| tail 收到总字节 | 75,264 | 132,608 |
+
+对照：同 prompt 单机 M3 Metal 全量 24 层 → TTFT 111.2 ms，TPOT 8.89 ms，112.4 tok/s。
+同机 CPU head ↔ CPU tail 回环生成结果与单机 CPU **逐 token 完全相同**
+（` Paris. The city is located in the`），证明拼接本身不改变语义；跨机输出也连贯。
+
+### 结论与下一步
+
+1. **正确性闭环**：切片契约、帧协议、CUDA tail 的 step 生命周期（`begin_step` + host
+   scratch 绑定）都已真机验证；tail 单步 1.09–1.12 ms 极其稳定。
+2. **0.5B 上 PP 不划算**：TPOT 由单机 8.89 ms 退化到 10.9–14.7 ms，因为百兆链路 RTT
+   （≈5.4 ms，p95 更高）主导，3090 在一个 token 的步里只有 8–12% 时间在算。
+   切分只在「模型放不进单机」或「prefill 占主导」时才值得。
+3. **下一步**：把 7B（28 层）按显存切分（M3 侧只放前若干层 + 3090 放剩余 + lm_head），
+   再把小帧替换为多 micro-batch 聚合/流水，减少每 token 往返；5C 的
+   `payload < 64 KiB → FP16 / ≥ 64 KiB → INT8` 策略只在 prefill 大帧上有收益，
+   decode 的 1.8 KiB 帧继续走无损 FP16。
