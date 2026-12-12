@@ -39,4 +39,7 @@ int cmd_run(int argc, char** argv, const char* prog_label = "weft");
 int cmd_serve(int argc, char** argv);
 int cmd_bench(int argc, char** argv);
 
+/// Heterogeneous pipeline parallelism: `weft pp --role head|tail ...`.
+int cmd_pp(int argc, char** argv);
+
 } // namespace weft

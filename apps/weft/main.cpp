@@ -13,6 +13,7 @@ void print_root_usage() {
               << "  run       Run interactive / single-shot local inference\n"
               << "  serve     Start OpenAI-compatible HTTP/SSE server with continuous batching & Radix cache\n"
               << "  bench     Run standardized hardware & model bandwidth checkup\n\n"
+              << "  pp        Split a model across two nodes (head: embed+layers, tail: layers+lm_head)\n\n"
               << "Run 'weft <command> --help' for command-specific options.\n";
 }
 
@@ -45,6 +46,9 @@ int main(int argc, char** argv) {
     }
     if (sub == "bench") {
         return weft::cmd_bench(argc - 1, argv + 1);
+    }
+    if (sub == "pp") {
+        return weft::cmd_pp(argc - 1, argv + 1);
     }
     std::cerr << "Unknown weft subcommand '" << sub << "'\n\n";
     print_root_usage();
