@@ -593,11 +593,11 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
               << "baseline_bw_gbps  : " << baseline_bw_gbps << " GB/s\n"
               << "eta_bw            : " << eta_bw_pct << " %\n";
     if (draft.session) {
-        std::cerr << "mean_accepted     : " << (spec_rounds ? double(spec_accepted) / spec_rounds : 0.0)
-                  << "\nacceptance        : " << (spec_proposed ? double(spec_accepted) / spec_proposed : 0.0)
-                  << "\ndraft_steps       : " << spec_proposed
-                  << "\nverify_steps      : " << spec_rounds
-                  << "\nspeedup_vs_ar     : unavailable (no measured AR baseline)\n";
+        std::cerr << "spec_mean_accepted_len : " << (spec_rounds ? double(spec_accepted) / spec_rounds : 0.0)
+                  << "\nspec_acceptance_rate   : " << (spec_proposed ? double(spec_accepted) / spec_proposed : 0.0)
+                  << "\nspec_draft_steps       : " << spec_proposed
+                  << "\nspec_verify_steps      : " << spec_rounds
+                  << "\nspec_speedup_vs_ar     : unavailable (no measured AR baseline)\n";
     }
     const auto arena = session->arena_telemetry();
     if (is_gpu) {

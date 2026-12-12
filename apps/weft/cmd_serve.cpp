@@ -591,12 +591,12 @@ public:
                     << ",\"radix_evictions\":" << health_.sched.radix.evictions
                     << ",\"scheduler_steps\":" << health_.sched.total_steps
                     << ",\"decode_steps\":" << health_.sched.total_decode_steps
-                    << ",\"mean_accepted\":" << health_.sched.mean_accepted
-                    << ",\"acceptance\":" << health_.sched.acceptance
-                    << ",\"draft_steps\":" << health_.sched.spec_proposed
-                    << ",\"verify_steps\":" << health_.sched.spec_verify_steps
+                    << ",\"spec_mean_accepted_len\":" << health_.sched.mean_accepted
+                    << ",\"spec_acceptance_rate\":" << health_.sched.acceptance
+                    << ",\"spec_draft_steps\":" << health_.sched.spec_proposed
+                    << ",\"spec_verify_steps\":" << health_.sched.spec_verify_steps
                     << ",\"spec_bypassed_steps\":" << health_.sched.spec_bypassed_steps
-                    << ",\"speedup_vs_ar\":null"
+                    << ",\"spec_speedup_vs_ar\":null"
                     << ",\"prefill_steps\":" << health_.sched.total_prefill_steps
                     << ",\"bucket_padded_steps\":" << health_.sched.total_bucket_padded_steps
                     << "}";

@@ -300,13 +300,14 @@ int cmd_bench(int argc, char** argv) {
         }
         speculative_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - spec_start).count();
-        std::cout << "mean_accepted     : " << (rounds ? double(accepted) / rounds : 0.0)
-                  << "\nacceptance        : " << (proposed ? double(accepted) / proposed : 0.0)
-                  << "\ndraft_steps       : " << proposed << "\nverify_steps      : " << rounds
+        std::cout << "spec_mean_accepted_len : " << (rounds ? double(accepted) / rounds : 0.0)
+                  << "\nspec_acceptance_rate   : " << (proposed ? double(accepted) / proposed : 0.0)
+                  << "\nspec_draft_steps       : " << proposed
+                  << "\nspec_verify_steps      : " << rounds
                   << "\nar_decode_ms      : " << total_ms
                   << "\nspec_decode_ms    : " << speculative_ms
                   << "\nspec_tokens_per_s : " << (speculative_ms > 0 ? steps * 1000.0 / speculative_ms : 0)
-                  << "\nspeedup_vs_ar     : " << (speculative_ms > 0 ? total_ms / speculative_ms : 0) << "\n";
+                  << "\nspec_speedup_vs_ar     : " << (speculative_ms > 0 ? total_ms / speculative_ms : 0) << "\n";
     }
     const double tpot_ms = total_ms / static_cast<double>(steps);
     const double tok_s = 1000.0 / tpot_ms;
