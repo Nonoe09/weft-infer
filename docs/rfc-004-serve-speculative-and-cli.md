@@ -115,6 +115,28 @@ apps/
    - `temperature == 0` 时逐位对比 `argmax` 等价，`temperature > 0` 时按标准投机拒绝采样保证无偏分布；
    - 设前 $c$ 个匹配成功，立刻发出 `c + 1` 个 Token（最多 $m+1$ 个），并通过 `KvTierManager::rollback_seq_to(seq_slot, accepted_pos)` O(1) 释放尾部未命中占位 KV 块（不触发任何磁盘回写）。
 
+
+### 4.4 Milestone 4B 实测结果与实现约束（2026-12）
+
+**已实测（`Qwen2.5-0.5B-Instruct-AWQ` 真实权重，Draft 与 Target 同模型）**
+
+| 平台 | 设置 | 接受长度 | 接受率 | 与自回归一致性 | `speedup_vs_ar` |
+| --- | --- | --- | --- | --- | --- |
+| Apple M3 / Metal | `k=1` | 1.00 | 1.00 | 64 Token 逐字一致 | 0.53 |
+| Apple M3 / Metal | `k=6` | 5.40 | 1.00 | 64 Token 逐字一致 | 0.40 |
+| RTX 3090 / CUDA | `k=1` | 1.00 | 1.00 | 64 Token 逐字一致 | 0.87 |
+| RTX 3090 / CUDA | `k=6` | 5.40 | 1.00 | 64 Token 逐字一致 | 0.76 |
+
+> **为什么同尺寸 Draft 必然 < 1×**：Draft 与 Target 参数相同，每轮成本 ≈ `k` 次 Draft 前向 + 1 次验证 + 1 次追平，而产出仅 `k+1` 个 Token。该机制的目标形态是 **小 Draft + 大 Target**（如 0.5B Draft / 7B Target）；同尺寸配对只用于证明“零损失一致性”，不能用于宣称加速。
+
+**关键实现约束**
+1. **单/多行核必须同源**：验证行与原自回归单 Token 解码必须使用**同一个编译内核与归约顺序**，否则贪心 Argmax 会在长序列上偶发分歧（实测第 21 个 Token 起）。现已统一 1–8 行解码核（Metal `udf_linear_w4a16_decode_mb`，CUDA `linear_w4a16_decode_v4_kernel<...,false>`）。
+2. **置信度必须并行**：全词表 `exp` 求和在单线程上每提案约 45 ms（3090）/ 46 ms（M3），是最大的伪开销。现 Metal 用四段分块归约，CUDA 用 `launch_spec_greedy_distribution`；修复后每提案降至 ~1.5–2 ms。
+3. **Mode B 压紧表因果**：压紧 KV 表下可见长度必须按“真实后缀”折算，不能用绝对 `q_pos`，否则较早的验证行会读到本轮后续候选 Token。
+4. **补齐词表**：Draft 与 Target 的 `vocab_size` 可不同（例如 0.5B=151936、7B=152064），以分词器有效 ID 上限作为 `SamplingParams::vocab_limit`，物理 LM 行跨度保持各自补齐宽度；归一化与比较只用有效词表。
+5. **CUDA Graph × 投机**：当前验证会复用 body/head 捕获边界，跨投机头的图捕获在 3090 上会返回 `operation not permitted when stream is capturing`。因此**启用投机时自动关闭 Target CUDA Graph**；普通解码仍保留图捕获（由 `test_cuda_execution` 覆盖）。后续需把验证头纳入同一捕获图。
+6. **Radix 晋升**：仅在**启用投机**时以“已验证 Token 长度”限制满块晋升；非投机路径沿用 4A 规则，避免调度一致性回归。
+
 ---
 
 ## 5. 演进顺位建议：RFC-004 先行 vs RFC-005（局域网异构分布式）
