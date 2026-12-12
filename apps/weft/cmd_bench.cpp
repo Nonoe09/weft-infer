@@ -222,6 +222,8 @@ int cmd_bench(int argc, char** argv) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     double speculative_ms = 0.0;
     std::uint64_t proposed = 0, accepted = 0, rounds = 0;
+    double t_draft = 0.0, t_verify = 0.0, t_catchup = 0.0, t_rollback = 0.0;
+    std::uint64_t catchup_rounds = 0, draft_steps_total = 0;
     if (draft.session) {
         // Replay the same 16-token prefill and four one-token warmup forwards.
         // Changing the prefill shape can change floating point accumulation paths.
@@ -284,6 +286,10 @@ int cmd_bench(int argc, char** argv) {
                 return 1;
             }
             ++rounds; proposed += result.proposed; accepted += result.accepted;
+            t_draft += result.timing.draft_ms; t_verify += result.timing.verify_ms;
+            t_catchup += result.timing.catchup_ms; t_rollback += result.timing.rollback_ms;
+            catchup_rounds += result.timing.catchup_calls;
+            draft_steps_total += result.timing.draft_steps;
             for (std::uint32_t j = 0; j < result.num_tokens; ++j) {
                 next_tok = result.token_ids[j];
                 if (next_tok != ar_tokens[emitted + j]) {
@@ -307,7 +313,14 @@ int cmd_bench(int argc, char** argv) {
                   << "\nar_decode_ms      : " << total_ms
                   << "\nspec_decode_ms    : " << speculative_ms
                   << "\nspec_tokens_per_s : " << (speculative_ms > 0 ? steps * 1000.0 / speculative_ms : 0)
-                  << "\nspec_speedup_vs_ar     : " << (speculative_ms > 0 ? total_ms / speculative_ms : 0) << "\n";
+                  << "\nspec_speedup_vs_ar     : " << (speculative_ms > 0 ? total_ms / speculative_ms : 0)
+                  << "\nper_round_ms      : " << (rounds ? speculative_ms / rounds : 0)
+                  << "\ndraft_ms          : " << (rounds ? t_draft / rounds : 0)
+                  << "\nverify_ms         : " << (rounds ? t_verify / rounds : 0)
+                  << "\ncatchup_ms        : " << (rounds ? t_catchup / rounds : 0)
+                  << "\nrollback_ms       : " << (rounds ? t_rollback / rounds : 0)
+                  << "\navg_draft_steps   : " << (rounds ? double(draft_steps_total) / rounds : 0)
+                  << "\ncatchup_rounds    : " << catchup_rounds << " / " << rounds << "\n";
     }
     const double tpot_ms = total_ms / static_cast<double>(steps);
     const double tok_s = 1000.0 / tpot_ms;
@@ -322,6 +335,7 @@ int cmd_bench(int argc, char** argv) {
               << "decode_throughput : " << tok_s << " tok/s\n"
               << "achieved_bw_gbps  : " << bw_gbps << " GB/s\n"
               << "eta_bw            : " << eta_bw << " %\n"
+              << "graph_replays     : " << session->graph_replay_count() << "\n"
               << "vram_footprint_mb : "
               << (static_cast<double>(session->allocated_device_bytes()) / (1024.0 * 1024.0))
               << " / "

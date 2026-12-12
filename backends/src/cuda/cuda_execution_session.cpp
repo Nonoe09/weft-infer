@@ -1120,9 +1120,12 @@ public:
             return core::Status::Ok();
         }
         if (graph_bucket) {
-            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            const cudaError_t bb = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+            if (bb == cudaSuccess) {
                 capturing_body_ = true;
                 body_bucket_ = num_tokens;
+            } else {
+                (void)cudaGetLastError();
             }
         }
 

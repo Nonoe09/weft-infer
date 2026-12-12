@@ -21,12 +21,22 @@ struct SpeculativeRoundInput {
     std::uint32_t history_len = 0;
     std::uint32_t max_output_tokens = 7;
 };
+struct SpeculativeRoundTiming {
+    double draft_ms = 0.0;      // proposals (k sequential draft forwards + snapshots)
+    double verify_ms = 0.0;     // target multi-row forward + device verification
+    double catchup_ms = 0.0;    // draft two-token catch-up after full acceptance
+    double rollback_ms = 0.0;   // target/draft KV rollback
+    std::uint32_t draft_steps = 0;
+    std::uint32_t catchup_calls = 0;
+};
+
 struct SpeculativeRoundOutput {
     std::array<std::int32_t, 7> token_ids{};
     std::uint32_t num_tokens = 0;
     std::uint32_t proposed = 0;
     std::uint32_t accepted = 0;
     bool fully_accepted = false;
+    SpeculativeRoundTiming timing;
 };
 
 /// Implementations retain normalized proposal distributions across the verify forward.

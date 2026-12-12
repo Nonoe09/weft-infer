@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstring>
 
 namespace udf::core {
@@ -92,6 +93,8 @@ Status SpeculativeController::round(const SpeculativeRoundInput& input,
     const auto budget = std::min(draft_budget(), input.max_output_tokens - 1);
     std::memcpy(history_.data(), input.history, input.history_len * sizeof(std::int32_t));
     tokens_[0] = input.pending_token;
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto t_round0 = now();
     std::uint32_t proposed = 0;
     float confidence = 1;
     for (; proposed < budget;) {
@@ -108,6 +111,7 @@ Status SpeculativeController::round(const SpeculativeRoundInput& input,
         ++proposed;
         if (confidence < config_.confidence_threshold) break;
     }
+    const auto t_draft1 = now();
     for (std::uint32_t i = 0; i <= proposed; ++i) {
         positions_[i] = static_cast<std::int32_t>(base + i);
         slots_[i] = static_cast<std::int32_t>(input.seq_slot);
@@ -124,9 +128,11 @@ Status SpeculativeController::round(const SpeculativeRoundInput& input,
     if (!st.ok() || accepted > proposed) {
         return recover(st.ok() ? Status::InternalError("Invalid verifier accepted count") : st);
     }
+    const auto t_verify1 = now();
     const auto retained = base + accepted + 1;
     if (auto rollback = target_->rollback_sequence(input.seq_slot, retained); !rollback.ok())
         return recover(rollback);
+    const auto t_rollback1 = now();
     if (proposed && accepted == proposed) {
         const std::int32_t catchup[2] = {tokens_[proposed], correction};
         if (auto catchup_status = draft_->catch_up(catchup, 2, base + proposed,
@@ -143,6 +149,13 @@ Status SpeculativeController::round(const SpeculativeRoundInput& input,
                 input.seq_slot, sampling); !catchup_status.ok()) return recover(catchup_status);
         }
     }
+    const auto t_catchup1 = now();
+    output.timing.draft_ms = std::chrono::duration<double, std::milli>(t_draft1 - t_round0).count();
+    output.timing.verify_ms = std::chrono::duration<double, std::milli>(t_verify1 - t_draft1).count();
+    output.timing.rollback_ms = std::chrono::duration<double, std::milli>(t_rollback1 - t_verify1).count();
+    output.timing.catchup_ms = std::chrono::duration<double, std::milli>(t_catchup1 - t_rollback1).count();
+    output.timing.draft_steps = proposed;
+    output.timing.catchup_calls = (proposed && accepted == proposed) ? 1U : 0U;
     for (std::uint32_t i = 0; i < accepted; ++i) output.token_ids[i] = tokens_[i + 1];
     output.token_ids[accepted] = correction;
     output.num_tokens = accepted + 1; output.proposed = proposed;
