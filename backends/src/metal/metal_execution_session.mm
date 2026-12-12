@@ -30,6 +30,16 @@
 namespace udf::backends {
 
 namespace {
+// Mirrors Int8CodecParams in metal_kernels.metal.
+struct Int8CodecParams {
+    std::uint32_t rows;
+    std::uint32_t hidden;
+    std::uint32_t pad0;
+    std::uint32_t pad1;
+};
+}  // namespace
+
+namespace {
 
 // Must mirror backends/src/metal/metal_kernels.metal constant structs byte-for-byte.
 struct EmbedParams {
@@ -403,6 +413,8 @@ public:
             const bool ok =
                 make_pso(@"udf_embed_tokens_f16", pso_embed_tokens_) &&
                 make_pso(@"udf_rmsnorm_residual_f16", pso_rmsnorm_residual_) &&
+                make_pso(@"udf_quantize_int8_per_token", pso_quantize_int8_) &&
+                make_pso(@"udf_dequantize_int8_per_token", pso_dequantize_int8_) &&
                 make_pso(@"udf_linear_w4a16_decode_m1", pso_linear_w4a16_m1_) &&
                 make_pso(@"udf_linear_w4a16_decode_mb", pso_linear_w4a16_mb_) &&
                 make_pso(@"udf_linear_w4a16_prefill", pso_linear_w4a16_prefill_) &&
@@ -540,6 +552,13 @@ public:
             scratch_buf_ = alloc_shared_buffer(scratch_plan_.total_bytes);
             if (!scratch_buf_) {
                 return core::Status::NotSupported("Scratchpad exceeds --vram-budget / wired limit");
+            }
+
+            // INT8 wire staging: [u16 scale][int8 x hidden] per row.
+            int8_wire_buf_ = alloc_shared_buffer(
+                static_cast<std::size_t>(max_batch_tokens) * (cfg.hidden_size + 2U));
+            if (!int8_wire_buf_) {
+                return core::Status::NotSupported("INT8 wire staging exceeds wired limit");
             }
 
             // Build fixed-offset metadata buffer for integer indices, block_table, RNG, history.
@@ -1025,6 +1044,89 @@ public:
             // Same rows into both entry points: layer 0 must see the
             // embedding-equivalent state exactly once, never a doubled residual.
             std::memcpy(base + off, src_host, bytes);
+        }
+        return core::Status::Ok();
+    }
+
+    bool supports_int8_codec() const noexcept override { return true; }
+
+    core::Status export_residual_int8(const void* residual, void* dst_wire,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size) override {
+        if (!residual || !dst_wire || !scratch_buf_ || !int8_wire_buf_ || !host_scratch_base_ ||
+            num_tokens == 0U || hidden_size == 0U) {
+            return core::Status::InvalidArgument("Invalid Metal INT8 split export args");
+        }
+        flush_active_encoding();
+        const std::size_t off = static_cast<std::size_t>(
+            reinterpret_cast<std::uintptr_t>(residual) -
+            reinterpret_cast<std::uintptr_t>(host_scratch_base_));
+        const std::size_t f16_bytes = static_cast<std::size_t>(num_tokens) * hidden_size * 2U;
+        const std::size_t wire_bytes =
+            static_cast<std::size_t>(num_tokens) * (hidden_size + 2U);
+        if (off + f16_bytes > scratch_buf_.length || wire_bytes > int8_wire_buf_.length) {
+            return core::Status::InvalidArgument("Metal INT8 export range out of bounds");
+        }
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso_quantize_int8_];
+        [enc setBuffer:scratch_buf_ offset:off atIndex:0];
+        [enc setBuffer:int8_wire_buf_ offset:0 atIndex:1];
+        Int8CodecParams p{num_tokens, hidden_size, 0U, 0U};
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(num_tokens, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            return core::Status::InternalError("Metal INT8 quantize kernel failed");
+        }
+        std::memcpy(dst_wire, int8_wire_buf_.contents, wire_bytes);
+        return core::Status::Ok();
+    }
+
+    core::Status import_residual_int8(const void* src_wire, void* hidden, void* residual,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size) override {
+        if (!src_wire || !hidden || !residual || !scratch_buf_ || !int8_wire_buf_ ||
+            !host_scratch_base_ || num_tokens == 0U || hidden_size == 0U) {
+            return core::Status::InvalidArgument("Invalid Metal INT8 split import args");
+        }
+        flush_active_encoding();
+        const std::size_t wire_bytes =
+            static_cast<std::size_t>(num_tokens) * (hidden_size + 2U);
+        const std::size_t f16_bytes = static_cast<std::size_t>(num_tokens) * hidden_size * 2U;
+        if (wire_bytes > int8_wire_buf_.length) {
+            return core::Status::InvalidArgument("Metal INT8 import wire too large");
+        }
+        std::memcpy(int8_wire_buf_.contents, src_wire, wire_bytes);
+
+        std::size_t offs[2] = {0U, 0U};
+        for (int i = 0; i < 2; ++i) {
+            const void* dst = (i == 0) ? hidden : residual;
+            offs[i] = static_cast<std::size_t>(
+                reinterpret_cast<std::uintptr_t>(dst) -
+                reinterpret_cast<std::uintptr_t>(host_scratch_base_));
+            if (offs[i] + f16_bytes > scratch_buf_.length) {
+                return core::Status::InvalidArgument("Metal INT8 import range out of bounds");
+            }
+        }
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso_dequantize_int8_];
+        [enc setBuffer:int8_wire_buf_ offset:0 atIndex:0];
+        [enc setBuffer:scratch_buf_ offset:offs[0] atIndex:1];
+        [enc setBuffer:scratch_buf_ offset:offs[1] atIndex:2];
+        Int8CodecParams p{num_tokens, hidden_size, 0U, 0U};
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(num_tokens, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            return core::Status::InternalError("Metal INT8 dequantize kernel failed");
         }
         return core::Status::Ok();
     }
@@ -3216,6 +3318,9 @@ private:
 
     id<MTLComputePipelineState> pso_embed_tokens_ = nil;
     id<MTLComputePipelineState> pso_rmsnorm_residual_ = nil;
+    id<MTLComputePipelineState> pso_quantize_int8_ = nil;
+    id<MTLComputePipelineState> pso_dequantize_int8_ = nil;
+    id<MTLBuffer> int8_wire_buf_ = nil;
     id<MTLComputePipelineState> pso_linear_w4a16_m1_ = nil;
     id<MTLComputePipelineState> pso_linear_w4a16_mb_ = nil;
     id<MTLComputePipelineState> pso_linear_w4a16_prefill_ = nil;

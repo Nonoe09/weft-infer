@@ -115,6 +115,14 @@ void launch_embed_tokens_f16(const void* embed_table_f16,
                              std::uint32_t vocab_size,
                              cudaStream_t stream);
 
+void launch_quantize_int8_per_token(const void* src_f16, void* dst_wire,
+                                   std::uint32_t num_tokens, std::uint32_t hidden_size,
+                                   cudaStream_t stream);
+
+void launch_dequantize_int8_per_token(const void* src_wire, void* dst_hidden,
+                                      void* dst_residual, std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size, cudaStream_t stream);
+
 void launch_rmsnorm_residual_f16(const void* x_f16,
                                  void* residual_f16,
                                  const float* norm_w_f32,

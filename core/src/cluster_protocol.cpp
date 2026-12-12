@@ -273,6 +273,30 @@ void CreditWindow::release(std::uint64_t bytes) noexcept {
     if (slots_in_use_) --slots_in_use_;
 }
 
+std::size_t seal_frame_into(const WeftFrameHeader& h, const std::uint8_t* payload,
+                              std::uint32_t payload_bytes, const Psk& psk,
+                              std::uint8_t* out, std::size_t capacity) noexcept {
+    const std::size_t need = 4 + kFrameHeaderBytes + payload_bytes;
+    if (!out || capacity < need || (payload_bytes && !payload)) return 0;
+    std::uint8_t* body = out + 4;
+    WeftFrameHeader hh = h;
+    hh.magic = kFrameMagic;
+    hh.version = kFrameVersion;
+    hh.payload_bytes = payload_bytes;
+    hh.auth_tag = {};
+    encode_header(hh, body);
+    if (payload_bytes) std::memcpy(body + kFrameHeaderBytes, payload, payload_bytes);
+    // Hash the contiguous header+payload already staged in `out`, so sealing does
+    // not need a second copy of a multi-megabyte prefill frame.
+    const Sha256Digest tag = hmac_sha256(psk, body, kFrameHeaderBytes + payload_bytes);
+    hh.auth_tag = {};
+    std::memcpy(hh.auth_tag.data(), tag.data(), kAuthTagBytes);
+    encode_header(hh, body);
+    const std::uint32_t total = static_cast<std::uint32_t>(need - 4);
+    for (int i = 0; i < 4; ++i) out[i] = static_cast<std::uint8_t>(total >> (8 * i));
+    return need;
+}
+
 std::vector<std::uint8_t> seal_frame(const WeftFrameHeader& h, const std::uint8_t* payload,
                                      std::uint32_t payload_bytes, const Psk& psk) {
     std::vector<std::uint8_t> frame(4 + kFrameHeaderBytes + payload_bytes);

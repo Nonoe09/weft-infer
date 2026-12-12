@@ -48,6 +48,11 @@ struct StageContract {
 [[nodiscard]] Status verify_stage_contract(const StageContract& local,
                                            const StageContract& peer);
 
+/// Same checks as verify_stage_contract() without the cut comparison. Used during
+/// auto-placement negotiation, where neither side knows its range yet.
+[[nodiscard]] Status verify_stage_identity(const StageContract& local,
+                                           const StageContract& peer);
+
 struct StageInput {
     // Head/Local: token ids to embed. Tail: nullptr, activations are injected.
     const std::int32_t* token_ids = nullptr;

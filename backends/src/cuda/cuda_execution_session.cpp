@@ -637,6 +637,15 @@ public:
         }
         cudaMemsetAsync(d_scratch_, 0, scratch_plan_.total_bytes, stream_);
 
+        // Threshold-adaptive INT8 wire staging: one FP16 scale + `hidden` int8 per
+        // row, capped by the same batch capacity as the FP16 activation scratch.
+        d_int8_wire_ = static_cast<std::uint8_t*>(alloc_device_bytes(
+            static_cast<std::size_t>(max_batch_tokens) * (cfg.hidden_size + 2U)));
+        if (!d_int8_wire_) {
+            return core::Status::NotSupported(
+                "CUDA INT8 wire staging exceeds --vram-budget / safe_working_set_bytes");
+        }
+
         std::size_t cur = 0;
         auto alloc_meta = [&](std::size_t bytes) {
             cur = align_up(cur, 256);
@@ -1271,6 +1280,59 @@ public:
                     std::string("CUDA split import copy failed: ") + cudaGetErrorString(st)));
             }
         }
+        return core::Status::Ok();
+    }
+
+    bool supports_int8_codec() const noexcept override { return true; }
+
+    core::Status export_residual_int8(const void* residual_ptr, void* dst_wire,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size) override {
+        std::size_t off = 0;
+        if (!dst_wire || num_tokens == 0U || hidden_size == 0U ||
+            num_tokens > scratch_plan_.max_tokens ||
+            !resolve_scratch_offset(residual_ptr, off) || !d_int8_wire_) {
+            return abort_with(core::Status::InvalidArgument("Invalid CUDA INT8 split export args"));
+        }
+        // Partial stages bypass graph capture; one full sync is all we need before
+        // the quantize kernel reads the finished residual rows.
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            return abort_with(core::Status::InternalError("CUDA INT8 export sync failed"));
+        }
+        cuda_kernels::launch_quantize_int8_per_token(d_scratch_ + off, d_int8_wire_, num_tokens,
+                                                     hidden_size, stream_);
+        const std::size_t bytes = static_cast<std::size_t>(num_tokens) * (hidden_size + 2U);
+        // The quantize kernel runs on stream_; the copy must observe it, so keep
+        // both on the same stream and drain before returning the host buffer.
+        if (cudaMemcpyAsync(dst_wire, d_int8_wire_, bytes, cudaMemcpyDeviceToHost, stream_) !=
+                cudaSuccess ||
+            cudaStreamSynchronize(stream_) != cudaSuccess) {
+            return abort_with(core::Status::InternalError("CUDA INT8 export copy failed"));
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status import_residual_int8(const void* src_wire, void* hidden_ptr,
+                                      void* residual_ptr, std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size) override {
+        std::size_t h_off = 0;
+        std::size_t r_off = 0;
+        if (!src_wire || num_tokens == 0U || hidden_size == 0U ||
+            num_tokens > scratch_plan_.max_tokens || !d_int8_wire_ ||
+            !resolve_scratch_offset(hidden_ptr, h_off) ||
+            !resolve_scratch_offset(residual_ptr, r_off)) {
+            return abort_with(core::Status::InvalidArgument("Invalid CUDA INT8 split import args"));
+        }
+        const std::size_t bytes = static_cast<std::size_t>(num_tokens) * (hidden_size + 2U);
+        const cudaError_t st = cudaMemcpyAsync(d_int8_wire_, src_wire, bytes,
+                                               cudaMemcpyHostToDevice, stream_);
+        if (st != cudaSuccess) {
+            return abort_with(core::Status::InternalError(
+                std::string("CUDA INT8 import copy failed: ") + cudaGetErrorString(st)));
+        }
+        cuda_kernels::launch_dequantize_int8_per_token(d_int8_wire_, d_scratch_ + h_off,
+                                                       d_scratch_ + r_off, num_tokens,
+                                                       hidden_size, stream_);
         return core::Status::Ok();
     }
 
@@ -4366,6 +4428,7 @@ private:
     std::vector<void*> owned_dev_ptrs_;
 
     std::uint8_t* d_scratch_ = nullptr;
+    std::uint8_t* d_int8_wire_ = nullptr;
     std::uint8_t* d_arena_ = nullptr;
     std::uint8_t* d_hetero_swap_ = nullptr;
     void* h_pinned_hetero_swap_ = nullptr;

@@ -134,9 +134,16 @@ Status MvpEngine::step(const StepBatchInput& input,
         if (auto st = executor_->begin_step(input.num_tokens, scratch_storage_.data()); !st.ok()) {
             return st;
         }
-        if (auto st = executor_->import_residual_f16(input.stage_activation, hidden, residual,
-                                                    input.num_tokens, cfg_.hidden_size);
-            !st.ok()) {
+        if (stage_codec_ == StageActivationCodec::Int8) {
+            if (auto st = executor_->import_residual_int8(input.stage_activation, hidden, residual,
+                                                         input.num_tokens, cfg_.hidden_size);
+                !st.ok()) {
+                return st;
+            }
+        } else if (auto st = executor_->import_residual_f16(input.stage_activation, hidden,
+                                                           residual, input.num_tokens,
+                                                           cfg_.hidden_size);
+                   !st.ok()) {
             return st;
         }
     } else {
@@ -298,13 +305,19 @@ Status MvpEngine::step(const StepBatchInput& input,
     if (stage_mode_ == StageMode::Head) {
         // Export the residual stream (already includes the last owned layer's MLP
         // add) before gather/norm/head/sampling, which belong to the tail stage.
-        const std::size_t bytes = static_cast<std::size_t>(input.num_tokens) *
-                                  cfg_.hidden_size * sizeof(std::uint16_t);
+        const bool int8 = stage_codec_ == StageActivationCodec::Int8;
+        const std::size_t bytes =
+            int8 ? static_cast<std::size_t>(input.num_tokens) *
+                       (cfg_.hidden_size + 2U)
+                 : static_cast<std::size_t>(input.num_tokens) * cfg_.hidden_size *
+                       sizeof(std::uint16_t);
         if (!output.stage_activation || output.stage_activation_bytes < bytes) {
             return Status::InvalidArgument("Head stage requires a stage_activation buffer");
         }
-        if (auto st = executor_->export_residual_f16(residual, output.stage_activation,
-                                                     input.num_tokens, cfg_.hidden_size);
+        if (auto st = int8 ? executor_->export_residual_int8(residual, output.stage_activation,
+                                                             input.num_tokens, cfg_.hidden_size)
+                           : executor_->export_residual_f16(residual, output.stage_activation,
+                                                             input.num_tokens, cfg_.hidden_size);
             !st.ok()) {
             return st;
         }

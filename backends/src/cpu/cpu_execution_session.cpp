@@ -3,6 +3,7 @@
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
 #include "udf/backends/speculative_distribution.hpp"
+#include "udf/core/activation_codec.hpp"
 #include <array>
 #include "udf/pal/sys_probe.hpp"
 
@@ -518,6 +519,8 @@ public:
         handles_ = core::ModelWeightHandles{};
         handles_.layers.resize(cfg.num_hidden_layers);
         cfg_ = cfg;
+        split_codec_scratch_.assign(
+            static_cast<std::size_t>(max_batch_tokens) * cfg.hidden_size, 0);
         stats_ = WeightMemoryStats{};
         last_logits_ptr_ = nullptr;
         last_logits_floats_ = 0;
@@ -881,6 +884,44 @@ public:
             r[i] = v;
         }
         return core::Status::Ok();
+    }
+
+    bool supports_int8_codec() const noexcept override { return true; }
+
+    core::Status export_residual_int8(const void* residual, void* dst_wire,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size) override {
+        if (!residual || !dst_wire || num_tokens == 0U || hidden_size == 0U ||
+            split_codec_scratch_.size() <
+                static_cast<std::size_t>(num_tokens) * hidden_size) {
+            return core::Status::InvalidArgument("Invalid CPU INT8 split export args");
+        }
+        if (auto st = export_residual_f16(residual, split_codec_scratch_.data(), num_tokens,
+                                          hidden_size);
+            !st.ok()) {
+            return st;
+        }
+        if (!core::encode_activation_int8(split_codec_scratch_.data(), num_tokens, hidden_size,
+                                          static_cast<std::uint8_t*>(dst_wire))) {
+            return core::Status::InvalidArgument("CPU INT8 encode failed");
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status import_residual_int8(const void* src_wire, void* hidden, void* residual,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size) override {
+        if (!src_wire || !hidden || !residual || num_tokens == 0U || hidden_size == 0U ||
+            split_codec_scratch_.size() <
+                static_cast<std::size_t>(num_tokens) * hidden_size) {
+            return core::Status::InvalidArgument("Invalid CPU INT8 split import args");
+        }
+        if (!core::decode_activation_int8(static_cast<const std::uint8_t*>(src_wire), num_tokens,
+                                          hidden_size, split_codec_scratch_.data())) {
+            return core::Status::InvalidArgument("CPU INT8 decode failed");
+        }
+        return import_residual_f16(split_codec_scratch_.data(), hidden, residual, num_tokens,
+                                   hidden_size);
     }
 
     core::Status rmsnorm_residual(const void* x_ptr,
@@ -1908,6 +1949,8 @@ private:
     bool kv_ensured_this_step_ = false;
     const float* last_logits_ptr_ = nullptr;
     std::size_t last_logits_floats_ = 0;
+    // Staging for the INT8 codec; sized at load so the step path never allocates.
+    std::vector<std::uint16_t> split_codec_scratch_;
 
     PreparedW4A8Input prealloc_qx_;
     core::SamplerScratch prealloc_sampler_;

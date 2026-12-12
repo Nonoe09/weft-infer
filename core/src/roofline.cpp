@@ -148,7 +148,9 @@ PpPlanCosts plan_two_node_pp_exhaustive(std::uint32_t total_layers,
         for (int s = split_lo; s <= split_hi; ++s) {
             const std::uint32_t l0 = static_cast<std::uint32_t>(s);
             const std::uint32_t l1 = total_layers - l0;
-            if (l1 == 0U) continue;  // the last stage must own lm_head + sampling
+            // Both stages must own at least one layer: an empty head would just
+            // be a local model with extra framing.
+            if (l0 == 0U || l1 == 0U) continue;
 
             const bool tied = order[1]->vocab_bytes > 0 || order[0]->vocab_bytes > 0;
             auto e0 = eval_stage(*order[0], l0, bytes_per_layer, tied, false, link, total_layers);

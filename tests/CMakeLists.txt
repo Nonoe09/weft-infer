@@ -1,3 +1,11 @@
+# The allocation-counting tests replace operator new/delete with malloc/free on
+# purpose, which GCC >= 11 flags as -Wmismatched-new-delete.
+function(udf_allow_malloc_new_delete_hooks target_name)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(${target_name} PRIVATE -Wno-mismatched-new-delete)
+    endif()
+endfunction()
+
 function(udf_configure_test target_name)
     target_compile_features(${target_name} PRIVATE cxx_std_20)
     if(NOT MSVC)
@@ -26,6 +34,7 @@ add_executable(test_mvp_engine
 )
 target_link_libraries(test_mvp_engine PRIVATE udf::core udf::pal udf::backends)
 udf_configure_test(test_mvp_engine)
+udf_allow_malloc_new_delete_hooks(test_mvp_engine)
 add_test(NAME mvp_engine COMMAND test_mvp_engine)
 
 add_executable(test_hf_loader_and_tokenizer
@@ -40,6 +49,7 @@ add_executable(test_metal_execution
 )
 target_link_libraries(test_metal_execution PRIVATE udf::core udf::pal udf::backends)
 udf_configure_test(test_metal_execution)
+udf_allow_malloc_new_delete_hooks(test_metal_execution)
 add_test(NAME metal_execution COMMAND test_metal_execution)
 
 add_executable(test_cuda_execution
@@ -47,6 +57,7 @@ add_executable(test_cuda_execution
 )
 target_link_libraries(test_cuda_execution PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_cuda_execution)
+udf_allow_malloc_new_delete_hooks(test_cuda_execution)
 add_test(NAME cuda_execution COMMAND test_cuda_execution)
 
 add_executable(test_vram_arena
@@ -61,6 +72,7 @@ add_executable(test_hetero_dual_track
 )
 target_link_libraries(test_hetero_dual_track PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_hetero_dual_track)
+udf_allow_malloc_new_delete_hooks(test_hetero_dual_track)
 add_test(NAME hetero_dual_track COMMAND test_hetero_dual_track)
 
 add_executable(test_kv_tiering
@@ -68,6 +80,7 @@ add_executable(test_kv_tiering
 )
 target_link_libraries(test_kv_tiering PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_kv_tiering)
+udf_allow_malloc_new_delete_hooks(test_kv_tiering)
 add_test(NAME kv_tiering COMMAND test_kv_tiering)
 
 add_executable(test_serve_and_radix
@@ -75,6 +88,7 @@ add_executable(test_serve_and_radix
 )
 target_link_libraries(test_serve_and_radix PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_serve_and_radix)
+udf_allow_malloc_new_delete_hooks(test_serve_and_radix)
 add_test(NAME serve_and_radix COMMAND test_serve_and_radix)
 
 add_executable(test_speculative_decoding
@@ -82,6 +96,7 @@ add_executable(test_speculative_decoding
 )
 target_link_libraries(test_speculative_decoding PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_speculative_decoding)
+udf_allow_malloc_new_delete_hooks(test_speculative_decoding)
 add_test(NAME speculative_decoding COMMAND test_speculative_decoding)
 
 add_executable(test_cluster_transport
@@ -98,6 +113,7 @@ add_executable(test_pp_stage_execution
 )
 target_link_libraries(test_pp_stage_execution PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_pp_stage_execution)
+udf_allow_malloc_new_delete_hooks(test_pp_stage_execution)
 add_test(NAME pp_stage_execution COMMAND test_pp_stage_execution)
 
 # Loopback integration check for the authenticated calibration CLI: one process

@@ -28,6 +28,7 @@ enum class FrameType : std::uint8_t {
 enum class FrameCodec : std::uint8_t {
     Raw = 0,
     Fp16 = 1,
+    Int8 = 2,  // per-token symmetric INT8: FP16 scale + int8[hidden] per row
 };
 
 /// Fixed-width, little-endian header. `auth_tag` is an HMAC-SHA256 prefix over the
@@ -146,6 +147,7 @@ public:
     [[nodiscard]] bool acquire(std::uint64_t bytes) noexcept;
     void release(std::uint64_t bytes) noexcept;
     [[nodiscard]] std::uint64_t bytes_available() const noexcept { return bytes_available_; }
+    [[nodiscard]] std::uint64_t bytes_in_use() const noexcept { return bytes_total_ - bytes_available_; }
     [[nodiscard]] std::uint32_t slots_in_use() const noexcept { return slots_in_use_; }
 
 private:
@@ -163,6 +165,13 @@ private:
                                                    const std::uint8_t* payload,
                                                    std::uint32_t payload_bytes,
                                                    const Psk& psk);
+
+/// Same wire bytes as seal_frame(), written into caller storage. Returns the
+/// frame size, or 0 when `capacity` is too small. The pipeline hot path uses this
+/// to keep steady-state framing allocation free.
+[[nodiscard]] std::size_t seal_frame_into(const WeftFrameHeader& h, const std::uint8_t* payload,
+                                          std::uint32_t payload_bytes, const Psk& psk,
+                                          std::uint8_t* out, std::size_t capacity) noexcept;
 
 struct OpenedFrame {
     WeftFrameHeader header{};

@@ -2909,4 +2909,85 @@ void launch_spec_verify(const float* target, const float* const* drafts,
     spec_verify<<<1, 1, 0, stream>>>(target, drafts, ids, count, vocab, row_stride, greedy, rng, result);
 }
 
+
+namespace {
+// Symmetric per-token INT8 with an FP16 scale, matching core/activation_codec:
+// scale = fp16(max_abs / 127), q = clamp(rint_rne(v / scale), -127, 127).
+__global__ void quantize_int8_per_token_kernel(const __half* src, unsigned char* wire,
+                                               unsigned hidden) {
+    const unsigned row = blockIdx.x;
+    const __half* in = src + static_cast<size_t>(row) * hidden;
+    __shared__ float s_max[256];
+    float m = 0.0f;
+    for (unsigned c = threadIdx.x; c < hidden; c += blockDim.x) {
+        m = fmaxf(m, fabsf(__half2float(in[c])));
+    }
+    s_max[threadIdx.x] = m;
+    __syncthreads();
+    for (unsigned stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s_max[threadIdx.x] = fmaxf(s_max[threadIdx.x], s_max[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    __shared__ __half s_scale;
+    if (threadIdx.x == 0) {
+        const __half scale = __float2half_rn(s_max[0] / 127.0f);
+        s_scale = scale;
+        const unsigned short bits = __half_as_ushort(scale);
+        unsigned char* out = wire + static_cast<size_t>(row) * (hidden + 2U);
+        // Single 16-bit little-endian store: per-byte stores into the same word
+        // were observed to leave the low byte uncoalesced on sm_86.
+        *reinterpret_cast<unsigned short*>(out) = bits;
+    }
+    __syncthreads();
+    signed char* q = reinterpret_cast<signed char*>(
+        wire + static_cast<size_t>(row) * (hidden + 2U) + 2U);
+    const float scale_f = __half2float(s_scale);
+    if (!(scale_f > 0.0f)) {
+        for (unsigned c = threadIdx.x; c < hidden; c += blockDim.x) q[c] = 0;
+        return;
+    }
+    const float inv = 1.0f / scale_f;
+    for (unsigned c = threadIdx.x; c < hidden; c += blockDim.x) {
+        int v = __float2int_rn(__half2float(in[c]) * inv);
+        v = max(-127, min(127, v));
+        q[c] = static_cast<signed char>(v);
+    }
+}
+
+__global__ void dequantize_int8_per_token_kernel(const unsigned char* wire, __half* dst_hidden,
+                                                 __half* dst_residual, unsigned hidden) {
+    const unsigned row = blockIdx.x;
+    const unsigned char* in = wire + static_cast<size_t>(row) * (hidden + 2U);
+    const unsigned short bits = static_cast<unsigned short>(in[0] | (in[1] << 8));
+    const __half scale = __ushort_as_half(bits);
+    const signed char* q = reinterpret_cast<const signed char*>(in + 2U);
+    const size_t off = static_cast<size_t>(row) * hidden;
+    const float scale_f = __half2float(scale);
+    for (unsigned c = threadIdx.x; c < hidden; c += blockDim.x) {
+        const __half v = __float2half_rn(static_cast<float>(q[c]) * scale_f);
+        dst_hidden[off + c] = v;
+        dst_residual[off + c] = v;
+    }
+}
+}  // namespace
+
+void launch_quantize_int8_per_token(const void* src_f16, void* dst_wire,
+                                    std::uint32_t num_tokens, std::uint32_t hidden_size,
+                                    cudaStream_t stream) {
+    if (num_tokens == 0U || hidden_size == 0U) return;
+    quantize_int8_per_token_kernel<<<num_tokens, 256, 0, stream>>>(
+        static_cast<const __half*>(src_f16), static_cast<unsigned char*>(dst_wire), hidden_size);
+}
+
+void launch_dequantize_int8_per_token(const void* src_wire, void* dst_hidden,
+                                      void* dst_residual, std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size, cudaStream_t stream) {
+    if (num_tokens == 0U || hidden_size == 0U) return;
+    dequantize_int8_per_token_kernel<<<num_tokens, 256, 0, stream>>>(
+        static_cast<const unsigned char*>(src_wire), static_cast<__half*>(dst_hidden),
+        static_cast<__half*>(dst_residual), hidden_size);
+}
+
 } // namespace udf::backends::cuda_kernels

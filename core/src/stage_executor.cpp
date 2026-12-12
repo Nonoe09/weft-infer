@@ -47,6 +47,34 @@ Status verify_stage_contract(const StageContract& local, const StageContract& pe
     return Status::Ok();
 }
 
+Status verify_stage_identity(const StageContract& local, const StageContract& peer) {
+    if (!digests_equal(local.model_digest, peer.model_digest)) {
+        return Status::InvalidArgument("Stage identity mismatch: model_digest");
+    }
+    if (!digests_equal(local.tokenizer_digest, peer.tokenizer_digest)) {
+        return Status::InvalidArgument("Stage identity mismatch: tokenizer_digest");
+    }
+    if (local.quant_method != peer.quant_method) {
+        return Status::InvalidArgument("Stage identity mismatch: quant_method");
+    }
+    if (local.bits != peer.bits) {
+        return Status::InvalidArgument("Stage identity mismatch: quant bits");
+    }
+    if (local.group_size != peer.group_size) {
+        return Status::InvalidArgument("Stage identity mismatch: quant group_size");
+    }
+    if (local.wire_codec != peer.wire_codec) {
+        return Status::InvalidArgument("Stage identity mismatch: wire codec");
+    }
+    if (local.hidden_size != peer.hidden_size || local.hidden_size == 0U) {
+        return Status::InvalidArgument("Stage identity mismatch: hidden_size");
+    }
+    if (local.total_layers != peer.total_layers) {
+        return Status::InvalidArgument("Stage identity mismatch: total layer count");
+    }
+    return Status::Ok();
+}
+
 LocalStageAdapter::LocalStageAdapter(MvpEngine& engine, StageContract contract)
     : engine_(engine), contract_(contract) {}
 

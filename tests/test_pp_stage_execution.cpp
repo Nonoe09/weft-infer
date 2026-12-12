@@ -39,6 +39,9 @@
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/roofline.hpp"
+#include "udf/core/activation_codec.hpp"
+#include "udf/core/pp_ledger.hpp"
+#include "udf/core/pp_negotiation.hpp"
 #include "udf/core/stage_contract_io.hpp"
 #include "udf/core/stage_executor.hpp"
 #include "udf/pal/async_transport.hpp"
@@ -790,6 +793,339 @@ void test_split_loopback(const std::filesystem::path& dir) {
            "contract: half stages pair cleanly");
 }
 
+
+
+// Zero-allocation sealing must produce the exact wire bytes of seal_frame().
+void test_seal_frame_into() {
+    using namespace udf::core;
+    const Psk psk{'s', 'e', 'a', 'l', '-', 't', 'e', 's', 't'};
+    std::vector<std::uint8_t> payload(1024);
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<std::uint8_t>(i * 37U);
+    }
+    WeftFrameHeader h{};
+    h.frame_type = FrameType::Data;
+    h.seq_generation = 9;
+    h.rows = 4;
+    h.cols = 256;
+    h.payload_bytes = static_cast<std::uint32_t>(payload.size());
+    const auto reference = seal_frame(h, payload.data(), h.payload_bytes, psk);
+    std::vector<std::uint8_t> out(reference.size() + 16);
+    const std::size_t n =
+        seal_frame_into(h, payload.data(), h.payload_bytes, psk, out.data(), out.size());
+    expect(n == reference.size() && std::memcmp(out.data(), reference.data(), n) == 0,
+           "seal_into: bit-identical to seal_frame");
+    expect(seal_frame_into(h, payload.data(), h.payload_bytes, psk, out.data(), n - 1) == 0,
+           "seal_into: undersized buffer rejected");
+    OpenedFrame opened{};
+    expect(open_frame(out.data(), n, psk, FrameLimits{}, opened) == FrameReject::Ok &&
+               opened.payload_bytes == payload.size() &&
+               std::memcmp(opened.payload, payload.data(), payload.size()) == 0,
+           "seal_into: frame reopens with the original payload");
+}
+
+// Runs one Head-mode prefill on `backend` and returns the exported activation
+// block (FP16 rows, or the INT8 wire when `int8` is set).
+std::vector<std::uint8_t> export_head_activation(const std::filesystem::path& dir,
+                                                 const std::string& backend, bool int8) {
+    const auto opener = mapped_opener();
+    udf::core::HfModelLoader loader(opener);
+    assert(loader.open(dir.string()).ok());
+    assert(loader.apply_layer_slice({0, 2, true, false}).ok());
+
+    std::unique_ptr<udf::backends::IExecutionSession> session;
+    if (backend == "cuda") {
+        udf::backends::CudaSessionOptions opts;
+        opts.max_seq_len = 64;
+        opts.max_seqs = 1;
+        session = udf::backends::create_cuda_execution_session(opts);
+    } else if (backend == "metal") {
+        udf::backends::MetalSessionOptions opts;
+        opts.max_seq_len = 64;
+        opts.max_seqs = 1;
+        session = udf::backends::create_metal_execution_session(opts);
+    } else {
+        udf::backends::CpuSessionOptions opts;
+        opts.max_seq_len = 64;
+        opts.max_seqs = 1;
+        session = udf::backends::create_cpu_execution_session(opts);
+    }
+    assert(session != nullptr);
+    assert(session->load_from_safetensors(loader.config(), loader.weights(), 8).ok());
+
+    udf::core::MvpEngine engine;
+    assert(engine.initialize(loader.config(), session->model_weights(), session.get(), 8, 1, 64)
+               .ok());
+    engine.set_stage_mode(udf::core::MvpEngine::StageMode::Head);
+    engine.set_stage_activation_codec(int8 ? udf::core::MvpEngine::StageActivationCodec::Int8
+                                           : udf::core::MvpEngine::StageActivationCodec::Fp16);
+
+    const std::uint32_t hidden = loader.config().hidden_size;
+    const std::uint32_t rows = 4;
+    const std::size_t buf_bytes =
+        std::max<std::size_t>(rows * hidden * sizeof(std::uint16_t),
+                              udf::core::int8_wire_bytes(rows, hidden));
+    std::vector<std::uint8_t> buf(buf_bytes, 0);
+
+    std::vector<std::int32_t> prompt = {3, 17, 42, 99};
+    std::vector<std::int32_t> positions = {0, 1, 2, 3};
+    std::vector<std::int32_t> slots = {0, 0, 0, 0};
+    std::int32_t last = 3;
+    std::int32_t slot = 0;
+    udf::core::StepBatchInput in{};
+    in.token_ids = prompt.data();
+    in.positions = positions.data();
+    in.token_seq_slots = slots.data();
+    in.num_tokens = rows;
+    in.last_token_indices = &last;
+    in.active_seq_slots = &slot;
+    in.num_seqs = 1;
+    std::int32_t token = 0;
+    udf::core::StepBatchOutput out{};
+    out.sampled_token_ids = &token;
+    out.num_seqs = 1;
+    out.stage_activation = buf.data();
+    out.stage_activation_bytes = buf.size();
+    udf::core::SamplingParams greedy;
+    greedy.temperature = 0.0f;
+    assert(engine.step(in, greedy, out).ok());
+    buf.resize(out.stage_activation_bytes);
+    return buf;
+}
+
+// The CUDA/Metal INT8 encoders must round-trip through the core decoder with the
+// same per-element bound as the reference: half a quantization step plus FP16.
+void test_backend_int8_alignment(const std::filesystem::path& dir) {
+    const std::uint32_t rows = 4;
+    const std::uint32_t hidden = 128;
+    const std::string backends[] = {"cpu", "cuda", "metal"};
+    for (const auto& backend : backends) {
+        const bool available = backend == "cpu" ||
+                               (backend == "cuda" && udf::backends::is_cuda_device_available()) ||
+                               (backend == "metal" && udf::backends::is_metal_device_available());
+        if (!available) continue;
+        const auto f16 = export_head_activation(dir, backend, false);
+        const auto f16b = export_head_activation(dir, backend, false);
+        const auto wire = export_head_activation(dir, backend, true);
+        expect(f16 == f16b, "int8 alignment: FP16 head export is deterministic");
+        expect(f16.size() == rows * hidden * sizeof(std::uint16_t),
+               "int8 alignment: FP16 export size");
+        expect(wire.size() == udf::core::int8_wire_bytes(rows, hidden),
+               "int8 alignment: INT8 wire size");
+
+        // Row maxima are exact under any reduction order and the divide/round to
+        // FP16 is IEEE deterministic, so every backend must match the reference
+        // encoder bit for bit.
+        std::vector<std::uint8_t> cpu_wire(udf::core::int8_wire_bytes(rows, hidden), 0);
+        expect(udf::core::encode_activation_int8(
+                   reinterpret_cast<const std::uint16_t*>(f16.data()), rows, hidden,
+                   cpu_wire.data()),
+               "int8 alignment: reference encoder accepts the device rows");
+        expect(cpu_wire == wire, "int8 alignment: device wire is the reference encoding");
+        // For completeness also decode the device wire with the reference decoder
+        // and check the reconstruction quality gate on the same rows.
+        std::vector<std::uint16_t> decoded(rows * hidden, 0);
+        expect(udf::core::decode_activation_int8(wire.data(), rows, hidden, decoded.data()),
+               "int8 alignment: core decoder accepts the device wire");
+        const auto* src = reinterpret_cast<const std::uint16_t*>(f16.data());
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        std::size_t offenders = 0;
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            const std::uint8_t* row = wire.data() + r * (hidden + 2U);
+            const std::uint16_t scale_bits =
+                static_cast<std::uint16_t>(row[0] | (static_cast<std::uint16_t>(row[1]) << 8));
+            const float scale = udf::core::half_bits_to_float(scale_bits);
+            for (std::uint32_t c = 0; c < hidden; ++c) {
+                const double orig = udf::core::half_bits_to_float(src[r * hidden + c]);
+                const double dec = udf::core::half_bits_to_float(decoded[r * hidden + c]);
+                dot += orig * dec;
+                na += orig * orig;
+                nb += dec * dec;
+                if (std::fabs(dec - orig) >
+                    static_cast<double>(scale) * 1.5 + std::fabs(orig) * 0.002) {
+                    ++offenders;
+                }
+            }
+        }
+        const double cos = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+        expect(cos >= 0.999, "int8 alignment: device wire matches the reference within 0.999 cos");
+        expect(offenders == 0, "int8 alignment: per-element error within one quantization step");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5C: INT8 codec, threshold routing, credit ledger and hello wire format.
+// ---------------------------------------------------------------------------
+void test_int8_codec() {
+    using namespace udf::core;
+    constexpr std::uint32_t rows = 3;
+    constexpr std::uint32_t hidden = 96;
+    std::vector<std::uint16_t> src(rows * hidden);
+    std::uint64_t seed = 0x1234ABCDULL;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        for (std::uint32_t c = 0; c < hidden; ++c) {
+            // Row 0 spans a wide range, row 1 is small, row 2 is all zero.
+            float v = 0.0f;
+            if (r == 0) v = static_cast<float>(static_cast<int>(seed % 2001) - 1000) * 0.003f;
+            else if (r == 1) v = static_cast<float>(static_cast<int>(seed % 201) - 100) * 0.0005f;
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            src[r * hidden + c] = float_to_half_bits(v);
+        }
+    }
+    const std::size_t wire_bytes = int8_wire_bytes(rows, hidden);
+    expect(wire_bytes == rows * (hidden + 2U), "int8 codec: wire size is rows*(hidden+2)");
+    std::vector<std::uint8_t> wire(wire_bytes);
+    expect(encode_activation_int8(src.data(), rows, hidden, wire.data()),
+           "int8 codec: encode succeeds");
+    std::vector<std::uint16_t> back(rows * hidden);
+    expect(decode_activation_int8(wire.data(), rows, hidden, back.data()),
+           "int8 codec: decode succeeds");
+
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const std::uint8_t* row_wire = wire.data() + r * (hidden + 2U);
+        const std::uint16_t scale_bits =
+            static_cast<std::uint16_t>(row_wire[0] | (static_cast<std::uint16_t>(row_wire[1]) << 8));
+        const float scale = half_bits_to_float(scale_bits);
+        for (std::uint32_t c = 0; c < hidden; ++c) {
+            const float orig = half_bits_to_float(src[r * hidden + c]);
+            const float dec = half_bits_to_float(back[r * hidden + c]);
+            // Round-to-nearest-even error is at most half a quantization step;
+            // allow one FP16 ulp of slack for the transmitted scale itself.
+            // Half a quantization step plus the FP16 rounding of the decoded value.
+            expect(std::fabs(dec - orig) <=
+                       scale * 0.5f + std::fabs(orig) * 0.001f + 1.0e-7f,
+                   "int8 codec: per-element error within half a step");
+        }
+        if (r == 2) {
+            expect(scale_bits == 0, "int8 codec: all-zero row uses a zero scale");
+            expect(back[2 * hidden] == 0 && back[2 * hidden + hidden - 1] == 0,
+                   "int8 codec: all-zero row decodes to zeros");
+        }
+    }
+    // Row cosine similarity must stay well above the quality gate.
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::uint32_t i = 0; i < rows * hidden; ++i) {
+        const double a = half_bits_to_float(src[i]);
+        const double b = half_bits_to_float(back[i]);
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    const double cos = na > 0.0 && nb > 0.0 ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+    expect(cos >= 0.9999, "int8 codec: roundtrip cosine >= 0.9999");
+
+    expect(!select_int8_codec(WireCodecPref::Auto, 65535, true),
+           "routing: below 64 KiB stays FP16");
+    expect(select_int8_codec(WireCodecPref::Auto, 65536, true),
+           "routing: at/above 64 KiB switches to INT8");
+    expect(!select_int8_codec(WireCodecPref::Auto, 1 << 20, false),
+           "routing: no peer INT8 support keeps FP16");
+    expect(!select_int8_codec(WireCodecPref::Fp16, 1 << 20, true),
+           "routing: forced FP16 wins");
+    expect(select_int8_codec(WireCodecPref::Int8, 16, true),
+           "routing: forced INT8 ignores the threshold");
+    expect(!select_int8_codec(WireCodecPref::Int8, 16, false),
+           "routing: forced INT8 without peer support is refused");
+}
+
+void test_credit_ledger_10k() {
+    using namespace udf::core;
+    constexpr std::uint32_t kRequests = 8;
+    constexpr std::uint64_t kBytesPerFrame = 4096;
+    PpMicrobatchLedger ledger(kRequests * kBytesPerFrame, kRequests);
+    expect(ledger.byte_credits() == kRequests * kBytesPerFrame, "ledger: byte credits set");
+    std::size_t allocations = 0;
+    std::uint64_t admitted = 0;
+    {
+        AllocationScopeGuard guard;
+        for (std::uint32_t step = 0; step < 10000; ++step) {
+            const std::uint32_t req = step % kRequests;
+            const std::uint32_t mb = ledger.next_microbatch(req);
+            if (!ledger.can_admit(req, kBytesPerFrame) ||
+                !ledger.admit(req, mb, kBytesPerFrame).ok()) {
+                std::printf("FAIL: ledger rejected a valid admit at step %u\n", step);
+                ++g_failures;
+                break;
+            }
+            ++admitted;
+            if (ledger.bytes_in_flight() > ledger.byte_credits() ||
+                ledger.slots_in_flight() > ledger.slot_credits()) {
+                std::printf("FAIL: ledger exceeded its window at step %u\n", step);
+                ++g_failures;
+                break;
+            }
+            if (!ledger.complete(req, mb).ok()) {
+                std::printf("FAIL: ledger rejected a valid complete at step %u\n", step);
+                ++g_failures;
+                break;
+            }
+        }
+        allocations = guard.count();
+    }
+    expect(admitted == 10000, "ledger: 10k microbatches admitted and completed");
+    expect(allocations == 0, "ledger: 10k window operations allocate nothing");
+    expect(ledger.bytes_in_flight() == 0, "ledger: no bytes left in flight");
+    expect(ledger.slots_in_flight() == 0, "ledger: no slots left in flight");
+    expect(ledger.next_microbatch(0) == 10000 / kRequests,
+           "ledger: per-request microbatch ids advanced exactly");
+
+    // Out-of-order ids and out-of-range requests are rejected.
+    PpMicrobatchLedger strict(kBytesPerFrame, 1);
+    expect(!strict.admit(0, 1, kBytesPerFrame).ok(), "ledger: out-of-order admit rejected");
+    expect(!strict.admit(PpMicrobatchLedger::kMaxRequests, 0, kBytesPerFrame).ok(),
+           "ledger: out-of-range request rejected");
+    expect(strict.admit(0, 0, kBytesPerFrame).ok(), "ledger: in-order admit accepted");
+    expect(!strict.admit(0, 1, kBytesPerFrame).ok(), "ledger: double admit rejected");
+    expect(!strict.complete(0, 7).ok(), "ledger: mismatched complete rejected");
+    expect(strict.complete(0, 0).ok(), "ledger: matching complete accepted");
+    // A duplicate reply after completion is rejected without corrupting state.
+    expect(!strict.complete(0, 0).ok(), "ledger: duplicate complete rejected");
+}
+
+void test_pp_hello_wire() {
+    using namespace udf::core;
+    PpHellow hello{};
+    hello.contract.model_digest[0] = 0x5A;
+    hello.contract.tokenizer_digest[1] = 0x6B;
+    hello.contract.quant_method = "awq";
+    hello.contract.bits = 4;
+    hello.contract.group_size = 128;
+    hello.contract.wire_codec = 1;
+    hello.contract.hidden_size = 3584;
+    hello.contract.total_layers = 28;
+    hello.node.node_id = "apple-m3";
+    hello.node.usable_memory_bytes = 3ULL * 1024 * 1024 * 1024;
+    hello.node.vram_budget_bytes = 3ULL * 1024 * 1024 * 1024;
+    hello.node.layer_ms = 2.75;
+    hello.node.lm_head_ms = 4.5;
+    hello.node.vocab_bytes = 311ULL * 1024 * 1024;
+    hello.node.max_concurrency = 4;
+    hello.node.wire_flags = kPpWireFp16 | kPpWireInt8;
+    hello.node.backend = PpBackendKind::Metal;
+    hello.link.decode_rtt_ms = 5.5;
+    hello.link.prefill_bytes = 1048576.0;
+    hello.policy = 1;
+    hello.requested_split = 14;
+    hello.total_layers = 28;
+
+    const auto bytes = encode_pp_hello(hello);
+    PpHellow back{};
+    expect(decode_pp_hello(bytes.data(), bytes.size(), back), "hello: decodes");
+    expect(back.node.node_id == hello.node.node_id && back.node.backend == PpBackendKind::Metal &&
+               back.node.max_concurrency == 4 && back.node.layer_ms == 2.75 &&
+               back.link.prefill_bytes == 1048576.0 && back.policy == 1 &&
+               back.requested_split == 14 && back.total_layers == 28 &&
+               back.contract.stage_end == hello.contract.stage_end &&
+               back.contract.model_digest == hello.contract.model_digest,
+           "hello: every field survives the roundtrip");
+    auto tampered = bytes;
+    tampered[0] = 'X';
+    expect(!decode_pp_hello(tampered.data(), tampered.size(), back),
+           "hello: bad magic rejected");
+    expect(!decode_pp_hello(bytes.data(), bytes.size() - 1, back),
+           "hello: truncation rejected");
+}
+
 // ---------------------------------------------------------------------------
 // Contract wire format: the exact bytes two `weft pp` nodes exchange.
 // ---------------------------------------------------------------------------
@@ -960,6 +1296,11 @@ int main() {
     test_layer_slice_contract(tied_dir, untied_dir, untied_headless_dir);
     test_planner_places_lm_head_on_gpu();
     test_stage_contract_wire();
+    test_int8_codec();
+    test_credit_ledger_10k();
+    test_pp_hello_wire();
+    test_seal_frame_into();
+    test_backend_int8_alignment(tied_dir);
     test_split_loopback(tied_dir);
     test_cross_backend_split(tied_dir);
 

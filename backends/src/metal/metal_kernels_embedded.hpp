@@ -1,6 +1,6 @@
 #pragma once
 // Auto-generated from backends/src/metal/metal_kernels.metal by scripts/embed_metal_kernels.py
-// SHA-256: 79db7c9893895bddc91bfda9689ac460cf7026ee9472fe0eb70c7100f92f3cec
+// SHA-256: b91acf0da47a7e06e4cc39b43d2fe233cd833f8fef86e80220aa41a11a4038e0
 
 #include <string>
 
@@ -1549,6 +1549,77 @@ kernel void udf_spec_greedy_verify_stage2(device const SampleCandidate* partials
         if (lane == 0u) {
             out_tokens[row_id] = (g_min < int(p.vocab)) ? g_min : 0;
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 12. Threshold-adaptive INT8 activation codec (per-token symmetric, FP16 scale)
+// -----------------------------------------------------------------------------
+struct Int8CodecParams {
+    uint rows;
+    uint hidden;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void udf_quantize_int8_per_token(device const half* src [[buffer(0)]],
+                                        device uchar* wire [[buffer(1)]],
+                                        constant Int8CodecParams& p [[buffer(2)]],
+                                        uint row [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    if (row >= p.rows) return;
+    threadgroup float smax[256];
+    threadgroup float sscale;
+    const ulong base = ulong(row) * p.hidden;
+    float m = 0.0f;
+    for (uint c = tid; c < p.hidden; c += 256) {
+        m = max(m, fabs(float(src[base + c])));
+    }
+    smax[tid] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) smax[tid] = max(smax[tid], smax[tid + stride]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device uchar* out = wire + ulong(row) * (p.hidden + 2);
+    if (tid == 0) {
+        const half scale = half(smax[0] / 127.0f);
+        sscale = float(scale);
+        const ushort bits = as_type<ushort>(scale);
+        out[0] = uchar(bits & 0xFF);
+        out[1] = uchar(bits >> 8);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = sscale;
+    device char* q = (device char*)(out + 2);
+    if (!(scale > 0.0f)) {
+        for (uint c = tid; c < p.hidden; c += 256) q[c] = 0;
+        return;
+    }
+    const float inv = 1.0f / scale;
+    for (uint c = tid; c < p.hidden; c += 256) {
+        int v = int(rint(float(src[base + c]) * inv));
+        v = clamp(v, -127, 127);
+        q[c] = char(v);
+    }
+}
+
+kernel void udf_dequantize_int8_per_token(device const uchar* wire [[buffer(0)]],
+                                          device half* dst_hidden [[buffer(1)]],
+                                          device half* dst_residual [[buffer(2)]],
+                                          constant Int8CodecParams& p [[buffer(3)]],
+                                          uint row [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    if (row >= p.rows) return;
+    const device uchar* in = wire + ulong(row) * (p.hidden + 2);
+    const ushort bits = ushort(in[0] | (ushort(in[1]) << 8));
+    const float scale = float(as_type<half>(bits));
+    const device char* q = (const device char*)(in + 2);
+    const ulong off = ulong(row) * p.hidden;
+    for (uint c = tid; c < p.hidden; c += 256) {
+        const half v = half(float(q[c]) * scale);
+        dst_hidden[off + c] = v;
+        dst_residual[off + c] = v;
     }
 }
 )UDF_METAL_SRC";

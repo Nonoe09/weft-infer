@@ -143,6 +143,21 @@ public:
         return Status::NotSupported("Stage split import not implemented on this backend");
     }
 
+    /// Threshold-adaptive INT8 codec for large frames. The wire row is
+    /// [u16 FP16 scale][int8 x hidden]; core/activation_codec is the reference and
+    /// the device kernels reproduce it element for element.
+    [[nodiscard]] virtual bool supports_int8_codec() const noexcept { return false; }
+    virtual Status export_residual_int8(const void* /*residual*/, void* /*dst_wire*/,
+                                        std::uint32_t /*num_tokens*/,
+                                        std::uint32_t /*hidden_size*/) {
+        return Status::NotSupported("INT8 stage split not implemented on this backend");
+    }
+    virtual Status import_residual_int8(const void* /*src_wire*/, void* /*hidden*/,
+                                        void* /*residual*/, std::uint32_t /*num_tokens*/,
+                                        std::uint32_t /*hidden_size*/) {
+        return Status::NotSupported("INT8 stage split import not implemented on this backend");
+    }
+
     virtual Status rmsnorm_residual(const void* x,
                                     void* residual_io,
                                     const DeviceSlice& weight,
@@ -303,6 +318,16 @@ public:
     void set_stage_mode(StageMode mode) noexcept { stage_mode_ = mode; }
     [[nodiscard]] StageMode stage_mode() const noexcept { return stage_mode_; }
 
+    /// Activation codec at the stage boundary. FP16 is the lossless default; INT8
+    /// is the threshold-adaptive path chosen by `weft pp` for large frames.
+    enum class StageActivationCodec : std::uint8_t { Fp16 = 0, Int8 = 1 };
+    void set_stage_activation_codec(StageActivationCodec codec) noexcept {
+        stage_codec_ = codec;
+    }
+    [[nodiscard]] StageActivationCodec stage_activation_codec() const noexcept {
+        return stage_codec_;
+    }
+
     Status step(const StepBatchInput& input,
                 const SamplingParams& sampling,
                 StepBatchOutput& output);
@@ -360,6 +385,7 @@ public:
 
 private:
     StageMode stage_mode_ = StageMode::Full;
+    StageActivationCodec stage_codec_ = StageActivationCodec::Fp16;
     template <typename T = std::uint8_t>
     [[nodiscard]] T* scratch_ptr(std::size_t offset) noexcept {
         return reinterpret_cast<T*>(scratch_storage_.data() + offset);
