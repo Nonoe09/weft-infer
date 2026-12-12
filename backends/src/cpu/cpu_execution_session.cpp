@@ -833,6 +833,41 @@ public:
         return core::Status::Ok();
     }
 
+
+    core::Status export_residual_f16(const void* residual, void* dst_host,
+                                     std::uint32_t num_tokens,
+                                     std::uint32_t hidden_size) override {
+        if (!residual || !dst_host || num_tokens == 0U || hidden_size == 0U) {
+            return core::Status::InvalidArgument("Invalid CPU split export args");
+        }
+        // CPU activations are FP32; the wire format is row-major FP16.
+        const auto* src = static_cast<const float*>(residual);
+        auto* dst = static_cast<std::uint16_t*>(dst_host);
+        const std::size_t n = static_cast<std::size_t>(num_tokens) * hidden_size;
+        for (std::size_t i = 0; i < n; ++i) dst[i] = f32_to_fp16_bits(src[i]);
+        return core::Status::Ok();
+    }
+
+    core::Status import_residual_f16(const void* src_host, void* hidden, void* residual,
+                                     std::uint32_t num_tokens,
+                                     std::uint32_t hidden_size) override {
+        if (!src_host || !hidden || !residual || num_tokens == 0U || hidden_size == 0U) {
+            return core::Status::InvalidArgument("Invalid CPU split import args");
+        }
+        const auto* src = static_cast<const std::uint16_t*>(src_host);
+        auto* h = static_cast<float*>(hidden);
+        auto* r = static_cast<float*>(residual);
+        const std::size_t n = static_cast<std::size_t>(num_tokens) * hidden_size;
+        // Both entry points get the same values: layer 0 must start from the
+        // embedding-equivalent state exactly once.
+        for (std::size_t i = 0; i < n; ++i) {
+            const float v = fp16_bits_to_f32(src[i]);
+            h[i] = v;
+            r[i] = v;
+        }
+        return core::Status::Ok();
+    }
+
     core::Status rmsnorm_residual(const void* x_ptr,
                                   void* residual_io_ptr,
                                   const core::DeviceSlice& weight,
