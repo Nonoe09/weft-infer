@@ -369,9 +369,9 @@ Status HfModelLoader::open(const std::string& model_dir) {
         config_.use_qkv_bias = (weights_.find_tensor(p0 + "q_proj.bias") != nullptr);
         config_.use_qk_norm = (weights_.find_tensor(p0 + "q_norm.weight") != nullptr &&
                                weights_.find_tensor(p0 + "k_norm.weight") != nullptr);
-        if (weights_.find_tensor("lm_head.weight") == nullptr) {
-            config_.tie_word_embeddings = true;
-        }
+        // `tie_word_embeddings` is authoritative: an untied model that ships no
+        // lm_head.weight is a broken checkpoint, never a silently tied one.
+        // apply_layer_slice() and the backends reject it explicitly.
         if (config_.arch == ModelArchKind::SparseMoE &&
             weights_.find_tensor("model.layers.0.mlp.shared_expert.gate_proj.qweight") == nullptr) {
             config_.shared_expert_intermediate_size = 0;
@@ -398,9 +398,9 @@ Status HfModelLoader::apply_layer_slice(const LayerSliceSpec& spec) {
     if (load_lm_head) {
         if (have_lm_head) {
             // Untied model with an explicit head: nothing else to fetch.
-        } else if (config_.tie_word_embeddings || have_embed) {
-            // Tied (or untied but head-less) model: the shared table must be
-            // materialised on this stage or lm_head would have no weights at all.
+        } else if (config_.tie_word_embeddings) {
+            // Tied model: the shared table must be materialised on this stage or
+            // lm_head would have no weights at all.
             if (!have_embed) {
                 return Status::NotFound(
                     "lm_head requested but neither lm_head.weight nor "
@@ -418,7 +418,7 @@ Status HfModelLoader::apply_layer_slice(const LayerSliceSpec& spec) {
     }
 
     const std::uint32_t local_layers = spec.stage_end - spec.stage_begin;
-    weights_.set_layer_slice(spec.stage_begin, local_layers);
+    weights_.set_layer_slice(spec.stage_begin, local_layers, load_embed, load_lm_head);
     // Backends size their arenas / KV plans from num_hidden_layers, so it must
     // report the local count or a stage would reserve memory for foreign layers.
     config_.num_hidden_layers = local_layers;

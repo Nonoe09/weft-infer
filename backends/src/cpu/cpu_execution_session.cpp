@@ -576,19 +576,34 @@ public:
             return core::Status::Ok();
         };
 
-        if (auto st = add_fp16_slice("model.embed_tokens.weight", handles_.embed_tokens);
-            !st.ok()) {
-            return st;
-        }
-        if (auto st = add_float_slice("model.norm.weight", handles_.final_norm_w); !st.ok()) {
-            return st;
-        }
-        if (!cfg.tie_word_embeddings && loader.find_tensor("lm_head.weight") != nullptr) {
-            if (auto st = add_fp16_slice("lm_head.weight", handles_.lm_head_w); !st.ok()) {
+        // Stage roles: a head stage never reaches final norm / lm_head, a tail
+        // stage never embeds tokens. Skipping those tensors is what makes the
+        // sliced footprint strictly smaller than the whole model.
+        if (loader.wants_embed()) {
+            if (auto st = add_fp16_slice("model.embed_tokens.weight", handles_.embed_tokens);
+                !st.ok()) {
                 return st;
             }
-        } else {
-            handles_.lm_head_w = handles_.embed_tokens;
+        }
+        if (loader.wants_lm_head()) {
+            if (auto st = add_float_slice("model.norm.weight", handles_.final_norm_w); !st.ok()) {
+                return st;
+            }
+            if (!cfg.tie_word_embeddings) {
+                if (loader.find_tensor("lm_head.weight") == nullptr) {
+                    return core::Status::NotFound(
+                        "Untied model is missing lm_head.weight; refusing to alias embeddings");
+                }
+                if (auto st = add_fp16_slice("lm_head.weight", handles_.lm_head_w); !st.ok()) {
+                    return st;
+                }
+            } else {
+                // Tied models share the embedding table; no second copy is allocated.
+                if (!handles_.embed_tokens.ptr) {
+                    return core::Status::NotFound("Tied lm_head needs model.embed_tokens.weight");
+                }
+                handles_.lm_head_w = handles_.embed_tokens;
+            }
         }
 
         // Single decode step reads 1 FP16 embedding row + final_norm + full FP16 lm_head.

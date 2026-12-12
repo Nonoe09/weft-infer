@@ -103,11 +103,24 @@ public:
     [[nodiscard]] virtual std::size_t activation_elem_bytes() const noexcept = 0;
     [[nodiscard]] virtual bool manages_own_kv_pool() const noexcept { return false; }
 
+    /// The engine's host scratch arena. Backends that map host pointers to device
+    /// scratch offsets (CUDA) need the base before any partial-stage export/import,
+    /// and a head-only/tail-only stage never goes through embedding_lookup to learn
+    /// it. Every other backend ignores this.
+    virtual void bind_host_scratch(const void* /*base*/) noexcept {}
+
     /// Optional scheduling hint: this step is batch-decode shaped with exactly
     /// `num_tokens` query rows (an AR decode token or a speculative verification
     /// window of `m + 1` candidates), so backends may pick a bucketed fast path
     /// (e.g. a captured CUDA Graph). Chunked prefill steps never call this.
     virtual void hint_decode_step(std::uint32_t /*num_tokens*/) noexcept {}
+
+    /// Marks the start of a pipeline step on backends that keep per-step state
+    /// (CUDA). A full/head stage reaches this through embedding_lookup; a tail
+    /// stage injects activations instead, so the graph calls this explicitly.
+    virtual Status begin_step(std::uint32_t /*num_tokens*/, const void* /*host_scratch*/) {
+        return Status::Ok();
+    }
 
     virtual Status embedding_lookup(const DeviceSlice& embed_table,
                                     const std::int32_t* token_ids,

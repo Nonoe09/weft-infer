@@ -526,6 +526,34 @@ public:
     std::size_t activation_elem_bytes() const noexcept override { return sizeof(std::uint16_t); }
     bool manages_own_kv_pool() const noexcept override { return true; }
 
+    /// Opens a step for a tail stage, which never calls embedding_lookup.
+    core::Status begin_step(std::uint32_t num_tokens, const void* host_scratch) override {
+        if (!device_ready_ || !d_scratch_) {
+            return core::Status::NotSupported("CudaExecutionSession not initialized");
+        }
+        if (num_tokens == 0 || num_tokens > scratch_plan_.max_tokens) {
+            return core::Status::InvalidArgument("num_tokens exceeds CUDA scratchpad capacity");
+        }
+        abort_active_step();
+        if (host_scratch) host_scratch_base_ = static_cast<const std::uint8_t*>(host_scratch);
+        step_active_ = true;
+        ++hetero_step_id_;
+        if (tiered_kv_.active) {
+            ++tiered_kv_.step_id;
+        }
+        step_num_tokens_ = num_tokens;
+        // Activations are injected directly, so there is no embedding to mirror.
+        pending_embed_residual_mirror_ = false;
+        cur_layer_idx_ = 0;
+        kv_meta_copied_this_step_ = false;
+        pending_fuse_.reset();
+        return core::Status::Ok();
+    }
+
+    void bind_host_scratch(const void* base) noexcept override {
+        if (base) host_scratch_base_ = static_cast<const std::uint8_t*>(base);
+    }
+
     core::Status swap_out_kv_blocks(std::uint32_t seq_slot,
                                     std::uint32_t start_block,
                                     std::uint32_t end_block) override {
@@ -699,19 +727,33 @@ public:
         }
 
         // 2. Upload embeddings / tied lm_head and final norm via 64 MiB pinned staging ring.
-        if (auto st = load_fp16_slice(loader, "model.embed_tokens.weight", handles_.embed_tokens);
-            !st.ok()) {
-            return st;
-        }
-        if (auto st = load_f32_slice("model.norm.weight", handles_.final_norm_w); !st.ok()) {
-            return st;
-        }
-        if (!cfg.tie_word_embeddings && loader.find_tensor("lm_head.weight") != nullptr) {
-            if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w); !st.ok()) {
+        // A head stage owns no final norm / lm_head and a tail stage owns no
+        // embedding table; skipping them here keeps the sliced VRAM footprint
+        // strictly below the whole model instead of reserving foreign weights.
+        if (loader.wants_embed()) {
+            if (auto st = load_fp16_slice(loader, "model.embed_tokens.weight", handles_.embed_tokens);
+                !st.ok()) {
                 return st;
             }
-        } else {
-            handles_.lm_head_w = handles_.embed_tokens;
+        }
+        if (loader.wants_lm_head()) {
+            if (auto st = load_f32_slice("model.norm.weight", handles_.final_norm_w); !st.ok()) {
+                return st;
+            }
+            if (!cfg.tie_word_embeddings) {
+                if (loader.find_tensor("lm_head.weight") == nullptr) {
+                    return core::Status::NotFound(
+                        "Untied model is missing lm_head.weight; refusing to alias embeddings");
+                }
+                if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w); !st.ok()) {
+                    return st;
+                }
+            } else {
+                if (!handles_.embed_tokens.ptr) {
+                    return core::Status::NotFound("Tied lm_head needs model.embed_tokens.weight");
+                }
+                handles_.lm_head_w = handles_.embed_tokens;
+            }
         }
 
         stats_.active_decode_weight_bytes =

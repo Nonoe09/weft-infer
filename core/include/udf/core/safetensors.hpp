@@ -48,12 +48,23 @@ public:
     /// Present `model.layers.<i>.*` as local layer `i` for the slice
     /// `[global_begin, global_begin + count)`. Lets a stage load only its own
     /// layers while backends keep addressing them as 0..count-1.
-    void set_layer_slice(std::uint32_t global_begin, std::uint32_t count) noexcept {
+    ///
+    /// `want_embed` / `want_lm_head` carry the resolved stage roles (including the
+    /// tie_word_embeddings fallback) so a backend can skip materialising tensors the
+    /// stage will never execute: a head stage has no final norm / lm_head, a tail
+    /// stage has no embedding lookup. They default to true, keeping every existing
+    /// caller's whole-model behaviour byte-identical.
+    void set_layer_slice(std::uint32_t global_begin, std::uint32_t count,
+                         bool want_embed = true, bool want_lm_head = true) noexcept {
         layer_slice_begin_ = global_begin;
         layer_slice_count_ = count;
+        want_embed_ = want_embed;
+        want_lm_head_ = want_lm_head;
     }
     [[nodiscard]] std::uint32_t layer_slice_begin() const noexcept { return layer_slice_begin_; }
     [[nodiscard]] std::uint32_t layer_slice_count() const noexcept { return layer_slice_count_; }
+    [[nodiscard]] bool wants_embed() const noexcept { return want_embed_; }
+    [[nodiscard]] bool wants_lm_head() const noexcept { return want_lm_head_; }
     void release_shard_pages(std::uint64_t shard_index, std::size_t offset, std::size_t len) const;
 
 private:
@@ -66,6 +77,8 @@ private:
     std::unordered_map<std::string, std::size_t> name_to_idx_;
     std::uint32_t layer_slice_begin_ = 0;
     std::uint32_t layer_slice_count_ = 0;  // 0 = no slicing
+    bool want_embed_ = true;
+    bool want_lm_head_ = true;
 };
 
 /// Unpacks AWQ INT32 qweight [K, N/8] (order [0,2,4,6,1,3,5,7]) into row-major [N, K/2] nibbles.

@@ -41,6 +41,7 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
     }
 
     scratch_storage_.assign(scratch_plan_.total_bytes, 0);
+    executor_->bind_host_scratch(scratch_storage_.data());
     if (executor_->manages_own_kv_pool()) {
         // Executor backs KV cache directly inside VRAM Arena / tiered manager; keep tiny per-layer
         // sentinel offsets instead of allocating unused multi-GB host arrays on 64K-128K contexts.
@@ -75,9 +76,11 @@ Status MvpEngine::step(const StepBatchInput& input,
     }
     if (input.num_tokens == 0 || input.num_tokens > scratch_plan_.max_tokens ||
         input.num_seqs == 0 || input.num_seqs > scratch_plan_.max_seqs ||
-        !input.token_ids || !input.positions || !input.token_seq_slots ||
+        (!input.token_ids && stage_mode_ != StageMode::Tail) || !input.positions ||
+        !input.token_seq_slots ||
         !input.last_token_indices || !input.active_seq_slots ||
-        (!input.return_all_logits && !output.sampled_token_ids)) {
+        (!input.return_all_logits && stage_mode_ != StageMode::Head &&
+         !output.sampled_token_ids)) {
         return Status::InvalidArgument("Invalid StepBatchInput or StepBatchOutput");
     }
 
@@ -125,6 +128,11 @@ Status MvpEngine::step(const StepBatchInput& input,
         // stream into both entry points so layer 0 starts from exactly that state.
         if (!input.stage_activation) {
             return Status::InvalidArgument("Tail stage requires an activation block");
+        }
+        // Tail stages bypass embedding_lookup, which is where backends that keep
+        // per-step state normally open a step.
+        if (auto st = executor_->begin_step(input.num_tokens, scratch_storage_.data()); !st.ok()) {
+            return st;
         }
         if (auto st = executor_->import_residual_f16(input.stage_activation, hidden, residual,
                                                     input.num_tokens, cfg_.hidden_size);

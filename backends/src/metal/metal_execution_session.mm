@@ -608,21 +608,36 @@ public:
             }
 
             // 2. Load embeddings & tied LM head as unified FP16 shared MTLBuffer.
-            if (auto st = load_fp16_slice(loader, "model.embed_tokens.weight", handles_.embed_tokens);
-                !st.ok()) {
-                return st;
-            }
-            if (auto st = load_f32_slice("model.norm.weight", handles_.final_norm_w);
-                !st.ok()) {
-                return st;
-            }
-            if (!cfg.tie_word_embeddings && loader.find_tensor("lm_head.weight") != nullptr) {
-                if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w);
+            // Stage roles are honoured: a head stage skips final norm / lm_head,
+            // a tail stage skips the embedding table (unless tied, where the
+            // shared table backs lm_head).
+            if (loader.wants_embed()) {
+                if (auto st = load_fp16_slice(loader, "model.embed_tokens.weight", handles_.embed_tokens);
                     !st.ok()) {
                     return st;
                 }
-            } else {
-                handles_.lm_head_w = handles_.embed_tokens;
+            }
+            if (loader.wants_lm_head()) {
+                if (auto st = load_f32_slice("model.norm.weight", handles_.final_norm_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (!cfg.tie_word_embeddings) {
+                    if (loader.find_tensor("lm_head.weight") == nullptr) {
+                        return core::Status::NotFound(
+                            "Untied model is missing lm_head.weight; refusing to alias embeddings");
+                    }
+                    if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w);
+                        !st.ok()) {
+                        return st;
+                    }
+                } else {
+                    if (!handles_.embed_tokens.ptr) {
+                        return core::Status::NotFound(
+                            "Tied lm_head needs model.embed_tokens.weight");
+                    }
+                    handles_.lm_head_w = handles_.embed_tokens;
+                }
             }
 
             stats_.active_decode_weight_bytes =
