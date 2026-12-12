@@ -1373,6 +1373,74 @@ kernel void udf_spec_decide(device const float* target [[buffer(0)]],
     if (!(p.greedy && p.mode == 0)) result->probability = target[chosen];
 }
 
+
+// -----------------------------------------------------------------------------
+// Parallel greedy confidence statistics.
+// A verification/draft snapshot must report exp(max)/sum(exp) without a
+// single-threaded 151k-element scan. `sort_width` carries the chunk count and
+// `sort_stride` the chunk size (these fields are unused on the greedy path).
+// -----------------------------------------------------------------------------
+kernel void udf_spec_greedy_stats_best(device const SampleCandidate* work [[buffer(0)]],
+                                       device SampleCandidate* partials [[buffer(1)]],
+                                       device float* probabilities [[buffer(2)]],
+                                       constant SpecParams& p [[buffer(3)]],
+                                       uint tg [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup SampleCandidate sh[256];
+    const uint begin = tg * p.sort_stride;
+    const uint end = min(begin + p.sort_stride, p.vocab);
+    SampleCandidate best{-INFINITY, 0x7fffffff};
+    for (uint i = begin + tid; i < end; i += 256u) {
+        probabilities[i] = 0.0f;
+        if (spec_before(work[i], best)) best = work[i];
+    }
+    sh[tid] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride; stride >>= 1) {
+        if (tid < stride && spec_before(sh[tid + stride], sh[tid])) sh[tid] = sh[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) partials[tg] = sh[0];
+}
+kernel void udf_spec_greedy_stats_max(device SampleCandidate* partials [[buffer(0)]],
+                                      constant SpecParams& p [[buffer(1)]]) {
+    SampleCandidate best{-INFINITY, 0x7fffffff};
+    for (uint i = 0u; i < p.sort_width; ++i)
+        if (spec_before(partials[i], best)) best = partials[i];
+    partials[p.sort_width] = best;
+}
+kernel void udf_spec_greedy_stats_sum(device const SampleCandidate* work [[buffer(0)]],
+                                      device SampleCandidate* partials [[buffer(1)]],
+                                      constant SpecParams& p [[buffer(2)]],
+                                      uint tg [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[256];
+    const SampleCandidate top = partials[p.sort_width];
+    const uint begin = tg * p.sort_stride;
+    const uint end = min(begin + p.sort_stride, p.vocab);
+    float local = 0.0f;
+    for (uint i = begin + tid; i < end; i += 256u) {
+        local += isinf(top.val) ? float(work[i].val == top.val) : exp(work[i].val - top.val);
+    }
+    sh[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride; stride >>= 1) {
+        if (tid < stride) sh[tid] += sh[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) partials[tg].val = sh[0];
+}
+kernel void udf_spec_greedy_stats_final(device SampleCandidate* partials [[buffer(0)]],
+                                        device float* probabilities [[buffer(1)]],
+                                        device SpecResult* result [[buffer(2)]],
+                                        constant SpecParams& p [[buffer(3)]]) {
+    const SampleCandidate top = partials[p.sort_width];
+    float total = 0.0f;
+    for (uint i = 0u; i < p.sort_width; ++i) total += partials[i].val;
+    probabilities[top.idx] = 1.0f;
+    result->probability = total > 0.0f ? 1.0f / total : 0.0f;
+    result->token = top.idx;
+}
 // Batched greedy verification: all rows reduce on device in one submission.
 struct GreedyVerifyParams {
     uint vocab, row_stride, rows, stages;

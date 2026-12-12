@@ -28,6 +28,7 @@
 
 namespace udf::backends {
 
+
 namespace {
 
 constexpr std::size_t align_up(std::size_t val, std::size_t align) noexcept {
@@ -646,6 +647,7 @@ public:
         d_spec_workspace_.keys_out = static_cast<float*>(alloc_device_bytes(partial_row_bytes));
         d_spec_workspace_.ids_in = static_cast<std::int32_t*>(alloc_device_bytes(row_bytes));
         d_spec_workspace_.ids_out = static_cast<std::int32_t*>(alloc_device_bytes(partial_row_bytes));
+        d_spec_workspace_.conf_sums = static_cast<float*>(alloc_device_bytes(partial_row_bytes));
         d_spec_workspace_.sort_bytes = cuda_kernels::speculative_sort_scratch_bytes(cfg_.vocab_size);
         d_spec_workspace_.sort_temp = alloc_device_bytes(d_spec_workspace_.sort_bytes);
         d_spec_drafts_ = static_cast<const float**>(alloc_device_bytes(6U * sizeof(float*)));
@@ -653,7 +655,7 @@ public:
         d_spec_result_ = static_cast<cuda_kernels::CudaSpecResult*>(
             alloc_device_bytes(sizeof(cuda_kernels::CudaSpecResult)));
         if (!d_spec_probabilities_ || !d_spec_workspace_.keys_in || !d_spec_workspace_.keys_out ||
-            !d_spec_workspace_.ids_in || !d_spec_workspace_.ids_out ||
+            !d_spec_workspace_.ids_in || !d_spec_workspace_.ids_out || !d_spec_workspace_.conf_sums ||
             !d_spec_workspace_.sort_temp || !d_spec_drafts_ || !d_spec_ids_ || !d_spec_result_) {
             return core::Status::NotSupported("CUDA speculative scratch exceeds VRAM budget");
         }
@@ -1228,7 +1230,7 @@ public:
                                 h->d_w_u32, h->d_scales_f16, h->d_qzeros_u8, h->d_bias_f32,
                                 d_scratch_ + x_off, d_scratch_ + pending_fuse_.y0_off,
                                 d_scratch_ + pending_fuse_.y1_off, nullptr, mp, stream_);
-                            pending_fuse_.reset();
+                                            pending_fuse_.reset();
                         }
                         return core::Status::Ok();
                     }
@@ -2228,18 +2230,30 @@ public:
         // Finalize Body CUDA Graph boundary before Head starts.
         if (capturing_body_) {
             cudaGraph_t raw_graph = nullptr;
-            if (cudaStreamEndCapture(stream_, &raw_graph) == cudaSuccess && raw_graph != nullptr) {
+            const cudaError_t body_end = cudaStreamEndCapture(stream_, &raw_graph);
+            capturing_body_ = false;
+            if (body_end != cudaSuccess) {
+                if (raw_graph) cudaGraphDestroy(raw_graph);
+                return abort_with(core::Status::InternalError(
+                    std::string("CUDA body graph capture failed: ") + cudaGetErrorString(body_end)));
+            }
+            if (raw_graph != nullptr) {
                 cudaGraphExec_t exec = nullptr;
                 if (cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0) == cudaSuccess) {
                     graph_body_[body_bucket_] = exec;
-                    cudaGraphLaunch(exec, stream_);
+                    const cudaError_t gl = cudaGraphLaunch(exec, stream_);
+                    if (gl != cudaSuccess)
+                        return abort_with(core::Status::InternalError(
+                            std::string("CUDA body graph launch failed: ") + cudaGetErrorString(gl)));
                 }
                 cudaGraphDestroy(raw_graph);
             }
-            capturing_body_ = false;
         } else if (replaying_body_) {
             replaying_body_ = false;
-            cudaGraphLaunch(graph_body_[body_bucket_], stream_);
+            const cudaError_t gl = cudaGraphLaunch(graph_body_[body_bucket_], stream_);
+            if (gl != cudaSuccess)
+                return abort_with(core::Status::InternalError(
+                    std::string("CUDA body graph replay failed: ") + cudaGetErrorString(gl)));
         }
 
         const std::size_t idx_b = static_cast<std::size_t>(num_rows) * sizeof(std::int32_t);
@@ -2252,8 +2266,13 @@ public:
                 replaying_head_ = true;
                 return core::Status::Ok();
             }
-            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            const cudaError_t hb = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+            if (hb == cudaSuccess) {
                 capturing_head_ = true;
+            } else {
+                // Head capture is an optional optimization; fall back to eager execution
+                // instead of leaving a sticky CUDA error for the next launch.
+                (void)cudaGetLastError();
             }
         }
 
@@ -2484,8 +2503,9 @@ public:
 
             if (capturing_head_) {
                 cudaGraph_t raw_graph = nullptr;
-                if (cudaStreamEndCapture(stream_, &raw_graph) == cudaSuccess &&
-                    raw_graph != nullptr) {
+                const cudaError_t head_end = cudaStreamEndCapture(stream_, &raw_graph);
+                if (head_end != cudaSuccess) (void)cudaGetLastError();
+                if (head_end == cudaSuccess && raw_graph != nullptr) {
                     cudaGraphExec_t exec = nullptr;
                     if (cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0) == cudaSuccess) {
                         graph_head_[step_num_tokens_][head_seqs_] = exec;
@@ -2545,16 +2565,28 @@ public:
         }
         spec_snapshots_[snapshot_slot].vocab = active_vocab;
         auto* probabilities = static_cast<float*>(spec_snapshots_[snapshot_slot].probabilities);
-        cuda_kernels::launch_spec_distribution(reinterpret_cast<const float*>(d_scratch_ + offset) +
-            static_cast<std::size_t>(row) * vocab, probabilities, active_vocab,
-            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off), history_len,
-            params.temperature, params.top_k, params.top_p, params.repetition_penalty, d_spec_workspace_, stream_);
-        cuda_kernels::launch_spec_sample(probabilities, d_spec_workspace_.keys_in, active_vocab, params.temperature <= 0.0f, rng,
-                                        d_spec_result_, stream_);
+        const float* row_logits = reinterpret_cast<const float*>(d_scratch_ + offset) +
+            static_cast<std::size_t>(row) * vocab;
+        if (params.temperature <= 0.0f) {
+            // Parallel argmax + parallel exp-sum: never scan the vocabulary on one thread.
+            cuda_kernels::launch_spec_greedy_distribution(
+                row_logits, probabilities, active_vocab,
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
+                history_len, params.repetition_penalty, d_spec_workspace_, d_spec_result_, stream_);
+        } else {
+            cuda_kernels::launch_spec_distribution(
+                row_logits, probabilities, active_vocab,
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
+                history_len, params.temperature, params.top_k, params.top_p,
+                params.repetition_penalty, d_spec_workspace_, stream_);
+            cuda_kernels::launch_spec_sample(probabilities, d_spec_workspace_.keys_in,
+                                             active_vocab, false, rng, d_spec_result_, stream_);
+        }
         cuda_kernels::CudaSpecResult result{};
         if (auto st = read_speculative_result(result); !st.ok()) return st;
         sampled_id = result.token;
         sampled_probability = result.probability;
+        if (params.temperature <= 0.0f) result.rng = rng; // greedy consumes no randomness
         rng = result.rng;
         out = {&spec_snapshots_[snapshot_slot], sizeof(SpeculativeDistribution)};
         return core::Status::Ok();

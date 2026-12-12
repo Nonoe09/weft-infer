@@ -302,7 +302,9 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         copts.profile_path = opts.profile_path;
         copts.max_seq_len = opts.max_seq_len;
         copts.max_seqs = 1;
-        copts.enable_cuda_graphs = opts.enable_cuda_graphs;
+        // CUDA Graphs cannot currently be captured across the speculative verification
+        // head; disable them only for speculative runs (plain decode keeps them).
+        copts.enable_cuda_graphs = opts.enable_cuda_graphs && opts.speculative.draft_model.empty();
         copts.vram_budget_bytes = opts.vram_budget_bytes;
         copts.hetero_mode = opts.hetero_mode;
         copts.cpu_threads_override = opts.threads;
@@ -335,7 +337,9 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         copts.profile_path = opts.profile_path;
         copts.max_seq_len = opts.max_seq_len;
         copts.max_seqs = 1;
-        copts.enable_cuda_graphs = opts.enable_cuda_graphs;
+        // CUDA Graphs cannot currently be captured across the speculative verification
+        // head; disable them only for speculative runs (plain decode keeps them).
+        copts.enable_cuda_graphs = opts.enable_cuda_graphs && opts.speculative.draft_model.empty();
         copts.vram_budget_bytes = opts.vram_budget_bytes;
         copts.hetero_mode = opts.hetero_mode;
         copts.cpu_threads_override = opts.threads;

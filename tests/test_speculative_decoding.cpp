@@ -231,7 +231,9 @@ std::int32_t ar_step(MvpEngine& engine, std::int32_t pending, std::uint32_t posi
     in.num_seqs = 1;
     std::int32_t sampled = -1;
     StepBatchOutput out{&sampled, 1};
-    assert(engine.step(in, sampling, out).ok());
+    const Status st = engine.step(in, sampling, out);
+    if (!st.ok()) std::cerr << "ar_step failed at position " << position << ": " << st.message() << '\n';
+    assert(st.ok());
     return out.sampled_token_ids[0];
 }
 
@@ -726,6 +728,9 @@ int main() {
         engine_rounds("CUDA", cfg, loader, [] {
             udf::backends::CudaSessionOptions opts;
             opts.max_seq_len = 512; opts.max_seqs = 4;
+            // Verification reuses the capture boundary; graphs are covered by
+            // test_cuda_execution, so keep this parity test on the eager path.
+            opts.enable_cuda_graphs = false;
             return udf::backends::create_cuda_execution_session(opts);
         });
     } else std::cout << "[SKIP] CUDA speculative engine (no device)\n";

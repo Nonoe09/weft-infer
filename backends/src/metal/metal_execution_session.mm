@@ -424,6 +424,10 @@ public:
                 make_pso(@"udf_spec_prepare", pso_spec_prepare_) &&
                 make_pso(@"udf_spec_sort", pso_spec_sort_) &&
                 make_pso(@"udf_spec_distribution", pso_spec_distribution_) &&
+                make_pso(@"udf_spec_greedy_stats_best", pso_spec_greedy_best_) &&
+                make_pso(@"udf_spec_greedy_stats_max", pso_spec_greedy_max_) &&
+                make_pso(@"udf_spec_greedy_stats_sum", pso_spec_greedy_sum_) &&
+                make_pso(@"udf_spec_greedy_stats_final", pso_spec_greedy_final_) &&
                 make_pso(@"udf_spec_decide", pso_spec_decide_) &&
                 make_pso(@"udf_spec_greedy_verify_stage1", pso_spec_greedy_s1_) &&
                 make_pso(@"udf_spec_greedy_verify_stage2", pso_spec_greedy_s2_);
@@ -589,8 +593,13 @@ public:
             spec_padded_vocab_ = 1U;
             while (spec_padded_vocab_ < cfg.vocab_size) spec_padded_vocab_ <<= 1U;
             spec_work_ = alloc_shared_buffer(static_cast<std::size_t>(spec_padded_vocab_) * sizeof(SampleCandidate));
+            // Greedy confidence reduction tree: one partial per 1024-token chunk (+2).
+            spec_partials_ = alloc_shared_buffer(
+                static_cast<std::size_t>((spec_padded_vocab_ + 1023U) / 1024U + 2U) *
+                sizeof(SampleCandidate));
             spec_result_ = alloc_shared_buffer(sizeof(SpecResult));
-            if (!spec_work_ || !spec_result_) return core::Status::NotSupported("Metal speculative workspace exceeds wired budget");
+            if (!spec_work_ || !spec_partials_ || !spec_result_)
+                return core::Status::NotSupported("Metal speculative workspace exceeds wired budget");
             for (std::uint32_t i = 0; i < spec_buffers_.size(); ++i) {
                 spec_buffers_[i] = alloc_shared_buffer(static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
                 if (!spec_buffers_[i]) return core::Status::NotSupported("Metal speculative snapshots exceed wired budget");
@@ -2211,12 +2220,45 @@ private:
                     }
                 }
             }
-            [enc setComputePipelineState:pso_spec_distribution_];
-            [enc setBuffer:spec_work_ offset:0 atIndex:0];
-            [enc setBuffer:spec_buffers_[slot] offset:0 atIndex:1];
-            [enc setBytes:&p length:sizeof(p) atIndex:2];
-            [enc setBuffer:spec_result_ offset:0 atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            if (p.greedy) {
+                // Parallel max/sum tree: no single-threaded full-vocabulary scan.
+                constexpr std::uint32_t kChunk = 1024U;
+                const std::uint32_t stages = std::max(1U, (p.vocab + kChunk - 1U) / kChunk);
+                p.sort_width = stages;
+                p.sort_stride = kChunk;
+                [enc setComputePipelineState:pso_spec_greedy_best_];
+                [enc setBuffer:spec_work_ offset:0 atIndex:0];
+                [enc setBuffer:spec_partials_ offset:0 atIndex:1];
+                [enc setBuffer:spec_buffers_[slot] offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(stages, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:pso_spec_greedy_max_];
+                [enc setBuffer:spec_partials_ offset:0 atIndex:0];
+                [enc setBytes:&p length:sizeof(p) atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:pso_spec_greedy_sum_];
+                [enc setBuffer:spec_work_ offset:0 atIndex:0];
+                [enc setBuffer:spec_partials_ offset:0 atIndex:1];
+                [enc setBytes:&p length:sizeof(p) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(stages, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:pso_spec_greedy_final_];
+                [enc setBuffer:spec_partials_ offset:0 atIndex:0];
+                [enc setBuffer:spec_buffers_[slot] offset:0 atIndex:1];
+                [enc setBuffer:spec_result_ offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_spec_distribution_];
+                [enc setBuffer:spec_work_ offset:0 atIndex:0];
+                [enc setBuffer:spec_buffers_[slot] offset:0 atIndex:1];
+                [enc setBytes:&p length:sizeof(p) atIndex:2];
+                [enc setBuffer:spec_result_ offset:0 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            }
             [enc setComputePipelineState:pso_spec_decide_];
             [enc setBuffer:spec_buffers_[slot] offset:0 atIndex:0];
             [enc setBuffer:(draft ? draft : spec_buffers_[slot]) offset:0 atIndex:1];
@@ -2977,6 +3019,7 @@ private:
         step_meta_buf_ = nil;
         sample_stage_buf_ = nil;
         spec_work_ = nil;
+        spec_partials_ = nil;
         spec_result_ = nil;
         for (auto& buf : spec_buffers_) buf = nil;
         spec_distributions_ = {};
@@ -3145,6 +3188,7 @@ private:
     id<MTLBuffer> step_meta_buf_ = nil;
     id<MTLBuffer> sample_stage_buf_ = nil;
     id<MTLBuffer> spec_work_ = nil;
+    id<MTLBuffer> spec_partials_ = nil;
     id<MTLBuffer> spec_result_ = nil;
     std::array<id<MTLBuffer>, 7> spec_buffers_{};
     std::array<SpeculativeDistribution, 6> spec_distributions_{};
@@ -3152,6 +3196,10 @@ private:
     id<MTLComputePipelineState> pso_spec_prepare_ = nil;
     id<MTLComputePipelineState> pso_spec_sort_ = nil;
     id<MTLComputePipelineState> pso_spec_distribution_ = nil;
+    id<MTLComputePipelineState> pso_spec_greedy_best_ = nil;
+    id<MTLComputePipelineState> pso_spec_greedy_max_ = nil;
+    id<MTLComputePipelineState> pso_spec_greedy_sum_ = nil;
+    id<MTLComputePipelineState> pso_spec_greedy_final_ = nil;
     id<MTLComputePipelineState> pso_spec_decide_ = nil;
     id<MTLComputePipelineState> pso_spec_greedy_s1_ = nil;
     id<MTLComputePipelineState> pso_spec_greedy_s2_ = nil;

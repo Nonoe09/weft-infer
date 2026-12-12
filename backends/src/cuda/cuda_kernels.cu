@@ -2,6 +2,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <cub/device/device_radix_sort.cuh>
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
@@ -2437,7 +2438,7 @@ __global__ void spec_greedy_partials(const float* keys, std::uint32_t vocab,
     }
     if (threadIdx.x == 0) { values[blockIdx.x] = best[0]; ids[blockIdx.x] = which[0]; }
 }
-__global__ void spec_greedy_finish(const float* values, const std::int32_t* ids,
+__global__ void spec_greedy_finish(float* values, std::int32_t* ids,
                                    std::uint32_t count, float* probabilities) {
     float best = -CUDART_INF_F;
     std::int32_t id = 0x7fffffff;
@@ -2447,6 +2448,34 @@ __global__ void spec_greedy_finish(const float* values, const std::int32_t* ids,
         }
     }
     probabilities[id] = 1.0f;
+    // Publish the winner for the parallel confidence pass.
+    values[0] = best;
+    ids[0] = id;
+}
+__global__ void spec_greedy_conf_partials(const float* keys, std::uint32_t vocab,
+                                          const float* best_in, float* sums) {
+    __shared__ float sh[256];
+    const float top = *best_in;
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    float local = 0.0f;
+    if (i < vocab) {
+        local = isinf(top) ? static_cast<float>(keys[i] == top) : expf(keys[i] - top);
+    }
+    sh[threadIdx.x] = local;
+    __syncthreads();
+    for (unsigned s = 128; s; s >>= 1) {
+        if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) sums[blockIdx.x] = sh[0];
+}
+__global__ void spec_greedy_conf_finish(const float* sums, std::uint32_t blocks,
+                                        const std::int32_t* token_in, CudaSpecResult* result) {
+    double total = 0.0;
+    for (std::uint32_t i = 0; i < blocks; ++i) total += static_cast<double>(sums[i]);
+    result->accepted = 0U;
+    result->token = *token_in;
+    result->probability = total > 0.0 ? static_cast<float>(1.0 / total) : 0.0f;
 }
 // Both stages process all verification rows in one dispatch apiece.
 __global__ void spec_verify_greedy_partials(const float* logits, std::uint32_t vocab,
@@ -2616,6 +2645,20 @@ void launch_spec_distribution(const float* logits, float* probabilities,
         spec_normalize<<<1, 1, 0, stream>>>(w.keys_out, w.ids_out, probabilities,
             vocab, top_k, top_p, 1.0f / temperature);
     }
+}
+void launch_spec_greedy_distribution(const float* logits, float* probabilities,
+                                     std::uint32_t vocab, const std::int32_t* history,
+                                     std::uint32_t history_len, float repetition_penalty,
+                                     const CudaSpecWorkspace& w, CudaSpecResult* result,
+                                     cudaStream_t stream) {
+    const unsigned blocks = (vocab + 255U) / 256U;
+    spec_prepare<<<blocks, 256, 0, stream>>>(logits, probabilities, w.keys_in, w.ids_in, vocab,
+                                             history, history_len, repetition_penalty);
+    spec_greedy_partials<<<blocks, 256, 0, stream>>>(w.keys_in, vocab, w.keys_out, w.ids_out);
+    spec_greedy_finish<<<1, 1, 0, stream>>>(w.keys_out, w.ids_out, blocks, probabilities);
+    spec_greedy_conf_partials<<<blocks, 256, 0, stream>>>(w.keys_in, vocab, w.keys_out,
+                                                          w.conf_sums);
+    spec_greedy_conf_finish<<<1, 1, 0, stream>>>(w.conf_sums, blocks, w.ids_out, result);
 }
 void launch_spec_sample(const float* p, const float* scores, std::uint32_t vocab, bool greedy,
                         std::uint64_t rng, CudaSpecResult* result, cudaStream_t stream) {

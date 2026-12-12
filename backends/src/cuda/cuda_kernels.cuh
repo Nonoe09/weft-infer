@@ -74,6 +74,7 @@ struct CudaSpecWorkspace {
     float* keys_out;
     std::int32_t* ids_in;
     std::int32_t* ids_out;
+    float* conf_sums;   // per-block exp-sum partials for greedy confidence
     void* sort_temp;
     std::size_t sort_bytes;
 };
@@ -83,6 +84,11 @@ void launch_spec_distribution(const float* logits, float* probabilities,
                               std::uint32_t history_len, float temperature,
                               std::uint32_t top_k, float top_p, float repetition_penalty,
                               const CudaSpecWorkspace& scratch, cudaStream_t stream);
+void launch_spec_greedy_distribution(const float* logits, float* probabilities,
+                                     std::uint32_t vocab, const std::int32_t* history,
+                                     std::uint32_t history_len, float repetition_penalty,
+                                     const CudaSpecWorkspace& scratch, CudaSpecResult* result,
+                                     cudaStream_t stream);
 void launch_spec_sample(const float* probabilities, const float* scores, std::uint32_t vocab,
                         bool greedy, std::uint64_t rng, CudaSpecResult* result,
                         cudaStream_t stream);
