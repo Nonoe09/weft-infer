@@ -174,12 +174,71 @@ void test_core_header_isolation() {
 
 } // namespace
 
+namespace {
+// Real 5A/4B measurements: M3 has a slow lm_head (unified memory) but is cheap to
+// feed a small decode frame; the 3090 is fast per layer and cheap on lm_head.
+void test_pp_exhaustive_oracle() {
+    udf::core::PpNodeCost m3;
+    m3.node_id = "apple-m3";
+    m3.usable_memory_bytes = 10ULL * 1024 * 1024 * 1024;
+    m3.layer_ms = 1.55;          // 0.5B class layer on Metal
+    m3.lm_head_ms = 16.0;        // 1.09 GB head over unified memory
+    m3.vocab_bytes = 311ULL * 1024 * 1024;
+
+    udf::core::PpNodeCost gpu;
+    gpu.node_id = "rtx-3090";
+    gpu.usable_memory_bytes = 22ULL * 1024 * 1024 * 1024;
+    gpu.layer_ms = 0.55;
+    gpu.lm_head_ms = 1.2;        // 1.09 GB at ~700 GB/s
+    gpu.vocab_bytes = 311ULL * 1024 * 1024;
+
+    udf::core::PpLinkCost link;  // 5A measured values
+    link.decode_rtt_ms = 5.5;
+    link.decode_bytes_per_token = 16384.0;
+    link.decode_bw_bytes_per_ms = 1400.0;
+    link.prefill_bytes = 1048576.0;
+    link.prefill_bw_bytes_per_ms = 18000.0;
+
+    const std::uint64_t layer_bytes = 200ULL * 1024 * 1024;
+    for (auto policy : {udf::core::PlacementPolicy::Capacity,
+                        udf::core::PlacementPolicy::Balanced}) {
+        const auto plan = udf::core::plan_two_node_pp_exhaustive(
+            24, layer_bytes, m3, gpu, link, policy);
+        assert(plan.feasible);
+        assert(plan.stages.size() == 2);
+        // lm_head belongs on the fast head node, i.e. the 3090 must be last.
+        assert(plan.stages.back().node_id == "rtx-3090");
+        assert(plan.stages[0].start_layer == 0);
+        assert(plan.stages[0].layer_count + plan.stages[1].layer_count == 24);
+        assert(plan.stages[1].start_layer == plan.stages[0].layer_count);
+        assert(plan.stage0_bytes <= m3.usable_memory_bytes);
+        assert(plan.stage1_bytes <= gpu.usable_memory_bytes);
+    }
+
+    // Forcing the cut must be honoured exactly.
+    const auto forced = udf::core::plan_two_node_pp_exhaustive(
+        24, layer_bytes, m3, gpu, link, udf::core::PlacementPolicy::Capacity, 12);
+    assert(forced.feasible && forced.stages.size() == 2);
+    assert(forced.stages[0].layer_count == 12 && forced.stages[1].layer_count == 12);
+
+    // A stage that cannot hold its layers must be rejected, not silently planned.
+    udf::core::PpNodeCost tiny = m3;
+    tiny.usable_memory_bytes = 100ULL * 1024 * 1024;  // < one layer
+    const auto infeasible = udf::core::plan_two_node_pp_exhaustive(
+        24, layer_bytes, tiny, gpu, link, udf::core::PlacementPolicy::Capacity, 12);
+    assert(!infeasible.feasible);
+}
+}  // namespace
+
 int main() {
     test_json_writer_safety();
     test_roofline_and_crossover();
     test_storage_tier_policy();
+
+
     test_heterogeneous_pp_policies();
     test_profile_validation_and_serialization();
+    test_pp_exhaustive_oracle();
     test_core_header_isolation();
     std::cout << "[PASS] test_core_schema_roofline\n";
     return 0;

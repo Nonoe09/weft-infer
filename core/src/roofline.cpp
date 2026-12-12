@@ -1,3 +1,4 @@
+#include <array>
 #include "udf/core/roofline.hpp"
 
 #include <algorithm>
@@ -103,6 +104,87 @@ RooflineSummary summarize_roofline(const HardwareProfile& profile) noexcept {
         summary.default_pp_policy_hint = "balanced";
     }
     return summary;
+}
+
+
+namespace {
+struct NodeEval {
+    double ms = 0.0;
+    std::uint64_t bytes = 0;
+    bool ok = true;
+};
+
+NodeEval eval_stage(const PpNodeCost& n, std::uint32_t layers, std::uint64_t bytes_per_layer,
+                    bool needs_vocab, bool is_last, const PpLinkCost& link,
+                    std::uint32_t total_layers) {
+    NodeEval e;
+    e.bytes = static_cast<std::uint64_t>(layers) * bytes_per_layer +
+              (needs_vocab ? n.vocab_bytes : 0ULL);
+    e.ok = e.bytes <= n.usable_memory_bytes;
+    e.ms = static_cast<double>(layers) * n.layer_ms;
+    if (is_last) e.ms += n.lm_head_ms + static_cast<double>(total_layers) * 0.0;
+    (void)link;
+    return e;
+}
+}  // namespace
+
+PpPlanCosts plan_two_node_pp_exhaustive(std::uint32_t total_layers,
+                                       std::uint64_t bytes_per_layer,
+                                       const PpNodeCost& a,
+                                       const PpNodeCost& b,
+                                       const PpLinkCost& link,
+                                       PlacementPolicy policy,
+                                       int forced_split) {
+    PpPlanCosts best;
+    if (total_layers == 0 || bytes_per_layer == 0) return best;
+    double best_score = 0.0;
+
+    const std::array<const PpNodeCost*, 2> orderings[2] = {{&a, &b}, {&b, &a}};
+    const int split_lo = forced_split >= 0 ? forced_split : 0;
+    const int split_hi = forced_split >= 0 ? forced_split
+                                          : static_cast<int>(total_layers);
+
+    for (const auto& order : orderings) {
+        for (int s = split_lo; s <= split_hi; ++s) {
+            const std::uint32_t l0 = static_cast<std::uint32_t>(s);
+            const std::uint32_t l1 = total_layers - l0;
+            if (l1 == 0U) continue;  // the last stage must own lm_head + sampling
+
+            const bool tied = order[1]->vocab_bytes > 0 || order[0]->vocab_bytes > 0;
+            auto e0 = eval_stage(*order[0], l0, bytes_per_layer, tied, false, link, total_layers);
+            auto e1 = eval_stage(*order[1], l1, bytes_per_layer, tied, true, link, total_layers);
+            if (!e0.ok || !e1.ok) continue;
+
+            const double stage_ms = link.embed_ms + e0.ms + e1.ms;
+            const double decode_comm =
+                (link.decode_rtt_ms + link.decode_bytes_per_token / link.decode_bw_bytes_per_ms) *
+                (1.0 + link.decode_hmac_ratio);
+            const double prefill_comm =
+                (link.decode_rtt_ms + link.prefill_bytes / link.prefill_bw_bytes_per_ms) *
+                (1.0 + link.prefill_hmac_ratio);
+
+            const double decode_total = stage_ms + decode_comm;
+            const double prefill_total = stage_ms + prefill_comm;
+            // `balanced` prefers plans whose heaviest stage is small once the wire is
+            // already accounted for; `capacity` simply minimises total decode time.
+            const double score = policy == PlacementPolicy::Balanced
+                                     ? decode_total + 0.15 * std::max(e0.ms, e1.ms)
+                                     : decode_total;
+
+            if (!best.feasible || score < best_score) {
+                best.feasible = true;
+                best_score = score;
+                best.decode_ms_per_token = decode_total;
+                best.prefill_ms_per_chunk = prefill_total;
+                best.stage0_bytes = e0.bytes;
+                best.stage1_bytes = e1.bytes;
+                best.stages.clear();
+                best.stages.push_back({order[0]->node_id, 0U, l0});
+                best.stages.push_back({order[1]->node_id, l0, l1});
+            }
+        }
+    }
+    return best;
 }
 
 Result<std::vector<PpStageAssignment>> plan_heterogeneous_pp_layers(
