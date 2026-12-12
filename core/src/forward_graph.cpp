@@ -120,15 +120,28 @@ Status MvpEngine::step(const StepBatchInput& input,
         executor_->hint_decode_step(input.num_tokens);
     }
 
-    if (auto st = executor_->embedding_lookup(
-            weights_.embed_tokens, input.token_ids, hidden, input.num_tokens, cfg_.hidden_size);
-        !st.ok()) {
-        return st;
-    }
+    if (stage_mode_ == StageMode::Tail) {
+        // The head stage already embedded and ran its layers; inject its residual
+        // stream into both entry points so layer 0 starts from exactly that state.
+        if (!input.stage_activation) {
+            return Status::InvalidArgument("Tail stage requires an activation block");
+        }
+        if (auto st = executor_->import_residual_f16(input.stage_activation, hidden, residual,
+                                                    input.num_tokens, cfg_.hidden_size);
+            !st.ok()) {
+            return st;
+        }
+    } else {
+        if (auto st = executor_->embedding_lookup(
+                weights_.embed_tokens, input.token_ids, hidden, input.num_tokens, cfg_.hidden_size);
+            !st.ok()) {
+            return st;
+        }
 
-    const std::size_t elem_b = scratch_plan_.elem_bytes;
-    std::memcpy(residual, hidden,
-                static_cast<std::size_t>(input.num_tokens) * cfg_.hidden_size * elem_b);
+        const std::size_t elem_b = scratch_plan_.elem_bytes;
+        std::memcpy(residual, hidden,
+                    static_cast<std::size_t>(input.num_tokens) * cfg_.hidden_size * elem_b);
+    }
 
     void* q_buf = scratch_ptr(scratch_plan_.q_buf);
     void* k_buf = scratch_ptr(scratch_plan_.k_buf);
@@ -272,6 +285,24 @@ Status MvpEngine::step(const StepBatchInput& input,
                 return st;
             }
         }
+    }
+
+    if (stage_mode_ == StageMode::Head) {
+        // Export the residual stream (already includes the last owned layer's MLP
+        // add) before gather/norm/head/sampling, which belong to the tail stage.
+        const std::size_t bytes = static_cast<std::size_t>(input.num_tokens) *
+                                  cfg_.hidden_size * sizeof(std::uint16_t);
+        if (!output.stage_activation || output.stage_activation_bytes < bytes) {
+            return Status::InvalidArgument("Head stage requires a stage_activation buffer");
+        }
+        if (auto st = executor_->export_residual_f16(residual, output.stage_activation,
+                                                     input.num_tokens, cfg_.hidden_size);
+            !st.ok()) {
+            return st;
+        }
+        output.stage_activation_bytes = bytes;
+        output.num_seqs = input.num_seqs;
+        return Status::Ok();
     }
 
     // 7. Gather last token hidden per active sequence -> Final RMSNorm -> LM Head -> Sample.

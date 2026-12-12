@@ -78,6 +78,10 @@ struct StepBatchInput {
 
     // Return all token rows without sampling; logits remain backend resident.
     bool return_all_logits = false;
+    // Pipeline split: Head writes row-major FP16 [num_tokens, hidden_size] here;
+    // Tail reads its input activations from the same field.
+    void* stage_activation = nullptr;
+    std::size_t stage_activation_bytes = 0;
 };
 
 struct StepBatchOutput {
@@ -85,6 +89,10 @@ struct StepBatchOutput {
     std::uint32_t num_seqs = 0;
     const float* logits = nullptr;
     std::uint32_t logits_rows = 0;
+    // Head stage only: destination for row-major FP16 [num_tokens, hidden_size]
+    // residual activations, plus its byte capacity / actual size.
+    void* stage_activation = nullptr;
+    std::size_t stage_activation_bytes = 0;
 };
 
 /// Backend-agnostic kernel execution interface implemented by CPU/CUDA/Metal sessions.
@@ -275,6 +283,13 @@ public:
                       std::uint32_t max_seq_len);
 
     /// Executes one Prefill or Decode step with zero heap allocations.
+    /// Pipeline split mode. Full = whole model (default, unchanged behaviour).
+    /// Head = embed + layers [0, stage_end) and export the residual stream.
+    /// Tail = import the residual stream, run [stage_begin, L) + norm + head.
+    enum class StageMode : std::uint8_t { Full = 0, Head = 1, Tail = 2 };
+    void set_stage_mode(StageMode mode) noexcept { stage_mode_ = mode; }
+    [[nodiscard]] StageMode stage_mode() const noexcept { return stage_mode_; }
+
     Status step(const StepBatchInput& input,
                 const SamplingParams& sampling,
                 StepBatchOutput& output);
@@ -331,6 +346,7 @@ public:
     [[nodiscard]] const PagedKvPoolPlan& kv_plan() const noexcept { return kv_plan_; }
 
 private:
+    StageMode stage_mode_ = StageMode::Full;
     template <typename T = std::uint8_t>
     [[nodiscard]] T* scratch_ptr(std::size_t offset) noexcept {
         return reinterpret_cast<T*>(scratch_storage_.data() + offset);
