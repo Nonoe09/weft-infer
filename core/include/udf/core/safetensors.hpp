@@ -44,6 +44,16 @@ public:
                                             LogicalTensorDescriptor* out_desc = nullptr) const;
 
     const LogicalTensorDescriptor* find_tensor(const std::string& name) const;
+
+    /// Present `model.layers.<i>.*` as local layer `i` for the slice
+    /// `[global_begin, global_begin + count)`. Lets a stage load only its own
+    /// layers while backends keep addressing them as 0..count-1.
+    void set_layer_slice(std::uint32_t global_begin, std::uint32_t count) noexcept {
+        layer_slice_begin_ = global_begin;
+        layer_slice_count_ = count;
+    }
+    [[nodiscard]] std::uint32_t layer_slice_begin() const noexcept { return layer_slice_begin_; }
+    [[nodiscard]] std::uint32_t layer_slice_count() const noexcept { return layer_slice_count_; }
     void release_shard_pages(std::uint64_t shard_index, std::size_t offset, std::size_t len) const;
 
 private:
@@ -54,6 +64,8 @@ private:
     std::vector<std::uint64_t> shard_payload_offsets_;
     std::vector<LogicalTensorDescriptor> tensors_;
     std::unordered_map<std::string, std::size_t> name_to_idx_;
+    std::uint32_t layer_slice_begin_ = 0;
+    std::uint32_t layer_slice_count_ = 0;  // 0 = no slicing
 };
 
 /// Unpacks AWQ INT32 qweight [K, N/8] (order [0,2,4,6,1,3,5,7]) into row-major [N, K/2] nibbles.

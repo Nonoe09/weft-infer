@@ -381,4 +381,52 @@ Status HfModelLoader::open(const std::string& model_dir) {
     return validate_model_config(config_);
 }
 
+
+Status HfModelLoader::apply_layer_slice(const LayerSliceSpec& spec) {
+    if (spec.stage_end <= spec.stage_begin) {
+        return Status::InvalidArgument("Layer slice is empty");
+    }
+    if (spec.stage_end > config_.num_hidden_layers) {
+        return Status::InvalidArgument("Layer slice exceeds the model depth");
+    }
+
+    const bool have_embed = weights_.find_tensor("model.embed_tokens.weight") != nullptr;
+    const bool have_lm_head = weights_.find_tensor("lm_head.weight") != nullptr;
+    bool load_embed = spec.load_embed;
+    bool load_lm_head = spec.load_lm_head;
+
+    if (load_lm_head) {
+        if (have_lm_head) {
+            // Untied model with an explicit head: nothing else to fetch.
+        } else if (config_.tie_word_embeddings || have_embed) {
+            // Tied (or untied but head-less) model: the shared table must be
+            // materialised on this stage or lm_head would have no weights at all.
+            if (!have_embed) {
+                return Status::NotFound(
+                    "lm_head requested but neither lm_head.weight nor "
+                    "model.embed_tokens.weight exists");
+            }
+            load_embed = true;
+        } else {
+            return Status::NotFound(
+                "lm_head requested but lm_head.weight is missing and embeddings are "
+                "not tied; refusing to alias silently");
+        }
+    }
+    if (load_embed && !have_embed) {
+        return Status::NotFound("model.embed_tokens.weight missing for this stage");
+    }
+
+    const std::uint32_t local_layers = spec.stage_end - spec.stage_begin;
+    weights_.set_layer_slice(spec.stage_begin, local_layers);
+    // Backends size their arenas / KV plans from num_hidden_layers, so it must
+    // report the local count or a stage would reserve memory for foreign layers.
+    config_.num_hidden_layers = local_layers;
+    stage_begin_ = spec.stage_begin;
+    local_layers_ = local_layers;
+    load_embed_ = load_embed;
+    load_lm_head_ = load_lm_head;
+    return Status::Ok();
+}
+
 } // namespace udf::core

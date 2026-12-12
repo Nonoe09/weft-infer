@@ -500,11 +500,39 @@ Status SafetensorsWeightLoader::read_raw_tensor(const LogicalTensorDescriptor& d
     return Status::Ok();
 }
 
+
+namespace {
+// Rewrites `model.layers.<i>...` to the global layer index of the active slice.
+// Only tensor lookups go through here (load time), never a per-step hot path.
+std::string remap_layer_name(const std::string& name, std::uint32_t begin,
+                             std::uint32_t count) {
+    static constexpr char kPrefix[] = "model.layers.";
+    constexpr std::size_t kPrefixLen = sizeof(kPrefix) - 1;
+    if (count == 0U || name.size() <= kPrefixLen ||
+        name.compare(0, kPrefixLen, kPrefix) != 0) {
+        return name;
+    }
+    std::size_t pos = kPrefixLen;
+    std::uint64_t local = 0;
+    bool digits = false;
+    while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+        local = local * 10U + static_cast<std::uint64_t>(name[pos] - '0');
+        ++pos;
+        digits = true;
+    }
+    if (!digits || pos >= name.size() || name[pos] != '.' || local >= count) return name;
+    return std::string(kPrefix) + std::to_string(begin + static_cast<std::uint32_t>(local)) +
+           name.substr(pos);
+}
+}  // namespace
+
 Result<const std::uint8_t*> SafetensorsWeightLoader::tensor_view(
     const std::string& name, LogicalTensorDescriptor* out_desc) const {
-    const auto it = name_to_idx_.find(name);
+    const std::string resolved =
+        remap_layer_name(name, layer_slice_begin_, layer_slice_count_);
+    const auto it = name_to_idx_.find(resolved);
     if (it == name_to_idx_.end()) {
-        return Status::NotFound("Tensor not found: " + name);
+        return Status::NotFound("Tensor not found: " + resolved);
     }
     const auto& desc = tensors_[it->second];
     if (out_desc) {
@@ -514,7 +542,9 @@ Result<const std::uint8_t*> SafetensorsWeightLoader::tensor_view(
 }
 
 const LogicalTensorDescriptor* SafetensorsWeightLoader::find_tensor(const std::string& name) const {
-    const auto it = name_to_idx_.find(name);
+    const std::string resolved =
+        remap_layer_name(name, layer_slice_begin_, layer_slice_count_);
+    const auto it = name_to_idx_.find(resolved);
     if (it == name_to_idx_.end()) {
         return nullptr;
     }
