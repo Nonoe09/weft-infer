@@ -29,6 +29,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     // Subcommand parsers receive argv+1 so argv[0] is the subcommand name.
+    // `weft profile --net-listen/--net-peer/--net-selftest` is the authenticated
+    // link calibration, not a hardware fingerprint run.
+    if (sub == "profile" && weft::is_net_probe_invocation(argc - 1, argv + 1)) {
+        return weft::cmd_net_probe(argc - 1, argv + 1);
+    }
     if (sub == "profile") {
         return weft::cmd_profile(argc - 1, argv + 1, false);
     }

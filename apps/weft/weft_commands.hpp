@@ -32,6 +32,9 @@ std::string resolve_or_auto_profile(const std::string& explicit_path, bool verbo
 double resolve_baseline_bw_gbps(const std::string& profile_path, std::string_view active_backend);
 
 int cmd_profile(int argc, char** argv, bool default_stdout_for_legacy = false);
+/// True when argv asks for an authenticated link calibration instead of profiling.
+bool is_net_probe_invocation(int argc, char** argv);
+int cmd_net_probe(int argc, char** argv);
 int cmd_run(int argc, char** argv, const char* prog_label = "weft");
 int cmd_serve(int argc, char** argv);
 int cmd_bench(int argc, char** argv);

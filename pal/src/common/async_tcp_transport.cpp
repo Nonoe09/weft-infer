@@ -263,7 +263,9 @@ std::unique_ptr<IAsyncTransport> make_connector(const std::string& host, std::ui
         const int e = WSAGetLastError();
         const bool pending = (e == WSAEWOULDBLOCK);
 #else
-        const bool pending = (errno == EINPROGRESS);
+        const bool pending = (errno == EINPROGRESS || errno == EWOULDBLOCK);
+        const int saved = errno;
+        (void)saved;
 #endif
         if (pending) break;
         close_socket(fd);
@@ -271,7 +273,7 @@ std::unique_ptr<IAsyncTransport> make_connector(const std::string& host, std::ui
     }
     freeaddrinfo(res);
     if (fd == kInvalidSocket) {
-        err = "connect socket failed";
+        err = "connect socket failed (errno=" + std::to_string(errno) + ")";
         return nullptr;
     }
     return std::make_unique<PosixAsyncTransport>(fd, false, host + ":" + service);
