@@ -95,6 +95,12 @@ public:
     [[nodiscard]] virtual std::size_t activation_elem_bytes() const noexcept = 0;
     [[nodiscard]] virtual bool manages_own_kv_pool() const noexcept { return false; }
 
+    /// Optional scheduling hint: this step is batch-decode shaped with exactly
+    /// `num_tokens` query rows (an AR decode token or a speculative verification
+    /// window of `m + 1` candidates), so backends may pick a bucketed fast path
+    /// (e.g. a captured CUDA Graph). Chunked prefill steps never call this.
+    virtual void hint_decode_step(std::uint32_t /*num_tokens*/) noexcept {}
+
     virtual Status embedding_lookup(const DeviceSlice& embed_table,
                                     const std::int32_t* token_ids,
                                     void* out_hidden,

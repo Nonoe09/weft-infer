@@ -209,7 +209,12 @@ std::uint32_t extract_cuda_crossover_from_profile(const std::string& json_text) 
 }
 
 bool is_decode_bucket(std::uint32_t tokens) noexcept {
-    return tokens == 1U || tokens == 2U || tokens == 4U || tokens == 8U;
+    return tokens >= 1U && tokens <= 8U;
+}
+
+bool graph_debug_enabled() noexcept {
+    static const bool enabled = std::getenv("WEFT_GRAPH_DEBUG") != nullptr;
+    return enabled;
 }
 
 // -----------------------------------------------------------------------------
@@ -492,6 +497,20 @@ public:
         return t;
     }
     std::uint64_t graph_replay_count() const noexcept override { return graph_replays_; }
+    core::Status synchronize() override {
+        if (!stream_) return core::Status::Ok();
+        const cudaError_t err = cudaStreamSynchronize(stream_);
+        if (err != cudaSuccess) {
+            return core::Status::InternalError(std::string("CUDA synchronize failed: ") +
+                                               cudaGetErrorString(err));
+        }
+        return core::Status::Ok();
+    }
+    void hint_decode_step(std::uint32_t num_tokens) noexcept override {
+        if (graph_debug_enabled())
+            std::fprintf(stderr, "[gdbg] hint tok=%u\n", num_tokens);
+        decode_hint_tokens_ = num_tokens;
+    }
     std::size_t activation_elem_bytes() const noexcept override { return sizeof(std::uint16_t); }
     bool manages_own_kv_pool() const noexcept override { return true; }
 
@@ -1112,8 +1131,19 @@ public:
         const std::size_t bytes = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
         std::memcpy(meta_host_ptr(meta_layout_.token_ids_off), token_ids, bytes);
 
-        const bool graph_bucket = !tiered_kv_.active && hetero_plan_.full_gpu_resident &&
+        if (graph_debug_enabled())
+            std::fprintf(stderr, "[gdbg] embed tok=%u hint=%u\n", num_tokens, decode_hint_tokens_);
+        const bool graph_bucket = decode_hint_tokens_ == num_tokens &&
+                                  !tiered_kv_.active && hetero_plan_.full_gpu_resident &&
                                   opts_.enable_cuda_graphs && is_decode_bucket(num_tokens);
+        step_decode_shape_ = graph_bucket;
+        decode_hint_tokens_ = 0;
+        if (graph_debug_enabled()) {
+            std::fprintf(stderr,
+                         "[gdbg] body tok=%u bucket=%d graph_bucket=%d\n",
+                         num_tokens, static_cast<int>(is_decode_bucket(num_tokens)),
+                         static_cast<int>(graph_bucket));
+        }
         if (graph_bucket && graph_body_[num_tokens] != nullptr) {
             replaying_body_ = true;
             body_bucket_ = num_tokens;
@@ -1125,6 +1155,9 @@ public:
                 capturing_body_ = true;
                 body_bucket_ = num_tokens;
             } else {
+                if (graph_debug_enabled())
+                    std::fprintf(stderr, "[gdbg] body BeginCapture failed: %s\n",
+                                 cudaGetErrorString(bb));
                 (void)cudaGetLastError();
             }
         }
@@ -1217,45 +1250,19 @@ public:
                         if (pending_fuse_.head->fused_p2 == nullptr) {
                             // 2-way Gate+Up ready to dispatch as a single kernel!
                             const auto* h = pending_fuse_.head;
-                            cuda_kernels::CudaFusedMultiLinearParams mp{
-                                h->in_features,
-                                h->fused_total_out,
-                                h->out_features,
-                                h->fused_p1->out_features,
-                                h->group_size,
-                                h->in_features / h->group_size,
-                                batch_rows,
-                                (h->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
-                                h->has_bias ? 1U : 0U,
-                                h->in_features / 8U,
-                            };
-                            cuda_kernels::launch_linear_w4a16_fused_multi(
-                                h->d_w_u32, h->d_scales_f16, h->d_qzeros_u8, h->d_bias_f32,
-                                d_scratch_ + x_off, d_scratch_ + pending_fuse_.y0_off,
-                                d_scratch_ + pending_fuse_.y1_off, nullptr, mp, stream_);
-                                            pending_fuse_.reset();
+                            launch_fused_multi_w4a16(h, d_scratch_ + x_off, d_scratch_ + pending_fuse_.y0_off,
+                                                     d_scratch_ + pending_fuse_.y1_off, nullptr,
+                                                     batch_rows);
+                            pending_fuse_.reset();
                         }
                         return core::Status::Ok();
                     }
                     if (pending_fuse_.count == 2 && pending_fuse_.head->fused_p2 == cw) {
                         // 3-way Q/K/V ready to dispatch as a single kernel!
                         const auto* h = pending_fuse_.head;
-                        cuda_kernels::CudaFusedMultiLinearParams mp{
-                            h->in_features,
-                            h->fused_total_out,
-                            h->out_features,
-                            h->fused_p1->out_features,
-                            h->group_size,
-                            h->in_features / h->group_size,
-                            batch_rows,
-                            (h->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
-                            h->has_bias ? 1U : 0U,
-                            h->in_features / 8U,
-                        };
-                        cuda_kernels::launch_linear_w4a16_fused_multi(
-                            h->d_w_u32, h->d_scales_f16, h->d_qzeros_u8, h->d_bias_f32,
-                            d_scratch_ + x_off, d_scratch_ + pending_fuse_.y0_off,
-                            d_scratch_ + pending_fuse_.y1_off, d_scratch_ + out_off, mp, stream_);
+                        launch_fused_multi_w4a16(h, d_scratch_ + x_off, d_scratch_ + pending_fuse_.y0_off,
+                                                 d_scratch_ + pending_fuse_.y1_off,
+                                                 d_scratch_ + out_off, batch_rows);
                         pending_fuse_.reset();
                         return core::Status::Ok();
                     }
@@ -2242,17 +2249,26 @@ public:
             }
             if (raw_graph != nullptr) {
                 cudaGraphExec_t exec = nullptr;
-                if (cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0) == cudaSuccess) {
+                const cudaError_t bi =
+                    cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0);
+                if (graph_debug_enabled())
+                    std::fprintf(stderr, "[gdbg] body instantiate %s tok=%u\n",
+                                 bi == cudaSuccess ? "ok" : cudaGetErrorString(bi), body_bucket_);
+                if (bi == cudaSuccess) {
                     graph_body_[body_bucket_] = exec;
                     const cudaError_t gl = cudaGraphLaunch(exec, stream_);
                     if (gl != cudaSuccess)
                         return abort_with(core::Status::InternalError(
                             std::string("CUDA body graph launch failed: ") + cudaGetErrorString(gl)));
+                    // A pending graph launch blocks cudaStreamBeginCapture for the head.
+                    // This runs only on the one-time capture step, never on replay.
+                    (void)cudaStreamSynchronize(stream_);
                 }
                 cudaGraphDestroy(raw_graph);
             }
         } else if (replaying_body_) {
             replaying_body_ = false;
+            ++body_graph_replays_;
             const cudaError_t gl = cudaGraphLaunch(graph_body_[body_bucket_], stream_);
             if (gl != cudaSuccess)
                 return abort_with(core::Status::InternalError(
@@ -2262,7 +2278,15 @@ public:
         const std::size_t idx_b = static_cast<std::size_t>(num_rows) * sizeof(std::int32_t);
         std::memcpy(meta_host_ptr(meta_layout_.last_token_indices_off), row_indices, idx_b);
 
-        if (!tiered_kv_.active && hetero_plan_.full_gpu_resident && opts_.enable_cuda_graphs &&
+        if (graph_debug_enabled()) {
+            std::fprintf(stderr,
+                         "[gdbg] gather step_tok=%u rows=%u dec=%d body_replays=%llu head_replays=%llu\n",
+                         step_num_tokens_, num_rows, static_cast<int>(step_decode_shape_),
+                         static_cast<unsigned long long>(body_graph_replays_),
+                         static_cast<unsigned long long>(graph_replays_));
+        }
+        if (step_decode_shape_ && !tiered_kv_.active &&
+            hetero_plan_.full_gpu_resident && opts_.enable_cuda_graphs &&
             is_decode_bucket(step_num_tokens_) && num_rows <= 8U) {
             head_seqs_ = num_rows;
             if (graph_head_[step_num_tokens_][num_rows] != nullptr) {
@@ -2273,6 +2297,7 @@ public:
             if (hb == cudaSuccess) {
                 capturing_head_ = true;
             } else {
+                std::fprintf(stderr, "[weft] head BeginCapture failed: %s\n", cudaGetErrorString(hb));
                 // Head capture is an optional optimization; fall back to eager execution
                 // instead of leaving a sticky CUDA error for the next launch.
                 (void)cudaGetLastError();
@@ -2311,13 +2336,52 @@ public:
             }
             last_lm_logits_off_ = out_off;
             last_lm_logits_floats_ = static_cast<std::size_t>(num_seqs) * vocab_size;
-            if (replaying_head_) {
+            if (graph_debug_enabled()) {
+            std::fprintf(stderr, "[gdbg] lmhead caphead=%d replayhead=%d row0=%zu\n",
+                         static_cast<int>(capturing_head_), static_cast<int>(replaying_head_),
+                         h_off);
+        }
+        if (replaying_head_) {
+                replaying_head_ = false;
+                const cudaError_t gl = cudaGraphLaunch(graph_head_[step_num_tokens_][head_seqs_], stream_);
+                if (gl != cudaSuccess)
+                    return abort_with(core::Status::InternalError(
+                        std::string("CUDA head graph replay failed: ") + cudaGetErrorString(gl)));
+                ++graph_replays_;
                 return core::Status::Ok();
             }
             cuda_kernels::launch_lm_head_fp16(
                 lm_head_w.ptr, d_scratch_ + h_off,
                 reinterpret_cast<float*>(d_scratch_ + out_off), vocab_size, hidden_size,
                 num_seqs, stream_);
+            if (capturing_head_) {
+                cudaGraph_t raw_graph = nullptr;
+                const cudaError_t head_end = cudaStreamEndCapture(stream_, &raw_graph);
+                capturing_head_ = false;
+                if (head_end != cudaSuccess) {
+                    if (graph_debug_enabled())
+                        std::fprintf(stderr, "[gdbg] head EndCapture failed: %s\n",
+                                     cudaGetErrorString(head_end));
+                    (void)cudaGetLastError();
+                } else if (raw_graph != nullptr) {
+                    cudaGraphExec_t exec = nullptr;
+                    const cudaError_t inst =
+                        cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0);
+                    if (graph_debug_enabled())
+                        std::fprintf(stderr, "[gdbg] head instantiate %s tok=%u seqs=%u\n",
+                                     inst == cudaSuccess ? "ok" : cudaGetErrorString(inst),
+                                     step_num_tokens_, head_seqs_);
+                    if (inst == cudaSuccess) {
+                        graph_head_[step_num_tokens_][head_seqs_] = exec;
+                        const cudaError_t gl = cudaGraphLaunch(exec, stream_);
+                        if (gl != cudaSuccess)
+                            return abort_with(core::Status::InternalError(
+                                std::string("CUDA head graph launch failed: ") +
+                                cudaGetErrorString(gl)));
+                    }
+                    cudaGraphDestroy(raw_graph);
+                }
+            }
             return core::Status::Ok();
         }
 
@@ -2454,71 +2518,44 @@ public:
             max_hlen = std::max(max_hlen, hlen);
         }
 
-        if (replaying_head_) {
-            replaying_head_ = false;
-            if (max_hlen > 0) {
-                const std::size_t hist_bytes =
-                    static_cast<std::size_t>(num_seqs) * meta_layout_.rep_history_cap_ints *
-                    sizeof(std::int32_t);
-                cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_off,
-                                meta_host_ptr(meta_layout_.rep_history_off), hist_bytes,
-                                cudaMemcpyHostToDevice, stream_);
-            }
-            cudaGraphLaunch(graph_head_[step_num_tokens_][head_seqs_], stream_);
-            ++graph_replays_;
-        } else {
-            cudaMemcpyAsync(d_meta_ + meta_layout_.rng_states_off,
-                            meta_host_ptr(meta_layout_.rng_states_off), rng_b,
+        // Head graph (gather -> final norm -> lm_head) is finalized inside lm_head_logits,
+        // so sampling always runs eagerly here against the graph-produced logits.
+        cudaMemcpyAsync(d_meta_ + meta_layout_.rng_states_off,
+                        meta_host_ptr(meta_layout_.rng_states_off), rng_b,
+                        cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_meta_ + meta_layout_.sample_dyn_off,
+                        meta_host_ptr(meta_layout_.sample_dyn_off), sizeof(dyn),
+                        cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_lens_off,
+                        meta_host_ptr(meta_layout_.rep_history_lens_off),
+                        static_cast<std::size_t>(num_seqs) * sizeof(std::uint32_t),
+                        cudaMemcpyHostToDevice, stream_);
+        if (max_hlen > 0) {
+            const std::size_t hist_bytes =
+                static_cast<std::size_t>(num_seqs) * meta_layout_.rep_history_cap_ints *
+                sizeof(std::int32_t);
+            cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_off,
+                            meta_host_ptr(meta_layout_.rep_history_off), hist_bytes,
                             cudaMemcpyHostToDevice, stream_);
-            cudaMemcpyAsync(d_meta_ + meta_layout_.sample_dyn_off,
-                            meta_host_ptr(meta_layout_.sample_dyn_off), sizeof(dyn),
-                            cudaMemcpyHostToDevice, stream_);
-            cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_lens_off,
-                            meta_host_ptr(meta_layout_.rep_history_lens_off),
-                            static_cast<std::size_t>(num_seqs) * sizeof(std::uint32_t),
-                            cudaMemcpyHostToDevice, stream_);
-            if (max_hlen > 0) {
-                const std::size_t hist_bytes =
-                    static_cast<std::size_t>(num_seqs) * meta_layout_.rep_history_cap_ints *
-                    sizeof(std::int32_t);
-                cudaMemcpyAsync(d_meta_ + meta_layout_.rep_history_off,
-                                meta_host_ptr(meta_layout_.rep_history_off), hist_bytes,
-                                cudaMemcpyHostToDevice, stream_);
-            }
-
-            // Legacy sampling applies repetition penalties in-place. Preserve the
-            // original LM logits so a subsequent snapshot sees the same distribution.
-            float* sampling_logits = d_spec_probabilities_ + static_cast<std::size_t>(6U) * vocab_size;
-            cudaMemcpyAsync(sampling_logits, d_scratch_ + logits_off,
-                            static_cast<std::size_t>(num_seqs) * vocab_size * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_);
-            cuda_kernels::launch_sample_unified_f32(
-                sampling_logits,
-                reinterpret_cast<const cuda_kernels::CudaSampleDynamicMeta*>(
-                    d_meta_ + meta_layout_.sample_dyn_off),
-                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
-                reinterpret_cast<const std::uint32_t*>(
-                    d_meta_ + meta_layout_.rep_history_lens_off),
-                meta_layout_.rep_history_cap_ints, d_sample_partials_,
-                reinterpret_cast<std::int32_t*>(d_meta_ + meta_layout_.out_tokens_off),
-                reinterpret_cast<std::uint64_t*>(d_meta_ + meta_layout_.rng_states_off), num_seqs,
-                vocab_size, kMaxSampleStages, stream_);
-
-            if (capturing_head_) {
-                cudaGraph_t raw_graph = nullptr;
-                const cudaError_t head_end = cudaStreamEndCapture(stream_, &raw_graph);
-                if (head_end != cudaSuccess) (void)cudaGetLastError();
-                if (head_end == cudaSuccess && raw_graph != nullptr) {
-                    cudaGraphExec_t exec = nullptr;
-                    if (cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0) == cudaSuccess) {
-                        graph_head_[step_num_tokens_][head_seqs_] = exec;
-                        cudaGraphLaunch(exec, stream_);
-                    }
-                    cudaGraphDestroy(raw_graph);
-                }
-                capturing_head_ = false;
-            }
         }
+
+        // Legacy sampling applies repetition penalties in-place. Preserve the
+        // original LM logits so a subsequent snapshot sees the same distribution.
+        float* sampling_logits = d_spec_probabilities_ + static_cast<std::size_t>(6U) * vocab_size;
+        cudaMemcpyAsync(sampling_logits, d_scratch_ + logits_off,
+                        static_cast<std::size_t>(num_seqs) * vocab_size * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream_);
+        cuda_kernels::launch_sample_unified_f32(
+            sampling_logits,
+            reinterpret_cast<const cuda_kernels::CudaSampleDynamicMeta*>(
+                d_meta_ + meta_layout_.sample_dyn_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.rep_history_off),
+            reinterpret_cast<const std::uint32_t*>(
+                d_meta_ + meta_layout_.rep_history_lens_off),
+            meta_layout_.rep_history_cap_ints, d_sample_partials_,
+            reinterpret_cast<std::int32_t*>(d_meta_ + meta_layout_.out_tokens_off),
+            reinterpret_cast<std::uint64_t*>(d_meta_ + meta_layout_.rng_states_off), num_seqs,
+            vocab_size, kMaxSampleStages, stream_);
 
         // Single D2H copy of ONLY B * 4 bytes token_ids (+ B * 8 bytes RNG states) to pinned host ring.
         const std::size_t out_b = static_cast<std::size_t>(num_seqs) * sizeof(std::int32_t);
@@ -2677,32 +2714,14 @@ public:
     }
 
 private:
-    // Snapshot/verify replace sample_batch as the end of a return-all-logits step.
-    // A captured head here contains gather/norm/LM only: do not cache it in the
-    // legacy head graph table, whose entries also include sampling.
+    // The head graph (gather_rows -> final RMSNorm -> lm_head) is finalized inside
+    // lm_head_logits, so by the time sampling/verification runs the graph is already
+    // launched and replayed count updated. Nothing to flush here.
     core::Status finish_speculative_head() {
         if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess)
             return core::Status::InternalError("CUDA speculative device selection failed");
-        if (capturing_head_) {
-            cudaGraph_t graph = nullptr;
-            const cudaError_t end = cudaStreamEndCapture(stream_, &graph);
-            capturing_head_ = false;
-            if (end != cudaSuccess || !graph)
-                return core::Status::InternalError("CUDA speculative head capture failed");
-            cudaGraphExec_t exec = nullptr;
-            const cudaError_t instantiate = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            cudaGraphDestroy(graph);
-            if (instantiate != cudaSuccess)
-                return core::Status::InternalError("CUDA speculative head graph instantiate failed");
-            const cudaError_t launch = cudaGraphLaunch(exec, stream_);
-            cudaGraphExecDestroy(exec);
-            if (launch != cudaSuccess)
-                return core::Status::InternalError("CUDA speculative head graph launch failed");
-        } else if (replaying_head_) {
-            replaying_head_ = false;
-            if (cudaGraphLaunch(graph_head_[step_num_tokens_][head_seqs_], stream_) != cudaSuccess)
-                return core::Status::InternalError("CUDA speculative head graph replay failed");
-            ++graph_replays_;
+        if (capturing_head_ || replaying_head_) {
+            return core::Status::InternalError("CUDA speculative head graph left pending");
         }
         return core::Status::Ok();
     }
@@ -2758,11 +2777,11 @@ private:
         return static_cast<std::uint8_t*>(h_meta_pinned_) + off;
     }
 
-    static void launch_single_linear(const CudaQuantLinearWeight* cw,
-                                     const void* d_x,
-                                     void* d_y,
-                                     std::uint32_t batch_rows,
-                                     cudaStream_t stream) {
+    void launch_single_linear(const CudaQuantLinearWeight* cw,
+                              const void* d_x,
+                              void* d_y,
+                              std::uint32_t batch_rows,
+                              cudaStream_t stream) {
         cuda_kernels::CudaQuantLinearParams p{
             cw->in_features,
             cw->out_features,
@@ -2775,6 +2794,31 @@ private:
         };
         cuda_kernels::launch_linear_w4a16(
             cw->d_w_u32, cw->d_scales_f16, cw->d_qzeros_u8, cw->d_bias_f32, d_x, d_y, p, stream);
+    }
+
+    // A verification window (2..8 query rows) shares one weight read and one
+    // activation fetch per four output rows. Rows == 1 keeps the AR decode path.
+    void launch_fused_multi_w4a16(const CudaQuantLinearWeight* h,
+                                  const void* d_x,
+                                  void* y0,
+                                  void* y1,
+                                  void* y2,
+                                  std::uint32_t batch_rows) {
+        cuda_kernels::CudaFusedMultiLinearParams mp{
+            h->in_features,
+            h->fused_total_out,
+            h->out_features,
+            h->fused_p1->out_features,
+            h->group_size,
+            h->in_features / h->group_size,
+            batch_rows,
+            (h->zero_mode == core::QuantZeroMode::AsymmetricPerGroup) ? 1U : 0U,
+            h->has_bias ? 1U : 0U,
+            h->in_features / 8U,
+        };
+        cuda_kernels::launch_linear_w4a16_fused_multi(
+            h->d_w_u32, h->d_scales_f16, h->d_qzeros_u8, h->d_bias_f32, d_x, y0, y1, y2, mp,
+            stream_);
     }
 
     void flush_pending_fuse() {
@@ -4077,6 +4121,11 @@ private:
     }
 
     void abort_active_step() noexcept {
+        if (graph_debug_enabled() && (capturing_body_ || capturing_head_ || replaying_body_ || replaying_head_)) {
+            std::fprintf(stderr, "[gdbg] abort_active_step capbody=%d caphead=%d repbody=%d rephead=%d\n",
+                         static_cast<int>(capturing_body_), static_cast<int>(capturing_head_),
+                         static_cast<int>(replaying_body_), static_cast<int>(replaying_head_));
+        }
         unpin_step_pages();
         if ((capturing_body_ || capturing_head_) && stream_) {
             cudaGraph_t raw = nullptr;
@@ -4089,12 +4138,15 @@ private:
         capturing_head_ = false;
         replaying_body_ = false;
         replaying_head_ = false;
+        step_decode_shape_ = false;
         step_active_ = false;
         pending_embed_residual_mirror_ = false;
         pending_fuse_.reset();
     }
 
     core::Status abort_with(const core::Status& st) noexcept {
+        if (graph_debug_enabled())
+            std::fprintf(stderr, "[gdbg] abort_with: %s\n", st.message().c_str());
         abort_active_step();
         return st;
     }
@@ -4106,6 +4158,7 @@ private:
     std::uint32_t crossover_batch_size_ = 4;
     std::uint64_t allocated_vram_bytes_ = 0;
     std::uint64_t graph_replays_ = 0;
+    std::uint64_t body_graph_replays_ = 0;
 
     cudaStream_t stream_ = nullptr;
     cudaStream_t stream_xfer_ = nullptr;
@@ -4206,6 +4259,8 @@ private:
     bool kv_meta_copied_this_step_ = false;
     bool capturing_body_ = false;
     bool capturing_head_ = false;
+    bool step_decode_shape_ = false;
+    std::uint32_t decode_hint_tokens_ = 0;
     bool replaying_body_ = false;
     bool replaying_head_ = false;
     std::uint32_t body_bucket_ = 0;

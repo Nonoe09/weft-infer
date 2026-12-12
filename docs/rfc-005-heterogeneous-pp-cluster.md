@@ -32,7 +32,9 @@ apps/weft/                discover / pair / join / status 命令与凭据持久�
 
 1. **发现**：可选 mDNS 服务 `_weft._tcp.local`（macOS 用 Bonjour/DNS-SD，Linux 用 Avahi，Windows 用 DNS-SD API），仅广播 `protocol_version`、`node_id`、`port`、**能力摘要哈希**（模型/分词器/量化布局/后端/编解码集合）。也可用显式 `host:port` 手工加入。TTL 过期只代表“不可达”，**绝不构成执行授权**。
 2. **配对**：首次连接必须由用户显式确认，使用一次性口令或对端身份指纹核对；之后固定（pin）对端长期身份公钥。会话用 **TLS 1.3 / mTLS / PSK** 等标准库实现（由 PAL 封装），禁止自研密码学。控制面与激活数据都必须完整性保护；TCP 校验和不算认证。
-3. **准入校验**：在分配任何阶段前校验模型摘要、分词器语义、权重量化布局、层数、KV 布局、协议版本与编解码交集；不匹配立即拒绝，不进入“先跑起来再说”。
+3. **准入校验（只对齐逻辑模型契约，不校验后端私有布局）**：在分配任何阶段前校验
+   `model_digest + quant_method/bits/group_size + tokenizer_digest + wire_codec`，以及层数、KV 布局与协议版本。
+   **严禁**把各后端私有的 `RuntimeTensorLayout`（CUDA 的 fused QKV 行拼接、Metal 的 buffer 偏移等）纳入准入比较——否则 CUDA 节点与 Metal 节点会互相误拒。物理布局由各后端在加载时自行重排，跨机只传逻辑张量。
 4. **资源保护**：未认证握手限速、限长度、带截止时间；所有帧有上限，避免半开连接耗尽内存。
 
 ## 3. 协议与 PAL 扩展
@@ -77,6 +79,10 @@ class IAsyncTransport {           // 非阻塞、带截止时间、可取消
 
 1. **内存可行性**（每级独立核算，M3 统一内存只算一次）：
    `weights(layer∈[b,e)) + KV(max_context × 并发) + scratch + 编解码缓冲 + embed/head + 运行时余量 ≤ 可用预算`。
+   必须把**头尾非对称成本**单独建模：
+   - `embed_tokens` 是一次查表，成本近似 0，但必须与第一段同机；
+   - `lm_head` 权重 1.09 GB（7B，vocab 152064×3584 FP16），在 RTX 3090 上约 **1.2 ms**，在 Apple M3 上约 **16 ms**（带宽差一个数量级）。
+   因此规划器要允许**任意节点排列顺序**（不只按算力排序）：例如 `Stage 0 = M3`（便宜地放 embed + 前若干层）、`Stage 1 = RTX 3090`（承担 `lm_head` 与大部分层），由穷举切点 Oracle 在“层切 × 两种节点顺序”上联合搜索；不得把 `lm_head` 默认留在首节点。
 2. **时间模型**：
    `T_stage = Σ layer_cost(phase, batch, context) + 设备拷贝 + 编解码`；
    `T_link = RTT(p50/p99) + bytes / measured_bandwidth + 两端拷贝`。
@@ -121,17 +127,22 @@ class IStageExecutor {
 
 ## 8. 里程碑与验收
 
-### 5A 发现 + 配对 + 有界认证传输 + 链路标定
+### 5A 传输 + 显式配对 + 帧完整性 + 链路标定（收窄范围）
+- **本期只做**：`IAsyncTransport`（非阻塞、截止时间、取消、部分读写）、显式 `host:port` 配对（一次性口令/指纹确认）、**零第三方依赖的 PSK/HMAC-SHA256 帧完整性认证**；TLS 1.3/mTLS 作为**可选构建项**（有则用，无则退回 HMAC）。
+- **OS 专属 mDNS（Bonjour/Avahi/Win32 DNS-SD）移至 5E 的体验优化**，不作为 5A 的验收前置。
 - 回环与两台真机握手；畸形/超长/重放/版本不符/指纹不符全部拒绝；超时与内存有上界。
 - `profile.json` 写入 `network_probe.executed=true` 与 `payload_curves`（双向 p50/p99、带宽）。
 - 验收：**在此步骤之前，本 RFC 不写任何链路性能结论**。
 
 ### 5B FP16 阶段执行 + 不均匀规划
+- **按层切片加载**：为 `HfModelLoader` 增加
+  `load_layer_range(stage_begin, stage_end, load_embed, load_lm_head)`，只实例化本阶段的权重（含可选的 embed / lm_head），使 5E 的“单机装不下的大模型”不会在**加载阶段**就 OOM；未加载层在段内访问必须返回明确错误而不是越界。
 - 所有层恰好执行一次、连续、非空、无预算溢出；
 - 两节点穷举切点与启发式 `capacity/balanced` 对比（最优性 Oracle）；
 - CPU/Metal/CUDA 分层切分 logits 在声明的后端容差内一致；贪心基线逐字可复现。
 
-### 5C 有界微批 + INT8（可选 FP8）
+### 5C 有界微批 + INT8（移除软件 FP8）
+- **压缩范围收敛为 FP16（默认）+ INT8（可选）**；删除软件 FP8-E4M3——RTX 3090 无原生 FP8 算力，纯软件编解码在实测中只会增加 CPU/GPU 转换开销，不列入本期。
 - 10k 微批压力下队列深度不超过配置 credit，稳态**零堆分配**、不 OOM；
 - 数值/困惑度门通过（如 ≤1% 相对回退）才允许压缩模式上线；
 - 只有实测净收益为正才启用压缩。
@@ -153,7 +164,8 @@ class IStageExecutor {
 | --- | --- | --- |
 | 链路未实测 | 当前 `network_probe` 为空，3090 主机本轮不可达 | 5A 先测；未测不得调参与宣称 |
 | M3 统一内存预算 | 24 GiB 共享，不能与显存相加 | 每级单独核算，M3 只算一次 |
-| 3090 无原生 FP8 | 编解码可用但无加速 | 解码回 FP16 计算，压缩只在链路瓶颈时启用 |
+| 头尾非对称 | `lm_head` 在 M3 上约 16 ms，放错节点会吞掉全部收益 | 规划器联合搜索层切与节点顺序，`lm_head` 优先放 3090 |
+| 无原生 FP8 | 软件 FP8 只有转换开销 | 本期只做 FP16/INT8，FP8 不进范围 |
 | PP 单流延迟 | 级间串行 + 链路 RTT | 明确指标边界；用微批提升总吞吐 |
 | 单流填不满流水线 | 自回归逐 Token | 先多请求微批，投机叠加延后 |
 | 断线一致性 | 发出 ≠ KV 已写 | 以“已提交转录”为准，重放重建 |

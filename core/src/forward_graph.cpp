@@ -110,6 +110,16 @@ Status MvpEngine::step(const StepBatchInput& input,
     void* residual = scratch_ptr(scratch_plan_.residual);
     void* norm_out = scratch_ptr(scratch_plan_.norm_out);
 
+    // Decode-shaped steps (one query row per active sequence) and speculative
+    // verification windows (num_tokens == m + 1) are eligible for bucketed fast
+    // paths; chunked prefill is not, even when it happens to be short.
+    const bool decode_shaped =
+        input.return_all_logits ? (input.num_seqs == 1U && input.num_tokens <= 8U)
+                                : (input.num_tokens == input.num_seqs);
+    if (decode_shaped) {
+        executor_->hint_decode_step(input.num_tokens);
+    }
+
     if (auto st = executor_->embedding_lookup(
             weights_.embed_tokens, input.token_ids, hidden, input.num_tokens, cfg_.hidden_size);
         !st.ok()) {

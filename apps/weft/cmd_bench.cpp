@@ -30,6 +30,7 @@ void print_bench_usage(const char* argv0) {
               << "  --backend <mode>   auto | cpu | metal | cuda (default: auto)\n"
               << "  --steps <N>        Decode benchmark steps (default: 64)\n"
               << "  --profile <json>   Optional profile.json (auto-probes if omitted)\n"
+              << "  --probe-verify     Measure target verify cost for 1..8 query rows\n"
               << "  --help             Show this help message\n";
 }
 
@@ -42,6 +43,7 @@ int cmd_bench(int argc, char** argv) {
     std::string backend = "auto";
     std::string profile_path;
     std::uint32_t steps = 64;
+    bool probe_verify = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -61,6 +63,7 @@ int cmd_bench(int argc, char** argv) {
         if (arg == "--model" && i + 1 < argc) { model_dir = argv[++i]; continue; }
         if (arg == "--backend" && i + 1 < argc) { backend = argv[++i]; continue; }
         if (arg == "--profile" && i + 1 < argc) { profile_path = argv[++i]; continue; }
+        if (arg == "--probe-verify") { probe_verify = true; continue; }
         if (arg == "--steps" && i + 1 < argc) {
             steps = std::max<std::uint32_t>(8U, static_cast<std::uint32_t>(std::stoul(argv[++i])));
             continue;
@@ -208,6 +211,54 @@ int cmd_bench(int argc, char** argv) {
     const std::int32_t ar_pending = next_tok;
     std::vector<std::int32_t> ar_tokens;
     ar_tokens.reserve(steps);
+
+    if (probe_verify) {
+        // Same weights, same kernels: only the query row count changes, which is
+        // exactly what a speculative verification window costs.
+        std::vector<std::int32_t> vtok(8, ar_pending);
+        std::vector<std::int32_t> vpos(8);
+        std::vector<std::int32_t> vseq(8, 0);
+        const std::int32_t li = 0;
+        std::cout << "\n=== target verify scaling (return_all_logits, 1 sequence) ===\n";
+        double base_ms = 0.0;
+        for (std::uint32_t m = 1; m <= 8; ++m) {
+            auto run_once = [&]() -> udf::core::Status {
+                for (std::uint32_t j = 0; j < m; ++j) {
+                    vpos[j] = pos + static_cast<std::int32_t>(j);
+                }
+                udf::core::StepBatchInput in{vtok.data(), vpos.data(), vseq.data(), m,
+                                             &li, &z, 1, nullptr, nullptr};
+                in.return_all_logits = true;
+                udf::core::StepBatchOutput out{nullptr, 1};
+                return engine.step(in, sp, out);
+            };
+            for (int w = 0; w < 3; ++w) {
+                if (auto st = run_once(); !st.ok()) {
+                    std::cerr << "Verify probe failed at M=" << m << ": " << st.message() << "\n";
+                    return 1;
+                }
+            }
+            (void)session->synchronize();
+            const int reps = 20;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) {
+                if (auto st = run_once(); !st.ok()) {
+                    std::cerr << "Verify probe failed at M=" << m << ": " << st.message() << "\n";
+                    return 1;
+                }
+            }
+            (void)session->synchronize();
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count() /
+                              reps;
+            if (m == 1) base_ms = ms;
+            std::cout << "  M=" << m << " rows : " << ms << " ms"
+                      << "   x" << (base_ms > 0 ? ms / base_ms : 1.0) << " vs M=1\n";
+        }
+        std::cout << "graph_replays     : " << session->graph_replay_count() << "\n";
+        return 0;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     for (std::uint32_t s = 0; s < steps; ++s, ++pos) {
         udf::core::StepBatchInput din{&next_tok, &pos, &z, 1, &z, &z, 1, nullptr, nullptr};
