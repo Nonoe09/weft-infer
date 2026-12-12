@@ -64,6 +64,8 @@ struct ServeCliOptions {
     std::uint64_t ram_kv_budget_bytes = 0;
     udf::core::KvSparseOffloadMode kv_sparse_offload = udf::core::KvSparseOffloadMode::Off;
     std::uint32_t kv_sparse_topk = 64;
+    std::uint32_t kv_tier0_blocks = 0;
+    bool kv_tier0_blocks_set = false; // explicit cap forces Mode A/B tiering
     bool show_help = false;
 };
 
@@ -85,6 +87,7 @@ void print_serve_usage(const char* argv0) {
               << "  --ram-kv-budget <spec> Host RAM KV cache ceiling\n"
               << "  --kv-sparse-offload <m> off | int8\n"
               << "  --kv-sparse-topk <K>  Mode B cold Top-K block budget (default: 64)\n"
+              << "  --kv-tier0-blocks <N> Cap Tier-0 KV blocks (forces Mode A/B tiering)\n"
               << "  --threads <N>         Override CPU thread count\n"
               << "  --no-cuda-graph       Disable bucketed CUDA Graph capture/replay\n"
               << "  --no-radix-cache      Disable immutable Block=16 Radix prefix tree\n"
@@ -127,6 +130,11 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
         }
         if (arg == "--profile" && i + 1 < argc) { opts.profile_path = argv[++i]; continue; }
         if (arg == "--backend" && i + 1 < argc) { opts.backend = argv[++i]; continue; }
+        if (arg == "--kv-tier0-blocks" && i + 1 < argc) {
+            opts.kv_tier0_blocks = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            opts.kv_tier0_blocks_set = true;
+            continue;
+        }
         if (arg == "--threads" && i + 1 < argc) {
             opts.threads = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             continue;
@@ -528,6 +536,11 @@ struct HealthSnapshot {
     double vram_budget_mb = 0.0;
     std::uint32_t kv_blocks_free = 0;
     std::uint32_t kv_blocks_total = 0;
+    bool kv_tiering_active = false;
+    bool kv_sparse_active = false;
+    std::uint64_t kv_disk_read_bytes = 0;
+    std::uint64_t kv_swaps_out = 0;
+    std::uint64_t kv_swaps_in = 0;
     udf::core::SchedulerStats sched;
 };
 
@@ -585,6 +598,11 @@ public:
                     << ",\"vram_budget_mb\":" << health_.vram_budget_mb
                     << ",\"kv_blocks_free\":" << health_.kv_blocks_free
                     << ",\"kv_blocks_total\":" << health_.kv_blocks_total
+                    << ",\"kv_tiering_active\":" << (health_.kv_tiering_active ? "true" : "false")
+                    << ",\"kv_sparse_active\":" << (health_.kv_sparse_active ? "true" : "false")
+                    << ",\"kv_disk_read_bytes\":" << health_.kv_disk_read_bytes
+                    << ",\"kv_swaps_out\":" << health_.kv_swaps_out
+                    << ",\"kv_swaps_in\":" << health_.kv_swaps_in
                     << ",\"radix_cached_blocks\":" << health_.sched.radix.cached_blocks
                     << ",\"radix_prefix_hits\":" << health_.sched.radix.prefix_hits
                     << ",\"radix_tokens_reused\":" << health_.sched.radix.cached_tokens_reused
@@ -982,6 +1000,7 @@ int cmd_serve(int argc, char** argv) {
     kv_tier_opts.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
     kv_tier_opts.kv_sparse_offload = opts.kv_sparse_offload;
     kv_tier_opts.kv_sparse_topk = opts.kv_sparse_topk;
+    if (opts.kv_tier0_blocks_set) kv_tier_opts.tier0_kv_blocks_cap = opts.kv_tier0_blocks;
 
     std::unique_ptr<udf::backends::IExecutionSession> session;
     auto init_cpu = [&]() -> bool {
@@ -1099,6 +1118,14 @@ int cmd_serve(int argc, char** argv) {
         static_cast<double>(draft.session && draft.joint_device_budget_bytes ? draft.joint_device_budget_bytes : session->wired_budget_bytes()) / (1024.0 * 1024.0);
     health.kv_blocks_free = engine.free_kv_block_count();
     health.kv_blocks_total = engine.total_kv_block_count();
+    {
+        const auto arena = session->arena_telemetry();
+        health.kv_tiering_active = arena.kv_tiering_active;
+        health.kv_sparse_active = arena.kv_sparse_active;
+        health.kv_disk_read_bytes = arena.kv_disk_read_bytes;
+        health.kv_swaps_out = arena.kv_tier_swaps_out;
+        health.kv_swaps_in = arena.kv_tier_swaps_in;
+    }
 
     udf::core::SpscRingBuffer<ServeInboundCmd, 256> req_ring;
     udf::core::SpscRingBuffer<ServeOutboundEv, 1024> ev_ring;
@@ -1171,6 +1198,12 @@ int cmd_serve(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(health.mu);
                 health.kv_blocks_free = engine.free_kv_block_count();
+                const auto arena = session->arena_telemetry();
+                health.kv_tiering_active = arena.kv_tiering_active;
+                health.kv_sparse_active = arena.kv_sparse_active;
+                health.kv_disk_read_bytes = arena.kv_disk_read_bytes;
+                health.kv_swaps_out = arena.kv_tier_swaps_out;
+                health.kv_swaps_in = arena.kv_tier_swaps_in;
                 health.sched = scheduler.stats();
             }
         }

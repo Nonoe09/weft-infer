@@ -47,6 +47,8 @@ struct RunCliOptions {
     std::uint64_t ram_kv_budget_bytes = 0;
     udf::core::KvSparseOffloadMode kv_sparse_offload = udf::core::KvSparseOffloadMode::Off;
     std::uint32_t kv_sparse_topk = 64;
+    std::uint32_t kv_tier0_blocks = 0;
+    bool kv_tier0_blocks_set = false; // explicit cap forces Mode A/B tiering
     float temperature = 0.0f;
     std::uint32_t top_k = 40;
     float top_p = 0.95f;
@@ -79,6 +81,7 @@ void print_run_usage(const char* argv0) {
               << "  --ram-kv-budget <spec> Host RAM KV tier ceiling (e.g. 512MiB, 4G; default: auto)\n"
               << "  --kv-sparse-offload <m> Long-context Mode B cold KV offload: off | int8 (default: off)\n"
               << "  --kv-sparse-topk <K>  Mode B cold Top-K block budget (default: 64)\n"
+              << "  --kv-tier0-blocks <N> Cap Tier-0 KV blocks (forces Mode A/B tiering)\n"
               << "  --threads <N>         Override worker thread count (default: auto from profile)\n"
               << "  --help                Show this help message\n";
 }
@@ -127,6 +130,11 @@ bool parse_run_cli(int argc, char** argv, RunCliOptions& opts) {
             continue;
         }
         if (arg == "--seed" && i + 1 < argc) { opts.seed = std::stoull(argv[++i]); continue; }
+        if (arg == "--kv-tier0-blocks" && i + 1 < argc) {
+            opts.kv_tier0_blocks = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            opts.kv_tier0_blocks_set = true;
+            continue;
+        }
         if (arg == "--threads" && i + 1 < argc) {
             opts.threads = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             continue;
@@ -275,6 +283,7 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
     kv_tier_opts.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
     kv_tier_opts.kv_sparse_offload = opts.kv_sparse_offload;
     kv_tier_opts.kv_sparse_topk = opts.kv_sparse_topk;
+    if (opts.kv_tier0_blocks_set) kv_tier_opts.tier0_kv_blocks_cap = opts.kv_tier0_blocks;
 
     std::unique_ptr<udf::backends::IExecutionSession> session;
     auto init_cpu_session = [&]() -> bool {
