@@ -107,6 +107,21 @@ public:
                                     std::uint32_t num_tokens,
                                     std::uint32_t hidden_size) = 0;
 
+    /// Pipeline split primitives. The head stage exports the residual stream after
+    /// its last owned layer (row-major FP16 [num_tokens, hidden]); the tail stage
+    /// imports it into both the hidden and residual entry points so layer 0 starts
+    /// from exactly the state an embedding_lookup would have produced (never 2x).
+    virtual Status export_residual_f16(const void* /*residual*/, void* /*dst_host*/,
+                                       std::uint32_t /*num_tokens*/,
+                                       std::uint32_t /*hidden_size*/) {
+        return Status::NotSupported("Stage split export not implemented on this backend");
+    }
+    virtual Status import_residual_f16(const void* /*src_host*/, void* /*hidden*/,
+                                       void* /*residual*/, std::uint32_t /*num_tokens*/,
+                                       std::uint32_t /*hidden_size*/) {
+        return Status::NotSupported("Stage split import not implemented on this backend");
+    }
+
     virtual Status rmsnorm_residual(const void* x,
                                     void* residual_io,
                                     const DeviceSlice& weight,

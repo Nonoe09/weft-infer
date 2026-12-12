@@ -1184,6 +1184,54 @@ public:
         return core::Status::Ok();
     }
 
+
+    core::Status export_residual_f16(const void* residual_ptr, void* dst_host,
+                                     std::uint32_t num_tokens,
+                                     std::uint32_t hidden_size) override {
+        std::size_t off = 0;
+        if (!dst_host || !resolve_scratch_offset(residual_ptr, off)) {
+            return abort_with(core::Status::InvalidArgument("Invalid CUDA split export args"));
+        }
+        // Partial-stage runs bypass graph capture; a full stream sync here is the
+        // only ordering guarantee we need before handing rows to the host.
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            return abort_with(core::Status::InternalError("CUDA split export sync failed"));
+        }
+        const std::size_t bytes = static_cast<std::size_t>(num_tokens) * hidden_size *
+                                  sizeof(std::uint16_t);
+        const cudaError_t copied = cudaMemcpy(dst_host, d_scratch_ + off, bytes,
+                                              cudaMemcpyDeviceToHost);
+        if (copied != cudaSuccess) {
+            return abort_with(core::Status::InternalError(
+                std::string("CUDA split export copy failed: ") + cudaGetErrorString(copied)));
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status import_residual_f16(const void* src_host, void* hidden_ptr, void* residual_ptr,
+                                     std::uint32_t num_tokens,
+                                     std::uint32_t hidden_size) override {
+        std::size_t h_off = 0;
+        std::size_t r_off = 0;
+        if (!src_host || !resolve_scratch_offset(hidden_ptr, h_off) ||
+            !resolve_scratch_offset(residual_ptr, r_off)) {
+            return abort_with(core::Status::InvalidArgument("Invalid CUDA split import args"));
+        }
+        const std::size_t bytes = static_cast<std::size_t>(num_tokens) * hidden_size *
+                                  sizeof(std::uint16_t);
+        // Both entry points receive the same rows so layer 0's pre-attention norm and
+        // its residual add start from the embedding-equivalent state exactly once.
+        for (std::size_t off : {h_off, r_off}) {
+            const cudaError_t st = cudaMemcpyAsync(d_scratch_ + off, src_host, bytes,
+                                                   cudaMemcpyHostToDevice, stream_);
+            if (st != cudaSuccess) {
+                return abort_with(core::Status::InternalError(
+                    std::string("CUDA split import copy failed: ") + cudaGetErrorString(st)));
+            }
+        }
+        return core::Status::Ok();
+    }
+
     core::Status rmsnorm_residual(const void* x_ptr,
                                     void* residual_io_ptr,
                                     const core::DeviceSlice& weight,
