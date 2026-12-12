@@ -966,6 +966,68 @@ public:
         return core::Status::Ok();
     }
 
+    core::Status export_residual_f16(const void* residual, void* dst_host,
+                                     std::uint32_t num_tokens,
+                                     std::uint32_t hidden_size) override {
+        if (!residual || !dst_host || !scratch_buf_ || !host_scratch_base_ ||
+            num_tokens == 0U || hidden_size == 0U) {
+            return core::Status::InvalidArgument("Invalid Metal split export args");
+        }
+        // Partial-stage runs skip the sampling tail, so the in-flight encoder must
+        // be closed and waited on before the host reads the residual rows.
+        flush_active_encoding();
+        const std::size_t off = static_cast<std::size_t>(
+            reinterpret_cast<std::uintptr_t>(residual) -
+            reinterpret_cast<std::uintptr_t>(host_scratch_base_));
+        const std::size_t bytes = static_cast<std::size_t>(num_tokens) * hidden_size *
+                                  sizeof(std::uint16_t);
+        if (off + bytes > scratch_buf_.length) {
+            return core::Status::InvalidArgument("Metal split export range out of bounds");
+        }
+        std::memcpy(dst_host,
+                    static_cast<const std::uint8_t*>(scratch_buf_.contents) + off, bytes);
+        return core::Status::Ok();
+    }
+
+    core::Status import_residual_f16(const void* src_host, void* hidden, void* residual,
+                                     std::uint32_t num_tokens,
+                                     std::uint32_t hidden_size) override {
+        if (!src_host || !hidden || !residual || !scratch_buf_ || !host_scratch_base_ ||
+            num_tokens == 0U || hidden_size == 0U) {
+            return core::Status::InvalidArgument("Invalid Metal split import args");
+        }
+        flush_active_encoding();
+        const std::size_t bytes = static_cast<std::size_t>(num_tokens) * hidden_size *
+                                  sizeof(std::uint16_t);
+        auto* base = static_cast<std::uint8_t*>(scratch_buf_.contents);
+        for (const void* dst : {hidden, residual}) {
+            const std::size_t off = static_cast<std::size_t>(
+                reinterpret_cast<std::uintptr_t>(dst) -
+                reinterpret_cast<std::uintptr_t>(host_scratch_base_));
+            if (off + bytes > scratch_buf_.length) {
+                return core::Status::InvalidArgument("Metal split import range out of bounds");
+            }
+            // Same rows into both entry points: layer 0 must see the
+            // embedding-equivalent state exactly once, never a doubled residual.
+            std::memcpy(base + off, src_host, bytes);
+        }
+        return core::Status::Ok();
+    }
+
+    // Closes and waits on the in-flight encoder so host code can touch the
+    // shared scratch buffer (used by the pipeline-split export/import boundary).
+    void flush_active_encoding() {
+        if (active_enc_) {
+            [active_enc_ endEncoding];
+            active_enc_ = nil;
+        }
+        if (active_cmd_) {
+            [active_cmd_ commit];
+            [active_cmd_ waitUntilCompleted];
+            active_cmd_ = nil;
+        }
+    }
+
     core::Status rmsnorm_residual(const void* x_ptr,
                                   void* residual_io_ptr,
                                   const core::DeviceSlice& weight,
