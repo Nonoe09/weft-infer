@@ -259,3 +259,85 @@ model/tokenizer digest、量化参数、codec、总层数与切点（两端的 `
    再把小帧替换为多 micro-batch 聚合/流水，减少每 token 往返；5C 的
    `payload < 64 KiB → FP16 / ≥ 64 KiB → INT8` 策略只在 prefill 大帧上有收益，
    decode 的 1.8 KiB 帧继续走无损 FP16。
+
+## Milestone 5C 实测：自动切层 + Credit 微批流水 + 阈值自适应 INT8（M3 Metal ↔ 3090 CUDA）
+
+模型 `Qwen2.5-7B-Instruct-AWQ`（28 层，hidden 3584，vocab 152064，双分片），两端权重与分词器逐字节一致
+（config/tokenizer 与两分片首尾 1 MiB SHA-256 校验）。
+
+### 1. 自动切层（`--split auto --policy capacity|balanced`）
+
+握手控制帧交换 `PpNodeProfile`（可用内存/预算、带宽推导的 layer/lm_head 耗时、并发、codec 位图）与
+5A `PpLinkProfile`（decode RTT / 字节 / 带宽、prefill 带宽、embed 代价），双方各自跑 5B-1 穷举 Oracle 并要求切点一致。
+
+容量受限验证（M3 单机预算 3000 MiB）：
+
+| 场景 | 结果 |
+|---|---|
+| 单机 `weft run --vram-budget 3000MiB` 全量 7B | **失败**：`Quant linear exceeds wired budget: model.layers.7.mlp.down_proj`（全量 footprint 5.57 GB） |
+| 双机 `weft pp --split auto --policy capacity --vram-budget 3000MiB` | **成功**：自动切点 `split=1`，head 1.21 GB / tail 4.36 GB，0 OOM，输出 `The capital of France is Paris.` |
+
+`capacity` 沿用了 5B-1 的语义（在可行域内最小化 decode 时间），因此把慢速 M3 压到最少层数；
+预算约束确实在 Oracle 与 session 加载两处同时生效。`--split <k>` 仍可手动覆盖，且不再被 Oracle 的节点顺序翻转否决。
+
+### 2. Credit 有界微批流水（`--concurrency 1|4|8`）
+
+head 以 `PpMicrobatchLedger`（字节 + 槽位双 credit、per-request 单调 microbatch id）调度多条独立序列，
+请求号即 KV slot，回复按 `request_id/microbatch_id` 精确回收；tail 侧校验乱序并拒绝重复。10k 微批单测
+（8 请求轮转、重复/越界/乱序拒绝、窗口不溢出、**0 次堆分配**）见 CTest `pp_stage_execution`。
+
+7B、split=13、chat、每序列 16 token：
+
+| concurrency | TTFT mean/p95 ms | TPOT mean/p50/p95 ms | 聚合 tok/s | 网络 ms/step |
+|---|---|---|---|---|
+| 1 | 488 / 488 | 36.6 / 36.7 / 36.9 | 10.75 | 12.64 |
+| 4 | 1605 / 1619 | 107.1 / 112.7 / 113.4 | 13.56 | 0.27 |
+| 8 | 3064 / 3135 | 216.2 / 227.8 / 245.0 | 13.96 | 0.18 |
+
+- 4 路并发把聚合吞吐提高 26%，8 路仅再 +3%：head（M3 上 13 层）在 ~14 tok/s 饱和；尾节点 CUDA 仅 4.3 ms/步。
+- 网络 RTT 被完全隐藏在其余请求的计算之后（12.6 → 0.18 ms/step）；代价是单请求 TPOT 随并发线性变长。
+- 规划器预测 decode 40.0 ms/token，实测单路 TPOT 36.6 ms，**偏差 +9.4%**（预测偏保守）。
+
+### 3. 阈值自适应 INT8（仅大帧）
+
+`core/activation_codec` 定义对称 per-token INT8：行格式 `[u16 FP16 scale][int8 × hidden]`，
+`scale = fp16(max_abs/127)`（RNE），`q = clamp(rint_rne(v/scale), -127, 127)`，`v' = q*scale`。
+CPU 参考实现与 CUDA/Metal 设备内核逐元素对齐：单测用 CPU 参考编码器编码同一批设备 FP16 行，要求
+`cpu_wire == device_wire` **逐字节相同**（行最大值在任意归约顺序下都是精确的，除以 127 再 RNE 到 FP16 也是
+IEEE 确定的），再叠加核解码器的余弦/误差界双重门禁。
+路由：`fp16_payload < 64 KiB` 强制 FP16；`≥ 64 KiB` 且双方支持时 INT8；`--wire-codec auto|fp16|int8` 可强制。
+
+7B、split=13、贪心、`--max-tokens 1` 只看 prefill：
+
+| prompt | codec | wire bytes | seal ms | net ms | TTFT ms |
+|---|---|---|---|---|---|
+| 517 tok | FP16 | 3,705,856 | 11.08 | 329.2 | 6678.1 |
+| 517 tok | INT8 | 1,853,962 | 5.42 | 275.8 | 6584.1 |
+| 1044 tok | FP16 | 7,483,392 | 23.01 | 626.9 | 13813.8 |
+| 1044 tok | INT8 | 3,743,784 | 11.23 | 447.2 | 13544.5 |
+
+- 线字节精确减半；seal 减半；1044 tok 的「编码+传输+HMAC+解码」路径总耗时下降 ≈ **193 ms（27%）**，TTFT −2.0%；
+  head 计算（13 层 Metal）占 TTFT 95%，因此端到端提升有限，符合 Amdahl。
+- 质量门禁：两端 logits 余弦 **512 tok 0.99853 / 1024 tok 0.99834**（≥0.995）；chat 提示下 INT8 prefill + FP16 decode
+  输出与单机一致（`The capital of France is Paris.`）。
+- decode 的 1792–7168 B 小帧保持无损 FP16，INT8 只作用于 prefill/大微批。
+
+### 4. 过程中修掉的真实缺陷
+
+1. **prefill 位置偏移**：新调度器把 `next_pos` 初始化为 prompt 长度，prefill 帧却沿用了它，导致 head 用 0..N-1、
+   tail 用 N..2N-1 的 RoPE 位置，切点越靠后失真越大（曾表现为 7B 小 head 切分输出退化）。现 prefill 固定 `token_begin=0`。
+2. **计时被对端加载污染**：head 在 tail 仍在上传权重时开始发送，TTFT/网络时间里混入数十秒加载。新增 tail 加载完成后的
+   Control `ready` 帧，head 收到后才开始计时。
+3. **空 stage**：穷举 Oracle 曾接受 `stage0=0 层` 的"切分"（等价于单机 + 额外帧开销）。现在两侧都必须至少 1 层。
+4. **手动切点被 Oracle 顺序否决**：`--split k` 现在直接做容量校验，不再要求 Oracle 也选出同序。
+5. **CUDA INT8 标量字节存储丢失**：scale 头写成两个 `unsigned char` 存储时，sm_86 上低字节被丢弃（0x3725 → 0x3700），
+   导致解码侧 scale 偏小、还原值被钳位；改为一次 16-bit 小端存储后与 CPU 参考编码**逐字节一致**。
+   同步把导出侧 `cudaMemcpy` 换成同流 `cudaMemcpyAsync` + `cudaStreamSynchronize`，消除量化内核与 D2H 拷贝的竞态。
+
+### 5. 结论与后续
+
+- 7B 在 M3+3090 上跑通「自动切层 / 预算受限 / 1,4,8 路流水 / 大帧 INT8」，双端 `ctest 14/14`、macOS 13 个测试二进制全绿。
+- 百兆链路下，7B 的 head 计算是瓶颈（≈14 tok/s 饱和）；下一步应把更多层放到 3090 或引入 head 侧多线程/更快的 Metal
+  prefill，而不是继续加并发。
+- `capacity` 策略目前按时间最优而非"填满预算"，若目标是最大化单机利用率，需要新的内存填充目标函数。
+- 帧封包已改为 `seal_frame_into`（预分配缓冲，steady-state 0 分配）；接收侧复用 `std::vector` 容量，首次增长后同样不再分配。
