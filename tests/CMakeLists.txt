@@ -90,3 +90,8 @@ add_executable(test_cluster_transport
 target_link_libraries(test_cluster_transport PRIVATE udf::core udf::pal ${CMAKE_DL_LIBS})
 udf_configure_test(test_cluster_transport)
 add_test(NAME cluster_transport COMMAND test_cluster_transport)
+
+# Loopback integration check for the authenticated calibration CLI: one process
+# plays both endpoints and must complete the PSK handshake plus both directions.
+add_test(NAME cluster_net_selftest
+         COMMAND $<TARGET_FILE:weft> profile --net-selftest --psk ctest-psk)

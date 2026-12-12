@@ -316,14 +316,35 @@ bool calibrate(udf::pal::IAsyncTransport& connector, udf::pal::IAsyncTransport& 
         std::vector<std::uint8_t> rx2;
         std::vector<std::uint8_t> ack;
         for (std::size_t s = 0; s < sizes.size(); ++s) {
-            LinkStats st;
-            st.bytes = sizes[s];
-            st.iterations = iters[s];
             for (int i = 0; i < iters[s]; ++i) {
                 udf::core::OpenedFrame o{};
                 if (!recv_frame_checked(listener, psk, rx2, o, udf::pal::Deadline::after_ms(5000)))
                     return;
                 if (!send_ack(listener, psk, 1, ++seq_l, ack)) return;
+            }
+        }
+        for (std::size_t s = 0; s < sizes.size(); ++s) {
+            LinkStats st;
+            st.bytes = sizes[s];
+            st.iterations = iters[s];
+            const auto payload = make_payload(sizes[s]);
+            for (int i = 0; i < iters[s]; ++i) {
+                udf::core::WeftFrameHeader dh{};
+                dh.frame_type = udf::core::FrameType::Data;
+                dh.session_epoch = 1;
+                dh.seq_generation = ++seq_l;
+                const auto t_seal0 = Clock::now();
+                auto f = udf::core::seal_frame(dh, payload.data(),
+                                               static_cast<std::uint32_t>(sizes[s]), psk);
+                st.seal_ms_total += ms_since(t_seal0);
+                const auto t0 = Clock::now();
+                if (!listener.send_frame(f.data(), f.size(),
+                                         udf::pal::Deadline::after_ms(5000)).ok())
+                    return;
+                udf::core::OpenedFrame o{};
+                if (!recv_frame_checked(listener, psk, rx2, o, udf::pal::Deadline::after_ms(5000)))
+                    return;
+                st.rtt_ms.push_back(ms_since(t0));
             }
             down.push_back(st);
         }
@@ -359,6 +380,20 @@ bool calibrate(udf::pal::IAsyncTransport& connector, udf::pal::IAsyncTransport& 
             st.rtt_ms.push_back(ms_since(t0));
         }
         up.push_back(st);
+    }
+    {
+        // Always ACK the reverse phase; gating on `ok` would deadlock because the
+        // listener thread only flips it after it has finished sending.
+        std::vector<std::uint8_t> ack2;
+        for (std::size_t s = 0; s < sizes.size(); ++s) {
+            for (int i = 0; i < iters[s]; ++i) {
+                udf::core::OpenedFrame o{};
+                if (!recv_frame_checked(connector, psk, rxb, o,
+                                        udf::pal::Deadline::after_ms(5000)))
+                    break;
+                if (!send_ack(connector, psk, 1, ++seq_c, ack2)) break;
+            }
+        }
     }
     down_th.join();
     if (!ok) {
