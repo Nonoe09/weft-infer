@@ -99,6 +99,14 @@ udf_configure_test(test_speculative_decoding)
 udf_allow_malloc_new_delete_hooks(test_speculative_decoding)
 add_test(NAME speculative_decoding COMMAND test_speculative_decoding)
 
+add_executable(test_pp_fault_recovery
+    test_pp_fault_recovery.cpp
+)
+target_link_libraries(test_pp_fault_recovery PRIVATE udf::core udf::pal udf::backends)
+udf_configure_test(test_pp_fault_recovery)
+udf_allow_malloc_new_delete_hooks(test_pp_fault_recovery)
+add_test(NAME pp_fault_recovery COMMAND test_pp_fault_recovery)
+
 add_executable(test_cluster_transport
     test_cluster_transport.cpp
 )

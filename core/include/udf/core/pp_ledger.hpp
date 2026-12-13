@@ -42,6 +42,10 @@ public:
     [[nodiscard]] std::uint32_t next_microbatch(std::uint32_t request) const noexcept;
     [[nodiscard]] bool has_in_flight(std::uint32_t request) const noexcept;
 
+    /// Returns every byte and slot to the window and forgets all request state.
+    /// Used when a fault invalidates the in-flight set; no heap traffic.
+    void reset() noexcept;
+
 private:
     struct RequestSlot {
         std::uint64_t bytes = 0;

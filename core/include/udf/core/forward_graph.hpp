@@ -357,6 +357,20 @@ public:
 
     [[nodiscard]] std::uint64_t forward_epoch() const noexcept { return forward_epoch_; }
 
+    /// Per-sequence sampler state. Recovery carries the tail's state over so a
+    /// degraded local replay resumes the exact same random stream (RFC-005 §7.1).
+    [[nodiscard]] std::uint64_t sequence_rng_state(std::uint32_t seq_slot) const noexcept {
+        return seq_slot < rng_states_.size() ? rng_states_[seq_slot] : 0U;
+    }
+    Status set_sequence_rng_state(std::uint32_t seq_slot, std::uint64_t state) noexcept {
+        if (seq_slot >= rng_states_.size()) {
+            return Status::InvalidArgument("Sequence slot out of range for the sampler state");
+        }
+        rng_states_[seq_slot] = state;
+        return Status::Ok();
+    }
+
+
     [[nodiscard]] std::int32_t seq_block_id(std::uint32_t seq_slot,
                                             std::uint32_t logical_blk) const noexcept {
         return kv_allocator_.block_id(seq_slot, logical_blk);

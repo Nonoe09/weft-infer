@@ -65,4 +65,9 @@ bool PpMicrobatchLedger::has_in_flight(std::uint32_t request) const noexcept {
     return slots_[request].in_flight;
 }
 
+void PpMicrobatchLedger::reset() noexcept {
+    credit_ = CreditWindow(byte_credits_, slot_credits_);
+    for (auto& slot : slots_) slot = RequestSlot{};
+}
+
 }  // namespace udf::core
