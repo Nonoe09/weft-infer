@@ -49,15 +49,14 @@ Status ContinuousScheduler::initialize(const SchedulerConfig& cfg, MvpEngine* en
         sl.stop_tokens.reserve(16U);
     }
 
-    waiting_ring_.resize(cfg.max_waiting_requests);
-    for (auto& w : waiting_ring_) {
+    waiting_pool_.resize(cfg.max_waiting_requests);
+    for (auto& w : waiting_pool_) {
         w = WaitingEntry{};
         w.prompt_tokens.reserve(cfg.max_seq_len);
         w.stop_tokens.reserve(16U);
     }
-    wait_head_ = 0;
-    wait_tail_ = 0;
     wait_count_ = 0;
+    enqueue_counter_ = 0;
 
     const std::uint32_t max_tok =
         std::max<std::uint32_t>(cfg.prefill_chunk_size, cfg.engine_max_seqs + 8U);
@@ -106,15 +105,25 @@ Status ContinuousScheduler::enqueue_request(const ScheduledRequestSpec& spec) {
     if (wait_count_ >= cfg_.max_waiting_requests) {
         return Status::NotFound("Waiting queue is full");
     }
-    auto& w = waiting_ring_[wait_tail_];
-    w.occupied = true;
-    w.aborted = false;
-    w.request_id = spec.request_id;
-    w.max_new_tokens = spec.max_new_tokens;
-    w.sampling = spec.sampling;
-    w.prompt_tokens.assign(spec.prompt_tokens.begin(), spec.prompt_tokens.end());
-    w.stop_tokens.assign(spec.stop_token_ids.begin(), spec.stop_token_ids.end());
-    wait_tail_ = (wait_tail_ + 1U) % cfg_.max_waiting_requests;
+    WaitingEntry* target = nullptr;
+    for (auto& slot : waiting_pool_) {
+        if (!slot.occupied) {
+            target = &slot;
+            break;
+        }
+    }
+    if (target == nullptr) {
+        return Status::NotFound("Waiting queue is full");
+    }
+    target->occupied = true;
+    target->aborted = false;
+    target->request_id = spec.request_id;
+    target->priority = spec.priority;
+    target->enqueue_tick = enqueue_counter_++;
+    target->max_new_tokens = spec.max_new_tokens;
+    target->sampling = spec.sampling;
+    target->prompt_tokens.assign(spec.prompt_tokens.begin(), spec.prompt_tokens.end());
+    target->stop_tokens.assign(spec.stop_token_ids.begin(), spec.stop_token_ids.end());
     ++wait_count_;
     return Status::Ok();
 }
@@ -126,10 +135,9 @@ bool ContinuousScheduler::abort_request(std::uint64_t request_id) {
             return true;
         }
     }
-    for (std::uint32_t i = 0; i < wait_count_; ++i) {
-        const std::uint32_t idx = (wait_head_ + i) % cfg_.max_waiting_requests;
-        if (waiting_ring_[idx].occupied && waiting_ring_[idx].request_id == request_id) {
-            waiting_ring_[idx].aborted = true;
+    for (auto& w : waiting_pool_) {
+        if (w.occupied && w.request_id == request_id) {
+            w.aborted = true;
             return true;
         }
     }
@@ -157,6 +165,14 @@ SchedulerStats ContinuousScheduler::stats() const noexcept {
     s.mean_accepted = spec_verify_steps_ ? double(spec_accepted_) / spec_verify_steps_ : 0.0;
     s.acceptance = spec_proposed_ ? double(spec_accepted_) / spec_proposed_ : 0.0;
     s.waiting_count = wait_count_;
+    for (const auto& w : waiting_pool_) {
+        if (!w.occupied) continue;
+        switch (w.priority) {
+            case RequestPriority::Interactive: ++s.waiting_interactive; break;
+            case RequestPriority::Agent: ++s.waiting_agent; break;
+            case RequestPriority::Background: ++s.waiting_background; break;
+        }
+    }
     for (const auto& sl : slots_) {
         if (sl.phase == SlotPhase::PrefillChunk) {
             ++s.prefill_slots;
@@ -295,11 +311,41 @@ void ContinuousScheduler::release_slot_and_emit(std::uint32_t seq_slot,
     sl.stop_tokens.clear();
 }
 
+std::uint32_t admission_rank(RequestPriority priority, std::uint64_t waited_ticks) noexcept {
+    std::uint32_t effective = static_cast<std::uint32_t>(priority);
+    if (waited_ticks >= kPriorityAgeingTicks && effective > 0U) --effective;
+    return effective;
+}
+
+std::int32_t ContinuousScheduler::pick_waiting() const noexcept {
+    std::int32_t best = -1;
+    std::uint32_t best_effective = 0U;
+    std::uint64_t best_tick = 0U;
+    for (std::size_t i = 0; i < waiting_pool_.size(); ++i) {
+        const auto& w = waiting_pool_[i];
+        if (!w.occupied) continue;
+        const std::uint64_t waited =
+            total_steps_ > w.enqueue_tick ? total_steps_ - w.enqueue_tick : 0U;
+        const std::uint32_t effective = admission_rank(w.priority, waited);
+        if (best < 0 || effective < best_effective ||
+            (effective == best_effective && w.enqueue_tick < best_tick)) {
+            best = static_cast<std::int32_t>(i);
+            best_effective = effective;
+            best_tick = w.enqueue_tick;
+        }
+    }
+    return best;
+}
+
 void ContinuousScheduler::admit_waiting_requests(StepEvent* out_events,
                                                  std::uint32_t max_events,
                                                  std::uint32_t& out_count) noexcept {
     while (wait_count_ > 0U) {
-        auto& w = waiting_ring_[wait_head_];
+        const std::int32_t picked = pick_waiting();
+        if (picked < 0) {
+            break;
+        }
+        auto& w = waiting_pool_[static_cast<std::size_t>(picked)];
         if (w.aborted) {
             if (out_events && out_count < max_events) {
                 StepEvent ev;
@@ -309,7 +355,6 @@ void ContinuousScheduler::admit_waiting_requests(StepEvent* out_events,
             }
             w.occupied = false;
             w.aborted = false;
-            wait_head_ = (wait_head_ + 1U) % cfg_.max_waiting_requests;
             --wait_count_;
             continue;
         }
@@ -370,7 +415,6 @@ void ContinuousScheduler::admit_waiting_requests(StepEvent* out_events,
         }
 
         w.occupied = false;
-        wait_head_ = (wait_head_ + 1U) % cfg_.max_waiting_requests;
         --wait_count_;
     }
 }

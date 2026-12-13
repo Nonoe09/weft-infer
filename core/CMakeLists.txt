@@ -16,6 +16,9 @@ add_library(udf_core STATIC
     src/profile_schema.cpp
     src/radix_cache.cpp
     src/rope.cpp
+    src/reasoning_stream.cpp
+    src/tool_call_stream.cpp
+    src/fidelity.cpp
     src/chat_template.cpp
     src/model_advisor.cpp
     src/roofline.cpp

@@ -24,12 +24,29 @@ struct SchedulerConfig {
     std::int32_t im_end_token_id = -1;
 };
 
+/// Request classes for admission ordering (RFC-007 section 4). Lower value wins.
+enum class RequestPriority : std::uint8_t {
+    Interactive = 0,
+    Agent = 1,
+    Background = 2,
+};
+
+/// Waiting ticks after which a request is promoted one class (RFC-007 section 4).
+inline constexpr std::uint64_t kPriorityAgeingTicks = 64U;
+
+/// Effective admission rank: lower wins. Ageing promotes by one class, never past
+/// Interactive, so Background work cannot starve but also never outranks live chat.
+[[nodiscard]] std::uint32_t admission_rank(RequestPriority priority,
+                                           std::uint64_t waited_ticks) noexcept;
+
 struct ScheduledRequestSpec {
     std::uint64_t request_id = 0;
     std::vector<std::int32_t> prompt_tokens;
     std::uint32_t max_new_tokens = 128;
     SamplingParams sampling;
     std::vector<std::int32_t> stop_token_ids;
+    // Appended last so existing positional aggregate initialisers stay valid.
+    RequestPriority priority = RequestPriority::Agent;
 };
 
 enum class StepEventKind {
@@ -62,6 +79,9 @@ struct SchedulerStats {
     std::uint64_t spec_accepted = 0;
     std::uint64_t spec_verify_steps = 0;
     std::uint64_t spec_bypassed_steps = 0;
+    std::uint32_t waiting_interactive = 0;
+    std::uint32_t waiting_agent = 0;
+    std::uint32_t waiting_background = 0;
     double mean_accepted = 0.0;
     double acceptance = 0.0;
     RadixCacheStats radix;
@@ -119,6 +139,8 @@ private:
         bool occupied = false;
         bool aborted = false;
         std::uint64_t request_id = 0;
+        RequestPriority priority = RequestPriority::Agent;
+        std::uint64_t enqueue_tick = 0;
         std::uint32_t max_new_tokens = 128;
         SamplingParams sampling;
         std::vector<std::int32_t> prompt_tokens;
@@ -135,6 +157,10 @@ private:
                                StepEvent* out_events,
                                std::uint32_t max_events,
                                std::uint32_t& out_count) noexcept;
+    /// Index of the best occupied waiting entry for this tick, or -1.
+    /// Highest priority wins; a request that has waited `kAgeingTicks` is promoted one
+    /// class so Background can never starve.
+    [[nodiscard]] std::int32_t pick_waiting() const noexcept;
     void admit_waiting_requests(StepEvent* out_events,
                                 std::uint32_t max_events,
                                 std::uint32_t& out_count) noexcept;
@@ -164,10 +190,10 @@ private:
     std::uint32_t rr_prefill_cursor_ = 0;
 
     std::vector<SeqSlotState> slots_;
-    std::vector<WaitingEntry> waiting_ring_;
-    std::uint32_t wait_head_ = 0;
-    std::uint32_t wait_tail_ = 0;
+    // Occupancy-flagged pool (not a ring): priority admission needs random access.
+    std::vector<WaitingEntry> waiting_pool_;
     std::uint32_t wait_count_ = 0;
+    std::uint64_t enqueue_counter_ = 0;
 
     // Pre-allocated scratch arrays for 0-malloc step_once().
     std::vector<std::int32_t> matched_phys_tmp_;

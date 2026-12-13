@@ -100,6 +100,14 @@ udf_allow_malloc_new_delete_hooks(test_speculative_decoding)
 add_test(NAME speculative_decoding COMMAND test_speculative_decoding)
 
 # v0.1 Phase A: Llama/Mistral/Mixtral parsing, chat templates and the advisor.
+# RFC-007 platform contract: streaming parsers, fidelity and priority policy.
+add_executable(test_platform_contract
+    test_platform_contract.cpp
+)
+target_link_libraries(test_platform_contract PRIVATE udf::core)
+udf_configure_test(test_platform_contract)
+add_test(NAME platform_contract COMMAND test_platform_contract)
+
 # Phase B: the embedded dashboard and the system JSON APIs it consumes.
 add_executable(test_serve_ui_and_system_api
     test_serve_ui_and_system_api.cpp
