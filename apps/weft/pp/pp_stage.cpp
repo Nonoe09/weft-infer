@@ -70,6 +70,50 @@ bool open_model(const PpOptions& o, ModelInfo& mi, std::string& err) {
         return std::unique_ptr<udf::core::IByteRegion>(std::move(r.value()));
     };
     mi = ModelInfo(opener);
+    if (std::filesystem::path(o.model_dir).extension() == ".gguf") {
+        mi.is_gguf = true;
+        auto region = udf::pal::open_mapped_file_ro(o.model_dir);
+        if (!region.ok()) {
+            err = "Failed to mmap GGUF: " + region.status().message();
+            std::cerr << err << "\n";
+            return false;
+        }
+        mi.gguf_region = std::unique_ptr<udf::core::IByteRegion>(std::move(region.value()));
+        if (auto st = mi.gguf.open(mi.gguf_region->data(), mi.gguf_region->size()); !st.ok()) {
+            err = "Failed to open GGUF: " + st.message();
+            std::cerr << err << "\n";
+            return false;
+        }
+        mi.total_cfg = mi.gguf.config();
+        if (mi.total_cfg.num_hidden_layers < 2U) {
+            err = "The model needs at least two layers for a pipeline split";
+            std::cerr << err << "\n";
+            return false;
+        }
+        mi.total_layers = mi.total_cfg.num_hidden_layers;
+        mi.vocab_bytes = static_cast<std::uint64_t>(mi.total_cfg.vocab_size) *
+                         mi.total_cfg.hidden_size * sizeof(std::uint16_t);
+        mi.base.model_digest = udf::core::compute_model_digest(mi.total_cfg, mi.gguf);
+        mi.base.tokenizer_digest = {};
+        mi.base.quant_method = "gguf";
+        mi.base.bits = 4;
+        mi.base.group_size = 32;
+        mi.base.wire_codec = 1;
+        mi.base.hidden_size = mi.total_cfg.hidden_size;
+        mi.base.total_layers = mi.total_layers;
+        mi.base.stage_begin = 0;
+        mi.base.stage_end = 0;
+        std::uint64_t layer_bytes = 0;
+        for (const auto& t : mi.gguf.reader().tensors()) {
+            if (t.name == "token_embd.weight" || t.name == "output.weight" ||
+                t.name == "output_norm.weight") {
+                continue;
+            }
+            layer_bytes += t.byte_size;
+        }
+        mi.bytes_per_layer = std::max<std::uint64_t>(layer_bytes / mi.total_layers, 1ULL);
+        return true;
+    }
     if (auto st = mi.loader.open(o.model_dir); !st.ok()) {
         err = "Failed to open HF model: " + st.message();
         std::cerr << err << "\n";
@@ -281,7 +325,13 @@ bool load_stage(const PpOptions& o, ModelInfo& mi, std::uint32_t split,
     slice.stage_end = role == udf::core::StageRole::Head ? split : mi.total_layers;
     slice.load_embed = role != udf::core::StageRole::Tail;
     slice.load_lm_head = role != udf::core::StageRole::Head;
-    if (auto st = mi.loader.apply_layer_slice(slice); !st.ok()) {
+    if (mi.is_gguf) {
+        if (auto st = mi.gguf.apply_layer_slice(slice); !st.ok()) {
+            err = "Failed to apply layer slice: " + st.message();
+            std::cerr << err << "\n";
+            return false;
+        }
+    } else if (auto st = mi.loader.apply_layer_slice(slice); !st.ok()) {
         err = "Failed to apply layer slice: " + st.message();
         std::cerr << err << "\n";
         return false;
@@ -295,14 +345,16 @@ bool load_stage(const PpOptions& o, ModelInfo& mi, std::uint32_t split,
         return false;
     }
     const std::uint32_t batch_capacity = std::max(o.max_batch_tokens, 8U);
-    if (auto st = rt.session->load_from_safetensors(mi.loader.config(), mi.loader.weights(),
-                                                   batch_capacity);
+    if (auto st = mi.is_gguf
+                      ? rt.session->load_from_gguf(mi.gguf.config(), mi.gguf, batch_capacity)
+                      : rt.session->load_from_safetensors(mi.loader.config(), mi.loader.weights(),
+                                                          batch_capacity);
         !st.ok()) {
         err = "Failed to load " + rt.backend_name + " weights: " + st.message();
         std::cerr << err << "\n";
         return false;
     }
-    rt.cfg = mi.loader.config();
+    rt.cfg = mi.is_gguf ? mi.gguf.config() : mi.loader.config();
     if (auto st = rt.engine.initialize(rt.cfg, rt.session->model_weights(), rt.session.get(),
                                        batch_capacity, o.concurrency, o.max_seq_len);
         !st.ok()) {

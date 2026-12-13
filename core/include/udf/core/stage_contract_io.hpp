@@ -20,6 +20,8 @@
 
 namespace udf::core {
 
+class GgufModelLoader;
+
 inline constexpr std::uint16_t kStageContractVersion = 1U;
 
 /// Versioned, explicit little-endian encoding of a StageContract. Layout:
@@ -38,6 +40,10 @@ inline constexpr std::uint16_t kStageContractVersion = 1U;
 /// of the same directory hash identically; any size/shape/quant change does not.
 [[nodiscard]] std::array<std::uint8_t, 16> compute_model_digest(
     const ModelConfig& cfg, const SafetensorsWeightLoader& weights);
+
+/// Stable identity of a GGUF single-file checkpoint (normalised raw tensor list).
+[[nodiscard]] std::array<std::uint8_t, 16> compute_model_digest(
+    const ModelConfig& cfg, const GgufModelLoader& loader);
 
 /// 16-byte digest of the tokenizer JSON bytes (zero digest for an empty view).
 [[nodiscard]] std::array<std::uint8_t, 16> compute_tokenizer_digest(std::string_view json);

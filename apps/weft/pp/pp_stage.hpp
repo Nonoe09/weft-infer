@@ -15,6 +15,7 @@
 #include "pp/pp_options.hpp"
 #include "udf/core/cluster_protocol.hpp"
 #include "udf/core/forward_graph.hpp"
+#include "udf/core/gguf_model.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/pp_negotiation.hpp"
 #include "udf/core/pp_recovery.hpp"
@@ -34,6 +35,9 @@ struct ModelInfo {
     explicit ModelInfo(udf::core::ByteRegionOpener opener) : loader(std::move(opener)) {}
 
     udf::core::HfModelLoader loader;
+    udf::core::GgufModelLoader gguf;
+    std::unique_ptr<udf::core::IByteRegion> gguf_region;
+    bool is_gguf = false;
     udf::core::ModelConfig total_cfg{};
     udf::core::StageContract base{};
     std::uint64_t bytes_per_layer = 1;

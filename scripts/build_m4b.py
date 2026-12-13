@@ -139,6 +139,7 @@ TESTS = [
     "test_serve_control_and_protocols",
     "test_serve_cluster_pp",
     "test_gguf_core_and_cpu",
+    "test_gguf_gpu_and_serve",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).
@@ -146,6 +147,7 @@ CLI_TESTS = {
     "test_serve_ui_and_system_api",
     "test_serve_control_and_protocols",
     "test_serve_cluster_pp",
+    "test_gguf_gpu_and_serve",
 }
 
 INCLUDES = [

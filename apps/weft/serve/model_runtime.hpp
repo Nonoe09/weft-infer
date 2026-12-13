@@ -30,6 +30,7 @@ class IExecutionSession;
 }
 namespace udf::core {
 class MvpEngine;
+class IByteRegion;
 }
 namespace udf::pal {
 class IHttpServer;
@@ -90,6 +91,7 @@ private:
     udf::core::FidelityState fidelity_;
 
     std::unique_ptr<udf::core::BpeTokenizer> tokenizer_;
+    std::unique_ptr<udf::core::IByteRegion> gguf_region_;
     std::unique_ptr<udf::backends::IExecutionSession> session_;
     std::unique_ptr<udf::core::MvpEngine> engine_;
     std::unique_ptr<udf::core::ContinuousScheduler> scheduler_;

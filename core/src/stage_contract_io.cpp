@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "udf/core/cluster_protocol.hpp"
+#include "udf/core/gguf_model.hpp"
 
 namespace udf::core {
 namespace {
@@ -163,6 +164,44 @@ std::array<std::uint8_t, 16> compute_model_digest(const ModelConfig& cfg,
         for (auto d : t.shape) put_u64(buf, d);
         put_u64(buf, t.byte_size);
         put_u32(buf, static_cast<std::uint32_t>(t.source_format));
+    }
+    return digest_prefix(sha256(buf.data(), buf.size()));
+}
+
+std::array<std::uint8_t, 16> compute_model_digest(const ModelConfig& cfg,
+                                                  const GgufModelLoader& loader) {
+    std::vector<std::uint8_t> buf;
+    buf.reserve(4096);
+    const char tag[] = "weft-gguf-model-v1";
+    buf.insert(buf.end(), tag, tag + sizeof(tag) - 1);
+    put_u32(buf, static_cast<std::uint32_t>(cfg.arch));
+    put_u32(buf, cfg.vocab_size);
+    put_u32(buf, cfg.hidden_size);
+    put_u32(buf, cfg.intermediate_size);
+    put_u32(buf, cfg.num_hidden_layers);
+    put_u32(buf, cfg.num_attention_heads);
+    put_u32(buf, cfg.num_key_value_heads);
+    put_u32(buf, cfg.head_dim);
+    put_u32(buf, cfg.num_experts);
+    put_u32(buf, cfg.num_experts_per_tok);
+    put_u32(buf, cfg.moe_intermediate_size);
+    put_u16(buf, static_cast<std::uint16_t>(cfg.tie_word_embeddings ? 1 : 0));
+    put_u16(buf, static_cast<std::uint16_t>(cfg.use_qkv_bias ? 1 : 0));
+    put_u16(buf, static_cast<std::uint16_t>(cfg.use_qk_norm ? 1 : 0));
+    auto tensors = loader.reader().tensors();
+    std::sort(tensors.begin(), tensors.end(), [](const auto& a, const auto& b) {
+        if (a.name != b.name) return a.name < b.name;
+        if (a.type != b.type) return a.type < b.type;
+        if (a.dims != b.dims) return a.dims < b.dims;
+        return a.byte_size < b.byte_size;
+    });
+    for (const auto& t : tensors) {
+        put_u16(buf, static_cast<std::uint16_t>(std::min<std::size_t>(t.name.size(), 0xFFFFU)));
+        buf.insert(buf.end(), t.name.begin(), t.name.end());
+        put_u32(buf, static_cast<std::uint32_t>(t.type));
+        put_u32(buf, t.n_dims);
+        for (std::uint32_t i = 0; i < t.n_dims; ++i) put_u64(buf, t.dims[i]);
+        put_u64(buf, t.byte_size);
     }
     return digest_prefix(sha256(buf.data(), buf.size()));
 }

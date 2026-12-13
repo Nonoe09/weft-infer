@@ -30,26 +30,40 @@ bool PpHeadSession::connect(std::string& err, const StageCallback& stage) {
         return false;
     }
     const std::filesystem::path dir(opts_.model_dir);
-    std::string tokenizer_json;
-    if (!read_text_file(dir / "tokenizer.json", tokenizer_json)) {
-        err = "Missing tokenizer.json in " + opts_.model_dir;
-        return false;
-    }
+    const bool is_gguf = dir.extension() == ".gguf";
     std::string tokenizer_cfg_json;
-    read_text_file(dir / "tokenizer_config.json", tokenizer_cfg_json);
     std::string model_cfg_json;
-    read_text_file(dir / "config.json", model_cfg_json);
+    if (!is_gguf) {
+        std::string tokenizer_json;
+        if (!read_text_file(dir / "tokenizer.json", tokenizer_json)) {
+            err = "Missing tokenizer.json in " + opts_.model_dir;
+            return false;
+        }
+        read_text_file(dir / "tokenizer_config.json", tokenizer_cfg_json);
+        read_text_file(dir / "config.json", model_cfg_json);
 
-    tokenizer_ = std::make_unique<udf::core::BpeTokenizer>();
-    if (auto st = tokenizer_->load_from_json_bytes(tokenizer_json, tokenizer_cfg_json); !st.ok()) {
-        err = "Failed to parse tokenizer.json: " + st.message();
-        return false;
+        tokenizer_ = std::make_unique<udf::core::BpeTokenizer>();
+        if (auto st = tokenizer_->load_from_json_bytes(tokenizer_json, tokenizer_cfg_json);
+            !st.ok()) {
+            err = "Failed to parse tokenizer.json: " + st.message();
+            return false;
+        }
+        chat_kind_ = udf::core::detect_chat_template(
+            udf::core::extract_json_string_field(model_cfg_json, "model_type"),
+            tokenizer_cfg_json);
     }
-    chat_kind_ = udf::core::detect_chat_template(
-        udf::core::extract_json_string_field(model_cfg_json, "model_type"), tokenizer_cfg_json);
     model_id_ = dir.filename().string();
 
     if (!open_model(opts_, mi_, err)) return false;
+    if (is_gguf) {
+        // Single-file models carry their BPE vocabulary inside the GGUF header.
+        tokenizer_ = std::make_unique<udf::core::BpeTokenizer>();
+        if (auto st = mi_.gguf.init_tokenizer(*tokenizer_); !st.ok()) {
+            err = "Failed to init GGUF tokenizer: " + st.message();
+            return false;
+        }
+        chat_kind_ = mi_.gguf.chat_template_kind();
+    }
     backend_ = planned_backend(opts_);
     profile_path_ = resolve_or_auto_profile(opts_.profile_path, true);
     node_id_ = opts_.node_id.empty() ? ("head-" + backend_) : opts_.node_id;

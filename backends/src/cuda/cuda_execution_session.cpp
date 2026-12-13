@@ -1,10 +1,13 @@
 #include "cuda_kernels.cuh"
+#include "cuda_gguf_kernels.cuh"
 #include "udf/backends/compute_backend.hpp"
 #include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
 #include "udf/backends/speculative_distribution.hpp"
 #include "udf/core/hetero_planner.hpp"
+#include "udf/core/gguf_model.hpp"
+#include "udf/core/gguf_quant.hpp"
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/scratchpad.hpp"
@@ -367,6 +370,28 @@ struct CudaQuantLinearWeight {
     std::int32_t expert_key = -1;
 };
 
+struct CudaGgufLinearWeight {
+    core::GgmlType type = core::GgmlType::F16;
+    std::uint32_t in_features = 0;
+    std::uint32_t out_features = 0;
+    std::uint32_t block_elems = 1;
+    std::uint32_t block_bytes = 2;
+    std::size_t row_stride_bytes = 0;
+    bool has_bias = false;
+    void* d_w = nullptr;
+    float* d_bias = nullptr;
+};
+
+struct CudaGgufTensor {
+    core::GgmlType type = core::GgmlType::F16;
+    std::uint32_t rows = 0;
+    std::uint32_t cols = 0;
+    std::uint32_t block_elems = 1;
+    std::uint32_t block_bytes = 2;
+    std::size_t row_stride_bytes = 0;
+    void* d_data = nullptr;
+};
+
 struct CudaHeteroSwapLayout {
     std::size_t x_bytes = 0;
     std::size_t topk_ids_bytes = 0;
@@ -607,22 +632,8 @@ public:
         return core::Status::Ok();
     }
 
-    core::Status load_from_safetensors(const core::ModelConfig& cfg,
-                                       const core::SafetensorsWeightLoader& loader,
-                                       std::uint32_t max_batch_tokens) override {
-        if (!device_ready_) {
-            return core::Status::NotSupported(init_error_.empty() ? "CUDA unavailable" : init_error_);
-        }
-        if (auto st = core::validate_model_config(cfg); !st.ok()) {
-            return st;
-        }
-        if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess) {
-            return core::Status::InternalError("cudaSetDevice failed");
-        }
-
-        reset_device_resources_only();
+    core::Status prepare_runtime(const core::ModelConfig& cfg, std::uint32_t max_batch_tokens) {
         cfg_ = cfg;
-        active_loader_ = &loader;
         stats_ = WeightMemoryStats{};
         handles_ = core::ModelWeightHandles{};
         handles_.layers.resize(cfg.num_hidden_layers);
@@ -758,143 +769,12 @@ public:
             descriptor.device = reinterpret_cast<void*>(static_cast<std::uintptr_t>(opts_.device_index) + 1U);
         }
 
-        // 2. Upload embeddings / tied lm_head and final norm via 64 MiB pinned staging ring.
-        // A head stage owns no final norm / lm_head and a tail stage owns no
-        // embedding table; skipping them here keeps the sliced VRAM footprint
-        // strictly below the whole model instead of reserving foreign weights.
-        if (loader.wants_embed()) {
-            if (auto st = load_fp16_slice(loader, "model.embed_tokens.weight", handles_.embed_tokens);
-                !st.ok()) {
-                return st;
-            }
-        }
-        if (loader.wants_lm_head()) {
-            if (auto st = load_f32_slice("model.norm.weight", handles_.final_norm_w); !st.ok()) {
-                return st;
-            }
-            if (loader.find_tensor("lm_head.weight") != nullptr) {
-                // An explicit head always wins, even on a model flagged tied.
-                if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w); !st.ok()) {
-                    return st;
-                }
-            } else if (cfg.tie_word_embeddings) {
-                if (!handles_.embed_tokens.ptr) {
-                    return core::Status::NotFound("Tied lm_head needs model.embed_tokens.weight");
-                }
-                handles_.lm_head_w = handles_.embed_tokens;
-            } else {
-                return core::Status::NotFound(
-                    "Untied model is missing lm_head.weight; refusing to alias embeddings");
-            }
-        }
+        return core::Status::Ok();
+    }
 
-        stats_.active_decode_weight_bytes =
-            static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
-            handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
-
-        const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
-        const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-
-        // 3. Upload layer weights with optional Q/K/V and Gate/Up row concatenation fusion.
-        for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
-            const std::string lp = "model.layers." + std::to_string(l);
-            auto& lw = handles_.layers[l];
-
-            if (auto st = load_f32_slice(lp + ".input_layernorm.weight", lw.input_layernorm_w);
-                !st.ok()) {
-                return st;
-            }
-
-            std::uint64_t b_qkv = 0;
-            if (auto st = load_qkv_projections(lp, cfg.hidden_size, q_dim, kv_dim,
-                                               cfg.use_qkv_bias, lw.q_proj, lw.k_proj, lw.v_proj,
-                                               b_qkv);
-                !st.ok()) {
-                return st;
-            }
-
-            if (cfg.use_qk_norm) {
-                if (auto st = load_f32_slice(lp + ".self_attn.q_norm.weight", lw.q_norm_w);
-                    !st.ok()) {
-                    return st;
-                }
-                if (auto st = load_f32_slice(lp + ".self_attn.k_norm.weight", lw.k_norm_w);
-                    !st.ok()) {
-                    return st;
-                }
-            }
-
-            std::uint64_t b_o = 0;
-            if (auto st = load_quant_linear(
-                    lp + ".self_attn.o_proj", q_dim, cfg.hidden_size, false, lw.o_proj, b_o);
-                !st.ok()) {
-                return st;
-            }
-            if (auto st = load_f32_slice(
-                    lp + ".post_attention_layernorm.weight", lw.post_attn_layernorm_w);
-                !st.ok()) {
-                return st;
-            }
-
-            stats_.active_decode_weight_bytes +=
-                lw.input_layernorm_w.byte_size + lw.post_attn_layernorm_w.byte_size +
-                lw.q_norm_w.byte_size + lw.k_norm_w.byte_size + b_qkv + b_o;
-
-            if (cfg.arch == core::ModelArchKind::Dense) {
-                std::uint64_t b_gu = 0;
-                std::uint64_t b_d = 0;
-                if (auto st = load_gate_up_projections(
-                        lp + ".mlp", cfg.hidden_size, cfg.intermediate_size, lw.gate_proj,
-                        lw.up_proj, b_gu);
-                    !st.ok()) {
-                    return st;
-                }
-                if (auto st = load_quant_linear(
-                        lp + ".mlp.down_proj", cfg.intermediate_size, cfg.hidden_size, false,
-                        lw.down_proj, b_d);
-                    !st.ok()) {
-                    return st;
-                }
-                stats_.active_decode_weight_bytes += b_gu + b_d;
-            } else {
-                if (auto st = load_f32_slice(lp + ".mlp.gate.weight", lw.moe_router_w); !st.ok()) {
-                    return st;
-                }
-                stats_.active_decode_weight_bytes += lw.moe_router_w.byte_size;
-
-                if (cfg.shared_expert_intermediate_size > 0) {
-                    std::uint64_t sgu = 0;
-                    std::uint64_t sd = 0;
-                    const std::string sp = lp + ".mlp.shared_expert";
-                    if (auto st = load_gate_up_projections(
-                            sp, cfg.hidden_size, cfg.shared_expert_intermediate_size,
-                            lw.shared_expert.gate_proj, lw.shared_expert.up_proj, sgu);
-                        !st.ok()) {
-                        return st;
-                    }
-                    if (auto st = load_quant_linear(
-                            sp + ".down_proj", cfg.shared_expert_intermediate_size,
-                            cfg.hidden_size, false, lw.shared_expert.down_proj, sd);
-                        !st.ok()) {
-                        return st;
-                    }
-                    stats_.active_decode_weight_bytes += sgu + sd;
-                    if (loader.find_tensor(lp + ".mlp.shared_expert_gate.weight") != nullptr) {
-                        if (auto st = load_f32_slice(lp + ".mlp.shared_expert_gate.weight",
-                                                     lw.shared_expert_gate_w);
-                            !st.ok()) {
-                            return st;
-                        }
-                        stats_.active_decode_weight_bytes += lw.shared_expert_gate_w.byte_size;
-                    }
-                }
-            }
-        }
-
-        if (auto st = staging_ring_.drain(); !st.ok()) {
-            return st;
-        }
-
+    core::Status finalize_runtime(const core::ModelConfig& cfg, std::uint32_t max_seqs,
+                                  std::uint32_t max_batch_tokens) {
+        (void)cfg;
         // 4. Plan Unified VRAM Arena + CPU/GPU Heterogeneous Dual-Track policy after exact
         // resident skeleton footprint is measured.
         const std::uint64_t kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
@@ -1150,6 +1030,170 @@ public:
             }
         }
 
+        return core::Status::Ok();
+    }
+
+    core::Status load_from_safetensors(const core::ModelConfig& cfg,
+                                       const core::SafetensorsWeightLoader& loader,
+                                       std::uint32_t max_batch_tokens) override {
+        if (!device_ready_) {
+            return core::Status::NotSupported(init_error_.empty() ? "CUDA unavailable" : init_error_);
+        }
+        if (auto st = core::validate_model_config(cfg); !st.ok()) {
+            return st;
+        }
+        if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess) {
+            return core::Status::InternalError("cudaSetDevice failed");
+        }
+
+        reset_device_resources_only();
+        active_loader_ = &loader;
+        if (auto st = prepare_runtime(cfg, max_batch_tokens); !st.ok()) {
+            return st;
+        }
+        const std::uint32_t max_seqs = std::max<std::uint32_t>(1U, opts_.max_seqs);
+
+        // 2. Upload embeddings / tied lm_head and final norm via 64 MiB pinned staging ring.
+        // A head stage owns no final norm / lm_head and a tail stage owns no
+        // embedding table; skipping them here keeps the sliced VRAM footprint
+        // strictly below the whole model instead of reserving foreign weights.
+        if (loader.wants_embed()) {
+            if (auto st = load_fp16_slice(loader, "model.embed_tokens.weight", handles_.embed_tokens);
+                !st.ok()) {
+                return st;
+            }
+        }
+        if (loader.wants_lm_head()) {
+            if (auto st = load_f32_slice("model.norm.weight", handles_.final_norm_w); !st.ok()) {
+                return st;
+            }
+            if (loader.find_tensor("lm_head.weight") != nullptr) {
+                // An explicit head always wins, even on a model flagged tied.
+                if (auto st = load_fp16_slice(loader, "lm_head.weight", handles_.lm_head_w); !st.ok()) {
+                    return st;
+                }
+            } else if (cfg.tie_word_embeddings) {
+                if (!handles_.embed_tokens.ptr) {
+                    return core::Status::NotFound("Tied lm_head needs model.embed_tokens.weight");
+                }
+                handles_.lm_head_w = handles_.embed_tokens;
+            } else {
+                return core::Status::NotFound(
+                    "Untied model is missing lm_head.weight; refusing to alias embeddings");
+            }
+        }
+
+        stats_.active_decode_weight_bytes =
+            static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
+            handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
+
+        const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+
+        // 3. Upload layer weights with optional Q/K/V and Gate/Up row concatenation fusion.
+        for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string lp = "model.layers." + std::to_string(l);
+            auto& lw = handles_.layers[l];
+
+            if (auto st = load_f32_slice(lp + ".input_layernorm.weight", lw.input_layernorm_w);
+                !st.ok()) {
+                return st;
+            }
+
+            std::uint64_t b_qkv = 0;
+            if (auto st = load_qkv_projections(lp, cfg.hidden_size, q_dim, kv_dim,
+                                               cfg.use_qkv_bias, lw.q_proj, lw.k_proj, lw.v_proj,
+                                               b_qkv);
+                !st.ok()) {
+                return st;
+            }
+
+            if (cfg.use_qk_norm) {
+                if (auto st = load_f32_slice(lp + ".self_attn.q_norm.weight", lw.q_norm_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = load_f32_slice(lp + ".self_attn.k_norm.weight", lw.k_norm_w);
+                    !st.ok()) {
+                    return st;
+                }
+            }
+
+            std::uint64_t b_o = 0;
+            if (auto st = load_quant_linear(
+                    lp + ".self_attn.o_proj", q_dim, cfg.hidden_size, false, lw.o_proj, b_o);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = load_f32_slice(
+                    lp + ".post_attention_layernorm.weight", lw.post_attn_layernorm_w);
+                !st.ok()) {
+                return st;
+            }
+
+            stats_.active_decode_weight_bytes +=
+                lw.input_layernorm_w.byte_size + lw.post_attn_layernorm_w.byte_size +
+                lw.q_norm_w.byte_size + lw.k_norm_w.byte_size + b_qkv + b_o;
+
+            if (cfg.arch == core::ModelArchKind::Dense) {
+                std::uint64_t b_gu = 0;
+                std::uint64_t b_d = 0;
+                if (auto st = load_gate_up_projections(
+                        lp + ".mlp", cfg.hidden_size, cfg.intermediate_size, lw.gate_proj,
+                        lw.up_proj, b_gu);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = load_quant_linear(
+                        lp + ".mlp.down_proj", cfg.intermediate_size, cfg.hidden_size, false,
+                        lw.down_proj, b_d);
+                    !st.ok()) {
+                    return st;
+                }
+                stats_.active_decode_weight_bytes += b_gu + b_d;
+            } else {
+                if (auto st = load_f32_slice(lp + ".mlp.gate.weight", lw.moe_router_w); !st.ok()) {
+                    return st;
+                }
+                stats_.active_decode_weight_bytes += lw.moe_router_w.byte_size;
+
+                if (cfg.shared_expert_intermediate_size > 0) {
+                    std::uint64_t sgu = 0;
+                    std::uint64_t sd = 0;
+                    const std::string sp = lp + ".mlp.shared_expert";
+                    if (auto st = load_gate_up_projections(
+                            sp, cfg.hidden_size, cfg.shared_expert_intermediate_size,
+                            lw.shared_expert.gate_proj, lw.shared_expert.up_proj, sgu);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = load_quant_linear(
+                            sp + ".down_proj", cfg.shared_expert_intermediate_size,
+                            cfg.hidden_size, false, lw.shared_expert.down_proj, sd);
+                        !st.ok()) {
+                        return st;
+                    }
+                    stats_.active_decode_weight_bytes += sgu + sd;
+                    if (loader.find_tensor(lp + ".mlp.shared_expert_gate.weight") != nullptr) {
+                        if (auto st = load_f32_slice(lp + ".mlp.shared_expert_gate.weight",
+                                                     lw.shared_expert_gate_w);
+                            !st.ok()) {
+                            return st;
+                        }
+                        stats_.active_decode_weight_bytes += lw.shared_expert_gate_w.byte_size;
+                    }
+                }
+            }
+        }
+
+        if (auto st = staging_ring_.drain(); !st.ok()) {
+            return st;
+        }
+
+        if (auto st = finalize_runtime(cfg, max_seqs, max_batch_tokens); !st.ok()) {
+            return st;
+        }
+
         // Release upload staging temporary host scratch buffers, keep staging ring cleanly drained,
         // or free ring if no longer needed (keep ring alive only if streaming later; here all weights loaded).
         tmp_f16_.clear();
@@ -1161,6 +1205,269 @@ public:
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {
             return core::Status::InternalError("CUDA init memset stream sync failed");
         }
+        return core::Status::Ok();
+    }
+
+    core::Status load_from_gguf(const core::ModelConfig& cfg,
+                                const core::GgufModelLoader& loader,
+                                std::uint32_t max_batch_tokens) override {
+        if (!device_ready_) {
+            return core::Status::NotSupported(init_error_.empty() ? "CUDA unavailable" : init_error_);
+        }
+        if (auto st = core::validate_model_config(cfg); !st.ok()) return st;
+        if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess)
+            return core::Status::InternalError("cudaSetDevice failed");
+
+        reset_device_resources_only();
+        active_loader_ = nullptr;
+        active_gguf_loader_ = &loader;
+        if (auto st = prepare_runtime(cfg, max_batch_tokens); !st.ok()) {
+            active_gguf_loader_ = nullptr;
+            return st;
+        }
+
+        auto layout = [](core::GgmlType t, std::uint32_t& elems, std::uint32_t& bytes) {
+            elems = core::ggml_type_block_elems(t);
+            bytes = core::ggml_type_block_bytes(t);
+            return elems != 0 && bytes != 0;
+        };
+
+        auto load_raw = [&](const std::string& name, std::uint32_t cols, core::GgmlType& type,
+                            std::uint32_t& block_elems, std::uint32_t& block_bytes,
+                            std::size_t& row_stride, void*& d_ptr) -> core::Status {
+            core::GgufTensorInfo info;
+            auto res = loader.tensor_view(name, &info);
+            if (!res.ok()) return res.status();
+            if (info.n_dims != 2 || info.dims[0] != cols) {
+                return core::Status::InvalidArgument("GGUF tensor shape mismatch: " + name);
+            }
+            if (!layout(info.type, block_elems, block_bytes)) {
+                return core::Status::NotSupported(std::string("Unsupported GGUF type ") +
+                                                  core::ggml_type_name(info.type));
+            }
+            row_stride = core::gguf_row_bytes(info.type, cols);
+            if (row_stride == 0) return core::Status::InvalidArgument("GGUF row alignment");
+            type = info.type;
+            d_ptr = alloc_device_bytes(static_cast<std::size_t>(info.byte_size));
+            if (!d_ptr) return core::Status::NotSupported("GGUF weight exceeds VRAM budget: " + name);
+            if (cudaMemcpyAsync(d_ptr, res.value(), static_cast<std::size_t>(info.byte_size),
+                                cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                return core::Status::InternalError("GGUF weight upload failed: " + name);
+            }
+            stats_.total_resident_weight_bytes += info.byte_size;
+            return core::Status::Ok();
+        };
+
+        auto load_f32 = [&](const std::string& name, core::DeviceSlice& out) -> core::Status {
+            core::GgufTensorInfo info;
+            auto res = loader.tensor_view(name, &info);
+            if (!res.ok()) return res.status();
+            if (core::ggml_type_is_quantized(info.type))
+                return core::Status::InvalidArgument("Expected dense GGUF tensor: " + name);
+            const std::size_t elems = static_cast<std::size_t>(info.element_count);
+            std::vector<float> host(elems);
+            if (!core::dequantize_row(info.type, res.value(), host.data(), elems))
+                return core::Status::InvalidArgument("Cannot convert GGUF tensor: " + name);
+            void* d = alloc_device_bytes(elems * sizeof(float));
+            if (!d) return core::Status::NotSupported("GGUF float slice exceeds VRAM budget");
+            if (cudaMemcpyAsync(d, host.data(), elems * sizeof(float), cudaMemcpyHostToDevice,
+                                stream_) != cudaSuccess) {
+                return core::Status::InternalError("GGUF float upload failed");
+            }
+            out.ptr = d;
+            out.byte_size = elems * sizeof(float);
+            stats_.total_resident_weight_bytes += out.byte_size;
+            return core::Status::Ok();
+        };
+
+        auto load_linear = [&](const std::string& prefix, std::uint32_t in_f,
+                               std::uint32_t out_f, bool opt_bias,
+                               core::QuantLinearHandle& handle,
+                               std::uint64_t& out_bytes) -> core::Status {
+            auto w = std::make_unique<CudaGgufLinearWeight>();
+            if (auto st = load_raw(prefix + ".weight", in_f, w->type, w->block_elems,
+                                   w->block_bytes, w->row_stride_bytes, w->d_w); !st.ok()) {
+                return st;
+            }
+            w->in_features = in_f;
+            w->out_features = out_f;
+            out_bytes = static_cast<std::uint64_t>(w->row_stride_bytes) * out_f;
+            if (opt_bias && loader.find_tensor(prefix + ".bias") != nullptr) {
+                core::GgufTensorInfo bi;
+                auto bres = loader.tensor_view(prefix + ".bias", &bi);
+                if (!bres.ok()) return bres.status();
+                std::vector<float> host(static_cast<std::size_t>(bi.element_count));
+                if (!core::dequantize_row(bi.type, bres.value(), host.data(), host.size()))
+                    return core::Status::InvalidArgument("Cannot convert GGUF bias");
+                if (host.size() != out_f) return core::Status::InvalidArgument("GGUF bias size");
+                w->d_bias = static_cast<float*>(alloc_device_bytes(host.size() * sizeof(float)));
+                if (!w->d_bias) return core::Status::NotSupported("GGUF bias exceeds VRAM budget");
+                if (cudaMemcpyAsync(w->d_bias, host.data(), host.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                    return core::Status::InternalError("GGUF bias upload failed");
+                w->has_bias = true;
+                out_bytes += host.size() * sizeof(float);
+            }
+            handle.impl = w.get();
+            handle.in_features = in_f;
+            handle.out_features = out_f;
+            handle.has_bias = w->has_bias;
+            handle.layout = core::QuantLinearLayout::GgufBlocks;
+            gguf_linear_weights_.push_back(std::move(w));
+            return core::Status::Ok();
+        };
+
+        auto load_tensor = [&](const std::string& name, std::uint32_t cols,
+                               std::unique_ptr<CudaGgufTensor>& out) -> core::Status {
+            auto t = std::make_unique<CudaGgufTensor>();
+            core::GgufTensorInfo info;
+            auto res = loader.tensor_view(name, &info);
+            if (!res.ok()) return res.status();
+            if (info.n_dims != 2 || info.dims[0] != cols)
+                return core::Status::InvalidArgument("GGUF tensor shape mismatch: " + name);
+            if (!layout(info.type, t->block_elems, t->block_bytes))
+                return core::Status::NotSupported("Unsupported GGUF embedding type");
+            t->type = info.type;
+            t->rows = static_cast<std::uint32_t>(info.dims[1]);
+            t->cols = cols;
+            t->row_stride_bytes = core::gguf_row_bytes(info.type, cols);
+            if (t->row_stride_bytes == 0) return core::Status::InvalidArgument("GGUF embed row");
+            t->d_data = alloc_device_bytes(static_cast<std::size_t>(info.byte_size));
+            if (!t->d_data) return core::Status::NotSupported("GGUF embedding exceeds VRAM budget");
+            if (cudaMemcpyAsync(t->d_data, res.value(), static_cast<std::size_t>(info.byte_size),
+                                cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                return core::Status::InternalError("GGUF embedding upload failed");
+            stats_.total_resident_weight_bytes += info.byte_size;
+            out = std::move(t);
+            return core::Status::Ok();
+        };
+
+        if (loader.loads_embed()) {
+            if (auto st = load_tensor("model.embed_tokens.weight", cfg.hidden_size, gguf_embed_);
+                !st.ok()) return st;
+            if (gguf_embed_->rows != cfg.vocab_size)
+                return core::Status::InvalidArgument("GGUF embedding vocab mismatch");
+            handles_.embed_tokens.ptr = gguf_embed_->d_data;
+            handles_.embed_tokens.byte_size =
+                static_cast<std::size_t>(gguf_embed_->row_stride_bytes) * gguf_embed_->rows;
+        }
+        if (loader.loads_lm_head()) {
+            if (auto st = load_f32("model.norm.weight", handles_.final_norm_w); !st.ok()) return st;
+            if (loader.find_tensor("lm_head.weight") != nullptr) {
+                auto w = std::make_unique<CudaGgufLinearWeight>();
+                if (auto st = load_raw("lm_head.weight", cfg.hidden_size, w->type,
+                                       w->block_elems, w->block_bytes, w->row_stride_bytes,
+                                       w->d_w); !st.ok()) return st;
+                w->in_features = cfg.hidden_size;
+                w->out_features = cfg.vocab_size;
+                handles_.lm_head_w.ptr = w->d_w;
+                handles_.lm_head_w.byte_size =
+                    static_cast<std::size_t>(w->row_stride_bytes) * w->out_features;
+                gguf_lm_head_ = std::move(w);
+            } else if (cfg.tie_word_embeddings) {
+                if (!gguf_embed_) return core::Status::NotFound("Tied lm_head needs embedding");
+                auto w = std::make_unique<CudaGgufLinearWeight>();
+                w->type = gguf_embed_->type;
+                w->in_features = cfg.hidden_size;
+                w->out_features = cfg.vocab_size;
+                w->block_elems = gguf_embed_->block_elems;
+                w->block_bytes = gguf_embed_->block_bytes;
+                w->row_stride_bytes = gguf_embed_->row_stride_bytes;
+                w->d_w = gguf_embed_->d_data;
+                handles_.lm_head_w.ptr = w->d_w;
+                handles_.lm_head_w.byte_size = handles_.embed_tokens.byte_size;
+                gguf_lm_head_ = std::move(w);
+            } else {
+                return core::Status::NotFound("Untied GGUF is missing output.weight");
+            }
+            stats_.active_decode_weight_bytes =
+                static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
+                handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
+        }
+
+        const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string lp = "model.layers." + std::to_string(l);
+            auto& lw = handles_.layers[l];
+            std::uint64_t b_q = 0, b_k = 0, b_v = 0, b_o = 0;
+            if (auto st = load_f32(lp + ".input_layernorm.weight", lw.input_layernorm_w);
+                !st.ok()) return st;
+            if (auto st = load_linear(lp + ".self_attn.q_proj", cfg.hidden_size, q_dim,
+                                      cfg.use_qkv_bias, lw.q_proj, b_q); !st.ok()) return st;
+            if (auto st = load_linear(lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
+                                      cfg.use_qkv_bias, lw.k_proj, b_k); !st.ok()) return st;
+            if (auto st = load_linear(lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
+                                      cfg.use_qkv_bias, lw.v_proj, b_v); !st.ok()) return st;
+            if (cfg.use_qk_norm) {
+                if (auto st = load_f32(lp + ".self_attn.q_norm.weight", lw.q_norm_w); !st.ok()) return st;
+                if (auto st = load_f32(lp + ".self_attn.k_norm.weight", lw.k_norm_w); !st.ok()) return st;
+            }
+            if (auto st = load_linear(lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
+                                      false, lw.o_proj, b_o); !st.ok()) return st;
+            if (auto st = load_f32(lp + ".post_attention_layernorm.weight",
+                                   lw.post_attn_layernorm_w); !st.ok()) return st;
+            stats_.active_decode_weight_bytes += lw.input_layernorm_w.byte_size +
+                lw.post_attn_layernorm_w.byte_size + lw.q_norm_w.byte_size +
+                lw.k_norm_w.byte_size + b_q + b_k + b_v + b_o;
+            if (cfg.arch == core::ModelArchKind::Dense) {
+                std::uint64_t b_g = 0, b_u = 0, b_d = 0;
+                if (auto st = load_linear(lp + ".mlp.gate_proj", cfg.hidden_size,
+                                          cfg.intermediate_size, false, lw.gate_proj, b_g); !st.ok()) return st;
+                if (auto st = load_linear(lp + ".mlp.up_proj", cfg.hidden_size,
+                                          cfg.intermediate_size, false, lw.up_proj, b_u); !st.ok()) return st;
+                if (auto st = load_linear(lp + ".mlp.down_proj", cfg.intermediate_size,
+                                          cfg.hidden_size, false, lw.down_proj, b_d); !st.ok()) return st;
+                stats_.active_decode_weight_bytes += b_g + b_u + b_d;
+            } else {
+                if (auto st = load_f32(lp + ".mlp.gate.weight", lw.moe_router_w); !st.ok()) return st;
+                lw.experts.resize(cfg.num_experts);
+                std::uint64_t per_expert = 0;
+                for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
+                    const std::string ep = lp + ".mlp.experts." + std::to_string(e);
+                    std::uint64_t bg = 0, bu = 0, bd = 0;
+                    if (auto st = load_linear(ep + ".gate_proj", cfg.hidden_size,
+                                              cfg.moe_intermediate_size, false,
+                                              lw.experts[e].gate_proj, bg); !st.ok()) return st;
+                    if (auto st = load_linear(ep + ".up_proj", cfg.hidden_size,
+                                              cfg.moe_intermediate_size, false,
+                                              lw.experts[e].up_proj, bu); !st.ok()) return st;
+                    if (auto st = load_linear(ep + ".down_proj", cfg.moe_intermediate_size,
+                                              cfg.hidden_size, false,
+                                              lw.experts[e].down_proj, bd); !st.ok()) return st;
+                    if (e == 0) per_expert = bg + bu + bd;
+                }
+                stats_.active_decode_weight_bytes += per_expert * cfg.num_experts_per_tok;
+                if (cfg.shared_expert_intermediate_size > 0) {
+                    const std::string sp = lp + ".mlp.shared_expert";
+                    std::uint64_t sg = 0, su = 0, sd = 0;
+                    if (auto st = load_linear(sp + ".gate_proj", cfg.hidden_size,
+                                              cfg.shared_expert_intermediate_size, false,
+                                              lw.shared_expert.gate_proj, sg); !st.ok()) return st;
+                    if (auto st = load_linear(sp + ".up_proj", cfg.hidden_size,
+                                              cfg.shared_expert_intermediate_size, false,
+                                              lw.shared_expert.up_proj, su); !st.ok()) return st;
+                    if (auto st = load_linear(sp + ".down_proj",
+                                              cfg.shared_expert_intermediate_size,
+                                              cfg.hidden_size, false,
+                                              lw.shared_expert.down_proj, sd); !st.ok()) return st;
+                    stats_.active_decode_weight_bytes += sg + su + sd;
+                    if (loader.find_tensor(lp + ".mlp.shared_expert_gate.weight") != nullptr) {
+                        if (auto st = load_f32(lp + ".mlp.shared_expert_gate.weight",
+                                               lw.shared_expert_gate_w); !st.ok()) return st;
+                        stats_.active_decode_weight_bytes += lw.shared_expert_gate_w.byte_size;
+                    }
+                }
+            }
+        }
+        const std::uint32_t max_seqs = std::max<std::uint32_t>(1U, opts_.max_seqs);
+        if (auto st = finalize_runtime(cfg, max_seqs, max_batch_tokens); !st.ok()) {
+            active_gguf_loader_ = nullptr;
+            return st;
+        }
+        if (cudaStreamSynchronize(stream_) != cudaSuccess)
+            return core::Status::InternalError("CUDA GGUF upload sync failed");
+        active_gguf_loader_ = nullptr;
         return core::Status::Ok();
     }
 
@@ -1220,7 +1527,8 @@ public:
         if (graph_debug_enabled())
             std::fprintf(stderr, "[gdbg] embed tok=%u hint=%u\n", num_tokens, decode_hint_tokens_);
         const bool graph_bucket = decode_hint_tokens_ == num_tokens &&
-                                  !tiered_kv_.active && hetero_plan_.full_gpu_resident &&
+                                  !tiered_kv_.active && !partial_stage_ &&
+                                  hetero_plan_.full_gpu_resident &&
                                   opts_.enable_cuda_graphs && is_decode_bucket(num_tokens);
         step_decode_shape_ = graph_bucket;
         decode_hint_tokens_ = 0;
@@ -1251,10 +1559,21 @@ public:
         cudaMemcpyAsync(d_meta_ + meta_layout_.token_ids_off,
                         meta_host_ptr(meta_layout_.token_ids_off), bytes,
                         cudaMemcpyHostToDevice, stream_);
-        cuda_kernels::launch_embed_tokens_f16(
-            embed_table.ptr,
-            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_ids_off),
-            d_scratch_, num_tokens, hidden_size, cfg_.vocab_size, stream_);
+        if (gguf_embed_ && embed_table.ptr == gguf_embed_->d_data) {
+            cuda_kernels::CudaGgufEmbedParams p{num_tokens, hidden_size, cfg_.vocab_size,
+                static_cast<std::uint32_t>(gguf_embed_->type),
+                static_cast<std::uint32_t>(gguf_embed_->row_stride_bytes),
+                gguf_embed_->block_elems, gguf_embed_->block_bytes, 0};
+            cuda_kernels::launch_embed_gguf(
+                gguf_embed_->d_data,
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_ids_off),
+                d_scratch_, p, stream_);
+        } else {
+            cuda_kernels::launch_embed_tokens_f16(
+                embed_table.ptr,
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_ids_off),
+                d_scratch_, num_tokens, hidden_size, cfg_.vocab_size, stream_);
+        }
         return core::Status::Ok();
     }
 
@@ -1307,6 +1626,8 @@ public:
     }
 
     bool supports_int8_codec() const noexcept override { return true; }
+
+    void set_partial_stage(bool partial) noexcept override { partial_stage_ = partial; }
 
     core::Status export_residual_int8(const void* residual_ptr, void* dst_wire,
                                       std::uint32_t num_tokens,
@@ -1412,6 +1733,48 @@ public:
                               const core::QuantLinearHandle& weight,
                               void* out_ptr,
                               std::uint32_t batch_rows) override {
+        if (weight.layout == core::QuantLinearLayout::GgufBlocks) {
+            const auto* gw = static_cast<const CudaGgufLinearWeight*>(weight.impl);
+            if (!gw || !gw->d_w) {
+                return abort_with(core::Status::InvalidArgument("Null CudaGgufLinearWeight handle"));
+            }
+            cuda_kernels::CudaGgufLinearParams p{gw->in_features, gw->out_features, batch_rows,
+                static_cast<std::uint32_t>(gw->type), gw->has_bias ? 1U : 0U,
+                static_cast<std::uint32_t>(gw->row_stride_bytes), gw->block_elems,
+                gw->block_bytes};
+            if (step_active_) {
+                if (replaying_body_ || replaying_head_) return core::Status::Ok();
+                std::size_t x_off = 0, out_off = 0;
+                if (!resolve_scratch_offset(x_ptr, x_off) ||
+                    !resolve_scratch_offset(out_ptr, out_off)) {
+                    return abort_with(core::Status::InvalidArgument("Out-of-bounds GGUF linear ptr"));
+                }
+                cuda_kernels::launch_linear_gguf(gw->d_w, gw->d_bias,
+                    d_scratch_ + x_off, d_scratch_ + out_off, p, stream_);
+                return core::Status::Ok();
+            }
+            const std::size_t in_b =
+                static_cast<std::size_t>(batch_rows) * gw->in_features * sizeof(std::uint16_t);
+            const std::size_t out_b =
+                static_cast<std::size_t>(batch_rows) * gw->out_features * sizeof(std::uint16_t);
+            void* d_x = nullptr;
+            void* d_y = nullptr;
+            if (cudaMalloc(&d_x, in_b) != cudaSuccess || cudaMalloc(&d_y, out_b) != cudaSuccess) {
+                cudaFree(d_x);
+                cudaFree(d_y);
+                return core::Status::InternalError("GGUF standalone CUDA alloc failed");
+            }
+            cudaMemcpyAsync(d_x, x_ptr, in_b, cudaMemcpyHostToDevice, stream_);
+            cuda_kernels::launch_linear_gguf(gw->d_w, gw->d_bias, d_x, d_y, p, stream_);
+            cudaMemcpyAsync(out_ptr, d_y, out_b, cudaMemcpyDeviceToHost, stream_);
+            const cudaError_t synced = cudaStreamSynchronize(stream_);
+            cudaFree(d_x);
+            cudaFree(d_y);
+            if (synced != cudaSuccess) {
+                return core::Status::InternalError("GGUF standalone linear failed");
+            }
+            return core::Status::Ok();
+        }
         const auto* cw = static_cast<const CudaQuantLinearWeight*>(weight.impl);
         if (!cw) {
             return abort_with(core::Status::InvalidArgument("Null CudaQuantLinearWeight handle"));
@@ -2495,7 +2858,7 @@ public:
                          static_cast<unsigned long long>(body_graph_replays_),
                          static_cast<unsigned long long>(graph_replays_));
         }
-        if (step_decode_shape_ && !tiered_kv_.active &&
+        if (step_decode_shape_ && !tiered_kv_.active && !partial_stage_ &&
             hetero_plan_.full_gpu_resident && opts_.enable_cuda_graphs &&
             is_decode_bucket(step_num_tokens_) && num_rows <= 8U) {
             head_seqs_ = num_rows;
@@ -2537,6 +2900,76 @@ public:
                                 std::uint32_t vocab_size) override {
         if (!lm_head_w.ptr) {
             return abort_with(core::Status::InvalidArgument("Null lm_head DeviceSlice"));
+        }
+        if (gguf_lm_head_ && lm_head_w.ptr == gguf_lm_head_->d_w) {
+            const CudaGgufLinearWeight& gw = *gguf_lm_head_;
+            cuda_kernels::CudaGgufLmHeadParams p{gw.out_features, gw.in_features, num_seqs,
+                static_cast<std::uint32_t>(gw.type),
+                static_cast<std::uint32_t>(gw.row_stride_bytes), gw.block_elems,
+                gw.block_bytes, 0};
+            if (!step_active_) {
+                const std::size_t in_b =
+                    static_cast<std::size_t>(num_seqs) * hidden_size * sizeof(std::uint16_t);
+                const std::size_t out_b =
+                    static_cast<std::size_t>(num_seqs) * vocab_size * sizeof(float);
+                void* d_h = nullptr;
+                float* d_l = nullptr;
+                if (cudaMalloc(&d_h, in_b) != cudaSuccess ||
+                    cudaMalloc(&d_l, out_b) != cudaSuccess) {
+                    cudaFree(d_h);
+                    cudaFree(d_l);
+                    return core::Status::InternalError("GGUF lm_head CUDA alloc failed");
+                }
+                cudaMemcpyAsync(d_h, hidden_ptr, in_b, cudaMemcpyHostToDevice, stream_);
+                cuda_kernels::launch_lm_head_gguf(gw.d_w, d_h, d_l, p, stream_);
+                cudaMemcpyAsync(logits_out, d_l, out_b, cudaMemcpyDeviceToHost, stream_);
+                const cudaError_t synced = cudaStreamSynchronize(stream_);
+                cudaFree(d_h);
+                cudaFree(d_l);
+                if (synced != cudaSuccess)
+                    return core::Status::InternalError("GGUF lm_head failed");
+                return core::Status::Ok();
+            }
+            std::size_t h_off = 0, out_off = 0;
+            if (!resolve_scratch_offset(hidden_ptr, h_off) ||
+                !resolve_scratch_offset(logits_out, out_off)) {
+                return abort_with(core::Status::InvalidArgument("Out-of-bounds GGUF lm_head ptr"));
+            }
+            last_lm_logits_off_ = out_off;
+            last_lm_logits_floats_ = static_cast<std::size_t>(num_seqs) * vocab_size;
+            if (replaying_head_) {
+                replaying_head_ = false;
+                const cudaError_t gl = cudaGraphLaunch(graph_head_[step_num_tokens_][head_seqs_], stream_);
+                if (gl != cudaSuccess)
+                    return abort_with(core::Status::InternalError(
+                        std::string("CUDA GGUF head graph replay failed: ") + cudaGetErrorString(gl)));
+                ++graph_replays_;
+                return core::Status::Ok();
+            }
+            cuda_kernels::launch_lm_head_gguf(gw.d_w, d_scratch_ + h_off,
+                reinterpret_cast<float*>(d_scratch_ + out_off), p, stream_);
+            if (capturing_head_) {
+                cudaGraph_t raw_graph = nullptr;
+                const cudaError_t head_end = cudaStreamEndCapture(stream_, &raw_graph);
+                capturing_head_ = false;
+                if (head_end != cudaSuccess) {
+                    (void)cudaGetLastError();
+                } else if (raw_graph != nullptr) {
+                    cudaGraphExec_t exec = nullptr;
+                    const cudaError_t inst =
+                        cudaGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0);
+                    if (inst == cudaSuccess) {
+                        graph_head_[step_num_tokens_][head_seqs_] = exec;
+                        const cudaError_t gl = cudaGraphLaunch(exec, stream_);
+                        if (gl != cudaSuccess)
+                            return abort_with(core::Status::InternalError(
+                                std::string("CUDA GGUF head graph launch failed: ") +
+                                cudaGetErrorString(gl)));
+                    }
+                    cudaGraphDestroy(raw_graph);
+                }
+            }
+            return core::Status::Ok();
         }
         if (step_active_) {
             std::size_t h_off = 0, out_off = 0;
@@ -4274,6 +4707,9 @@ private:
         }
         destroy_graphs();
         quant_weights_.clear();
+        gguf_linear_weights_.clear();
+        gguf_embed_.reset();
+        gguf_lm_head_.reset();
         for (void* p : owned_dev_ptrs_) {
             cudaFree(p);
         }
@@ -4447,8 +4883,12 @@ private:
     core::PagedKvPoolPlan kv_plan_;
     CudaMetaLayout meta_layout_;
     const core::SafetensorsWeightLoader* active_loader_ = nullptr;
+    const core::GgufModelLoader* active_gguf_loader_ = nullptr;
 
     std::vector<std::unique_ptr<CudaQuantLinearWeight>> quant_weights_;
+    std::vector<std::unique_ptr<CudaGgufLinearWeight>> gguf_linear_weights_;
+    std::unique_ptr<CudaGgufTensor> gguf_embed_;
+    std::unique_ptr<CudaGgufLinearWeight> gguf_lm_head_;
     std::vector<void*> owned_dev_ptrs_;
 
     std::uint8_t* d_scratch_ = nullptr;
@@ -4528,6 +4968,7 @@ private:
     bool kv_meta_copied_this_step_ = false;
     bool capturing_body_ = false;
     bool capturing_head_ = false;
+    bool partial_stage_ = false;
     bool step_decode_shape_ = false;
     std::uint32_t decode_hint_tokens_ = 0;
     bool replaying_body_ = false;

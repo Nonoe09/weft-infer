@@ -28,8 +28,10 @@
 #include "pp/pp_tail_server.hpp"
 #include "udf/core/activation_codec.hpp"
 #include "udf/core/chat_template.hpp"
+#include "udf/core/gguf_model.hpp"
 #include "udf/core/tokenizer.hpp"
 #include "udf/core/vram_arena.hpp"
+#include "udf/pal/mapped_file.hpp"
 #include "weft_commands.hpp"
 
 namespace weft {
@@ -216,23 +218,42 @@ bool load_psk(const PpOptions& o, udf::core::Psk& psk) {
 /// Tokenizes the prompt exactly the way the head will ship it (optional chat template).
 bool encode_prompt(const PpOptions& o, std::string& prompt_text,
                    std::vector<std::int32_t>& tokens, std::string& err) {
-    std::string tokenizer_json;
-    if (!read_text_file(std::filesystem::path(o.model_dir) / "tokenizer.json", tokenizer_json)) {
-        err = "Missing tokenizer.json";
-        return false;
-    }
-    std::string tokenizer_cfg_json;
-    read_text_file(std::filesystem::path(o.model_dir) / "tokenizer_config.json",
-                   tokenizer_cfg_json);
     udf::core::BpeTokenizer tokenizer;
-    if (auto st = tokenizer.load_from_json_bytes(tokenizer_json, tokenizer_cfg_json); !st.ok()) {
-        err = "Failed to parse tokenizer.json: " + st.message();
-        return false;
+    udf::core::ChatTemplateKind chat_kind = udf::core::ChatTemplateKind::Raw;
+    if (std::filesystem::path(o.model_dir).extension() == ".gguf") {
+        auto region = udf::pal::open_mapped_file_ro(o.model_dir);
+        if (!region.ok()) {
+            err = "Failed to mmap GGUF: " + region.status().message();
+            return false;
+        }
+        udf::core::GgufModelLoader loader;
+        if (auto st = loader.open(region.value()->data(), region.value()->size()); !st.ok()) {
+            err = "Failed to parse GGUF: " + st.message();
+            return false;
+        }
+        if (auto st = loader.init_tokenizer(tokenizer); !st.ok()) {
+            err = "Failed to init GGUF tokenizer: " + st.message();
+            return false;
+        }
+        chat_kind = loader.chat_template_kind();
+    } else {
+        std::string tokenizer_json;
+        if (!read_text_file(std::filesystem::path(o.model_dir) / "tokenizer.json", tokenizer_json)) {
+            err = "Missing tokenizer.json";
+            return false;
+        }
+        std::string tokenizer_cfg_json;
+        read_text_file(std::filesystem::path(o.model_dir) / "tokenizer_config.json",
+                       tokenizer_cfg_json);
+        if (auto st = tokenizer.load_from_json_bytes(tokenizer_json, tokenizer_cfg_json); !st.ok()) {
+            err = "Failed to parse tokenizer.json: " + st.message();
+            return false;
+        }
+        std::string model_cfg_json;
+        read_text_file(std::filesystem::path(o.model_dir) / "config.json", model_cfg_json);
+        chat_kind = udf::core::detect_chat_template(
+            udf::core::extract_json_string_field(model_cfg_json, "model_type"), tokenizer_cfg_json);
     }
-    std::string model_cfg_json;
-    read_text_file(std::filesystem::path(o.model_dir) / "config.json", model_cfg_json);
-    const auto chat_kind = udf::core::detect_chat_template(
-        udf::core::extract_json_string_field(model_cfg_json, "model_type"), tokenizer_cfg_json);
     prompt_text = o.chat ? udf::core::render_chat_prompt(chat_kind, prompt_text, o.system_prompt)
                          : prompt_text;
     auto enc = tokenizer.encode(prompt_text, true);

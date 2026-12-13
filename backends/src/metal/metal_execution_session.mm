@@ -8,6 +8,8 @@
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
 #include "udf/core/paged_kv_layout.hpp"
+#include "udf/core/gguf_model.hpp"
+#include "udf/core/gguf_quant.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/scratchpad.hpp"
 #include "udf/core/vram_arena.hpp"
@@ -126,6 +128,39 @@ struct LmHeadParams {
     std::uint32_t vocab_size;
     std::uint32_t hidden_size;
     std::uint32_t num_seqs;
+    std::uint32_t pad0;
+};
+
+struct GgufLinearParams {
+    std::uint32_t in_features;
+    std::uint32_t out_features;
+    std::uint32_t batch_rows;
+    std::uint32_t type;
+    std::uint32_t has_bias;
+    std::uint32_t row_stride_bytes;
+    std::uint32_t block_elems;
+    std::uint32_t block_bytes;
+};
+
+struct GgufLmHeadParams {
+    std::uint32_t vocab_size;
+    std::uint32_t hidden_size;
+    std::uint32_t num_seqs;
+    std::uint32_t type;
+    std::uint32_t row_stride_bytes;
+    std::uint32_t block_elems;
+    std::uint32_t block_bytes;
+    std::uint32_t pad0;
+};
+
+struct GgufEmbedParams {
+    std::uint32_t num_tokens;
+    std::uint32_t hidden_size;
+    std::uint32_t vocab_size;
+    std::uint32_t type;
+    std::uint32_t row_stride_bytes;
+    std::uint32_t block_elems;
+    std::uint32_t block_bytes;
     std::uint32_t pad0;
 };
 
@@ -337,6 +372,31 @@ struct MetalQuantLinearWeight {
     std::uint32_t sz_stride_elems = 0;
 };
 
+struct MetalGgufLinearWeight {
+    core::GgmlType type = core::GgmlType::F16;
+    std::uint32_t in_features = 0;
+    std::uint32_t out_features = 0;
+    std::uint32_t block_elems = 1;
+    std::uint32_t block_bytes = 2;
+    std::size_t row_stride_bytes = 0;
+    bool has_bias = false;
+    id<MTLBuffer> w = nil;
+    NSUInteger w_off = 0;
+    id<MTLBuffer> bias_f32 = nil;
+    NSUInteger bias_off = 0;
+};
+
+struct MetalGgufTensor {
+    core::GgmlType type = core::GgmlType::F16;
+    std::uint32_t rows = 0;
+    std::uint32_t cols = 0;
+    std::uint32_t block_elems = 1;
+    std::uint32_t block_bytes = 2;
+    std::size_t row_stride_bytes = 0;
+    id<MTLBuffer> buf = nil;
+    NSUInteger off = 0;
+};
+
 struct MetalBufferRef {
     id<MTLBuffer> buf = nil;
     NSUInteger offset = 0;
@@ -429,6 +489,9 @@ public:
                 make_pso(@"udf_moe_weighted_reduce_f16", pso_moe_weighted_reduce_) &&
                 make_pso(@"udf_moe_shared_gate_combine_f16", pso_moe_shared_gate_combine_) &&
                 make_pso(@"udf_lm_head_fp16_metal", pso_lm_head_) &&
+                make_pso(@"udf_linear_gguf", pso_linear_gguf_) &&
+                make_pso(@"udf_lm_head_gguf", pso_lm_head_gguf_) &&
+                make_pso(@"udf_embed_gguf", pso_embed_gguf_) &&
                 make_pso(@"udf_apply_rep_penalty_f32", pso_apply_rep_penalty_) &&
                 make_pso(@"udf_sample_greedy_stage1_f32", pso_sample_greedy_s1_) &&
                 make_pso(@"udf_sample_greedy_stage2_f32", pso_sample_greedy_s2_) &&
@@ -501,28 +564,7 @@ public:
         return core::Status::Ok();
     }
 
-    core::Status load_from_safetensors(const core::ModelConfig& cfg,
-                                       const core::SafetensorsWeightLoader& loader,
-                                       std::uint32_t max_batch_tokens) override {
-        if (!dev_) {
-            return core::Status::NotSupported(init_error_);
-        }
-        if (!init_error_.empty()) {
-            return core::Status::InternalError(init_error_);
-        }
-        if (auto st = core::validate_model_config(cfg); !st.ok()) {
-            return st;
-        }
-
-        abort_active_command_buffer();
-        reset_allocations();
-
-        struct LoaderGuard {
-            const core::SafetensorsWeightLoader*& slot;
-            ~LoaderGuard() { slot = nullptr; }
-        } loader_guard{active_loader_};
-        active_loader_ = &loader;
-
+    core::Status prepare_runtime(const core::ModelConfig& cfg, std::uint32_t max_batch_tokens) {
         cfg_ = cfg;
         handles_ = core::ModelWeightHandles{};
         handles_.layers.resize(cfg.num_hidden_layers);
@@ -626,6 +668,163 @@ public:
                 if (i < spec_distributions_.size()) spec_distributions_[i] = {SpeculativeDistribution::kMagic, SpeculativeDistribution::Metal,
                     cfg.vocab_size, (__bridge void*)spec_buffers_[i], (__bridge void*)dev_};
             }
+        }
+
+        return core::Status::Ok();
+    }
+
+    core::Status finalize_runtime(const core::ModelConfig& cfg, std::uint32_t max_seqs) {
+            // 3. Allocate Unified VRAM Arena contiguous backing buffer (unified uses 2 MiB KV pages).
+            const bool explicit_kv_tier =
+                !opts_.kv_tier.kv_cache_dir.empty() || opts_.kv_tier.ram_kv_budget_bytes > 0 ||
+                opts_.kv_tier.kv_sparse_offload != core::KvSparseOffloadMode::Off ||
+                opts_.kv_tier.tier0_kv_blocks_cap > 0 || opts_.kv_tier.disk_policy_override >= 0;
+            const bool kv_overflows_budget =
+                (wired_budget_bytes_ > 0) &&
+                (allocated_bytes_ + kv_plan_.total_kv_bytes > wired_budget_bytes_);
+            const bool enable_kv_tier = explicit_kv_tier || kv_overflows_budget;
+
+            core::ArenaBudgetInput budget_in;
+            budget_in.hardware_safe_limit_bytes = wired_budget_bytes_;
+            budget_in.user_vram_budget_bytes = opts_.vram_budget_bytes;
+            budget_in.resident_static_bytes = allocated_bytes_;
+            budget_in.kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
+            budget_in.expert_slot_bytes = 0; // Unified memory shares L1/L2, no discrete offload
+
+            if (enable_kv_tier) {
+                const std::uint64_t per_logical_blk_bytes =
+                    static_cast<std::uint64_t>(cfg.num_hidden_layers) * budget_in.kv_block_bytes;
+                const std::uint32_t min_pinned = std::min(
+                    kv_plan_.num_blocks,
+                    opts_.kv_tier.sink_blocks + opts_.kv_tier.recent_window_blocks + 1U);
+                const std::uint32_t est_stage =
+                    2U * std::max<std::uint32_t>(
+                             1U,
+                             (opts_.kv_tier.kv_sparse_offload == core::KvSparseOffloadMode::Int8)
+                                 ? std::min(opts_.kv_tier.kv_sparse_topk,
+                                            kv_plan_.max_blocks_per_seq)
+                                 : std::min<std::uint32_t>(kv_plan_.max_blocks_per_seq, 256U));
+                const std::uint64_t eff_budget =
+                    (opts_.vram_budget_bytes > 0 && wired_budget_bytes_ > 0)
+                        ? std::min(opts_.vram_budget_bytes, wired_budget_bytes_)
+                        : ((opts_.vram_budget_bytes > 0) ? opts_.vram_budget_bytes
+                                                         : wired_budget_bytes_);
+                std::uint32_t req_cap = kv_plan_.num_blocks;
+                if (opts_.kv_tier.tier0_kv_blocks_cap > 0U) {
+                    req_cap = std::min(kv_plan_.num_blocks, opts_.kv_tier.tier0_kv_blocks_cap);
+                } else if (eff_budget > allocated_bytes_ && per_logical_blk_bytes > 0) {
+                    const std::uint64_t fit_total =
+                        (eff_budget - allocated_bytes_) / per_logical_blk_bytes;
+                    const std::uint64_t fit_t0 =
+                        (fit_total > est_stage) ? (fit_total - est_stage) : min_pinned;
+                    req_cap = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+                        fit_t0, min_pinned, kv_plan_.num_blocks));
+                }
+                if (auto st = tiered_kv_.initialize(
+                        opts_.kv_tier, cfg.num_hidden_layers, cfg.num_key_value_heads,
+                        cfg.num_attention_heads, cfg.head_dim, kv_plan_.block_size, max_seqs,
+                        kv_plan_.max_blocks_per_seq, sizeof(std::uint16_t), req_cap);
+                    !st.ok()) {
+                    return st;
+                }
+                budget_in.required_kv_bytes =
+                    static_cast<std::uint64_t>(tiered_kv_.total_phys_slots) * per_logical_blk_bytes;
+            } else {
+                budget_in.required_kv_bytes = kv_plan_.total_kv_bytes;
+            }
+
+            auto bp_res = core::ArenaBudgetPlan::compute(budget_in);
+            if (!bp_res.ok()) {
+                return bp_res.status();
+            }
+            budget_plan_ = bp_res.value();
+            if (auto st = arena_.initialize(budget_plan_.prealloc_arena_pages,
+                                            budget_plan_.arena_page_bytes,
+                                            budget_in.kv_block_bytes);
+                !st.ok()) {
+                return st;
+            }
+            arena_buf_ = alloc_shared_buffer(budget_plan_.prealloc_arena_bytes());
+            if (!arena_buf_) {
+                return core::Status::NotSupported(
+                    "Unified VRAM Arena allocation exceeds --vram-budget / wired limit");
+            }
+            arena_kv_slots_per_layer_ =
+                tiered_kv_.active ? tiered_kv_.total_phys_slots : kv_plan_.num_blocks;
+            arena_kv_handles_.assign(
+                static_cast<std::size_t>(cfg.num_hidden_layers) * arena_kv_slots_per_layer_, -1);
+            phys_blk_refcnt_.assign(arena_kv_slots_per_layer_, 0);
+            slot_bound_blocks_.assign(
+                static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
+
+            if (tiered_kv_.active) {
+                auto* off_ptr = reinterpret_cast<std::uint32_t*>(
+                    reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents) +
+                    meta_layout_.arena_kv_off256_off);
+                for (std::uint32_t s = 0; s < tiered_kv_.stage_slots_total; ++s) {
+                    const std::int32_t phys = tiered_kv_.stage_phys_slots[s];
+                    for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+                        auto bres = arena_.alloc_kv_block();
+                        if (!bres.ok()) {
+                            return bres.status();
+                        }
+                        const std::size_t idx =
+                            static_cast<std::size_t>(l) * arena_kv_slots_per_layer_ +
+                            static_cast<std::uint32_t>(phys);
+                        arena_kv_handles_[idx] = static_cast<std::int32_t>(bres.value());
+                        off_ptr[idx] = static_cast<std::uint32_t>(
+                            arena_.kv_block_offset_bytes(bres.value()) >> 8);
+                    }
+                }
+                if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
+                    auto sys = pal::create_sys_probe();
+                    if (sys) {
+                        auto t_res = sys->probe_cpu_topology();
+                        if (t_res.ok()) {
+                            mode_b_topo_ = t_res.value();
+                        }
+                    }
+                    mode_b_threads_ = (mode_b_topo_.performance_cores > 0U)
+                                          ? mode_b_topo_.performance_cores
+                                          : std::max<std::uint32_t>(1U, mode_b_topo_.logical_cores);
+                    mode_b_team_ = std::make_unique<detail::PersistentTeam>(
+                        mode_b_threads_, sys.get(), mode_b_topo_.performance_cores > 0U);
+                    mode_b_q_sum_.assign(cfg.num_attention_heads, 0.0f);
+                    mode_b_q_pos_.assign(
+                        static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
+                    mode_b_q_neg_.assign(
+                        static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
+                }
+            }
+        return core::Status::Ok();
+    }
+
+    core::Status load_from_safetensors(const core::ModelConfig& cfg,
+                                       const core::SafetensorsWeightLoader& loader,
+                                       std::uint32_t max_batch_tokens) override {
+        if (!dev_) {
+            return core::Status::NotSupported(init_error_);
+        }
+        if (!init_error_.empty()) {
+            return core::Status::InternalError(init_error_);
+        }
+        if (auto st = core::validate_model_config(cfg); !st.ok()) {
+            return st;
+        }
+
+        abort_active_command_buffer();
+        reset_allocations();
+
+        struct LoaderGuard {
+            const core::SafetensorsWeightLoader*& slot;
+            ~LoaderGuard() { slot = nullptr; }
+        } loader_guard{active_loader_};
+        active_loader_ = &loader;
+
+        if (auto st = prepare_runtime(cfg, max_batch_tokens); !st.ok()) {
+            return st;
+        }
+        const std::uint32_t max_seqs = std::max<std::uint32_t>(2U, opts_.max_seqs);
 
             // 2. Load embeddings & tied LM head as unified FP16 shared MTLBuffer.
             // Stage roles are honoured: a head stage skips final norm / lm_head,
@@ -792,129 +991,278 @@ public:
                 }
             }
 
-            // 3. Allocate Unified VRAM Arena contiguous backing buffer (unified uses 2 MiB KV pages).
-            const bool explicit_kv_tier =
-                !opts_.kv_tier.kv_cache_dir.empty() || opts_.kv_tier.ram_kv_budget_bytes > 0 ||
-                opts_.kv_tier.kv_sparse_offload != core::KvSparseOffloadMode::Off ||
-                opts_.kv_tier.tier0_kv_blocks_cap > 0 || opts_.kv_tier.disk_policy_override >= 0;
-            const bool kv_overflows_budget =
-                (wired_budget_bytes_ > 0) &&
-                (allocated_bytes_ + kv_plan_.total_kv_bytes > wired_budget_bytes_);
-            const bool enable_kv_tier = explicit_kv_tier || kv_overflows_budget;
+        if (auto st = finalize_runtime(cfg, max_seqs); !st.ok()) {
+            return st;
+        }
 
-            core::ArenaBudgetInput budget_in;
-            budget_in.hardware_safe_limit_bytes = wired_budget_bytes_;
-            budget_in.user_vram_budget_bytes = opts_.vram_budget_bytes;
-            budget_in.resident_static_bytes = allocated_bytes_;
-            budget_in.kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
-            budget_in.expert_slot_bytes = 0; // Unified memory shares L1/L2, no discrete offload
+        return core::Status::Ok();
+    }
 
-            if (enable_kv_tier) {
-                const std::uint64_t per_logical_blk_bytes =
-                    static_cast<std::uint64_t>(cfg.num_hidden_layers) * budget_in.kv_block_bytes;
-                const std::uint32_t min_pinned = std::min(
-                    kv_plan_.num_blocks,
-                    opts_.kv_tier.sink_blocks + opts_.kv_tier.recent_window_blocks + 1U);
-                const std::uint32_t est_stage =
-                    2U * std::max<std::uint32_t>(
-                             1U,
-                             (opts_.kv_tier.kv_sparse_offload == core::KvSparseOffloadMode::Int8)
-                                 ? std::min(opts_.kv_tier.kv_sparse_topk,
-                                            kv_plan_.max_blocks_per_seq)
-                                 : std::min<std::uint32_t>(kv_plan_.max_blocks_per_seq, 256U));
-                const std::uint64_t eff_budget =
-                    (opts_.vram_budget_bytes > 0 && wired_budget_bytes_ > 0)
-                        ? std::min(opts_.vram_budget_bytes, wired_budget_bytes_)
-                        : ((opts_.vram_budget_bytes > 0) ? opts_.vram_budget_bytes
-                                                         : wired_budget_bytes_);
-                std::uint32_t req_cap = kv_plan_.num_blocks;
-                if (opts_.kv_tier.tier0_kv_blocks_cap > 0U) {
-                    req_cap = std::min(kv_plan_.num_blocks, opts_.kv_tier.tier0_kv_blocks_cap);
-                } else if (eff_budget > allocated_bytes_ && per_logical_blk_bytes > 0) {
-                    const std::uint64_t fit_total =
-                        (eff_budget - allocated_bytes_) / per_logical_blk_bytes;
-                    const std::uint64_t fit_t0 =
-                        (fit_total > est_stage) ? (fit_total - est_stage) : min_pinned;
-                    req_cap = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
-                        fit_t0, min_pinned, kv_plan_.num_blocks));
-                }
-                if (auto st = tiered_kv_.initialize(
-                        opts_.kv_tier, cfg.num_hidden_layers, cfg.num_key_value_heads,
-                        cfg.num_attention_heads, cfg.head_dim, kv_plan_.block_size, max_seqs,
-                        kv_plan_.max_blocks_per_seq, sizeof(std::uint16_t), req_cap);
-                    !st.ok()) {
-                    return st;
-                }
-                budget_in.required_kv_bytes =
-                    static_cast<std::uint64_t>(tiered_kv_.total_phys_slots) * per_logical_blk_bytes;
-            } else {
-                budget_in.required_kv_bytes = kv_plan_.total_kv_bytes;
+    core::Status load_from_gguf(const core::ModelConfig& cfg,
+                                const core::GgufModelLoader& loader,
+                                std::uint32_t max_batch_tokens) override {
+        if (!dev_) return core::Status::NotSupported(init_error_);
+        if (!init_error_.empty()) return core::Status::InternalError(init_error_);
+        if (auto st = core::validate_model_config(cfg); !st.ok()) return st;
+
+        abort_active_command_buffer();
+        reset_allocations();
+        active_loader_ = nullptr;
+        active_gguf_loader_ = &loader;
+        if (auto st = prepare_runtime(cfg, max_batch_tokens); !st.ok()) {
+            active_gguf_loader_ = nullptr;
+            return st;
+        }
+
+        auto block_layout = [](core::GgmlType t, std::uint32_t& elems, std::uint32_t& bytes) {
+            elems = core::ggml_type_block_elems(t);
+            bytes = core::ggml_type_block_bytes(t);
+            return elems != 0 && bytes != 0;
+        };
+
+        auto load_raw = [&](const std::string& name, core::GgmlType& type,
+                            std::uint32_t& block_elems, std::uint32_t& block_bytes,
+                            std::size_t& row_stride, __strong id<MTLBuffer>& buf,
+                            NSUInteger& off, std::uint32_t cols) -> core::Status {
+            core::GgufTensorInfo info;
+            auto res = loader.tensor_view(name, &info);
+            if (!res.ok()) return res.status();
+            if (info.n_dims != 2 || info.dims[0] != cols) {
+                return core::Status::InvalidArgument("GGUF tensor shape mismatch: " + name);
             }
-
-            auto bp_res = core::ArenaBudgetPlan::compute(budget_in);
-            if (!bp_res.ok()) {
-                return bp_res.status();
+            if (!block_layout(info.type, block_elems, block_bytes)) {
+                return core::Status::NotSupported(std::string("Unsupported GGUF type ") +
+                                                  core::ggml_type_name(info.type));
             }
-            budget_plan_ = bp_res.value();
-            if (auto st = arena_.initialize(budget_plan_.prealloc_arena_pages,
-                                            budget_plan_.arena_page_bytes,
-                                            budget_in.kv_block_bytes);
+            row_stride = core::gguf_row_bytes(info.type, cols);
+            if (row_stride == 0) {
+                return core::Status::InvalidArgument("GGUF row is not block aligned: " + name);
+            }
+            type = info.type;
+            buf = alloc_shared_buffer(info.byte_size);
+            if (!buf) {
+                return core::Status::NotSupported("GGUF weight exceeds wired budget: " + name);
+            }
+            std::memcpy(buf.contents, res.value(), static_cast<std::size_t>(info.byte_size));
+            off = 0;
+            stats_.total_resident_weight_bytes += info.byte_size;
+            return core::Status::Ok();
+        };
+
+        auto load_f32 = [&](const std::string& name, core::DeviceSlice& out) -> core::Status {
+            core::GgufTensorInfo info;
+            auto res = loader.tensor_view(name, &info);
+            if (!res.ok()) return res.status();
+            if (core::ggml_type_is_quantized(info.type)) {
+                return core::Status::InvalidArgument("Expected dense GGUF tensor: " + name);
+            }
+            const std::size_t elems = static_cast<std::size_t>(info.element_count);
+            id<MTLBuffer> buf = alloc_shared_buffer(elems * sizeof(float));
+            if (!buf) return core::Status::NotSupported("GGUF float slice exceeds wired budget");
+            auto* dst = static_cast<float*>(buf.contents);
+            if (!core::dequantize_row(info.type, res.value(), dst, elems)) {
+                return core::Status::InvalidArgument("Cannot convert GGUF tensor: " + name);
+            }
+            out.ptr = dst;
+            out.byte_size = elems * sizeof(float);
+            stats_.total_resident_weight_bytes += out.byte_size;
+            slice_map_[out.ptr] = MetalBufferRef{buf, 0, out.byte_size};
+            return core::Status::Ok();
+        };
+
+        auto load_linear = [&](const std::string& prefix, std::uint32_t in_f,
+                               std::uint32_t out_f, bool opt_bias,
+                               core::QuantLinearHandle& handle,
+                               std::uint64_t& out_bytes) -> core::Status {
+            auto w = std::make_unique<MetalGgufLinearWeight>();
+            if (auto st = load_raw(prefix + ".weight", w->type, w->block_elems,
+                                   w->block_bytes, w->row_stride_bytes, w->w, w->w_off, in_f);
                 !st.ok()) {
                 return st;
             }
-            arena_buf_ = alloc_shared_buffer(budget_plan_.prealloc_arena_bytes());
-            if (!arena_buf_) {
-                return core::Status::NotSupported(
-                    "Unified VRAM Arena allocation exceeds --vram-budget / wired limit");
-            }
-            arena_kv_slots_per_layer_ =
-                tiered_kv_.active ? tiered_kv_.total_phys_slots : kv_plan_.num_blocks;
-            arena_kv_handles_.assign(
-                static_cast<std::size_t>(cfg.num_hidden_layers) * arena_kv_slots_per_layer_, -1);
-            phys_blk_refcnt_.assign(arena_kv_slots_per_layer_, 0);
-            slot_bound_blocks_.assign(
-                static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
-
-            if (tiered_kv_.active) {
-                auto* off_ptr = reinterpret_cast<std::uint32_t*>(
-                    reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents) +
-                    meta_layout_.arena_kv_off256_off);
-                for (std::uint32_t s = 0; s < tiered_kv_.stage_slots_total; ++s) {
-                    const std::int32_t phys = tiered_kv_.stage_phys_slots[s];
-                    for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
-                        auto bres = arena_.alloc_kv_block();
-                        if (!bres.ok()) {
-                            return bres.status();
-                        }
-                        const std::size_t idx =
-                            static_cast<std::size_t>(l) * arena_kv_slots_per_layer_ +
-                            static_cast<std::uint32_t>(phys);
-                        arena_kv_handles_[idx] = static_cast<std::int32_t>(bres.value());
-                        off_ptr[idx] = static_cast<std::uint32_t>(
-                            arena_.kv_block_offset_bytes(bres.value()) >> 8);
-                    }
+            w->in_features = in_f;
+            w->out_features = out_f;
+            out_bytes = static_cast<std::uint64_t>(w->row_stride_bytes) * out_f;
+            if (opt_bias && loader.find_tensor(prefix + ".bias") != nullptr) {
+                core::GgufTensorInfo bi;
+                auto bres = loader.tensor_view(prefix + ".bias", &bi);
+                if (!bres.ok()) return bres.status();
+                std::vector<float> host(static_cast<std::size_t>(bi.element_count));
+                if (!core::dequantize_row(bi.type, bres.value(), host.data(), host.size())) {
+                    return core::Status::InvalidArgument("Cannot convert GGUF bias: " + prefix);
                 }
-                if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
-                    auto sys = pal::create_sys_probe();
-                    if (sys) {
-                        auto t_res = sys->probe_cpu_topology();
-                        if (t_res.ok()) {
-                            mode_b_topo_ = t_res.value();
-                        }
+                if (host.size() != out_f) return core::Status::InvalidArgument("GGUF bias size");
+                w->bias_f32 = alloc_shared_buffer(host.size() * sizeof(float));
+                if (!w->bias_f32) return core::Status::NotSupported("GGUF bias exceeds budget");
+                std::memcpy(w->bias_f32.contents, host.data(), host.size() * sizeof(float));
+                w->bias_off = 0;
+                w->has_bias = true;
+                out_bytes += host.size() * sizeof(float);
+            }
+            out_bytes += 0;
+            handle.impl = w.get();
+            handle.in_features = in_f;
+            handle.out_features = out_f;
+            handle.has_bias = w->has_bias;
+            handle.layout = core::QuantLinearLayout::GgufBlocks;
+            gguf_linear_weights_.push_back(std::move(w));
+            return core::Status::Ok();
+        };
+
+        auto load_tensor = [&](const std::string& name, std::uint32_t cols,
+                               std::unique_ptr<MetalGgufTensor>& out) -> core::Status {
+            auto t = std::make_unique<MetalGgufTensor>();
+            core::GgufTensorInfo info;
+            auto res = loader.tensor_view(name, &info);
+            if (!res.ok()) return res.status();
+            if (info.n_dims != 2 || info.dims[0] != cols) {
+                return core::Status::InvalidArgument("GGUF tensor shape mismatch: " + name);
+            }
+            if (!block_layout(info.type, t->block_elems, t->block_bytes)) {
+                return core::Status::NotSupported("Unsupported GGUF embedding type");
+            }
+            t->type = info.type;
+            t->rows = static_cast<std::uint32_t>(info.dims[1]);
+            t->cols = cols;
+            t->row_stride_bytes = core::gguf_row_bytes(info.type, cols);
+            if (t->row_stride_bytes == 0) return core::Status::InvalidArgument("GGUF row");
+            t->buf = alloc_shared_buffer(info.byte_size);
+            if (!t->buf) return core::Status::NotSupported("GGUF embedding exceeds budget");
+            std::memcpy(t->buf.contents, res.value(), static_cast<std::size_t>(info.byte_size));
+            t->off = 0;
+            stats_.total_resident_weight_bytes += info.byte_size;
+            out = std::move(t);
+            return core::Status::Ok();
+        };
+
+        if (loader.loads_embed()) {
+            if (auto st = load_tensor("model.embed_tokens.weight", cfg.hidden_size, gguf_embed_);
+                !st.ok()) return st;
+            if (gguf_embed_->rows != cfg.vocab_size) {
+                return core::Status::InvalidArgument("GGUF embedding vocab mismatch");
+            }
+            handles_.embed_tokens.ptr = gguf_embed_.get();
+            handles_.embed_tokens.byte_size =
+                static_cast<std::size_t>(gguf_embed_->row_stride_bytes) * gguf_embed_->rows;
+            slice_map_[handles_.embed_tokens.ptr] =
+                MetalBufferRef{gguf_embed_->buf, gguf_embed_->off, handles_.embed_tokens.byte_size};
+        }
+
+        if (loader.loads_lm_head()) {
+            if (auto st = load_f32("model.norm.weight", handles_.final_norm_w); !st.ok()) return st;
+            if (loader.find_tensor("lm_head.weight") != nullptr) {
+                gguf_lm_head_ = std::make_unique<MetalGgufLinearWeight>();
+                std::uint64_t bytes = 0;
+                core::QuantLinearHandle h;
+                if (auto st = load_linear("lm_head", cfg.hidden_size, cfg.vocab_size, false, h, bytes);
+                    !st.ok()) return st;
+                gguf_lm_head_ = std::move(gguf_linear_weights_.back());
+                gguf_linear_weights_.pop_back();
+                handles_.lm_head_w.ptr = gguf_lm_head_.get();
+                handles_.lm_head_w.byte_size = bytes;
+            } else if (cfg.tie_word_embeddings) {
+                if (!gguf_embed_) return core::Status::NotFound("Tied lm_head needs embedding");
+                auto w = std::make_unique<MetalGgufLinearWeight>();
+                w->type = gguf_embed_->type;
+                w->in_features = cfg.hidden_size;
+                w->out_features = cfg.vocab_size;
+                w->block_elems = gguf_embed_->block_elems;
+                w->block_bytes = gguf_embed_->block_bytes;
+                w->row_stride_bytes = gguf_embed_->row_stride_bytes;
+                w->w = gguf_embed_->buf;
+                w->w_off = gguf_embed_->off;
+                handles_.lm_head_w.ptr = w.get();
+                handles_.lm_head_w.byte_size = handles_.embed_tokens.byte_size;
+                gguf_lm_head_ = std::move(w);
+            } else {
+                return core::Status::NotFound("Untied GGUF is missing output.weight");
+            }
+            stats_.active_decode_weight_bytes =
+                static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
+                handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
+        }
+
+        const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string lp = "model.layers." + std::to_string(l);
+            auto& lw = handles_.layers[l];
+            std::uint64_t b_q = 0, b_k = 0, b_v = 0, b_o = 0;
+            if (auto st = load_f32(lp + ".input_layernorm.weight", lw.input_layernorm_w);
+                !st.ok()) return st;
+            if (auto st = load_linear(lp + ".self_attn.q_proj", cfg.hidden_size, q_dim,
+                                      cfg.use_qkv_bias, lw.q_proj, b_q); !st.ok()) return st;
+            if (auto st = load_linear(lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
+                                      cfg.use_qkv_bias, lw.k_proj, b_k); !st.ok()) return st;
+            if (auto st = load_linear(lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
+                                      cfg.use_qkv_bias, lw.v_proj, b_v); !st.ok()) return st;
+            if (cfg.use_qk_norm) {
+                if (auto st = load_f32(lp + ".self_attn.q_norm.weight", lw.q_norm_w); !st.ok()) return st;
+                if (auto st = load_f32(lp + ".self_attn.k_norm.weight", lw.k_norm_w); !st.ok()) return st;
+            }
+            if (auto st = load_linear(lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
+                                      false, lw.o_proj, b_o); !st.ok()) return st;
+            if (auto st = load_f32(lp + ".post_attention_layernorm.weight",
+                                   lw.post_attn_layernorm_w); !st.ok()) return st;
+            stats_.active_decode_weight_bytes += lw.input_layernorm_w.byte_size +
+                lw.post_attn_layernorm_w.byte_size + lw.q_norm_w.byte_size +
+                lw.k_norm_w.byte_size + b_q + b_k + b_v + b_o;
+            if (cfg.arch == core::ModelArchKind::Dense) {
+                std::uint64_t b_g = 0, b_u = 0, b_d = 0;
+                if (auto st = load_linear(lp + ".mlp.gate_proj", cfg.hidden_size,
+                                          cfg.intermediate_size, false, lw.gate_proj, b_g); !st.ok()) return st;
+                if (auto st = load_linear(lp + ".mlp.up_proj", cfg.hidden_size,
+                                          cfg.intermediate_size, false, lw.up_proj, b_u); !st.ok()) return st;
+                if (auto st = load_linear(lp + ".mlp.down_proj", cfg.intermediate_size,
+                                          cfg.hidden_size, false, lw.down_proj, b_d); !st.ok()) return st;
+                stats_.active_decode_weight_bytes += b_g + b_u + b_d;
+            } else {
+                if (auto st = load_f32(lp + ".mlp.gate.weight", lw.moe_router_w); !st.ok()) return st;
+                lw.experts.resize(cfg.num_experts);
+                std::uint64_t per_expert = 0;
+                for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
+                    const std::string ep = lp + ".mlp.experts." + std::to_string(e);
+                    std::uint64_t bg = 0, bu = 0, bd = 0;
+                    if (auto st = load_linear(ep + ".gate_proj", cfg.hidden_size,
+                                              cfg.moe_intermediate_size, false,
+                                              lw.experts[e].gate_proj, bg); !st.ok()) return st;
+                    if (auto st = load_linear(ep + ".up_proj", cfg.hidden_size,
+                                              cfg.moe_intermediate_size, false,
+                                              lw.experts[e].up_proj, bu); !st.ok()) return st;
+                    if (auto st = load_linear(ep + ".down_proj", cfg.moe_intermediate_size,
+                                              cfg.hidden_size, false,
+                                              lw.experts[e].down_proj, bd); !st.ok()) return st;
+                    if (e == 0) per_expert = bg + bu + bd;
+                }
+                stats_.active_decode_weight_bytes += per_expert * cfg.num_experts_per_tok;
+                if (cfg.shared_expert_intermediate_size > 0) {
+                    const std::string sp = lp + ".mlp.shared_expert";
+                    std::uint64_t sg = 0, su = 0, sd = 0;
+                    if (auto st = load_linear(sp + ".gate_proj", cfg.hidden_size,
+                                              cfg.shared_expert_intermediate_size, false,
+                                              lw.shared_expert.gate_proj, sg); !st.ok()) return st;
+                    if (auto st = load_linear(sp + ".up_proj", cfg.hidden_size,
+                                              cfg.shared_expert_intermediate_size, false,
+                                              lw.shared_expert.up_proj, su); !st.ok()) return st;
+                    if (auto st = load_linear(sp + ".down_proj",
+                                              cfg.shared_expert_intermediate_size,
+                                              cfg.hidden_size, false,
+                                              lw.shared_expert.down_proj, sd); !st.ok()) return st;
+                    stats_.active_decode_weight_bytes += sg + su + sd;
+                    if (loader.find_tensor(lp + ".mlp.shared_expert_gate.weight") != nullptr) {
+                        if (auto st = load_f32(lp + ".mlp.shared_expert_gate.weight",
+                                               lw.shared_expert_gate_w); !st.ok()) return st;
+                        stats_.active_decode_weight_bytes += lw.shared_expert_gate_w.byte_size;
                     }
-                    mode_b_threads_ = (mode_b_topo_.performance_cores > 0U)
-                                          ? mode_b_topo_.performance_cores
-                                          : std::max<std::uint32_t>(1U, mode_b_topo_.logical_cores);
-                    mode_b_team_ = std::make_unique<detail::PersistentTeam>(
-                        mode_b_threads_, sys.get(), mode_b_topo_.performance_cores > 0U);
-                    mode_b_q_sum_.assign(cfg.num_attention_heads, 0.0f);
-                    mode_b_q_pos_.assign(
-                        static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
-                    mode_b_q_neg_.assign(
-                        static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
                 }
             }
         }
+        const std::uint32_t max_seqs = std::max<std::uint32_t>(2U, opts_.max_seqs);
+        if (auto st = finalize_runtime(cfg, max_seqs); !st.ok()) {
+            active_gguf_loader_ = nullptr;
+            return st;
+        }
+        active_gguf_loader_ = nullptr;
         return core::Status::Ok();
     }
 
@@ -992,6 +1340,22 @@ public:
                                            sizeof(std::uint16_t)}};
         sync_and_record(active_enc_, reads, 1, writes, 1);
 
+        if (gguf_embed_ && embed_table.ptr == gguf_embed_.get()) {
+            GgufEmbedParams p{num_tokens, hidden_size, cfg_.vocab_size,
+                              static_cast<std::uint32_t>(gguf_embed_->type),
+                              static_cast<std::uint32_t>(gguf_embed_->row_stride_bytes),
+                              gguf_embed_->block_elems, gguf_embed_->block_bytes, 0};
+            [active_enc_ setComputePipelineState:pso_embed_gguf_];
+            [active_enc_ setBuffer:embed_ref.buf offset:embed_ref.offset atIndex:0];
+            [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_ids_off atIndex:1];
+            [active_enc_ setBuffer:scratch_buf_ offset:0 atIndex:2];
+            [active_enc_ setBytes:&p length:sizeof(p) atIndex:3];
+            const NSUInteger tg_x =
+                std::min<NSUInteger>(256, pso_embed_gguf_.maxTotalThreadsPerThreadgroup);
+            [active_enc_ dispatchThreads:MTLSizeMake(hidden_size, num_tokens, 1)
+                   threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
+            return core::Status::Ok();
+        }
         EmbedParams p{num_tokens, hidden_size, cfg_.vocab_size, 0};
         [active_enc_ setComputePipelineState:pso_embed_tokens_];
         [active_enc_ setBuffer:embed_ref.buf offset:embed_ref.offset atIndex:0];
@@ -1281,6 +1645,62 @@ public:
                               const core::QuantLinearHandle& weight,
                               void* out_ptr,
                               std::uint32_t batch_rows) override {
+        if (weight.layout == core::QuantLinearLayout::GgufBlocks) {
+            const auto* gw = static_cast<const MetalGgufLinearWeight*>(weight.impl);
+            if (!gw || !gw->w) {
+                return abort_with(core::Status::InvalidArgument("Null MetalGgufLinearWeight handle"));
+            }
+            GgufLinearParams p{gw->in_features, gw->out_features, batch_rows,
+                               static_cast<std::uint32_t>(gw->type),
+                               gw->has_bias ? 1U : 0U,
+                               static_cast<std::uint32_t>(gw->row_stride_bytes),
+                               gw->block_elems, gw->block_bytes};
+            auto encode = [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> xb,
+                              NSUInteger xo, id<MTLBuffer> yb, NSUInteger yo) {
+                [enc setComputePipelineState:pso_linear_gguf_];
+                [enc setBuffer:gw->w offset:gw->w_off atIndex:0];
+                [enc setBuffer:(gw->bias_f32 ? gw->bias_f32 : dummy_buf_) offset:gw->bias_off atIndex:1];
+                [enc setBuffer:xb offset:xo atIndex:2];
+                [enc setBuffer:yb offset:yo atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(gw->out_features, batch_rows, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+            if (step_active_) {
+                NSUInteger x_off = 0, out_off = 0;
+                if (!resolve_scratch_offset(x_ptr, x_off) ||
+                    !resolve_scratch_offset(out_ptr, out_off)) {
+                    return abort_with(core::Status::InvalidArgument("Out-of-bounds GGUF linear ptr"));
+                }
+                const BufferSpan reads[1] = {{kBufScratch, x_off,
+                    static_cast<NSUInteger>(batch_rows) * gw->in_features * sizeof(std::uint16_t)}};
+                const BufferSpan writes[1] = {{kBufScratch, out_off,
+                    static_cast<NSUInteger>(batch_rows) * gw->out_features * sizeof(std::uint16_t)}};
+                sync_and_record(active_enc_, reads, 1, writes, 1);
+                encode(active_enc_, scratch_buf_, x_off, scratch_buf_, out_off);
+                return core::Status::Ok();
+            }
+            @autoreleasepool {
+                const std::size_t in_b =
+                    static_cast<std::size_t>(batch_rows) * gw->in_features * sizeof(std::uint16_t);
+                const std::size_t out_b =
+                    static_cast<std::size_t>(batch_rows) * gw->out_features * sizeof(std::uint16_t);
+                id<MTLBuffer> xb = [dev_ newBufferWithLength:in_b options:MTLResourceStorageModeShared];
+                id<MTLBuffer> yb = [dev_ newBufferWithLength:out_b options:MTLResourceStorageModeShared];
+                if (!xb || !yb) return core::Status::InternalError("GGUF standalone linear alloc");
+                std::memcpy(xb.contents, x_ptr, in_b);
+                id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                encode(enc, xb, 0, yb, 0);
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                if (cmd.status != MTLCommandBufferStatusCompleted)
+                    return core::Status::InternalError("GGUF standalone linear command failed");
+                std::memcpy(out_ptr, yb.contents, out_b);
+            }
+            return core::Status::Ok();
+        }
         const auto* mw = static_cast<const MetalQuantLinearWeight*>(weight.impl);
         if (!mw) {
             return abort_with(core::Status::InvalidArgument("Null MetalQuantLinearWeight handle"));
@@ -2091,6 +2511,59 @@ public:
                                 std::uint32_t num_seqs,
                                 std::uint32_t hidden_size,
                                 std::uint32_t vocab_size) override {
+        if (gguf_lm_head_ && lm_head_w.ptr == gguf_lm_head_.get()) {
+            const MetalGgufLinearWeight& gw = *gguf_lm_head_;
+            GgufLmHeadParams p{gw.out_features, gw.in_features, num_seqs,
+                               static_cast<std::uint32_t>(gw.type),
+                               static_cast<std::uint32_t>(gw.row_stride_bytes),
+                               gw.block_elems, gw.block_bytes, 0};
+            auto encode = [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> hb,
+                              NSUInteger ho, id<MTLBuffer> lb, NSUInteger lo) {
+                [enc setComputePipelineState:pso_lm_head_gguf_];
+                [enc setBuffer:gw.w offset:gw.w_off atIndex:0];
+                [enc setBuffer:hb offset:ho atIndex:1];
+                [enc setBuffer:lb offset:lo atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(gw.out_features, num_seqs, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+            if (step_active_) {
+                NSUInteger h_off = 0, out_off = 0;
+                if (!resolve_scratch_offset(hidden_ptr, h_off) ||
+                    !resolve_scratch_offset(logits_out, out_off)) {
+                    return abort_with(core::Status::InvalidArgument("Out-of-bounds GGUF lm_head ptr"));
+                }
+                last_lm_logits_off_ = out_off;
+                last_lm_logits_floats_ = static_cast<std::size_t>(num_seqs) * vocab_size;
+                const BufferSpan reads[1] = {{kBufScratch, h_off,
+                    static_cast<NSUInteger>(num_seqs) * hidden_size * sizeof(std::uint16_t)}};
+                const BufferSpan writes[1] = {{kBufScratch, out_off,
+                    static_cast<NSUInteger>(num_seqs) * vocab_size * sizeof(float)}};
+                sync_and_record(active_enc_, reads, 1, writes, 1);
+                encode(active_enc_, scratch_buf_, h_off, scratch_buf_, out_off);
+                return core::Status::Ok();
+            }
+            @autoreleasepool {
+                const std::size_t in_b =
+                    static_cast<std::size_t>(num_seqs) * hidden_size * sizeof(std::uint16_t);
+                const std::size_t out_b =
+                    static_cast<std::size_t>(num_seqs) * vocab_size * sizeof(float);
+                id<MTLBuffer> hb = [dev_ newBufferWithLength:in_b options:MTLResourceStorageModeShared];
+                id<MTLBuffer> lb = [dev_ newBufferWithLength:out_b options:MTLResourceStorageModeShared];
+                if (!hb || !lb) return core::Status::InternalError("GGUF lm_head alloc");
+                std::memcpy(hb.contents, hidden_ptr, in_b);
+                id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                encode(enc, hb, 0, lb, 0);
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                if (cmd.status != MTLCommandBufferStatusCompleted)
+                    return core::Status::InternalError("GGUF lm_head command failed");
+                std::memcpy(logits_out, lb.contents, out_b);
+            }
+            return core::Status::Ok();
+        }
         const auto lm_ref = lookup_device_slice(lm_head_w);
         if (!lm_ref.buf) {
             return abort_with(core::Status::InvalidArgument("Unknown lm_head DeviceSlice"));
@@ -3261,6 +3734,9 @@ private:
         tiered_kv_.reset();
         arena_kv_slots_per_layer_ = 0;
         quant_weights_.clear();
+        gguf_linear_weights_.clear();
+        gguf_embed_.reset();
+        gguf_lm_head_.reset();
         slice_map_.clear();
         owned_buffers_.clear();
         scratch_buf_ = nil;
@@ -3408,6 +3884,9 @@ private:
     id<MTLComputePipelineState> pso_moe_weighted_reduce_ = nil;
     id<MTLComputePipelineState> pso_moe_shared_gate_combine_ = nil;
     id<MTLComputePipelineState> pso_lm_head_ = nil;
+    id<MTLComputePipelineState> pso_linear_gguf_ = nil;
+    id<MTLComputePipelineState> pso_lm_head_gguf_ = nil;
+    id<MTLComputePipelineState> pso_embed_gguf_ = nil;
     id<MTLComputePipelineState> pso_apply_rep_penalty_ = nil;
     id<MTLComputePipelineState> pso_sample_greedy_s1_ = nil;
     id<MTLComputePipelineState> pso_sample_greedy_s2_ = nil;
@@ -3424,6 +3903,9 @@ private:
     std::vector<id<MTLBuffer>> owned_buffers_;
     std::unordered_map<const void*, MetalBufferRef> slice_map_;
     std::vector<std::unique_ptr<MetalQuantLinearWeight>> quant_weights_;
+    std::vector<std::unique_ptr<MetalGgufLinearWeight>> gguf_linear_weights_;
+    std::unique_ptr<MetalGgufTensor> gguf_embed_;
+    std::unique_ptr<MetalGgufLinearWeight> gguf_lm_head_;
     std::vector<std::uint16_t> tmp_f16_;
 
     id<MTLBuffer> scratch_buf_ = nil;
@@ -3461,6 +3943,7 @@ private:
     id<MTLComputePipelineState> pso_spec_greedy_s2_ = nil;
 
     const core::SafetensorsWeightLoader* active_loader_ = nullptr;
+    const core::GgufModelLoader* active_gguf_loader_ = nullptr;
 
     id<MTLCommandBuffer> active_cmd_ = nil;
     id<MTLComputeCommandEncoder> active_enc_ = nil;

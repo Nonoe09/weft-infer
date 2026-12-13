@@ -11,6 +11,7 @@
 #include "udf/backends/execution_context.hpp"
 #include "udf/core/chat_template.hpp"
 #include "udf/core/forward_graph.hpp"
+#include "udf/core/gguf_model.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_advisor.hpp"
@@ -105,6 +106,79 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
     return session;
 }
 
+std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
+    const ServeCliOptions& opts,
+    const udf::core::GgufModelLoader& loader,
+    const udf::backends::KvTierOptions& kv_tier,
+    std::uint32_t engine_max_seqs,
+    std::uint32_t max_batch_tokens,
+    std::string& err) {
+    std::unique_ptr<udf::backends::IExecutionSession> session;
+    auto init_cpu = [&]() -> bool {
+        udf::backends::CpuSessionOptions copts;
+        copts.profile_path = opts.profile_path;
+        copts.threads_override = opts.threads;
+        copts.max_seq_len = opts.max_seq_len;
+        copts.max_seqs = engine_max_seqs;
+        copts.kv_tier = kv_tier;
+        session = udf::backends::create_cpu_execution_session(copts);
+        return session &&
+               session->load_from_gguf(loader.config(), loader, max_batch_tokens).ok();
+    };
+    if (opts.backend == "cuda" ||
+        (opts.backend == "auto" && udf::backends::is_cuda_device_available())) {
+        udf::backends::CudaSessionOptions copts;
+        copts.profile_path = opts.profile_path;
+        copts.max_seq_len = opts.max_seq_len;
+        copts.max_seqs = engine_max_seqs;
+        copts.enable_cuda_graphs = opts.enable_cuda_graphs;
+        copts.vram_budget_bytes = opts.vram_budget_bytes;
+        copts.hetero_mode = opts.hetero_mode;
+        copts.cpu_threads_override = opts.threads;
+        copts.kv_tier = kv_tier;
+        session = udf::backends::create_cuda_execution_session(copts);
+        auto st = session
+                      ? session->load_from_gguf(loader.config(), loader, max_batch_tokens)
+                      : udf::core::Status::NotSupported("CUDA unavailable");
+        if (!st.ok()) {
+            if (opts.backend == "cuda" || opts.vram_budget_bytes > 0) {
+                err = "CUDA GGUF init failed: " + st.message();
+                return nullptr;
+            }
+            if (!init_cpu()) {
+                err = "CPU GGUF fallback init failed";
+                return nullptr;
+            }
+        }
+    } else if (opts.backend == "metal" ||
+               (opts.backend == "auto" && udf::backends::is_metal_device_available())) {
+        udf::backends::MetalSessionOptions mopts;
+        mopts.profile_path = opts.profile_path;
+        mopts.max_seq_len = opts.max_seq_len;
+        mopts.max_seqs = engine_max_seqs;
+        mopts.vram_budget_bytes = opts.vram_budget_bytes;
+        mopts.kv_tier = kv_tier;
+        session = udf::backends::create_metal_execution_session(mopts);
+        auto st = session
+                      ? session->load_from_gguf(loader.config(), loader, max_batch_tokens)
+                      : udf::core::Status::NotSupported("Metal unavailable");
+        if (!st.ok()) {
+            if (opts.backend == "metal" || opts.vram_budget_bytes > 0) {
+                err = "Metal GGUF init failed: " + st.message();
+                return nullptr;
+            }
+            if (!init_cpu()) {
+                err = "CPU GGUF fallback init failed";
+                return nullptr;
+            }
+        }
+    } else if (!init_cpu()) {
+        err = "CPU GGUF init failed";
+        return nullptr;
+    }
+    return session;
+}
+
 }  // namespace
 
 LoadedModelRuntime::LoadedModelRuntime()
@@ -130,6 +204,114 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     auto rt = std::make_shared<LoadedModelRuntime>();
     rt->model_dir_ = std::move(model_dir);
     const std::filesystem::path dir(rt->model_dir_);
+
+    if (std::filesystem::is_regular_file(dir) && dir.extension() == ".gguf") {
+        report("loading_weights");
+        auto region = udf::pal::open_mapped_file_ro(rt->model_dir_);
+        if (!region.ok()) {
+            err = "Failed to mmap GGUF: " + region.status().message();
+            return nullptr;
+        }
+        rt->gguf_region_ = std::move(region.value());
+        udf::core::GgufModelLoader loader;
+        if (auto st = loader.open(rt->gguf_region_->data(), rt->gguf_region_->size()); !st.ok()) {
+            err = "Failed to parse GGUF: " + st.message();
+            return nullptr;
+        }
+        rt->tokenizer_ = std::make_unique<udf::core::BpeTokenizer>();
+        if (auto st = loader.init_tokenizer(*rt->tokenizer_); !st.ok()) {
+            err = "Failed to init GGUF tokenizer: " + st.message();
+            return nullptr;
+        }
+        const auto& cfg = loader.config();
+        const std::uint32_t engine_max_seqs = (opts.max_concurrency < 8U)
+                                                  ? (opts.max_concurrency + 1U)
+                                                  : opts.max_concurrency;
+        const std::uint32_t max_batch_tokens =
+            std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
+        udf::backends::KvTierOptions kv_tier;
+        kv_tier.kv_cache_dir = opts.kv_cache_dir;
+        kv_tier.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
+        kv_tier.kv_sparse_offload = opts.kv_sparse_offload;
+        kv_tier.kv_sparse_topk = opts.kv_sparse_topk;
+        if (opts.kv_tier0_blocks_set) kv_tier.tier0_kv_blocks_cap = opts.kv_tier0_blocks;
+        rt->draft_ = std::make_unique<DraftRuntime>();
+        if (!opts.speculative.draft_model.empty()) {
+            err = "Speculative draft models are not supported with GGUF yet";
+            return nullptr;
+        }
+        rt->session_ = create_gguf_session(opts, loader, kv_tier, engine_max_seqs,
+                                           max_batch_tokens, err);
+        if (!rt->session_) return nullptr;
+        report("building_kv");
+        rt->engine_ = std::make_unique<udf::core::MvpEngine>();
+        if (auto st = rt->engine_->initialize(cfg, rt->session_->model_weights(),
+                                             rt->session_.get(), max_batch_tokens,
+                                             engine_max_seqs, opts.max_seq_len);
+            !st.ok()) {
+            err = "MvpEngine init failed: " + st.message();
+            return nullptr;
+        }
+        const bool kv_tiered = rt->session_->arena_telemetry().kv_tiering_active;
+        udf::core::SchedulerConfig scfg;
+        scfg.max_active_seqs = opts.max_concurrency;
+        scfg.engine_max_seqs = engine_max_seqs;
+        scfg.max_waiting_requests = 128U;
+        scfg.max_seq_len = opts.max_seq_len;
+        scfg.prefill_chunk_size = opts.prefill_chunk;
+        scfg.decode_steps_per_prefill_chunk = 4U;
+        scfg.align_decode_buckets = (rt->session_->backend_name() == "cuda");
+        scfg.enable_radix_cache = opts.enable_radix_cache && !kv_tiered;
+        scfg.eos_token_id = rt->tokenizer_->eos_token_id();
+        scfg.im_end_token_id = rt->tokenizer_->im_end_token_id();
+        rt->scheduler_ = std::make_unique<udf::core::ContinuousScheduler>();
+        if (auto st = rt->scheduler_->initialize(scfg, rt->engine_.get()); !st.ok()) {
+            err = "Scheduler init failed: " + st.message();
+            return nullptr;
+        }
+        rt->model_id_ = opts.served_model_name.empty() ? dir.filename().string()
+                                                       : opts.served_model_name;
+        rt->chat_kind_ = loader.chat_template_kind();
+        read_text(opts.profile_path, rt->profile_json_);
+        auto& h = rt->health_;
+        h.backend = rt->session_->backend_name();
+        h.model = rt->model_id_;
+        h.vram_used_mb = static_cast<double>(rt->session_->allocated_device_bytes()) /
+                         (1024.0 * 1024.0);
+        h.vram_budget_mb = static_cast<double>(rt->session_->wired_budget_bytes()) /
+                           (1024.0 * 1024.0);
+        h.kv_blocks_free = rt->engine_->free_kv_block_count();
+        h.kv_blocks_total = rt->engine_->total_kv_block_count();
+        h.chat_template = udf::core::chat_template_name(rt->chat_kind_);
+        h.active_step_mb = static_cast<double>(
+                               rt->session_->weight_stats().active_decode_weight_bytes) /
+                           (1024.0 * 1024.0);
+        h.device_bw_gbps = resolve_baseline_bw_gbps(opts.profile_path, h.backend);
+        h.device_kind = h.backend;
+        h.device_name = h.backend == "cuda" ? "CUDA device"
+                        : h.backend == "metal" ? "Apple Metal GPU"
+                                               : "CPU";
+        {
+            const auto hw = udf::core::advisor_hardware_from_profile_json(rt->profile_json_);
+            h.ram_bytes = hw.ram_bytes;
+            h.usable_ram_bytes = (hw.ram_bytes / 10U) * 8U;
+            if (!hw.device_name.empty()) h.device_name = hw.device_name;
+            if (hw.device_bw_gbps > 0.0) h.device_bw_gbps = hw.device_bw_gbps;
+            if (!hw.backend.empty()) h.device_kind = hw.backend;
+        }
+        {
+            const auto arena = rt->session_->arena_telemetry();
+            h.kv_tiering_active = arena.kv_tiering_active;
+            h.kv_sparse_active = arena.kv_sparse_active;
+            h.kv_disk_read_bytes = arena.kv_disk_read_bytes;
+            h.kv_swaps_out = arena.kv_tier_swaps_out;
+            h.kv_swaps_in = arena.kv_tier_swaps_in;
+        }
+        rt->engine_max_seqs_ = engine_max_seqs;
+        report("ready");
+        rt->start_engine(server);
+        return rt;
+    }
 
     std::string tok_json;
     std::string tok_cfg_json;

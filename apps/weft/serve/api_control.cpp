@@ -13,6 +13,8 @@
 
 #include "serve/json_util.hpp"
 #include "udf/core/chat_template.hpp"
+#include "udf/core/gguf_model.hpp"
+#include "udf/pal/mapped_file.hpp"
 #include "serve/model_supervisor.hpp"
 #include "serve/sse_codec.hpp"
 
@@ -144,6 +146,57 @@ std::uint64_t directory_size_bytes(const std::filesystem::path& dir) {
     return total;
 }
 
+std::string gguf_entry_json(const std::filesystem::path& path, const std::string& name,
+                            const std::string& loaded) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    std::string model_type = "gguf";
+    std::string chat_template = "raw";
+    std::string quant = "GGUF";
+    std::uint64_t hidden = 0, layers = 0, heads = 0, kv_heads = 0, vocab = 0;
+    bool ok = false;
+    auto region = udf::pal::open_mapped_file_ro(path.string());
+    if (region.ok()) {
+        udf::core::GgufModelLoader loader;
+        if (loader.open(region.value()->data(), region.value()->size()).ok()) {
+            const auto& cfg = loader.config();
+            model_type = cfg.model_name;
+            chat_template = udf::core::chat_template_name(loader.chat_template_kind());
+            hidden = cfg.hidden_size;
+            layers = cfg.num_hidden_layers;
+            heads = cfg.num_attention_heads;
+            kv_heads = cfg.num_key_value_heads;
+            vocab = cfg.vocab_size;
+            bool q4k = false, q6k = false, q4_0 = false, q8_0 = false;
+            for (const auto& t : loader.reader().tensors()) {
+                if (t.name.find("weight") == std::string::npos) continue;
+                if (t.type == udf::core::GgmlType::Q4_K) q4k = true;
+                else if (t.type == udf::core::GgmlType::Q6_K) q6k = true;
+                else if (t.type == udf::core::GgmlType::Q4_0) q4_0 = true;
+                else if (t.type == udf::core::GgmlType::Q8_0) q8_0 = true;
+            }
+            if (q4k && q6k) quant = "Q4_K_M";
+            else if (q4k) quant = "Q4_K";
+            else if (q6k) quant = "Q6_K";
+            else if (q4_0) quant = "Q4_0";
+            else if (q8_0) quant = "Q8_0";
+            ok = true;
+        }
+    }
+    return "{\"id\":\"" + json_escape(name) + "\",\"path\":\"" +
+           json_escape(path.string()) + "\",\"loaded\":" +
+           (name == loaded ? "true" : "false") + ",\"model_type\":\"" +
+           json_escape(model_type) + "\",\"chat_template\":\"" +
+           json_escape(chat_template) + "\",\"quant\":\"" + json_escape(quant) +
+           "\",\"size_bytes\":" + std::to_string(ec ? 0ULL : size) +
+           ",\"hidden_size\":" + std::to_string(hidden) +
+           ",\"num_layers\":" + std::to_string(layers) +
+           ",\"num_attention_heads\":" + std::to_string(heads) +
+           ",\"num_key_value_heads\":" + std::to_string(kv_heads) +
+           ",\"vocab_size\":" + std::to_string(vocab) +
+           ",\"config_ok\":" + (ok ? "true" : "false") + "}";
+}
+
 /// Real metadata for one checkpoint, read from the directory itself (never invented).
 std::string model_entry_json(const std::filesystem::path& dir, const std::string& name,
                              const std::string& loaded) {
@@ -183,19 +236,40 @@ std::string list_local_models(const ModelSupervisor& sup) {
     std::string out = "{\"object\":\"list\",\"root\":\"" + json_escape(root) + "\",\"data\":[";
     if (!root.empty()) {
         std::error_code ec;
-        std::vector<std::string> names;
+        std::vector<std::pair<std::string, std::filesystem::path>> entries;
         for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
             if (ec) break;
-            if (!entry.is_directory()) continue;
-            if (!std::filesystem::exists(entry.path() / "config.json")) continue;
-            names.push_back(entry.path().filename().string());
+            if (entry.is_directory()) {
+                if (std::filesystem::exists(entry.path() / "config.json")) {
+                    entries.push_back({entry.path().filename().string(), entry.path()});
+                } else {
+                    std::error_code sub_ec;
+                    for (const auto& sub : std::filesystem::directory_iterator(entry.path(), sub_ec)) {
+                        if (sub_ec) break;
+                        if (!sub.is_regular_file()) continue;
+                        if (sub.path().extension() != ".gguf") continue;
+                        entries.push_back({entry.path().filename().string() + "/" +
+                                               sub.path().filename().string(),
+                                           sub.path()});
+                    }
+                }
+                continue;
+            }
+            if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
+                entries.push_back({entry.path().filename().string(), entry.path()});
+            }
         }
-        std::sort(names.begin(), names.end());
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
         bool first = true;
-        for (const auto& name : names) {
+        for (const auto& [id, path] : entries) {
             if (!first) out += ',';
             first = false;
-            out += model_entry_json(std::filesystem::path(root) / name, name, loaded);
+            if (path.extension() == ".gguf") {
+                out += gguf_entry_json(path, id, loaded);
+            } else {
+                out += model_entry_json(path, id, loaded);
+            }
         }
     }
     out += "]}";
@@ -255,9 +329,12 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
                 return bad_request("Model directory escapes --models-dir");
             }
         }
-        if (!std::filesystem::is_directory(canon, ec) ||
-            !std::filesystem::exists(canon / "config.json", ec)) {
-            return bad_request("Not a HuggingFace model directory (no config.json)");
+        const bool is_gguf = std::filesystem::is_regular_file(canon, ec) &&
+                             canon.extension() == ".gguf";
+        if (!is_gguf &&
+            (!std::filesystem::is_directory(canon, ec) ||
+             !std::filesystem::exists(canon / "config.json", ec))) {
+            return bad_request("Not a HuggingFace model directory or .gguf file");
         }
 
         // Optional per-load knobs: applied to this load only, never persisted.

@@ -371,9 +371,9 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
         std::cerr << "Failed to parse GGUF: " << st.message() << "\n";
         return 1;
     }
-    if (opts.backend != "auto" && opts.backend != "cpu") {
-        std::cerr << "GGUF is CPU-only in Checkpoint 3A; requested --backend " << opts.backend
-                  << "\n";
+    if (opts.backend != "auto" && opts.backend != "cpu" && opts.backend != "metal" &&
+        opts.backend != "cuda") {
+        std::cerr << "Invalid GGUF backend " << opts.backend << "\n";
         return 1;
     }
     udf::core::BpeTokenizer tokenizer;
@@ -419,22 +419,75 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
     }
     const std::uint32_t batch_capacity = std::max(prompt_len, 7U);
 
-    udf::backends::CpuSessionOptions session_opts;
-    session_opts.profile_path = adjusted.profile_path;
-    session_opts.threads_override = adjusted.threads;
-    session_opts.max_seq_len = adjusted.max_seq_len;
-    session_opts.max_seqs = 1;
-    session_opts.kv_tier.kv_cache_dir = adjusted.kv_cache_dir;
-    session_opts.kv_tier.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
-    session_opts.kv_tier.kv_sparse_offload = adjusted.kv_sparse_offload;
-    session_opts.kv_tier.kv_sparse_topk = adjusted.kv_sparse_topk;
-    if (adjusted.kv_tier0_blocks_set) {
-        session_opts.kv_tier.tier0_kv_blocks_cap = adjusted.kv_tier0_blocks;
-    }
     const auto t_load0 = std::chrono::steady_clock::now();
-    auto session = udf::backends::create_cpu_execution_session(session_opts);
-    if (auto st = session->load_from_gguf(cfg, loader, batch_capacity); !st.ok()) {
-        std::cerr << "Failed to load GGUF weights: " << st.message() << "\n";
+    std::unique_ptr<udf::backends::IExecutionSession> session;
+    auto try_cpu = [&]() -> bool {
+        udf::backends::CpuSessionOptions o;
+        o.profile_path = adjusted.profile_path;
+        o.threads_override = adjusted.threads;
+        o.max_seq_len = adjusted.max_seq_len;
+        o.max_seqs = 1;
+        o.kv_tier.kv_cache_dir = adjusted.kv_cache_dir;
+        o.kv_tier.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
+        o.kv_tier.kv_sparse_offload = adjusted.kv_sparse_offload;
+        o.kv_tier.kv_sparse_topk = adjusted.kv_sparse_topk;
+        if (adjusted.kv_tier0_blocks_set) o.kv_tier.tier0_kv_blocks_cap = adjusted.kv_tier0_blocks;
+        auto s = udf::backends::create_cpu_execution_session(o);
+        if (auto st = s->load_from_gguf(cfg, loader, batch_capacity); !st.ok()) {
+            std::cerr << "Failed to load GGUF on CPU: " << st.message() << "\n";
+            return false;
+        }
+        session = std::move(s);
+        return true;
+    };
+    auto try_metal = [&]() -> bool {
+        if (!udf::backends::is_metal_device_available()) return false;
+        udf::backends::MetalSessionOptions o;
+        o.profile_path = adjusted.profile_path;
+        o.max_seq_len = adjusted.max_seq_len;
+        o.max_seqs = 1;
+        o.vram_budget_bytes = adjusted.vram_budget_bytes;
+        o.kv_tier.kv_cache_dir = adjusted.kv_cache_dir;
+        o.kv_tier.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
+        o.kv_tier.kv_sparse_offload = adjusted.kv_sparse_offload;
+        o.kv_tier.kv_sparse_topk = adjusted.kv_sparse_topk;
+        auto s = udf::backends::create_metal_execution_session(o);
+        if (!s) return false;
+        if (auto st = s->load_from_gguf(cfg, loader, batch_capacity); !st.ok()) {
+            std::cerr << "Metal GGUF load failed: " << st.message() << "\n";
+            return false;
+        }
+        session = std::move(s);
+        return true;
+    };
+    auto try_cuda = [&]() -> bool {
+        if (!udf::backends::is_cuda_device_available()) return false;
+        udf::backends::CudaSessionOptions o;
+        o.profile_path = adjusted.profile_path;
+        o.max_seq_len = adjusted.max_seq_len;
+        o.max_seqs = 1;
+        o.vram_budget_bytes = adjusted.vram_budget_bytes;
+        o.kv_tier.kv_cache_dir = adjusted.kv_cache_dir;
+        o.kv_tier.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
+        o.kv_tier.kv_sparse_offload = adjusted.kv_sparse_offload;
+        o.kv_tier.kv_sparse_topk = adjusted.kv_sparse_topk;
+        auto s = udf::backends::create_cuda_execution_session(o);
+        if (!s) return false;
+        if (auto st = s->load_from_gguf(cfg, loader, batch_capacity); !st.ok()) {
+            std::cerr << "CUDA GGUF load failed: " << st.message() << "\n";
+            return false;
+        }
+        session = std::move(s);
+        return true;
+    };
+    bool ready = false;
+    if (adjusted.backend == "cpu") ready = try_cpu();
+    else if (adjusted.backend == "metal") ready = try_metal();
+    else if (adjusted.backend == "cuda") ready = try_cuda();
+    else ready = try_cuda() || try_metal() || try_cpu();
+    if (!ready || !session) {
+        std::cerr << "Failed to create a GGUF execution session for backend "
+                  << adjusted.backend << "\n";
         return 1;
     }
     udf::core::MvpEngine engine;
@@ -455,7 +508,8 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
     sampling.seed = adjusted.seed;
     sampling.vocab_limit = static_cast<std::uint32_t>(tokenizer.vocab_id_limit());
 
-    std::cerr << "[" << prog_label << "] backend=cpu gguf=1 model=" << cfg.model_name
+    std::cerr << "[" << prog_label << "] backend=" << session->backend_name()
+              << " gguf=1 model=" << cfg.model_name
               << " layers=" << cfg.num_hidden_layers << " hidden=" << cfg.hidden_size
               << " threads=" << session->active_threads() << " prompt_tokens=" << prompt_len
               << " load_ms=" << load_ms << "\n";

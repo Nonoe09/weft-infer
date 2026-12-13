@@ -129,6 +129,11 @@ public:
         return Status::Ok();
     }
 
+    /// Pipeline head/tail stages must not enter device graph capture: the split
+    /// export/import primitives are host-synchronous, which is illegal while a
+    /// stream is capturing. Backends that capture graphs override this.
+    virtual void set_partial_stage(bool /*partial*/) noexcept {}
+
     virtual Status embedding_lookup(const DeviceSlice& embed_table,
                                     const std::int32_t* token_ids,
                                     void* out_hidden,
@@ -323,7 +328,10 @@ public:
     /// Head = embed + layers [0, stage_end) and export the residual stream.
     /// Tail = import the residual stream, run [stage_begin, L) + norm + head.
     enum class StageMode : std::uint8_t { Full = 0, Head = 1, Tail = 2 };
-    void set_stage_mode(StageMode mode) noexcept { stage_mode_ = mode; }
+    void set_stage_mode(StageMode mode) noexcept {
+        stage_mode_ = mode;
+        if (executor_) executor_->set_partial_stage(mode != StageMode::Full);
+    }
     [[nodiscard]] StageMode stage_mode() const noexcept { return stage_mode_; }
 
     /// Activation codec at the stage boundary. FP16 is the lossless default; INT8

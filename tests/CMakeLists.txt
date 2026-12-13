@@ -182,3 +182,12 @@ target_link_libraries(test_gguf_core_and_cpu PRIVATE udf::core udf::pal udf::bac
 udf_configure_test(test_gguf_core_and_cpu)
 udf_allow_malloc_new_delete_hooks(test_gguf_core_and_cpu)
 add_test(NAME gguf_core_and_cpu COMMAND test_gguf_core_and_cpu)
+
+# Checkpoint 3B: Metal/CUDA GGUF kernels vs the CPU reference, plus a real
+# loopback weft serve .gguf scan/load/unload integration run.
+add_executable(test_gguf_gpu_and_serve
+    test_gguf_gpu_and_serve.cpp
+)
+target_link_libraries(test_gguf_gpu_and_serve PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_gguf_gpu_and_serve)
+add_test(NAME gguf_gpu_and_serve COMMAND test_gguf_gpu_and_serve)

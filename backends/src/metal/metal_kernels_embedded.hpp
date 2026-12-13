@@ -1,6 +1,6 @@
 #pragma once
 // Auto-generated from backends/src/metal/metal_kernels.metal by scripts/embed_metal_kernels.py
-// SHA-256: b3178c4e72ad8ee672888e57764f7c187ffe756938aafc4235f85d37baf84eb6
+// SHA-256: 95ed927c44629385fda0094474de065631b036280488c3edb194583f2647ede9
 
 #include <string>
 
@@ -1625,6 +1625,277 @@ kernel void udf_dequantize_int8_per_token(device const uchar* wire [[buffer(0)]]
         dst_hidden[off + c] = v;
         dst_residual[off + c] = v;
     }
+}
+
+// -----------------------------------------------------------------------------
+// 9. GGUF block-quantised fused linear / lm_head / embedding
+//    Q4_0=2, Q8_0=8, Q4_K=12, Q6_K=14, F32=0, F16=1, BF16=30.
+// -----------------------------------------------------------------------------
+struct GgufLinearParams {
+    uint in_features;
+    uint out_features;
+    uint batch_rows;
+    uint type;
+    uint has_bias;
+    uint row_stride_bytes;
+    uint block_elems;
+    uint block_bytes;
+};
+
+struct GgufLmHeadParams {
+    uint vocab_size;
+    uint hidden_size;
+    uint num_seqs;
+    uint type;
+    uint row_stride_bytes;
+    uint block_elems;
+    uint block_bytes;
+    uint pad0;
+};
+
+struct GgufEmbedParams {
+    uint num_tokens;
+    uint hidden_size;
+    uint vocab_size;
+    uint type;
+    uint row_stride_bytes;
+    uint block_elems;
+    uint block_bytes;
+    uint pad0;
+};
+
+inline float gguf_half_bits(device const uchar* p) {
+    return float(as_type<half>(*(reinterpret_cast<device const ushort*>(p))));
+}
+inline float gguf_f32_bits(device const uchar* p) {
+    return as_type<float>(*(reinterpret_cast<device const uint*>(p)));
+}
+inline float gguf_bf16_bits(device const uchar* p) {
+    const uint bits = uint(*(reinterpret_cast<device const ushort*>(p))) << 16u;
+    return as_type<float>(bits);
+}
+inline void gguf_q4k_scale_min(int j, device const uchar* q, thread uchar& d, thread uchar& m) {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = (q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+inline float gguf_block_dot(uint type, device const uchar* b, device const half* x) {
+    if (type == 0u) { // F32
+        return gguf_f32_bits(b) * float(x[0]);
+    }
+    if (type == 1u) { // F16
+        return gguf_half_bits(b) * float(x[0]);
+    }
+    if (type == 30u) { // BF16
+        return gguf_bf16_bits(b) * float(x[0]);
+    }
+    if (type == 2u) { // Q4_0
+        const float d = gguf_half_bits(b);
+        device const uchar* qs = b + 2;
+        float acc = 0.0f;
+        for (uint j = 0; j < 16u; ++j) {
+            acc += (float(int(qs[j] & 0x0Fu) - 8) * float(x[j]));
+            acc += (float(int(qs[j] >> 4) - 8) * float(x[j + 16u]));
+        }
+        return d * acc;
+    }
+    if (type == 8u) { // Q8_0
+        const float d = gguf_half_bits(b);
+        device const uchar* qs = b + 2;
+        float acc = 0.0f;
+        for (uint j = 0; j < 32u; ++j) {
+            acc += float(as_type<char>(qs[j])) * float(x[j]);
+        }
+        return d * acc;
+    }
+    if (type == 12u) { // Q4_K
+        const float d = gguf_half_bits(b);
+        const float dmin = gguf_half_bits(b + 2);
+        device const uchar* sc = b + 4;
+        device const uchar* qs = b + 16;
+        float acc = 0.0f;
+        uint is = 0;
+        for (uint g = 0; g < 4u; ++g) {
+            uchar s0, m0, s1, m1;
+            gguf_q4k_scale_min(int(is), sc, s0, m0);
+            gguf_q4k_scale_min(int(is + 1u), sc, s1, m1);
+            const float d1 = d * float(s0);
+            const float m_1 = dmin * float(m0);
+            const float d2 = d * float(s1);
+            const float m_2 = dmin * float(m1);
+            for (uint l = 0; l < 32u; ++l) {
+                acc += (d1 * float(qs[l] & 0x0Fu) - m_1) * float(x[g * 64u + l]);
+                acc += (d2 * float(qs[l] >> 4) - m_2) * float(x[g * 64u + 32u + l]);
+            }
+            qs += 32;
+            is += 2;
+        }
+        return acc;
+    }
+    if (type == 14u) { // Q6_K
+        const float d = gguf_half_bits(b + 208);
+        device const uchar* ql = b;
+        device const uchar* qh = b + 128;
+        device const uchar* sc = b + 192;
+        float acc = 0.0f;
+        for (uint n = 0; n < 256u; n += 128u) {
+            const uint ql_off = n / 2u;
+            const uint qh_off = n / 4u;
+            for (uint l = 0; l < 32u; ++l) {
+                const int is = int(l / 16u);
+                const int q1 = int((ql[ql_off + l] & 0x0Fu) | (((qh[qh_off + l] >> 0u) & 3u) << 4)) - 32;
+                const int q2 = int((ql[ql_off + 32u + l] & 0x0Fu) | (((qh[qh_off + l] >> 2u) & 3u) << 4)) - 32;
+                const int q3 = int((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4u) & 3u) << 4)) - 32;
+                const int q4 = int((ql[ql_off + 32u + l] >> 4) | (((qh[qh_off + l] >> 6u) & 3u) << 4)) - 32;
+                acc += d * float(as_type<char>(sc[is + 0])) * float(q1) * float(x[n + l]);
+                acc += d * float(as_type<char>(sc[is + 2])) * float(q2) * float(x[n + 32u + l]);
+                acc += d * float(as_type<char>(sc[is + 4])) * float(q3) * float(x[n + 64u + l]);
+                acc += d * float(as_type<char>(sc[is + 6])) * float(q4) * float(x[n + 96u + l]);
+            }
+        }
+        return acc;
+    }
+    return 0.0f;
+}
+
+inline float gguf_reduce_threadgroup(float acc, uint tid, uint lane, uint sg_id,
+                                     threadgroup float* partials) {
+    const float s = simd_sum(acc);
+    if (lane == 0u) partials[sg_id] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    if (tid == 0u) {
+        for (uint i = 0u; i < 4u; ++i) total += partials[i];
+    }
+    return total;
+}
+
+kernel void udf_linear_gguf(device const uchar* w [[buffer(0)]],
+                            device const float* bias [[buffer(1)]],
+                            device const half* x [[buffer(2)]],
+                            device half* y [[buffer(3)]],
+                            constant GgufLinearParams& p [[buffer(4)]],
+                            uint2 tgid [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tgid.x;
+    const uint b = tgid.y;
+    if (row >= p.out_features || b >= p.batch_rows) return;
+    const uint nblocks = p.in_features / p.block_elems;
+    device const uchar* row_ptr = w + ulong(row) * p.row_stride_bytes;
+    device const half* xb = x + ulong(b) * p.in_features;
+    float acc = 0.0f;
+    for (uint blk = tid; blk < nblocks; blk += 128u) {
+        acc += gguf_block_dot(p.type, row_ptr + ulong(blk) * p.block_bytes,
+                               xb + ulong(blk) * p.block_elems);
+    }
+    threadgroup float partials[4];
+    const float total = gguf_reduce_threadgroup(acc, tid, lane, sg_id, partials);
+    if (tid == 0u) {
+        y[ulong(b) * p.out_features + row] =
+            half(total + (p.has_bias ? bias[row] : 0.0f));
+    }
+}
+
+kernel void udf_lm_head_gguf(device const uchar* w [[buffer(0)]],
+                             device const half* hidden [[buffer(1)]],
+                             device float* logits [[buffer(2)]],
+                             constant GgufLmHeadParams& p [[buffer(3)]],
+                             uint2 tgid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tgid.x;
+    const uint s = tgid.y;
+    if (row >= p.vocab_size || s >= p.num_seqs) return;
+    const uint nblocks = p.hidden_size / p.block_elems;
+    device const uchar* row_ptr = w + ulong(row) * p.row_stride_bytes;
+    device const half* xs = hidden + ulong(s) * p.hidden_size;
+    float acc = 0.0f;
+    for (uint blk = tid; blk < nblocks; blk += 128u) {
+        acc += gguf_block_dot(p.type, row_ptr + ulong(blk) * p.block_bytes,
+                               xs + ulong(blk) * p.block_elems);
+    }
+    threadgroup float partials[4];
+    const float total = gguf_reduce_threadgroup(acc, tid, lane, sg_id, partials);
+    if (tid == 0u) logits[ulong(s) * p.vocab_size + row] = total;
+}
+
+inline float gguf_elem(uint type, device const uchar* b, uint idx) {
+    if (type == 0u) return gguf_f32_bits(b + idx * 4u);
+    if (type == 1u) return gguf_half_bits(b + idx * 2u);
+    if (type == 30u) return gguf_bf16_bits(b + idx * 2u);
+    if (type == 2u) {
+        const float d = gguf_half_bits(b);
+        const uint j = idx & 31u;
+        const uchar byte = b[2u + (j & 15u)];
+        const uint q = (j < 16u) ? (byte & 0x0Fu) : (byte >> 4);
+        return d * float(int(q) - 8);
+    }
+    if (type == 8u) {
+        const float d = gguf_half_bits(b);
+        return d * float(as_type<char>(b[2u + idx]));
+    }
+    if (type == 12u) {
+        const float d = gguf_half_bits(b);
+        const float dmin = gguf_half_bits(b + 2);
+        device const uchar* sc = b + 4;
+        device const uchar* qs = b + 16;
+        const uint g = idx / 64u;
+        const uint l = idx & 63u;
+        const uint sub = g * 2u + (l >= 32u ? 1u : 0u);
+        uchar s, m;
+        gguf_q4k_scale_min(int(sub), sc, s, m);
+        const uchar byte = qs[g * 32u + (l & 31u)];
+        const uint q = (l < 32u) ? (byte & 0x0Fu) : (byte >> 4);
+        return d * float(s) * float(q) - dmin * float(m);
+    }
+    if (type == 14u) {
+        const float d = gguf_half_bits(b + 208);
+        device const uchar* ql = b;
+        device const uchar* qh = b + 128;
+        device const uchar* sc = b + 192;
+        const uint n = (idx / 128u) * 128u;
+        const uint within = idx - n;
+        const uint l = within & 31u;
+        const uint group = within / 32u; // 0..3
+        const uint ql_off = n / 2u + (group & 1u) * 32u;
+        const uint qh_off = n / 4u + l;
+        uint q6 = 0u;
+        if (group == 0u) q6 = (ql[ql_off + l] & 0x0Fu) | (((qh[qh_off] >> 0u) & 3u) << 4);
+        else if (group == 1u) q6 = (ql[ql_off + l] & 0x0Fu) | (((qh[qh_off] >> 2u) & 3u) << 4);
+        else if (group == 2u) q6 = (ql[ql_off + l] >> 4) | (((qh[qh_off] >> 4u) & 3u) << 4);
+        else q6 = (ql[ql_off + l] >> 4) | (((qh[qh_off] >> 6u) & 3u) << 4);
+        const int is = int(l / 16u);
+        const uint scale_idx = (n / 128u) * 8u + is + group * 2u;
+        return d * float(as_type<char>(sc[scale_idx])) * float(int(q6) - 32);
+    }
+    return 0.0f;
+}
+
+kernel void udf_embed_gguf(device const uchar* table [[buffer(0)]],
+                           device const int* token_ids [[buffer(1)]],
+                           device half* hidden_out [[buffer(2)]],
+                           constant GgufEmbedParams& p [[buffer(3)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    if (c >= p.hidden_size || t >= p.num_tokens) return;
+    const int tid = token_ids[t];
+    half v = half(0.0h);
+    if (tid >= 0 && uint(tid) < p.vocab_size) {
+        device const uchar* row = table + ulong(uint(tid)) * p.row_stride_bytes;
+        const uint blk = c / p.block_elems;
+        const uint sub = c - blk * p.block_elems;
+        v = half(gguf_elem(p.type, row + ulong(blk) * p.block_bytes, sub));
+    }
+    hidden_out[ulong(t) * p.hidden_size + c] = v;
 }
 )UDF_METAL_SRC";
 

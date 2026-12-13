@@ -120,9 +120,12 @@ bool resolve_model_dir(const ModelSupervisor& sup, const std::string& requested,
             return false;
         }
     }
-    if (!std::filesystem::is_directory(canon, ec) ||
-        !std::filesystem::exists(canon / "config.json", ec)) {
-        err = "Not a HuggingFace model directory (no config.json)";
+    const bool is_gguf = std::filesystem::is_regular_file(canon, ec) &&
+                         canon.extension() == ".gguf";
+    if (!is_gguf &&
+        (!std::filesystem::is_directory(canon, ec) ||
+         !std::filesystem::exists(canon / "config.json", ec))) {
+        err = "Not a HuggingFace model directory or .gguf file";
         return false;
     }
     out = canon_str;
