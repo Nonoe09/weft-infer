@@ -1641,9 +1641,10 @@ Status KvTierManager::resolve_mode_b_layer_cached(std::uint32_t seq_slot,
     cand_scores_.clear();
     const std::uint32_t end_lb = std::min(active_seq_blocks, cfg_.max_blocks_per_seq);
     if (!external_lb_scores) {
+        // prepare_q_split() indexes the row itself; passing an already-offset pointer
+        // would apply row*num_heads*head_dim twice and read past the query buffer.
         for (std::uint32_t row = 0; row < num_query_rows; ++row) {
-            prepare_q_split(q_heads_f32 + static_cast<std::size_t>(row) * num_q_heads *
-                            cfg_.head_dim, num_q_heads, row);
+            prepare_q_split(q_heads_f32, num_q_heads, row);
         }
     }
     for (std::uint32_t lb = 0; lb < end_lb; ++lb) {
