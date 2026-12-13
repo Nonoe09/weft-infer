@@ -4,6 +4,7 @@
 #include "udf/backends/kv_tier_helper.hpp"
 #include "udf/backends/speculative_distribution.hpp"
 #include "udf/core/activation_codec.hpp"
+#include "udf/core/gguf_quant.hpp"
 #include <array>
 #include "udf/pal/sys_probe.hpp"
 
@@ -511,6 +512,9 @@ public:
         }
 
         quant_weights_.clear();
+        gguf_linear_weights_.clear();
+        gguf_embed_.reset();
+        gguf_lm_head_.reset();
         float_buffers_.clear();
         fp16_buffers_.clear();
         tiered_kv_.reset();
@@ -563,6 +567,23 @@ public:
                                     core::QuantLinearHandle& out_handle,
                                     std::uint64_t& out_bytes) -> core::Status {
             auto w = std::make_unique<CpuQuantLinearWeight>();
+            if (loader.find_tensor(prefix + ".qweight") == nullptr) {
+                auto dense = std::make_unique<CpuGgufLinearWeight>();
+                if (auto st = load_dense_f16_linear_for_cpu(
+                        loader, prefix, in_f, out_f, opt_bias, *dense);
+                    !st.ok()) {
+                    return st;
+                }
+                out_bytes = dense->row_stride_bytes * dense->out_features;
+                stats_.total_resident_weight_bytes += out_bytes;
+                out_handle.impl = dense.get();
+                out_handle.in_features = in_f;
+                out_handle.out_features = out_f;
+                out_handle.has_bias = !dense->bias.empty();
+                out_handle.layout = dense->layout;
+                gguf_linear_weights_.push_back(std::move(dense));
+                return core::Status::Ok();
+            }
             if (auto st = repack_linear_for_cpu(
                     loader, prefix, in_f, out_f, cfg.group_size, topo_.cache_line_bytes, opt_bias,
                     *w);
@@ -824,6 +845,342 @@ public:
         return core::Status::Ok();
     }
 
+    core::Status load_from_gguf(const core::ModelConfig& cfg,
+                                const core::GgufModelLoader& loader,
+                                std::uint32_t max_batch_tokens) override {
+        if (auto st = core::validate_model_config(cfg); !st.ok()) {
+            return st;
+        }
+        quant_weights_.clear();
+        gguf_linear_weights_.clear();
+        gguf_embed_.reset();
+        gguf_lm_head_.reset();
+        float_buffers_.clear();
+        fp16_buffers_.clear();
+        tiered_kv_.reset();
+        cpu_kv_k_pool_.clear();
+        cpu_kv_v_pool_.clear();
+        handles_ = core::ModelWeightHandles{};
+        handles_.layers.resize(cfg.num_hidden_layers);
+        cfg_ = cfg;
+        split_codec_scratch_.assign(
+            static_cast<std::size_t>(max_batch_tokens) * cfg.hidden_size, 0);
+        stats_ = WeightMemoryStats{};
+        last_logits_ptr_ = nullptr;
+        last_logits_floats_ = 0;
+
+        auto linear_bytes = [](const CpuGgufLinearWeight& w) -> std::uint64_t {
+            return static_cast<std::uint64_t>(w.row_stride_bytes) * w.out_features;
+        };
+
+        auto add_float_slice = [&](const std::string& name,
+                                   core::DeviceSlice& out_slice) -> core::Status {
+            core::GgufTensorInfo info;
+            auto res = loader.tensor_view(name, &info);
+            if (!res.ok()) {
+                return res.status();
+            }
+            if (core::ggml_type_is_quantized(info.type)) {
+                return core::Status::InvalidArgument("Expected a dense tensor for " + name);
+            }
+            auto buf = std::make_unique<std::vector<float>>();
+            buf->resize(static_cast<std::size_t>(info.element_count));
+            if (!core::dequantize_row(info.type, res.value(), buf->data(), buf->size())) {
+                return core::Status::InvalidArgument("Cannot convert GGUF tensor " + name +
+                                                     " to float");
+            }
+            out_slice.ptr = buf->data();
+            out_slice.byte_size = buf->size() * sizeof(float);
+            stats_.total_resident_weight_bytes += out_slice.byte_size;
+            float_buffers_.push_back(std::move(buf));
+            return core::Status::Ok();
+        };
+
+        auto add_gguf_linear = [&](const std::string& prefix,
+                                   std::uint32_t in_f,
+                                   std::uint32_t out_f,
+                                   bool opt_bias,
+                                   core::QuantLinearHandle& out_handle,
+                                   std::uint64_t& out_bytes) -> core::Status {
+            auto w = std::make_unique<CpuGgufLinearWeight>();
+            if (auto st = prepare_gguf_linear_for_cpu(loader, prefix, in_f, out_f, opt_bias, *w);
+                !st.ok()) {
+                return st;
+            }
+            out_bytes = linear_bytes(*w);
+            stats_.total_resident_weight_bytes += out_bytes;
+            out_handle.impl = w.get();
+            out_handle.in_features = in_f;
+            out_handle.out_features = out_f;
+            out_handle.has_bias = !w->bias.empty();
+            out_handle.layout = w->layout;
+            gguf_linear_weights_.push_back(std::move(w));
+            return core::Status::Ok();
+        };
+
+        if (loader.loads_embed()) {
+            gguf_embed_ = std::make_unique<CpuGgufEmbedding>();
+            if (auto st = prepare_gguf_embedding(loader, "model.embed_tokens.weight",
+                                                 cfg.hidden_size, *gguf_embed_);
+                !st.ok()) {
+                return st;
+            }
+            if (gguf_embed_->vocab != cfg.vocab_size) {
+                return core::Status::InvalidArgument(
+                    "GGUF token_embd rows do not match the vocabulary size");
+            }
+            handles_.embed_tokens.ptr = gguf_embed_.get();
+            handles_.embed_tokens.byte_size = gguf_embed_->row_stride_bytes * gguf_embed_->vocab;
+            stats_.total_resident_weight_bytes += handles_.embed_tokens.byte_size;
+        }
+
+        if (loader.loads_lm_head()) {
+            if (auto st = add_float_slice("model.norm.weight", handles_.final_norm_w);
+                !st.ok()) {
+                return st;
+            }
+            if (loader.find_tensor("lm_head.weight") != nullptr) {
+                gguf_lm_head_ = std::make_unique<CpuGgufLinearWeight>();
+                if (auto st = prepare_gguf_linear_for_cpu(loader, "lm_head", cfg.hidden_size,
+                                                          cfg.vocab_size, false, *gguf_lm_head_);
+                    !st.ok()) {
+                    return st;
+                }
+                handles_.lm_head_w.ptr = gguf_lm_head_.get();
+                handles_.lm_head_w.byte_size = linear_bytes(*gguf_lm_head_);
+            } else if (cfg.tie_word_embeddings) {
+                if (!gguf_embed_) {
+                    return core::Status::NotFound(
+                        "Tied lm_head needs model.embed_tokens.weight");
+                }
+                auto w = std::make_unique<CpuGgufLinearWeight>();
+                w->layout = core::ggml_type_is_quantized(gguf_embed_->type)
+                                ? core::QuantLinearLayout::GgufBlocks
+                                : core::QuantLinearLayout::DenseF16;
+                w->type = gguf_embed_->type;
+                w->data = gguf_embed_->data;
+                w->in_features = cfg.hidden_size;
+                w->out_features = gguf_embed_->vocab;
+                w->row_stride_bytes = gguf_embed_->row_stride_bytes;
+                handles_.lm_head_w.ptr = w.get();
+                handles_.lm_head_w.byte_size = linear_bytes(*w);
+                gguf_lm_head_ = std::move(w);
+            } else {
+                return core::Status::NotFound(
+                    "Untied model is missing output.weight; refusing to alias embeddings");
+            }
+            stats_.total_resident_weight_bytes += handles_.lm_head_w.byte_size;
+            stats_.active_decode_weight_bytes =
+                static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
+                handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
+        }
+
+        const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        std::uint32_t max_in_features = std::max({cfg.hidden_size, q_dim});
+
+        for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string lp = "model.layers." + std::to_string(l);
+            auto& lw = handles_.layers[l];
+            std::uint64_t b_q = 0, b_k = 0, b_v = 0, b_o = 0;
+            if (auto st = add_float_slice(lp + ".input_layernorm.weight",
+                                          lw.input_layernorm_w);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = add_gguf_linear(lp + ".self_attn.q_proj", cfg.hidden_size, q_dim,
+                                          cfg.use_qkv_bias, lw.q_proj, b_q);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = add_gguf_linear(lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
+                                          cfg.use_qkv_bias, lw.k_proj, b_k);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = add_gguf_linear(lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
+                                          cfg.use_qkv_bias, lw.v_proj, b_v);
+                !st.ok()) {
+                return st;
+            }
+            if (cfg.use_qk_norm) {
+                if (auto st = add_float_slice(lp + ".self_attn.q_norm.weight", lw.q_norm_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_float_slice(lp + ".self_attn.k_norm.weight", lw.k_norm_w);
+                    !st.ok()) {
+                    return st;
+                }
+            }
+            if (auto st = add_gguf_linear(lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
+                                          false, lw.o_proj, b_o);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = add_float_slice(lp + ".post_attention_layernorm.weight",
+                                          lw.post_attn_layernorm_w);
+                !st.ok()) {
+                return st;
+            }
+            stats_.active_decode_weight_bytes +=
+                lw.input_layernorm_w.byte_size + lw.post_attn_layernorm_w.byte_size +
+                lw.q_norm_w.byte_size + lw.k_norm_w.byte_size + b_q + b_k + b_v + b_o;
+
+            if (cfg.arch == core::ModelArchKind::Dense) {
+                max_in_features = std::max(max_in_features, cfg.intermediate_size);
+                std::uint64_t b_g = 0, b_u = 0, b_d = 0;
+                if (auto st = add_gguf_linear(lp + ".mlp.gate_proj", cfg.hidden_size,
+                                              cfg.intermediate_size, false, lw.gate_proj, b_g);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_gguf_linear(lp + ".mlp.up_proj", cfg.hidden_size,
+                                              cfg.intermediate_size, false, lw.up_proj, b_u);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_gguf_linear(lp + ".mlp.down_proj", cfg.intermediate_size,
+                                              cfg.hidden_size, false, lw.down_proj, b_d);
+                    !st.ok()) {
+                    return st;
+                }
+                stats_.active_decode_weight_bytes += b_g + b_u + b_d;
+            } else {
+                max_in_features = std::max(max_in_features, cfg.moe_intermediate_size);
+                if (auto st = add_float_slice(lp + ".mlp.gate.weight", lw.moe_router_w);
+                    !st.ok()) {
+                    return st;
+                }
+                stats_.active_decode_weight_bytes += lw.moe_router_w.byte_size;
+                lw.experts.resize(cfg.num_experts);
+                std::uint64_t per_expert_bytes = 0;
+                for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
+                    const std::string ep = lp + ".mlp.experts." + std::to_string(e);
+                    std::uint64_t bg = 0, bu = 0, bd = 0;
+                    if (auto st = add_gguf_linear(ep + ".gate_proj", cfg.hidden_size,
+                                                  cfg.moe_intermediate_size, false,
+                                                  lw.experts[e].gate_proj, bg);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = add_gguf_linear(ep + ".up_proj", cfg.hidden_size,
+                                                  cfg.moe_intermediate_size, false,
+                                                  lw.experts[e].up_proj, bu);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = add_gguf_linear(ep + ".down_proj", cfg.moe_intermediate_size,
+                                                  cfg.hidden_size, false,
+                                                  lw.experts[e].down_proj, bd);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (e == 0) {
+                        per_expert_bytes = bg + bu + bd;
+                    }
+                }
+                stats_.active_decode_weight_bytes +=
+                    per_expert_bytes * cfg.num_experts_per_tok;
+
+                if (cfg.shared_expert_intermediate_size > 0) {
+                    max_in_features = std::max(max_in_features,
+                                               cfg.shared_expert_intermediate_size);
+                    const std::string sp = lp + ".mlp.shared_expert";
+                    std::uint64_t sg = 0, su = 0, sd = 0;
+                    if (auto st = add_gguf_linear(
+                            sp + ".gate_proj", cfg.hidden_size,
+                            cfg.shared_expert_intermediate_size, false,
+                            lw.shared_expert.gate_proj, sg);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = add_gguf_linear(sp + ".up_proj", cfg.hidden_size,
+                                                  cfg.shared_expert_intermediate_size, false,
+                                                  lw.shared_expert.up_proj, su);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = add_gguf_linear(sp + ".down_proj",
+                                                  cfg.shared_expert_intermediate_size,
+                                                  cfg.hidden_size, false,
+                                                  lw.shared_expert.down_proj, sd);
+                        !st.ok()) {
+                        return st;
+                    }
+                    stats_.active_decode_weight_bytes += sg + su + sd;
+                    if (loader.find_tensor(lp + ".mlp.shared_expert_gate.weight") != nullptr) {
+                        if (auto st = add_float_slice(lp + ".mlp.shared_expert_gate.weight",
+                                                      lw.shared_expert_gate_w);
+                            !st.ok()) {
+                            return st;
+                        }
+                        stats_.active_decode_weight_bytes += lw.shared_expert_gate_w.byte_size;
+                    }
+                }
+            }
+        }
+
+        max_batch_tokens = std::max(8U, max_batch_tokens);
+        prealloc_qx_.reserve_for(max_batch_tokens, max_in_features, cfg.group_size);
+        prealloc_sampler_.reserve(cfg.vocab_size);
+        speculative_probabilities_.resize(static_cast<std::size_t>(7U) * cfg.vocab_size);
+        speculative_history_.resize(std::max(opts_.max_seq_len, max_batch_tokens + 64U) + 8U);
+        for (std::uint32_t i = 0; i < speculative_snapshots_.size(); ++i) {
+            speculative_snapshots_[i] = {SpeculativeDistribution::kMagic,
+                SpeculativeDistribution::Cpu, cfg.vocab_size,
+                speculative_probabilities_.data() + static_cast<std::size_t>(i) * cfg.vocab_size,
+                nullptr};
+        }
+        prealloc_router_probs_.resize(
+            static_cast<std::size_t>(max_batch_tokens) *
+            std::max<std::uint32_t>(1, cfg.num_experts));
+
+        const std::uint32_t half_dim = cfg.head_dim / 2;
+        prealloc_inv_freq_.resize(half_dim);
+        for (std::uint32_t d = 0; d < half_dim; ++d) {
+            prealloc_inv_freq_[d] =
+                1.0f / std::pow(cfg.rope_theta, static_cast<float>(2U * d) / cfg.head_dim);
+        }
+        cached_rope_theta_ = cfg.rope_theta;
+
+        const std::uint32_t max_seqs = std::max<std::uint32_t>(1U, opts_.max_seqs);
+        const std::uint32_t max_seq_len =
+            std::max<std::uint32_t>(opts_.max_seq_len, max_batch_tokens + 64U);
+        const std::uint32_t max_blocks_per_seq =
+            (max_seq_len + core::kKvBlockTokens - 1U) / core::kKvBlockTokens;
+        const std::uint32_t t0_cap =
+            (opts_.kv_tier.tier0_kv_blocks_cap > 0U)
+                ? opts_.kv_tier.tier0_kv_blocks_cap
+                : (max_seqs * max_blocks_per_seq);
+        if (auto st = tiered_kv_.initialize(
+                opts_.kv_tier, cfg.num_hidden_layers, cfg.num_key_value_heads,
+                cfg.num_attention_heads, cfg.head_dim, core::kKvBlockTokens, max_seqs,
+                max_blocks_per_seq, sizeof(float), t0_cap);
+            !st.ok()) {
+            return st;
+        }
+        if (tiered_kv_.active) {
+            const std::size_t blk_floats =
+                static_cast<std::size_t>(core::kKvBlockTokens) * cfg.num_key_value_heads *
+                cfg.head_dim;
+            cpu_kv_half_block_floats_ = blk_floats;
+            const std::size_t total_pool_floats =
+                static_cast<std::size_t>(cfg.num_hidden_layers) *
+                tiered_kv_.total_phys_slots * blk_floats;
+            cpu_kv_k_pool_.assign(total_pool_floats, 0.0f);
+            cpu_kv_v_pool_.assign(total_pool_floats, 0.0f);
+            if (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8) {
+                mode_b_q_sum_.assign(cfg.num_attention_heads, 0.0f);
+                mode_b_q_pos_.assign(
+                    static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
+                mode_b_q_neg_.assign(
+                    static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim, 0.0f);
+            }
+        }
+        return core::Status::Ok();
+    }
+
     const core::ModelWeightHandles& model_weights() const noexcept override { return handles_; }
     WeightMemoryStats weight_stats() const noexcept override { return stats_; }
 
@@ -836,6 +1193,26 @@ public:
             ++tiered_kv_.step_id;
             cur_layer_idx_ = 0;
             kv_ensured_this_step_ = false;
+        }
+        if (gguf_embed_ && embed_table.ptr == gguf_embed_.get()) {
+            auto* dst = static_cast<float*>(out_hidden);
+            for (std::uint32_t t = 0; t < num_tokens; ++t) {
+                const std::int32_t tid = token_ids[t];
+                if (tid < 0 || static_cast<std::uint32_t>(tid) >= gguf_embed_->vocab) {
+                    return core::Status::InvalidArgument("Token ID out of embedding range");
+                }
+                const std::uint8_t* row = gguf_embed_->data +
+                                          static_cast<std::size_t>(tid) *
+                                              gguf_embed_->row_stride_bytes;
+                float* out_row = dst + static_cast<std::size_t>(t) * hidden_size;
+                if (gguf_embed_->type == core::GgmlType::F16) {
+                    fp16_row_to_f32(reinterpret_cast<const std::uint16_t*>(row), out_row,
+                                    hidden_size);
+                } else if (!core::dequantize_row(gguf_embed_->type, row, out_row, hidden_size)) {
+                    return core::Status::InternalError("GGUF embedding dequantisation failed");
+                }
+            }
+            return core::Status::Ok();
         }
         const auto* table = static_cast<const std::uint16_t*>(embed_table.ptr);
         auto* dst = static_cast<float*>(out_hidden);
@@ -969,6 +1346,28 @@ public:
                               const core::QuantLinearHandle& weight,
                               void* out_ptr,
                               std::uint32_t batch_rows) override {
+        if (weight.layout != core::QuantLinearLayout::W4A8) {
+            const auto* gw = static_cast<const CpuGgufLinearWeight*>(weight.impl);
+            if (!gw) {
+                return core::Status::InvalidArgument("Null CpuGgufLinearWeight handle");
+            }
+            const auto* x = static_cast<const float*>(x_ptr);
+            auto* y = static_cast<float*>(out_ptr);
+            const std::size_t approx_work =
+                static_cast<std::size_t>(batch_rows) * gw->out_features * gw->in_features;
+            if (active_threads_ <= 1 || gw->out_features <= 64 || approx_work <= 32768ULL) {
+                if (!cpu_gguf_linear_gemv(*gw, x, y, batch_rows, 0, gw->out_features)) {
+                    return core::Status::InternalError("GGUF linear GEMV failed");
+                }
+                return core::Status::Ok();
+            }
+            team_->parallel_for(gw->out_features, [&](std::size_t r0, std::size_t r1) {
+                (void)cpu_gguf_linear_gemv(*gw, x, y, batch_rows,
+                                           static_cast<std::uint32_t>(r0),
+                                           static_cast<std::uint32_t>(r1));
+            });
+            return core::Status::Ok();
+        }
         const auto* qw = static_cast<const CpuQuantLinearWeight*>(weight.impl);
         if (!qw) {
             return core::Status::InvalidArgument("Null CpuQuantLinearWeight handle");
@@ -1741,6 +2140,25 @@ public:
         last_logits_ptr_ = logits_out;
         last_logits_floats_ = static_cast<std::size_t>(num_seqs) * vocab_size;
         const auto* hidden = static_cast<const float*>(hidden_ptr);
+        if (gguf_lm_head_ && lm_head_w.ptr == gguf_lm_head_.get()) {
+            const CpuGgufLinearWeight& gw = *gguf_lm_head_;
+            for (std::uint32_t s = 0; s < num_seqs; ++s) {
+                const float* h = hidden + static_cast<std::size_t>(s) * hidden_size;
+                float* out = logits_out + static_cast<std::size_t>(s) * vocab_size;
+                if (active_threads_ <= 1 || vocab_size <= 64) {
+                    if (!cpu_gguf_linear_gemv(gw, h, out, 1, 0, vocab_size)) {
+                        return core::Status::InternalError("GGUF lm_head GEMV failed");
+                    }
+                } else {
+                    team_->parallel_for(vocab_size, [&](std::size_t r0, std::size_t r1) {
+                        (void)cpu_gguf_linear_gemv(gw, h, out, 1,
+                                                   static_cast<std::uint32_t>(r0),
+                                                   static_cast<std::uint32_t>(r1));
+                    });
+                }
+            }
+            return core::Status::Ok();
+        }
         const auto* lm_w = static_cast<const std::uint16_t*>(lm_head_w.ptr);
         const std::size_t lm_chunk = std::max<std::size_t>(
             16,
@@ -1945,6 +2363,9 @@ private:
     core::ModelWeightHandles handles_;
     WeightMemoryStats stats_;
     std::vector<std::unique_ptr<CpuQuantLinearWeight>> quant_weights_;
+    std::vector<std::unique_ptr<CpuGgufLinearWeight>> gguf_linear_weights_;
+    std::unique_ptr<CpuGgufEmbedding> gguf_embed_;
+    std::unique_ptr<CpuGgufLinearWeight> gguf_lm_head_;
     std::vector<std::unique_ptr<std::vector<float>>> float_buffers_;
     std::vector<std::unique_ptr<std::vector<std::uint16_t>>> fp16_buffers_;
 

@@ -28,6 +28,11 @@ add_library(udf_core STATIC
     src/scratchpad.cpp
     src/tokenizer.cpp
     src/vram_arena.cpp
+    src/gguf.cpp
+    src/gguf_values.cpp
+    src/gguf_names.cpp
+    src/gguf_quant.cpp
+    src/gguf_model.cpp
 )
 
 add_library(udf::core ALIAS udf_core)

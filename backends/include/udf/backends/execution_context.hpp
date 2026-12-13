@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "udf/core/forward_graph.hpp"
+#include "udf/core/gguf_model.hpp"
 #include "udf/core/hetero_planner.hpp"
 #include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_config.hpp"
@@ -40,6 +41,62 @@ core::Status repack_linear_for_cpu(const core::SafetensorsWeightLoader& loader,
                                    std::uint32_t cache_line_bytes,
                                    bool load_optional_bias,
                                    CpuQuantLinearWeight& out_weight);
+
+/// A row-major dense-FP16 or GGUF block-quantised CPU linear weight. `data`
+/// points either into the mapped GGUF/Safetensors region or into `owned` when a
+/// dense F32/BF16 tensor had to be converted once at load time.
+struct CpuGgufLinearWeight {
+    core::QuantLinearLayout layout = core::QuantLinearLayout::DenseF16;
+    core::GgmlType type = core::GgmlType::F16;
+    const std::uint8_t* data = nullptr;
+    std::vector<std::uint8_t> owned;
+    std::uint32_t in_features = 0;
+    std::uint32_t out_features = 0;
+    std::size_t row_stride_bytes = 0;
+    std::vector<float> bias;
+};
+
+/// Embedding table kept in its on-disk representation; rows are decoded directly
+/// into the activation buffer, so a Q4_K token table never expands to FP16.
+struct CpuGgufEmbedding {
+    core::GgmlType type = core::GgmlType::F16;
+    const std::uint8_t* data = nullptr;
+    std::vector<std::uint8_t> owned;
+    std::uint32_t vocab = 0;
+    std::uint32_t hidden = 0;
+    std::size_t row_stride_bytes = 0;
+};
+
+/// Loads a dense `.weight` tensor (F16/F32/BF16) from Safetensors as FP16.
+core::Status load_dense_f16_linear_for_cpu(const core::SafetensorsWeightLoader& loader,
+                                          const std::string& prefix,
+                                          std::uint32_t in_features,
+                                          std::uint32_t out_features,
+                                          bool load_optional_bias,
+                                          CpuGgufLinearWeight& out_weight);
+
+/// Loads one GGUF linear tensor (dense or block-quantised) plus its optional bias.
+core::Status prepare_gguf_linear_for_cpu(const core::GgufModelLoader& loader,
+                                         const std::string& prefix,
+                                         std::uint32_t in_features,
+                                         std::uint32_t out_features,
+                                         bool load_optional_bias,
+                                         CpuGgufLinearWeight& out_weight);
+
+/// Loads a GGUF embedding table without expanding it.
+core::Status prepare_gguf_embedding(const core::GgufModelLoader& loader,
+                                    const std::string& name,
+                                    std::uint32_t hidden,
+                                    CpuGgufEmbedding& out_embedding);
+
+/// Zero-allocation fused GEMV over output rows [row_begin, row_end) for one or
+/// more batch rows of FP32 activations.
+[[nodiscard]] bool cpu_gguf_linear_gemv(const CpuGgufLinearWeight& weight,
+                                        const float* x,
+                                        float* y,
+                                        std::uint32_t batch_rows,
+                                        std::uint32_t row_begin,
+                                        std::uint32_t row_end) noexcept;
 
 struct WeightMemoryStats {
     std::uint64_t total_resident_weight_bytes = 0;
@@ -135,6 +192,15 @@ public:
     virtual core::Status load_from_safetensors(const core::ModelConfig& cfg,
                                                const core::SafetensorsWeightLoader& loader,
                                                std::uint32_t max_batch_tokens) = 0;
+
+    /// Loads a single-file GGUF. Backends that do not implement GGUF kernels keep
+    /// the default NotSupported so the engine can fall back explicitly.
+    virtual core::Status load_from_gguf(const core::ModelConfig& /*cfg*/,
+                                        const core::GgufModelLoader& /*loader*/,
+                                        std::uint32_t /*max_batch_tokens*/) {
+        return core::Status::NotSupported(
+            "GGUF weight loading is not implemented on this backend");
+    }
     [[nodiscard]] virtual const core::ModelWeightHandles& model_weights() const noexcept = 0;
     [[nodiscard]] virtual WeightMemoryStats weight_stats() const noexcept = 0;
     [[nodiscard]] virtual std::string backend_name() const { return "cpu"; }

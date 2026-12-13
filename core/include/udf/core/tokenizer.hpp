@@ -44,6 +44,15 @@ public:
     Status load_from_json_bytes(std::string_view tokenizer_json,
                                 std::string_view tokenizer_config_json = {});
 
+    /// Initialises directly from a GGUF `tokenizer.ggml.*` block. `tokens` are
+    /// already GPT-2 byte-unicode strings; `merges` are "a b" lines; `token_types`
+    /// uses GGUF's 1=normal, 2=unknown, 3=control, 4=user_defined, 5=unused, 6=byte.
+    Status load_from_gguf_vocab(const std::vector<std::string>& tokens,
+                                const std::vector<std::string>& merges,
+                                const std::vector<std::int32_t>& token_types,
+                                std::int32_t bos_token_id,
+                                std::int32_t eos_token_id);
+
     /// Exposes the regex-free Qwen2/GPT-2 UTF-8 pre-tokenizer state machine for testing.
     [[nodiscard]] std::vector<std::string> pretokenize_qwen2(std::string_view text) const;
 

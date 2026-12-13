@@ -2,6 +2,7 @@ set(BACKEND_SOURCES
     src/common/backend_registry.cpp
     src/cpu/cpu_backend.cpp
     src/cpu/cpu_execution_session.cpp
+    src/cpu/cpu_gguf_weights.cpp
     src/vulkan/vulkan_backend.cpp
 )
 

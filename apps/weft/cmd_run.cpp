@@ -17,6 +17,7 @@
 #include "udf/backends/compute_backend.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/core/forward_graph.hpp"
+#include "udf/core/gguf_model.hpp"
 #include "udf/core/hetero_planner.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/kv_tier_manager.hpp"
@@ -64,6 +65,7 @@ void print_run_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " --model <hf_model_dir> --prompt <text> [options]\n"
               << speculative_usage
               << "  --model <dir>         HuggingFace model directory (config.json, tokenizer.json, safetensors)\n"
+              << "  --model <file.gguf>   Single-file GGUF (embedded tokenizer, CPU backend in 3A)\n"
               << "  --prompt <text>       Input prompt string\n"
               << "  --prompt-file <path>  Read prompt text from file\n"
               << "  --chat                Use the model's chat template (ChatML/Llama3/Mistral auto)\n"
@@ -358,6 +360,123 @@ int run_interactive_repl(udf::core::MvpEngine& engine, const udf::core::BpeToken
 
 } // namespace
 
+int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
+    auto region = udf::pal::open_mapped_file_ro(opts.model_dir);
+    if (!region.ok()) {
+        std::cerr << "Failed to mmap GGUF: " << region.status().message() << "\n";
+        return 1;
+    }
+    udf::core::GgufModelLoader loader;
+    if (auto st = loader.open(region.value()->data(), region.value()->size()); !st.ok()) {
+        std::cerr << "Failed to parse GGUF: " << st.message() << "\n";
+        return 1;
+    }
+    if (opts.backend != "auto" && opts.backend != "cpu") {
+        std::cerr << "GGUF is CPU-only in Checkpoint 3A; requested --backend " << opts.backend
+                  << "\n";
+        return 1;
+    }
+    udf::core::BpeTokenizer tokenizer;
+    if (auto st = loader.init_tokenizer(tokenizer); !st.ok()) {
+        std::cerr << "Failed to initialise embedded tokenizer: " << st.message() << "\n";
+        return 1;
+    }
+    const auto& cfg = loader.config();
+    if (tokenizer.vocab_id_limit() > cfg.vocab_size) {
+        std::cerr << "GGUF logits do not cover tokenizer IDs\n";
+        return 1;
+    }
+
+    const auto chat_kind = loader.chat_template_kind();
+    const std::string effective_prompt =
+        (opts.chat_template && !opts.interactive)
+            ? udf::core::render_chat_prompt(chat_kind, opts.prompt, opts.system_prompt)
+            : opts.prompt;
+    std::vector<std::int32_t> prompt_tokens;
+    if (!effective_prompt.empty()) {
+        auto enc = tokenizer.encode(effective_prompt, true);
+        if (!enc.ok() || enc.value().empty()) {
+            std::cerr << "Failed to encode prompt\n";
+            return 1;
+        }
+        prompt_tokens = std::move(enc.value());
+    }
+    if (opts.tokenize_only) {
+        std::cout << "{\"ids\":[";
+        for (std::size_t i = 0; i < prompt_tokens.size(); ++i) {
+            if (i > 0) std::cout << ",";
+            std::cout << prompt_tokens[i];
+        }
+        std::cout << "]}\n";
+        return 0;
+    }
+
+    RunCliOptions adjusted = opts;
+    adjusted.profile_path = resolve_or_auto_profile(opts.profile_path, true);
+    const std::uint32_t prompt_len = static_cast<std::uint32_t>(prompt_tokens.size());
+    if (prompt_len + adjusted.max_tokens > adjusted.max_seq_len) {
+        adjusted.max_seq_len = prompt_len + adjusted.max_tokens + 16;
+    }
+    const std::uint32_t batch_capacity = std::max(prompt_len, 7U);
+
+    udf::backends::CpuSessionOptions session_opts;
+    session_opts.profile_path = adjusted.profile_path;
+    session_opts.threads_override = adjusted.threads;
+    session_opts.max_seq_len = adjusted.max_seq_len;
+    session_opts.max_seqs = 1;
+    session_opts.kv_tier.kv_cache_dir = adjusted.kv_cache_dir;
+    session_opts.kv_tier.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
+    session_opts.kv_tier.kv_sparse_offload = adjusted.kv_sparse_offload;
+    session_opts.kv_tier.kv_sparse_topk = adjusted.kv_sparse_topk;
+    if (adjusted.kv_tier0_blocks_set) {
+        session_opts.kv_tier.tier0_kv_blocks_cap = adjusted.kv_tier0_blocks;
+    }
+    const auto t_load0 = std::chrono::steady_clock::now();
+    auto session = udf::backends::create_cpu_execution_session(session_opts);
+    if (auto st = session->load_from_gguf(cfg, loader, batch_capacity); !st.ok()) {
+        std::cerr << "Failed to load GGUF weights: " << st.message() << "\n";
+        return 1;
+    }
+    udf::core::MvpEngine engine;
+    if (auto st = engine.initialize(cfg, session->model_weights(), session.get(),
+                                   batch_capacity, 1, adjusted.max_seq_len);
+        !st.ok()) {
+        std::cerr << "Failed to initialize MvpEngine: " << st.message() << "\n";
+        return 1;
+    }
+    const auto t_load1 = std::chrono::steady_clock::now();
+    const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+
+    udf::core::SamplingParams sampling;
+    sampling.temperature = adjusted.temperature;
+    sampling.top_k = adjusted.top_k;
+    sampling.top_p = adjusted.top_p;
+    sampling.repetition_penalty = adjusted.rep_penalty;
+    sampling.seed = adjusted.seed;
+    sampling.vocab_limit = static_cast<std::uint32_t>(tokenizer.vocab_id_limit());
+
+    std::cerr << "[" << prog_label << "] backend=cpu gguf=1 model=" << cfg.model_name
+              << " layers=" << cfg.num_hidden_layers << " hidden=" << cfg.hidden_size
+              << " threads=" << session->active_threads() << " prompt_tokens=" << prompt_len
+              << " load_ms=" << load_ms << "\n";
+
+    if (adjusted.interactive) {
+        return run_interactive_repl(engine, tokenizer, sampling, adjusted, prog_label, chat_kind);
+    }
+    auto generated = engine.generate_tokens(prompt_tokens, adjusted.max_tokens, sampling,
+                                            tokenizer.eos_token_id());
+    if (!generated.ok()) {
+        std::cerr << "GGUF generation failed: " << generated.status().message() << "\n";
+        return 1;
+    }
+    const auto text = tokenizer.decode(generated.value(), true);
+    if (text.ok()) {
+        std::cout << text.value() << std::flush;
+    }
+    std::cout << "\n";
+    return 0;
+}
+
 int cmd_run(int argc, char** argv, const char* prog_label) {
     RunCliOptions opts;
     if (!parse_run_cli(argc, argv, opts)) {
@@ -378,6 +497,10 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
     if (opts.prompt.empty() && !opts.interactive) {
         std::cerr << "Prompt must not be empty (pass --prompt, --prompt-file or --interactive)\n";
         return 1;
+    }
+
+    if (std::filesystem::path(opts.model_dir).extension() == ".gguf") {
+        return run_gguf_file(opts, prog_label);
     }
 
     const std::filesystem::path model_dir(opts.model_dir);

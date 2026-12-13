@@ -47,7 +47,7 @@ add_test(NAME hf_loader_and_tokenizer COMMAND test_hf_loader_and_tokenizer)
 add_executable(test_metal_execution
     test_metal_execution.cpp
 )
-target_link_libraries(test_metal_execution PRIVATE udf::core udf::pal udf::backends)
+target_link_libraries(test_metal_execution PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_metal_execution)
 udf_allow_malloc_new_delete_hooks(test_metal_execution)
 add_test(NAME metal_execution COMMAND test_metal_execution)
@@ -172,3 +172,13 @@ add_executable(test_serve_cluster_pp
 target_link_libraries(test_serve_cluster_pp PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_serve_cluster_pp)
 add_test(NAME serve_cluster_pp COMMAND test_serve_cluster_pp)
+
+# Checkpoint 3A: GGUF v2/v3 reader, Q4_0/Q8_0/Q4_K/Q6_K reference kernels,
+# embedded tokenizer and a CPU end-to-end single-file GGUF run.
+add_executable(test_gguf_core_and_cpu
+    test_gguf_core_and_cpu.cpp
+)
+target_link_libraries(test_gguf_core_and_cpu PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_gguf_core_and_cpu)
+udf_allow_malloc_new_delete_hooks(test_gguf_core_and_cpu)
+add_test(NAME gguf_core_and_cpu COMMAND test_gguf_core_and_cpu)

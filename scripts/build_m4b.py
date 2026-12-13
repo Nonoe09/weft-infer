@@ -54,6 +54,11 @@ CORE_SOURCES = [
     "src/scratchpad.cpp",
     "src/tokenizer.cpp",
     "src/vram_arena.cpp",
+    "src/gguf.cpp",
+    "src/gguf_values.cpp",
+    "src/gguf_names.cpp",
+    "src/gguf_quant.cpp",
+    "src/gguf_model.cpp",
 ]
 
 PAL_SOURCES = [
@@ -70,6 +75,7 @@ BACKEND_SOURCES = [
     "src/common/backend_registry.cpp",
     "src/cpu/cpu_backend.cpp",
     "src/cpu/cpu_execution_session.cpp",
+    "src/cpu/cpu_gguf_weights.cpp",
     "src/vulkan/vulkan_backend.cpp",
     "src/metal/metal_backend.mm",
     "src/metal/metal_execution_session.mm",
@@ -132,6 +138,7 @@ TESTS = [
     "test_pp_stage_execution",
     "test_serve_control_and_protocols",
     "test_serve_cluster_pp",
+    "test_gguf_core_and_cpu",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).

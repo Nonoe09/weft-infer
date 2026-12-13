@@ -13,11 +13,18 @@
 namespace udf::core {
 
 /// Opaque device-side linear projection handle (backed by CPU W4A8 or GPU Marlin/Metal).
+enum class QuantLinearLayout : std::uint8_t {
+    W4A8 = 0,      // AWQ/GPTQ packed W4A8 (existing path)
+    DenseF16 = 1,  // row-major FP16 dense matrix
+    GgufBlocks = 2 // GGUF Q4_0/Q8_0/Q4_K/Q6_K block array
+};
+
 struct QuantLinearHandle {
     const void* impl = nullptr;
     std::uint32_t in_features = 0;
     std::uint32_t out_features = 0;
     bool has_bias = false;
+    QuantLinearLayout layout = QuantLinearLayout::W4A8;
 };
 
 /// Opaque device buffer reference passed between core graph planner and backend kernels.

@@ -671,6 +671,95 @@ Status BpeTokenizer::load_from_json_bytes(std::string_view tokenizer_json,
     return Status::Ok();
 }
 
+Status BpeTokenizer::load_from_gguf_vocab(const std::vector<std::string>& tokens,
+                                          const std::vector<std::string>& merges,
+                                          const std::vector<std::int32_t>& token_types,
+                                          std::int32_t bos_token_id,
+                                          std::int32_t eos_token_id) {
+    vocab_to_id_.clear();
+    id_to_token_.clear();
+    merge_ranks_.clear();
+    added_tokens_.clear();
+    special_ids_.clear();
+    added_id_to_content_.clear();
+    eos_token_id_ = -1;
+    bos_token_id_ = -1;
+    pad_token_id_ = -1;
+    unk_token_id_ = -1;
+    im_start_token_id_ = -1;
+    im_end_token_id_ = -1;
+    eot_token_id_ = -1;
+
+    if (tokens.empty()) {
+        return Status::InvalidArgument("GGUF tokenizer vocabulary is empty");
+    }
+    const std::int32_t n = static_cast<std::int32_t>(tokens.size());
+    vocab_to_id_.reserve(tokens.size());
+    id_to_token_.assign(tokens.size(), std::string{});
+    for (std::int32_t i = 0; i < n; ++i) {
+        vocab_to_id_[tokens[static_cast<std::size_t>(i)]] = i;
+        id_to_token_[static_cast<std::size_t>(i)] = tokens[static_cast<std::size_t>(i)];
+        const std::int32_t tt = i < static_cast<std::int32_t>(token_types.size())
+                                    ? token_types[static_cast<std::size_t>(i)]
+                                    : 1;
+        if (tt == 2 && unk_token_id_ < 0) {
+            unk_token_id_ = i;
+        }
+        const std::string& content = tokens[static_cast<std::size_t>(i)];
+        if (tt == 3 || tt == 4) {
+            AddedTokenEntry entry;
+            entry.id = i;
+            entry.content = content;
+            entry.special = true;
+            added_tokens_.push_back(std::move(entry));
+            special_ids_.insert(i);
+            added_id_to_content_[i] = content;
+        }
+        if (content == "<|im_start|>") im_start_token_id_ = i;
+        if (content == "<|im_end|>") im_end_token_id_ = i;
+        if (content == "<|eot_id|>") eot_token_id_ = i;
+    }
+
+    std::sort(added_tokens_.begin(), added_tokens_.end(), [](const auto& a, const auto& b) {
+        return a.content.size() > b.content.size();
+    });
+
+    merge_ranks_.reserve(merges.size());
+    for (std::size_t r = 0; r < merges.size(); ++r) {
+        const std::string& line = merges[r];
+        const auto sp = line.find(' ');
+        if (sp == std::string::npos) {
+            continue;
+        }
+        const auto ita = vocab_to_id_.find(line.substr(0, sp));
+        const auto itb = vocab_to_id_.find(line.substr(sp + 1));
+        if (ita != vocab_to_id_.end() && itb != vocab_to_id_.end()) {
+            const std::uint64_t key =
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(ita->second)) << 32) |
+                static_cast<std::uint32_t>(itb->second);
+            merge_ranks_.emplace(key, static_cast<std::uint32_t>(r));
+        }
+    }
+
+    auto id_for = [&](std::string_view text) -> std::int32_t {
+        const auto it = vocab_to_id_.find(std::string(text));
+        return it == vocab_to_id_.end() ? -1 : it->second;
+    };
+    if (bos_token_id >= 0 && bos_token_id < n) {
+        bos_token_id_ = bos_token_id;
+    } else {
+        bos_token_id_ = id_for("<s>");
+    }
+    if (eos_token_id >= 0 && eos_token_id < n) {
+        eos_token_id_ = eos_token_id;
+    } else {
+        eos_token_id_ = id_for("</s>");
+        if (eos_token_id_ < 0) eos_token_id_ = id_for("<|endoftext|>");
+        if (eos_token_id_ < 0) eos_token_id_ = im_end_token_id_;
+    }
+    return Status::Ok();
+}
+
 bool BpeTokenizer::compatible_with(const BpeTokenizer& other) const {
     if (vocab_to_id_ != other.vocab_to_id_ || id_to_token_ != other.id_to_token_ ||
         merge_ranks_ != other.merge_ranks_ || special_ids_ != other.special_ids_ ||
