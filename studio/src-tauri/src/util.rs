@@ -1,0 +1,96 @@
+// Small, dependency-free helpers shared by the storage, sandbox and agent layers.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn new_id(prefix: &str) -> String {
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    format!("{prefix}_{}", &raw[..12])
+}
+
+/// Write through a sibling temp file so an interrupted write never truncates the original.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => path.with_file_name(format!(".{name}.weft-tmp")),
+        None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path")),
+    };
+    fs::write(&tmp, bytes)?;
+    #[cfg(windows)]
+    {
+        // Windows rename does not replace an existing destination.
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// Keep the head and tail of oversized tool output: the middle of a build log is noise,
+/// the first error and the final verdict are not.
+pub fn truncate_middle(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let budget = max_bytes.max(2_000);
+    let mut head_end = budget / 2;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len() - (budget - head_end);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let omitted = &text[head_end..tail_start];
+    let summary = format!(
+        "{}\n… [{} lines / {} bytes omitted] …\n{}",
+        &text[..head_end],
+        omitted.lines().count(),
+        omitted.len(),
+        &text[tail_start..]
+    );
+    (summary, true)
+}
+
+pub fn one_line(text: &str, max_chars: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    flat.chars().take(max_chars).collect::<String>() + "…"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_keeps_head_and_tail() {
+        let text = format!("HEAD{}TAIL", "x".repeat(10_000));
+        let (out, truncated) = truncate_middle(&text, 2_000);
+        assert!(truncated);
+        assert!(out.starts_with("HEAD"));
+        assert!(out.ends_with("TAIL"));
+        assert!(out.len() < text.len());
+    }
+
+    #[test]
+    fn short_text_is_untouched() {
+        let (out, truncated) = truncate_middle("hello", 2_000);
+        assert!(!truncated);
+        assert_eq!(out, "hello");
+    }
+}

@@ -14,3 +14,25 @@ profile*.json
 .idea/
 web/node_modules/
 web/dist/
+
+# ---- Studio (Tauri) -------------------------------------------------------
+studio/src-tauri/target/
+studio/src-tauri/gen/
+studio/src-tauri/icons/icon.iconset/
+*.app
+*.dmg
+
+# ---- Local state: SQLite databases and snapshots never leave the machine ----
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.weft-tmp
+
+# ---- Secrets --------------------------------------------------------------
+*.pem
+*.key
+.env
+.env.*
+!.env.example

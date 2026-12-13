@@ -1,0 +1,90 @@
+// Composer for the desktop agent. Enter sends, Shift+Enter is a newline, and the send
+// button becomes Stop while a turn is in flight.
+
+import { Send, Square } from 'lucide-react'
+import { useState } from 'react'
+
+import { useStore } from '../../stores/createStore'
+import { abortTurn, agentStore, sendPrompt } from '../../stores/agent'
+import { desktopStore } from '../../stores/desktop'
+
+export function DesktopComposer() {
+  const { session } = useStore(desktopStore)
+  const { running, status } = useStore(agentStore)
+  const [text, setText] = useState('')
+  const bound = Boolean(session?.workspace_root)
+  const disabled = !bound || running
+
+  const submit = (): void => {
+    if (disabled || text.trim().length === 0) return
+    const value = text
+    setText('')
+    void sendPrompt(value)
+  }
+
+  const placeholder = !bound
+    ? 'Bind a workspace folder to start'
+    : running
+      ? 'Agent is working… (Stop to abort)'
+      : 'Describe the task. Enter to send, Shift+Enter for a newline'
+
+  return (
+    <div className="flex-none border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div className="mx-auto w-full max-w-[820px] px-3 py-2.5 sm:px-4 sm:py-3">
+        <div className="flex items-end gap-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 focus-within:border-[var(--border-strong)]">
+          <textarea
+            value={text}
+            rows={1}
+            aria-label="Message the agent"
+            placeholder={placeholder}
+            disabled={!bound}
+            onChange={(event) => setText(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault()
+                submit()
+              }
+            }}
+            className="scroll-y max-h-[200px] min-h-[28px] flex-1 resize-none bg-transparent px-1 py-1 text-[13px] leading-relaxed outline-none placeholder:text-[var(--text-tertiary)] disabled:opacity-60"
+          />
+          {running ? (
+            <button
+              type="button"
+              onClick={() => void abortTurn()}
+              aria-label="Stop the agent"
+              title="Stop the agent"
+              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--error)] px-2.5 text-[12px] font-medium text-[var(--text-inverse)]"
+            >
+              <Square size={12} strokeWidth={2} />
+              Stop
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={submit}
+              disabled={!bound || text.trim().length === 0}
+              aria-label="Send prompt"
+              title="Send prompt"
+              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent)] px-2.5 text-[12px] font-medium text-[var(--text-inverse)] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Send size={12} strokeWidth={2} />
+              Send
+            </button>
+          )}
+        </div>
+        <p className="mt-1 flex items-center gap-2 px-1 text-[10px] text-[var(--text-tertiary)]">
+          <span className="font-mono">{session?.model || 'auto model'}</span>
+          <span>·</span>
+          <span>{session?.permission_mode.replace('_', '-') ?? 'ask'}</span>
+          {status && status !== 'running' ? (
+            <>
+              <span>·</span>
+              <span>{status}</span>
+            </>
+          ) : null}
+          <span className="ml-auto">snapshots + audit are on</span>
+        </p>
+      </div>
+    </div>
+  )
+}

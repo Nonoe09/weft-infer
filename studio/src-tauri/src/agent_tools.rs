@@ -1,0 +1,258 @@
+// Tool execution inside a turn: permission gate, preview, snapshot-backed run, event and
+// audit. Kept separate from the loop so the loop stays readable.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use crate::agent::Agent;
+use crate::agent_policy::needs_approval;
+use crate::approval::Decision;
+use crate::context;
+use crate::db::{audit, messages};
+use crate::models::{ApprovalRequest, PermissionMode, ToolCall};
+use crate::tools::{self, ToolCtx};
+use crate::util::new_id;
+
+/// Some chat templates send `arguments` as a bare string ("cargo test", "calc.py") or as a
+/// JSON string. Normalise that into the object the tool schema expects, instead of failing
+/// with a confusing "missing argument".
+fn parse_args(name: &str, raw: &str) -> Value {
+    let value = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+    match value {
+        Value::Object(_) => value,
+        Value::String(text) => fallback_args(name, &text),
+        _ => fallback_args(name, raw),
+    }
+}
+
+fn fallback_args(name: &str, text: &str) -> Value {
+    let text = text.trim();
+    match name {
+        tools::RUN_SHELL => json!({ "command": text }),
+        tools::SEARCH_FILES => json!({ "query": text }),
+        tools::EDIT_FILE | tools::WRITE_FILE | tools::READ_FILE | tools::LIST_DIR => {
+            json!({ "path": text })
+        }
+        _ => json!({}),
+    }
+}
+
+impl Agent {
+    pub(crate) async fn execute_call(        &self,
+        ctx: &ToolCtx,
+        call: &ToolCall,
+        mode: PermissionMode,
+        session_id: &str,
+        turn_id: &str,
+        abort: &Arc<AtomicBool>,
+    ) {
+        let started = Instant::now();
+        let args = parse_args(&call.name, &call.arguments);
+        let summary = tools::args_summary(&call.name, &args);
+
+        if !tools::is_known(&call.name) {
+            self.finish_call(
+                ctx,
+                call,
+                "error",
+                "refused",
+                format!("unknown tool `{}`", call.name),
+                None,
+                started,
+            )
+            .await;
+            return;
+        }
+        if mode == PermissionMode::Plan && tools::is_mutating(&call.name) {
+            self.finish_call(
+                ctx,
+                call,
+                "rejected",
+                "plan",
+                format!("{} is not available in plan mode; propose the change instead", call.name),
+                None,
+                started,
+            )
+            .await;
+            return;
+        }
+
+        let mut decision = "auto";
+        if tools::is_mutating(&call.name) && needs_approval(mode, &call.name) {
+            let command = args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            let trusted = call.name == tools::RUN_SHELL && self.runtime.is_trusted(session_id, &command);
+            if trusted {
+                decision = "trusted";
+            } else {
+                // Show the exact patch before asking; a broken anchor never reaches the dialog.
+                let preview = tools::edit::preview(ctx, &call.name, &args);
+                let diff = match preview {
+                    Ok(diff) => diff,
+                    Err(e) => {
+                        self.finish_call(ctx, call, "error", "refused", e, None, started).await;
+                        return;
+                    }
+                };
+                let request = ApprovalRequest {
+                    id: new_id("appr"),
+                    session_id: session_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                    tool_name: call.name.clone(),
+                    path: diff.as_ref().map(|d| d.path.clone()).unwrap_or_default(),
+                    command: command.clone(),
+                    args_summary: summary.clone(),
+                    diff: diff.as_ref().map(|d| d.diff.clone()).unwrap_or_default(),
+                    added: diff.as_ref().map(|d| d.added).unwrap_or(0),
+                    removed: diff.as_ref().map(|d| d.removed).unwrap_or(0),
+                    trustable: call.name == tools::RUN_SHELL,
+                };
+                let announce = |req: &ApprovalRequest| {
+                    self.sink.emit(
+                        "agent:event",
+                        json!({ "type": "approval", "session_id": req.session_id, "request": req }),
+                    );
+                    if let Ok(value) = serde_json::to_value(req) {
+                        self.sink.emit("agent:approval", value);
+                    }
+                };
+                match self.approvals.ask(request, abort.clone(), announce).await {
+                    Decision::Approved { trust_prefix } => {
+                        if let Some(prefix) = trust_prefix {
+                            self.runtime.trust_prefix(session_id, &prefix);
+                        }
+                        decision = "approved";
+                    }
+                    Decision::Rejected => {
+                        self.finish_call(
+                            ctx,
+                            call,
+                            "rejected",
+                            "rejected",
+                            "the user rejected this call; do not retry it unchanged".to_string(),
+                            None,
+                            started,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+        }
+
+        let result = tools::execute(ctx, &call.name, &args).await;
+        let duration = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(outcome) => {
+                let (capped, truncated) = context::cap_tool_output(&outcome.output);
+                let text = if truncated {
+                    format!("{capped}\n[output truncated to fit the context budget]")
+                } else {
+                    capped
+                };
+                let diff = outcome.diff.as_ref().map(|d| {
+                    json!({ "path": d.path, "diff": d.diff, "added": d.added, "removed": d.removed })
+                });
+                self.record(ctx, call, &args, decision, &outcome.summary, duration, &text, diff, "ok");
+            }
+            Err(e) => {
+                self.record(
+                    ctx,
+                    call,
+                    &args,
+                    decision,
+                    &e,
+                    duration,
+                    &format!("[tool error] {e}"),
+                    None,
+                    "error",
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &self,
+        ctx: &ToolCtx,
+        call: &ToolCall,
+        args: &Value,
+        decision: &str,
+        summary: &str,
+        duration: u64,
+        output: &str,
+        diff: Option<Value>,
+        status: &str,
+    ) {
+        let _ = messages::insert(
+            &self.db, &ctx.session_id, &ctx.turn_id, "tool", output, "", &[], &call.id, "{}",
+        );
+        let args_text = args.to_string();
+        let mut cut = args_text.len().min(8_000);
+        while cut > 0 && !args_text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let _ = audit::record(
+            &self.db,
+            &ctx.session_id,
+            &ctx.turn_id,
+            &call.name,
+            &args_text[..cut],
+            decision,
+            summary,
+            duration,
+        );
+        self.emit(json!({
+            "type": "tool",
+            "session_id": ctx.session_id,
+            "turn_id": ctx.turn_id,
+            "tool": {
+                "id": call.id,
+                "name": call.name,
+                "args_summary": tools::args_summary(&call.name, args),
+                "status": status,
+                "decision": decision,
+                "output": output,
+                "diff": diff,
+                "duration_ms": duration,
+            }
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_call(
+        &self,
+        ctx: &ToolCtx,
+        call: &ToolCall,
+        status: &str,
+        decision: &str,
+        message: String,
+        diff: Option<Value>,
+        started: Instant,
+    ) {
+        let duration = started.elapsed().as_millis() as u64;
+        self.record(ctx, call, &json!({}), decision, &message, duration, &message, diff, status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_or_json_string_arguments_are_normalised() {
+        assert_eq!(parse_args("run_shell", "cargo test"), json!({"command": "cargo test"}));
+        assert_eq!(parse_args("run_shell", "\"cargo test\""), json!({"command": "cargo test"}));
+        assert_eq!(parse_args("read_file", "src/a.rs"), json!({"path": "src/a.rs"}));
+        let explicit = parse_args("edit_file", r#"{"path":"a","old_string":"x","new_string":"y"}"#);
+        assert_eq!(explicit["path"], "a");
+        assert_eq!(explicit["old_string"], "x");
+    }
+
+    #[test]
+    fn unknown_bare_strings_do_not_panic() {
+        assert_eq!(parse_args("todo_write", "nonsense"), json!({}));
+    }
+}

@@ -1,0 +1,66 @@
+// Weft Studio desktop shell. The webview is the same `web/dist` bundle the engine serves;
+// everything privileged lives behind typed IPC commands.
+
+pub mod agent;
+pub mod agent_policy;
+pub mod agent_tools;
+pub mod approval;
+pub mod commands;
+pub mod context;
+pub mod db;
+pub mod llm;
+pub mod models;
+pub mod runtime;
+pub mod sandbox;
+pub mod tools;
+pub mod util;
+
+use std::sync::Arc;
+
+use tauri::Manager;
+
+use commands::AppState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let db = db::Db::open(&dir.join("weft-studio.db"))?;
+            db.seed_default_profile()?;
+            app.manage(AppState {
+                db: Arc::new(db),
+                runtime: Arc::new(runtime::SessionRuntime::default()),
+                approvals: Arc::new(approval::Approvals::new()),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::host_info,
+            commands::profile_list,
+            commands::profile_save,
+            commands::profile_delete,
+            commands::profile_activate,
+            commands::profile_probe,
+            commands::session_list,
+            commands::session_search,
+            commands::session_create,
+            commands::session_get,
+            commands::session_update,
+            commands::session_delete,
+            commands::session_snapshots,
+            commands::audit_list,
+            commands::workspace_pick,
+            commands::workspace_summary,
+            commands::agent_send,
+            commands::agent_abort,
+            commands::agent_approve,
+            commands::agent_todos,
+            commands::agent_revert_turn,
+            commands::agent_pending_approvals,
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to start Weft Studio");
+}

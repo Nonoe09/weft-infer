@@ -13,6 +13,7 @@ import { telemetryStore } from '../../stores/telemetry'
 import { ui, uiStore } from '../../stores/ui'
 import { fmtMb, fmtNum } from '../../lib/format'
 import { ModelSwitcher } from './ModelSwitcher'
+import { ProfileSwitcher } from '../desktop/ProfileSwitcher'
 
 function stateDot(data: Telemetry | null): string {
   if (!data || !data.state.loaded) return 'border border-[var(--border-strong)]'
@@ -102,6 +103,8 @@ export function Topbar() {
         <span className="hidden flex-none text-[10px] text-[var(--text-tertiary)] sm:inline">⌘K</span>
         <ChevronDown size={12} strokeWidth={1.5} className="flex-none text-[var(--text-tertiary)]" />
       </button>
+
+      <ProfileSwitcher />
 
       {!connected ? (
         <Badge tone="error" title={data ? 'engine unreachable' : undefined}>

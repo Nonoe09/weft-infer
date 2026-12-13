@@ -2,9 +2,11 @@ import { useEffect } from 'react'
 
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { Toasts } from './components/feedback'
+import { ApprovalModal } from './features/agent/ApprovalModal'
 import { AuthModal } from './features/shell/AuthModal'
 import { ClusterView } from './features/cluster/ClusterView'
 import { ConnectView } from './features/connect/ConnectView'
+import { DesktopWorkspace } from './features/desktop/DesktopWorkspace'
 import { ModelsView } from './features/models/ModelsView'
 import { MonitorView } from './features/monitor/MonitorView'
 import { PreviewDrawer } from './features/workspace/PreviewDrawer'
@@ -12,6 +14,8 @@ import { WorkspaceView } from './features/workspace/WorkspaceView'
 import { Rail } from './features/shell/Rail'
 import { Topbar } from './features/shell/Topbar'
 import { useStore } from './stores/createStore'
+import { agentStore, attachAgent } from './stores/agent'
+import { bootDesktop, caps } from './stores/desktop'
 import { refreshAll } from './stores/catalog'
 import { bootstrapAuth } from './stores/auth'
 import { startTelemetry } from './stores/telemetry'
@@ -19,10 +23,16 @@ import { applyTheme, ui, uiStore } from './stores/ui'
 
 export function App() {
   const { view, theme } = useStore(uiStore)
+  const approval = useStore(agentStore).approval
 
   useEffect(() => {
     applyTheme(theme)
   }, [theme])
+
+  useEffect(() => {
+    if (!caps.isDesktop) return
+    void bootDesktop().then(() => attachAgent())
+  }, [])
 
   useEffect(() => {
     const query = window.matchMedia('(max-width: 1023px)')
@@ -59,7 +69,9 @@ export function App() {
         <div className="flex min-h-0 flex-1">
           <main className="min-h-0 min-w-0 flex-1">
             <ErrorBoundary resetKey={view}>
-              {view === 'workspace' ? <WorkspaceView /> : null}
+              {view === 'workspace' ? (
+                caps.isDesktop ? <DesktopWorkspace /> : <WorkspaceView />
+              ) : null}
               {view === 'models' ? <ModelsView /> : null}
               {view === 'cluster' ? <ClusterView /> : null}
               {view === 'connect' ? <ConnectView /> : null}
@@ -71,6 +83,7 @@ export function App() {
       </div>
       <Toasts />
       <AuthModal />
+      <ApprovalModal request={approval} />
     </div>
   )
 }

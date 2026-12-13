@@ -1,0 +1,273 @@
+// The ReAct loop. One turn = user prompt -> (reason, call tools, observe) * N -> answer.
+// The loop owns context budgeting; tool execution lives in `agent_tools.rs`, prompt and
+// policy helpers in `agent_policy.rs`.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
+
+use crate::agent_policy::{build_system, max_steps};
+use crate::approval::Approvals;
+use crate::context;
+use crate::db::{messages, profiles, sessions, Db};
+use crate::llm::{self, ChatRequest};
+use crate::models::{Profile, Session, TodoItem};
+use crate::runtime::SessionRuntime;
+use crate::sandbox::Workspace;
+use crate::tools::{self, ToolCtx};
+
+#[derive(Debug)]
+struct TurnReport {
+    status: &'static str,
+    steps: usize,
+    compressed: bool,
+    error: String,
+}
+
+/// Anything that can deliver an event to the UI. Tauri wraps the app handle; tests use a
+/// channel, so the whole ReAct loop runs without a window.
+pub trait AgentSink: Send + Sync {
+    fn emit(&self, event: &str, payload: Value);
+}
+
+pub struct TauriSink(pub AppHandle);
+
+impl AgentSink for TauriSink {
+    fn emit(&self, event: &str, payload: Value) {
+        let _ = self.0.emit(event, payload);
+    }
+}
+
+pub struct Agent {
+    pub db: Arc<Db>,
+    pub runtime: Arc<SessionRuntime>,
+    pub approvals: Arc<Approvals>,
+    pub sink: Arc<dyn AgentSink>,
+}
+
+impl Agent {
+    pub(crate) fn emit(&self, payload: Value) {
+        self.sink.emit("agent:event", payload);
+    }
+
+    pub(crate) fn emit_todos(&self, session_id: &str, todos: &[TodoItem]) {
+        let payload = json!({ "session_id": session_id, "todos": todos });
+        self.sink.emit("agent:todos", payload);
+        self.emit(json!({ "type": "todos", "session_id": session_id, "todos": todos }));
+    }
+
+    pub async fn run(self, session_id: String, prompt: String, turn_id: String) {
+        let report = self.drive(&session_id, &prompt, &turn_id).await;
+        let (status, steps, compressed, error) = match report {
+            Ok(r) => (r.status, r.steps, r.compressed, r.error),
+            Err(e) => ("error", 0, false, e),
+        };
+        self.emit(json!({
+            "type": "turn_end",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "status": status,
+            "steps": steps,
+            "compressed": compressed,
+            "error": error,
+        }));
+    }
+
+    fn profile_for(&self, session: &Session) -> Result<Profile, String> {
+        if !session.profile_id.is_empty() {
+            if let Some(p) = profiles::get(&self.db, &session.profile_id).map_err(|e| e.to_string())? {
+                return Ok(p);
+            }
+        }
+        profiles::active(&self.db)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no active profile: add one in the profile switcher".to_string())
+    }
+
+    async fn context_window(&self, profile: &Profile, model: &str) -> usize {
+        let key = format!("{}|{model}", profile.base_url);
+        if let Some(value) = self.runtime.cached_context(&key) {
+            return value;
+        }
+        let value = llm::context_length(&profile.base_url, &profile.api_key, model).await;
+        self.runtime.cache_context(&key, value);
+        value
+    }
+
+    async fn drive(&self, session_id: &str, prompt: &str, turn_id: &str) -> Result<TurnReport, String> {
+        let mut session = sessions::get(&self.db, session_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("session {session_id} not found"))?;
+        if prompt.trim().is_empty() {
+            return Err("empty prompt".into());
+        }
+        if session.workspace_root.trim().is_empty() {
+            return Err("no workspace bound: pick a folder in the workspace bar first".into());
+        }
+        let workspace = Workspace::open(&session.workspace_root).map_err(|e| format!("workspace: {e}"))?;
+        let profile = self.profile_for(&session)?;
+        if session.model.trim().is_empty() {
+            let (ids, _) = llm::models(&profile.base_url, &profile.api_key).await?;
+            session.model = ids.first().cloned().unwrap_or_default();
+            if session.model.is_empty() {
+                return Err("the profile exposes no model; load one first".into());
+            }
+            let _ = sessions::update(
+                &self.db,
+                session_id,
+                &sessions::SessionPatch { model: Some(session.model.clone()), ..Default::default() },
+            );
+        }
+
+        let abort = self.runtime.begin(session_id);
+        self.emit(json!({ "type": "turn_start", "session_id": session_id, "turn_id": turn_id }));
+
+        messages::insert(&self.db, session_id, turn_id, "user", prompt, "", &[], "", "{}")
+            .map_err(|e| e.to_string())?;
+
+        let context_len = self.context_window(&profile, &session.model).await;
+        let mut system = build_system(&session, &profile, context_len);
+        let todos = Arc::new(Mutex::new(self.runtime.todos(session_id)));
+        let ctx = ToolCtx {
+            workspace: workspace.clone(),
+            mode: session.permission_mode,
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+            todos: todos.clone(),
+            db: self.db.clone(),
+            abort: abort.clone(),
+        };
+
+        let user_turns: i64 = self
+            .db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND role = 'user'",
+                    [session_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap_or(1);
+        if user_turns <= 1 {
+            if let Ok(outcome) = tools::project::project_context(&ctx).await {
+                system.push_str(&format!("\n\n--- auto-injected project context ---\n{}", outcome.output));
+            }
+        }
+
+        let steps_limit = max_steps(&session.params_json);
+        let mut compressed = false;
+        let mut steps = 0usize;
+        let tool_schemas = tools::specs(session.permission_mode);
+
+        while steps < steps_limit {
+            if abort.load(Ordering::SeqCst) {
+                return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
+            }
+            match self.compact(session_id, &system, context_len) {
+                Ok(true) => {
+                    compressed = true;
+                    self.emit(json!({ "type": "compacted", "session_id": session_id }));
+                }
+                Ok(false) => {}
+                Err(e) => return Err(e),
+            }
+
+            let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
+            let wire = context::build_chat(&live, &system);
+            let mut on_delta = |kind: &str, text: &str| {
+                self.emit(json!({
+                    "type": "delta", "session_id": session_id, "turn_id": turn_id,
+                    "kind": kind, "text": text,
+                }));
+            };
+            let request = ChatRequest {
+                base_url: &profile.base_url,
+                api_key: &profile.api_key,
+                model: &session.model,
+                messages: &wire,
+                tools: &tool_schemas,
+                temperature: 0.2,
+                max_tokens: 4096,
+                abort: abort.clone(),
+            };
+            let mut outcome = match llm::stream_chat(request, &mut on_delta).await {
+                Ok(outcome) => outcome,
+                Err(e) if abort.load(Ordering::SeqCst) || e == "aborted" => {
+                    return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
+                }
+                Err(e) => {
+                    let notice = format!("[agent stopped] {e}");
+                    messages::insert(&self.db, session_id, turn_id, "assistant", &notice, "", &[], "", "{}")
+                        .map_err(|e| e.to_string())?;
+                    return Ok(TurnReport { status: "error", steps, compressed, error: e });
+                }
+            };
+
+            steps += 1;
+            // Templates that leak the textual tool protocol still get their calls executed.
+            if outcome.tool_calls.is_empty() {
+                let (clean, salvaged) = crate::agent_policy::salvage_tool_calls(&outcome.content);
+                if !salvaged.is_empty() {
+                    outcome.content = clean;
+                    outcome.tool_calls = salvaged;
+                }
+            }
+            let stats = json!({ "finish_reason": outcome.finish_reason, "step": steps });
+            messages::insert(
+                &self.db,
+                session_id,
+                turn_id,
+                "assistant",
+                &outcome.content,
+                &outcome.reasoning,
+                &outcome.tool_calls,
+                "",
+                &stats.to_string(),
+            )
+            .map_err(|e| e.to_string())?;
+
+            if outcome.tool_calls.is_empty() {
+                self.sync_todos(session_id, &todos);
+                return Ok(TurnReport { status: "done", steps, compressed, error: String::new() });
+            }
+            for call in outcome.tool_calls {
+                if abort.load(Ordering::SeqCst) {
+                    return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
+                }
+                self.execute_call(&ctx, &call, session.permission_mode, session_id, turn_id, &abort)
+                    .await;
+                self.sync_todos(session_id, &todos);
+            }
+        }
+        Ok(TurnReport { status: "max_steps", steps, compressed, error: String::new() })
+    }
+
+    fn sync_todos(&self, session_id: &str, todos: &Arc<Mutex<Vec<TodoItem>>>) {
+        let list = todos.lock().map(|guard| guard.clone()).unwrap_or_default();
+        if !list.is_empty() {
+            self.runtime.set_todos(session_id, list.clone());
+            self.emit_todos(session_id, &list);
+        }
+    }
+
+    fn compact(&self, session_id: &str, system: &str, context_len: usize) -> Result<bool, String> {
+        let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
+        let used = context::estimate_messages(&live) + context::estimate_tokens(system);
+        if !context::needs_compaction(used, context_len) {
+            return Ok(false);
+        }
+        let split = context::compaction_split(&live);
+        if split == 0 {
+            return Ok(false);
+        }
+        let mut summary = context::deterministic_summary(&live[..split]);
+        if live.first().map(|m| m.role == "summary").unwrap_or(false) {
+            summary = format!("{}\n\n{}", live[0].content, summary);
+        }
+        messages::insert(&self.db, session_id, "", "summary", &summary, "", &[], "", "{}")
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
