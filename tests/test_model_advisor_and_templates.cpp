@@ -486,8 +486,40 @@ void test_advisor() {
     const auto big = advise_model(advisor_model_catalog()[6], laptop);  // qwen2.5-72b
     expect(big.mode == AdvisorMode::NeedsCluster, "advisor: 72B needs a cluster on 24G");
 
+    // 23 GiB of MoE weights cannot be staged on a 24 GiB unified machine (80% RAM
+    // ceiling), so it is a cluster model there rather than a local offload.
     const auto moe = advise_model(advisor_model_catalog()[12], laptop);  // mixtral-8x7b
-    expect(moe.mode == AdvisorMode::HeteroMoE, "advisor: mixtral offloads experts");
+    expect(moe.mode == AdvisorMode::NeedsCluster,
+           "advisor: 23 GiB MoE needs a cluster on a 24 GiB machine");
+
+    // 42 GiB of weights cannot be staged on a 24 GiB machine: 80% of RAM is the
+    // ceiling for anything that has to travel through host memory.
+    const auto huge = advise_model(advisor_model_catalog()[13], laptop);  // mixtral-8x22b
+    expect(huge.mode == AdvisorMode::NeedsCluster,
+           "advisor: 42 GiB MoE needs a cluster on a 24 GiB machine");
+    expect(huge.decode_tok_s == 0.0, "advisor: cluster-only models have no local estimate");
+
+    // Sparse MoE streams only its active experts, so it must beat a dense model of
+    // the same total size (which streams everything) on identical hardware.
+    AdvisorModelSpec dense_twin;
+    dense_twin.layers = 32;
+    dense_twin.kv_heads = 8;
+    dense_twin.head_dim = 128;
+    dense_twin.weight_bytes_int4 = 24ULL * 1024 * 1024 * 1024;
+    dense_twin.active_weight_bytes_int4 = dense_twin.weight_bytes_int4;
+    AdvisorModelSpec moe_twin = dense_twin;
+    moe_twin.moe = true;
+    moe_twin.active_weight_bytes_int4 = 6ULL * 1024 * 1024 * 1024;
+    AdvisorHardware roomy;
+    roomy.device_budget_bytes = 80ULL * 1024 * 1024 * 1024;
+    roomy.ram_bytes = 128ULL * 1024 * 1024 * 1024;
+    roomy.device_bw_gbps = 1000.0;
+    roomy.cpu_bw_gbps = 40.0;
+    roomy.pcie_gbps = 25.0;
+    const auto dense_cand = advise_model(dense_twin, roomy);
+    const auto moe_cand = advise_model(moe_twin, roomy);
+    expect(moe_cand.decode_tok_s > dense_cand.decode_tok_s * 3.0,
+           "advisor: MoE active-parameter traffic beats a dense model of equal size");
 
     AdvisorHardware server;  // RTX 3090-class, discrete
     server.device_budget_bytes = 22ULL * 1024 * 1024 * 1024;
@@ -503,8 +535,22 @@ void test_advisor() {
     expect(server_7b.decode_tok_s > small.decode_tok_s,
            "advisor: faster device yields a higher decode estimate");
 
+    // Discrete two-track MoE: most experts stay resident, the cold tail streams
+    // over PCIe, so the estimate must stay in the tens of tok/s rather than 0.67.
+    const auto server_moe = advise_model(advisor_model_catalog()[12], server);
+    expect(server_moe.mode == AdvisorMode::HeteroMoE, "advisor: 3090 offloads Mixtral experts");
+    expect(server_moe.decode_tok_s > 20.0,
+           "advisor: two-track MoE estimate is not crippled by the old formula");
+
     const auto report = advise(laptop);
     expect(report.has_recommendation, "advisor: laptop report has picks");
+    expect(report.all[report.most_capable].mode != AdvisorMode::NeedsCluster,
+           "advisor: the best pick is always locally runnable");
+    expect(advisor_model_catalog()[report.most_capable].weight_bytes_int4 <=
+               laptop.ram_bytes / 10U * 8U,
+           "advisor: the best pick fits 80% of physical RAM");
+    expect(advisor_model_catalog()[report.most_capable].id != "mixtral-8x22b",
+           "advisor: a 42 GiB MoE is never the local best pick on 24 GiB");
     expect(report.all.size() == advisor_model_catalog().size(), "advisor: every model evaluated");
     expect(report.all[report.fastest].decode_tok_s >= report.all[report.longest_context].decode_tok_s,
            "advisor: fastest pick is at least as fast as the long-context pick");

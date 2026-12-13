@@ -104,7 +104,7 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
         add("qwen3-8b", "qwen3", "Qwen/Qwen3-8B-AWQ", 36, 4096, 8, 128, 40960, 5.2, 8.0,
             "Qwen3 dense with QK-norm");
         add_moe("qwen3-30b-a3b", "qwen3", "Qwen/Qwen3-30B-A3B-AWQ", 48, 2048, 4, 128, 40960, 17.0,
-                1.9, 30.0, 3.0, "MoE: 3B active, 30B quality");
+                2.4, 30.0, 3.0, "MoE: 3B active, 30B quality (active = experts + shared + lm_head)");
         add("llama3.1-8b", "llama3.1", "meta-llama/Llama-3.1-8B-Instruct", 32, 4096, 8, 128,
             131072, 5.2, 8.0, "128K context, llama3 RoPE scaling");
         add("llama3.3-70b", "llama3.3", "meta-llama/Llama-3.3-70B-Instruct", 80, 8192, 8, 128,
@@ -131,18 +131,33 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     const double gpu_bw = hw.device_bw_gbps > 0.0 ? hw.device_bw_gbps : 20.0;
     const double cpu_bw = hw.cpu_bw_gbps > 0.0 ? hw.cpu_bw_gbps : 10.0;
     const double pcie_bw = hw.pcie_gbps > 0.0 ? hw.pcie_gbps : 6.0;
+    // Achievable share of the theoretical bandwidth ceiling (88-92% measured on
+    // the 3090, ~85% on M3). Using 100% produced 1960 tok/s for a 0.5B checkpoint,
+    // which is not a rate any real step loop reaches.
+    constexpr double kBandwidthEfficiency = 0.80;
 
     // Headroom for the runtime: tokenizer, activations, workspace.
     const std::uint64_t runtime_overhead = 512ULL * kMiB;
+    // Nothing may be staged through host RAM beyond 80% of physical memory: a
+    // 42 GiB MoE cannot be "offloaded" onto a 24 GiB machine.
+    const std::uint64_t usable_ram = (hw.ram_bytes / 10U) * 8U;
     const bool weights_fit = spec.weight_bytes_int4 + runtime_overhead < budget;
     const bool active_fits = spec.active_weight_bytes_int4 + runtime_overhead < budget;
+    const bool ram_feasible =
+        usable_ram == 0U || spec.weight_bytes_int4 + runtime_overhead <= usable_ram;
+
+    // Sparse MoE only streams the active experts + shared layers + lm_head per
+    // token; a dense model streams every weight.
+    const std::uint64_t decode_traffic =
+        spec.moe ? spec.active_weight_bytes_int4 : spec.weight_bytes_int4;
+    const double traffic_gb = static_cast<double>(decode_traffic) / 1.0e9;
 
     if (weights_fit) {
         c.mode = AdvisorMode::FullResident;
         c.resident_bytes = spec.weight_bytes_int4;
         c.offloaded_bytes = 0;
-        // Decode is bandwidth bound: one pass over the resident weights per token.
-        c.decode_tok_s = gpu_bw * 1.0e9 / static_cast<double>(spec.weight_bytes_int4);
+        // Decode is bandwidth bound: one pass over the per-token working set.
+        c.decode_tok_s = kBandwidthEfficiency * gpu_bw / std::max(traffic_gb, 1.0e-6);
         c.prefill_tok_s = c.decode_tok_s * 8.0;
         const std::uint64_t kv_budget = budget - spec.weight_bytes_int4 - runtime_overhead;
         const std::uint64_t ctx = kv_per_token > 0 ? kv_budget / kv_per_token : 0;
@@ -153,32 +168,46 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.safe_context = spec.native_context;
             c.note += "; long context via NVMe KV tier";
         }
-    } else if (spec.moe && active_fits) {
+    } else if (spec.moe && active_fits && ram_feasible) {
         c.mode = AdvisorMode::HeteroMoE;
-        c.resident_bytes = spec.active_weight_bytes_int4;
-        c.offloaded_bytes = spec.weight_bytes_int4 - spec.active_weight_bytes_int4;
-        // Unified memory streams at host bandwidth; a discrete GPU is limited by
-        // whichever of PCIe or device bandwidth is slower.
-        const double stream_bw = hw.unified_memory ? cpu_bw : std::min(gpu_bw, pcie_bw);
-        const double streamed =
-            static_cast<double>(c.offloaded_bytes) / (stream_bw * 1.0e9) * 1000.0;
-        const double resident =
-            static_cast<double>(c.resident_bytes) / (gpu_bw * 1.0e9) * 1000.0;
-        c.decode_tok_s = 1000.0 / std::max(resident + streamed, 0.05);
+        // RFC-003 two-track model: the hot expert share runs from VRAM, the cold
+        // share streams from host RAM (unified) or over PCIe (discrete).
+        const std::uint64_t resident_capacity =
+            budget > runtime_overhead ? budget - runtime_overhead : 0;
+        double r_hot = spec.weight_bytes_int4 > 0
+                           ? static_cast<double>(resident_capacity) /
+                                 static_cast<double>(spec.weight_bytes_int4)
+                           : 1.0;
+        if (r_hot < 0.0) r_hot = 0.0;
+        if (r_hot > 1.0) r_hot = 1.0;
+        const double hot_gb = traffic_gb * r_hot;
+        const double cold_gb = traffic_gb * (1.0 - r_hot);
+        const double cold_bw = std::max(cpu_bw, pcie_bw);
+        const double hot_ms = hot_gb / (kBandwidthEfficiency * gpu_bw) * 1000.0;
+        const double cold_ms = cold_gb / cold_bw * 1000.0;
+        c.decode_tok_s = 1000.0 / std::max(hot_ms + cold_ms, 0.05);
         c.prefill_tok_s = c.decode_tok_s * 4.0;
-        const std::uint64_t kv_budget = budget - spec.active_weight_bytes_int4 - runtime_overhead;
+        c.resident_bytes = std::min(resident_capacity, spec.weight_bytes_int4);
+        c.offloaded_bytes = spec.weight_bytes_int4 - c.resident_bytes;
+        const std::uint64_t kv_budget =
+            resident_capacity > spec.active_weight_bytes_int4
+                ? resident_capacity - spec.active_weight_bytes_int4
+                : 0;
         const std::uint64_t ctx = kv_per_token > 0 ? kv_budget / kv_per_token : 0;
         c.safe_context =
             static_cast<std::uint32_t>(std::min<std::uint64_t>(ctx, spec.native_context));
-    } else if (hw.ram_bytes > spec.weight_bytes_int4 + runtime_overhead) {
+        c.note += "; hot experts in VRAM, cold experts streamed";
+    } else if (ram_feasible && usable_ram > spec.weight_bytes_int4 + runtime_overhead) {
         c.mode = AdvisorMode::TieredLongContext;
         c.resident_bytes = std::min(budget, spec.weight_bytes_int4);
         c.offloaded_bytes = spec.weight_bytes_int4 - c.resident_bytes;
         // Host streaming reaches ~60% of the measured GEMV bandwidth in practice.
         const double stream_bw = cpu_bw * 0.6;
-        const double streamed = static_cast<double>(c.offloaded_bytes) / (stream_bw * 1.0e9) * 1000.0;
         const double resident =
-            static_cast<double>(c.resident_bytes) / (gpu_bw * 1.0e9) * 1000.0;
+            static_cast<double>(c.resident_bytes) /
+            (kBandwidthEfficiency * gpu_bw * 1.0e9) * 1000.0;
+        const double streamed = static_cast<double>(c.offloaded_bytes) /
+                                (stream_bw * 1.0e9) * 1000.0;
         c.decode_tok_s = 1000.0 / std::max(resident + streamed, 0.05);
         c.prefill_tok_s = c.decode_tok_s * 3.0;
         c.safe_context = 4096;
@@ -190,7 +219,9 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
         c.decode_tok_s = 0.0;
         c.prefill_tok_s = 0.0;
         c.safe_context = 0;
-        c.note += "; needs a pipeline cluster";
+        c.note += spec.weight_bytes_int4 + runtime_overhead > usable_ram && usable_ram > 0
+                      ? "; exceeds 80% host RAM, needs a pipeline cluster"
+                      : "; needs a pipeline cluster";
     }
 
     // Launch recipe (copy-paste ready).
@@ -221,18 +252,40 @@ AdvisorReport advise(const AdvisorHardware& hw) {
     for (const auto& spec : catalog) report.all.push_back(advise_model(spec, hw));
 
     double best_rate = 0.0;
-    double best_capability = 0.0;
     std::uint32_t best_ctx = 0;
     std::size_t fastest = 0, capable = 0, longest = 0;
     bool have_any = false;
+
+    // "Most capable" prefers a model that actually feels fluid (>= 5 tok/s);
+    // only when the whole catalogue is slower does it fall back to raw capability.
+    constexpr double kFluidTokPerSec = 5.0;
+    auto pick_capable = [&](bool require_fluid) {
+        bool found = false;
+        double best_score = -1.0;
+        std::size_t best_idx = capable;
+        for (std::size_t i = 0; i < report.all.size(); ++i) {
+            const auto& cand = report.all[i];
+            if (cand.mode == AdvisorMode::NeedsCluster) continue;
+            if (require_fluid && cand.decode_tok_s < kFluidTokPerSec) continue;
+            const double score = catalog[i].total_params_b;
+            if (!found || score > best_score) {
+                found = true;
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        if (found) capable = best_idx;
+        return found;
+    };
+    const bool fluid_exists = pick_capable(true);
+    if (!fluid_exists) pick_capable(false);
+
     for (std::size_t i = 0; i < report.all.size(); ++i) {
         const auto& c = report.all[i];
         if (c.mode == AdvisorMode::NeedsCluster) continue;
         if (!have_any) {
-            fastest = capable = longest = i;
+            fastest = longest = i;
             best_rate = c.decode_tok_s;
-            best_capability =
-                catalog[i].total_params_b * std::min(1.0, c.decode_tok_s / 5.0);
             best_ctx = c.safe_context;
             have_any = true;
             continue;
@@ -240,14 +293,6 @@ AdvisorReport advise(const AdvisorHardware& hw) {
         if (c.decode_tok_s > best_rate) {
             best_rate = c.decode_tok_s;
             fastest = i;
-        }
-        // "Most capable" must still be usable: weight difficulty by whether the
-        // model reaches a conversational decode rate on this machine.
-        const double usable = std::min(1.0, c.decode_tok_s / 5.0);
-        const double score = catalog[i].total_params_b * usable;
-        if (score > best_capability) {
-            best_capability = score;
-            capable = i;
         }
         if (c.safe_context > best_ctx) {
             best_ctx = c.safe_context;
