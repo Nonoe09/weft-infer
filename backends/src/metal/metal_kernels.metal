@@ -54,6 +54,7 @@ struct QkNormRopeParams {
     float rms_eps;
     uint arena_v_half_elems;
     uint use_arena_kv;
+    uint has_inv_freq;
 };
 
 struct PagedAttnParams {
@@ -428,6 +429,7 @@ kernel void udf_qk_norm_rope_append_kv_f16(device half* q_buf [[buffer(0)]],
                                            device const int* block_table [[buffer(9)]],
                                            constant QkNormRopeParams& p [[buffer(10)]],
                                            device const uint* arena_kv_off256 [[buffer(11)]],
+                                           device const float* rope_inv_freq [[buffer(12)]],
                                            uint2 tgid [[threadgroup_position_in_grid]],
                                            uint tid [[thread_index_in_threadgroup]],
                                            uint lane [[thread_index_in_simdgroup]],
@@ -508,7 +510,9 @@ kernel void udf_qk_norm_rope_append_kv_f16(device half* q_buf [[buffer(0)]],
             x0 = x0 * inv_rms * norm_w[d];
             x1 = x1 * inv_rms * norm_w[d + half_dim];
         }
-        const float freq = 1.0f / pow(p.rope_theta, float(2u * d) / float(p.head_dim));
+        const float freq = p.has_inv_freq != 0u
+                               ? rope_inv_freq[d]
+                               : 1.0f / pow(p.rope_theta, float(2u * d) / float(p.head_dim));
         const float angle = float(pos) * freq;
         const float c = cos(angle);
         const float s = sin(angle);

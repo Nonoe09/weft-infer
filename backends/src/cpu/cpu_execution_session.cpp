@@ -1015,7 +1015,8 @@ public:
                                             std::uint32_t block_size,
                                             std::uint32_t max_blocks_per_seq,
                                             float rope_theta,
-                                            float rms_eps) override {
+                                            float rms_eps,
+                                            const float* rope_inv_freq = nullptr) override {
         auto* q_buf = static_cast<float*>(q_buf_ptr);
         auto* k_buf = static_cast<float*>(k_buf_ptr);
         const auto* v_buf = static_cast<const float*>(v_buf_ptr);
@@ -1028,7 +1029,13 @@ public:
         const std::uint32_t kv_dim = num_kv_heads * head_dim;
         const std::uint32_t half_dim = head_dim / 2;
         const bool use_prealloc_freq =
-            (half_dim == prealloc_inv_freq_.size() && rope_theta == cached_rope_theta_);
+            rope_inv_freq == nullptr && half_dim == prealloc_inv_freq_.size() &&
+            rope_theta == cached_rope_theta_;
+        // A scaled table from core always wins; otherwise fall back to the cached
+        // unscaled frequencies and finally to the inline formula.
+        const float* freq_table =
+            rope_inv_freq != nullptr ? rope_inv_freq
+                                     : (use_prealloc_freq ? prealloc_inv_freq_.data() : nullptr);
 
         auto apply_head_norm = [&](float* head, const float* norm_w) {
             if (!norm_w) {
@@ -1061,8 +1068,8 @@ public:
             } else {
                 for (std::uint32_t d = 0; d < half_dim; ++d) {
                     const float freq =
-                        use_prealloc_freq
-                            ? prealloc_inv_freq_[d]
+                        freq_table
+                            ? freq_table[d]
                             : (1.0f / std::pow(rope_theta, static_cast<float>(2U * d) / head_dim));
                     const float angle = static_cast<float>(pos) * freq;
                     const float c = std::cos(angle);
@@ -1174,8 +1181,8 @@ public:
             if (half_dim <= 256) {
                 for (std::uint32_t d = 0; d < half_dim; ++d) {
                     const float freq =
-                        use_prealloc_freq
-                            ? prealloc_inv_freq_[d]
+                        freq_table
+                            ? freq_table[d]
                             : (1.0f / std::pow(rope_theta, static_cast<float>(2U * d) / head_dim));
                     const float angle = static_cast<float>(pos) * freq;
                     cos_stack[d] = std::cos(angle);

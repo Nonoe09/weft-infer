@@ -35,6 +35,7 @@
 
 #include "udf/backends/execution_context.hpp"
 #include "udf/core/activation_codec.hpp"
+#include "udf/core/chat_template.hpp"
 #include "udf/core/cluster_protocol.hpp"
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/hf_model_loader.hpp"
@@ -1108,8 +1109,12 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
         std::cerr << "Failed to parse tokenizer.json: " << st.message() << "\n";
         return 1;
     }
+    std::string model_cfg_json;
+    read_text_file(std::filesystem::path(o.model_dir) / "config.json", model_cfg_json);
+    const auto chat_kind = udf::core::detect_chat_template(
+        udf::core::extract_json_string_field(model_cfg_json, "model_type"), tokenizer_cfg_json);
     const std::string effective_prompt =
-        o.chat ? tokenizer.format_qwen_chat_prompt(prompt, o.system_prompt) : prompt;
+        o.chat ? udf::core::render_chat_prompt(chat_kind, prompt, o.system_prompt) : prompt;
     auto enc = tokenizer.encode(effective_prompt, true);
     if (!enc.ok() || enc.value().empty()) {
         std::cerr << "Failed to encode the prompt\n";
@@ -1214,7 +1219,8 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
 
     auto is_stop = [&](std::int32_t id) {
         return (tokenizer.eos_token_id() >= 0 && id == tokenizer.eos_token_id()) ||
-               (tokenizer.im_end_token_id() >= 0 && id == tokenizer.im_end_token_id());
+               (tokenizer.im_end_token_id() >= 0 && id == tokenizer.im_end_token_id()) ||
+               (tokenizer.eot_token_id() >= 0 && id == tokenizer.eot_token_id());
     };
 
     const std::uint32_t requests = stage_opts.concurrency;

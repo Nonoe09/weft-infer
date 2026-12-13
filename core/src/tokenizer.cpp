@@ -611,6 +611,7 @@ Status BpeTokenizer::load_from_json_bytes(std::string_view tokenizer_json,
         }
         if (at.content == "<|im_start|>") im_start_token_id_ = at.id;
         if (at.content == "<|im_end|>") im_end_token_id_ = at.id;
+        if (at.content == "<|eot_id|>") eot_token_id_ = at.id;
         if (at.content == "<|endoftext|>" && eos_token_id_ < 0) eos_token_id_ = at.id;
     }
 

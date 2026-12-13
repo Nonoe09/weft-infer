@@ -269,9 +269,10 @@ Status parse_hf_config_json(std::string_view json_text,
 
     const std::string model_type = get_str(root, "model_type", "qwen2");
     out_cfg.model_name = model_type;
-    if (model_type == "qwen3_moe" || model_type == "qwen2_moe") {
+    if (model_type == "qwen3_moe" || model_type == "qwen2_moe" || model_type == "mixtral") {
         out_cfg.arch = ModelArchKind::SparseMoE;
-    } else if (model_type == "qwen2" || model_type == "qwen3") {
+    } else if (model_type == "qwen2" || model_type == "qwen3" || model_type == "llama" ||
+               model_type == "mistral") {
         out_cfg.arch = ModelArchKind::Dense;
     } else {
         return Status::NotSupported("Unsupported HuggingFace model_type: " + model_type);
@@ -299,12 +300,34 @@ Status parse_hf_config_json(std::string_view json_text,
     } else if (model_type == "qwen3" || model_type == "qwen3_moe") {
         out_cfg.use_qkv_bias = get_bool(root, "attention_bias", false);
         out_cfg.use_qk_norm = true;
+    } else {
+        // Llama 3 / Mistral / Mixtral: no QKV bias, no QK-norm.
+        out_cfg.use_qkv_bias = get_bool(root, "attention_bias", false);
+        out_cfg.use_qk_norm = false;
+    }
+
+    // RoPE scaling: Llama 3.1/3.3 use the piecewise "llama3" variant.
+    if (const auto* rs = find_obj(root, "rope_scaling");
+        rs && rs->kind == HfJsonVal::Kind::Object) {
+        const std::string rope_type = get_str(*rs, "rope_type", get_str(*rs, "type", ""));
+        if (rope_type == "llama3") {
+            out_cfg.rope_scaling.kind = RopeScalingKind::Llama3;
+            out_cfg.rope_scaling.factor = get_f32(*rs, "factor", 8.0f);
+            out_cfg.rope_scaling.low_freq_factor = get_f32(*rs, "low_freq_factor", 1.0f);
+            out_cfg.rope_scaling.high_freq_factor = get_f32(*rs, "high_freq_factor", 4.0f);
+            out_cfg.rope_scaling.original_max_position_embeddings =
+                get_u32(*rs, "original_max_position_embeddings", 8192);
+        }
     }
 
     if (out_cfg.arch == ModelArchKind::SparseMoE) {
-        out_cfg.num_experts = get_u32(root, "num_experts", 0);
+        out_cfg.num_experts =
+            get_u32(root, "num_experts", get_u32(root, "num_local_experts", 0));
         out_cfg.num_experts_per_tok = get_u32(root, "num_experts_per_tok", 0);
-        out_cfg.moe_intermediate_size = get_u32(root, "moe_intermediate_size", 0);
+        // Mixtral reuses `intermediate_size` for the per-expert FFN width.
+        out_cfg.moe_intermediate_size =
+            get_u32(root, "moe_intermediate_size",
+                    model_type == "mixtral" ? get_u32(root, "intermediate_size", 0) : 0);
         out_cfg.shared_expert_intermediate_size =
             get_u32(root, "shared_expert_intermediate_size", 0);
         out_cfg.norm_topk_prob = get_bool(root, "norm_topk_prob", true);

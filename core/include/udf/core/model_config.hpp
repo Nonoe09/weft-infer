@@ -13,7 +13,24 @@ enum class ModelArchKind : std::uint8_t {
     SparseMoE = 1,
 };
 
-/// Pure C++20 transformer model hyperparameters covering Qwen2.5/Qwen3 Dense and Sparse MoE.
+/// RoPE frequency scaling. `Llama3` is the piecewise ("llama3") scaling used by
+/// Llama 3.1/3.3: low frequencies are divided by `factor`, high frequencies are
+/// untouched, and the band in between is linearly interpolated.
+enum class RopeScalingKind : std::uint8_t {
+    None = 0,
+    Llama3 = 1,
+};
+
+struct RopeScaling {
+    RopeScalingKind kind = RopeScalingKind::None;
+    float factor = 1.0f;
+    float low_freq_factor = 1.0f;
+    float high_freq_factor = 4.0f;
+    std::uint32_t original_max_position_embeddings = 8192;
+};
+
+/// Pure C++20 transformer model hyperparameters covering Qwen2.5/Qwen3, Llama 3
+/// and Mistral/Mixtral (Dense and Sparse MoE).
 struct ModelConfig {
     std::string model_name = "qwen-mvp";
     ModelArchKind arch = ModelArchKind::Dense;
@@ -28,6 +45,7 @@ struct ModelConfig {
 
     float rms_norm_eps = 1e-6f;
     float rope_theta = 1000000.0f;
+    RopeScaling rope_scaling{};
     bool use_qkv_bias = false;
     bool use_qk_norm = false;
     bool tie_word_embeddings = false;

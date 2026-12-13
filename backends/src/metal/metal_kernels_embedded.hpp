@@ -1,6 +1,6 @@
 #pragma once
 // Auto-generated from backends/src/metal/metal_kernels.metal by scripts/embed_metal_kernels.py
-// SHA-256: b91acf0da47a7e06e4cc39b43d2fe233cd833f8fef86e80220aa41a11a4038e0
+// SHA-256: b3178c4e72ad8ee672888e57764f7c187ffe756938aafc4235f85d37baf84eb6
 
 #include <string>
 
@@ -62,6 +62,7 @@ struct QkNormRopeParams {
     float rms_eps;
     uint arena_v_half_elems;
     uint use_arena_kv;
+    uint has_inv_freq;
 };
 
 struct PagedAttnParams {
@@ -436,6 +437,7 @@ kernel void udf_qk_norm_rope_append_kv_f16(device half* q_buf [[buffer(0)]],
                                            device const int* block_table [[buffer(9)]],
                                            constant QkNormRopeParams& p [[buffer(10)]],
                                            device const uint* arena_kv_off256 [[buffer(11)]],
+                                           device const float* rope_inv_freq [[buffer(12)]],
                                            uint2 tgid [[threadgroup_position_in_grid]],
                                            uint tid [[thread_index_in_threadgroup]],
                                            uint lane [[thread_index_in_simdgroup]],
@@ -516,7 +518,9 @@ kernel void udf_qk_norm_rope_append_kv_f16(device half* q_buf [[buffer(0)]],
             x0 = x0 * inv_rms * norm_w[d];
             x1 = x1 * inv_rms * norm_w[d + half_dim];
         }
-        const float freq = 1.0f / pow(p.rope_theta, float(2u * d) / float(p.head_dim));
+        const float freq = p.has_inv_freq != 0u
+                               ? rope_inv_freq[d]
+                               : 1.0f / pow(p.rope_theta, float(2u * d) / float(p.head_dim));
         const float angle = float(pos) * freq;
         const float c = cos(angle);
         const float s = sin(angle);
@@ -697,13 +701,13 @@ kernel void udf_gather_rows_f16(device const half* src [[buffer(0)]],
         return;
     }
     const int src_row = row_indices[r];
-    dst[ulong(r) * p.hidden_size + c] = src[ulong(uint(src_row)) * p.hidden_size + c];
+)UDF_METAL_SRC";
+inline constexpr const char* kMetalKernelsSourcePart2 = R"UDF_METAL_SRC(    dst[ulong(r) * p.hidden_size + c] = src[ulong(uint(src_row)) * p.hidden_size + c];
 }
 
 // -----------------------------------------------------------------------------
 // 7. MoE Router Top-K + Indirect Quantized Expert Forward + Shared Expert
-)UDF_METAL_SRC";
-inline constexpr const char* kMetalKernelsSourcePart2 = R"UDF_METAL_SRC(// -----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 kernel void udf_moe_router_topk_f16(device const half* hidden [[buffer(0)]],
                                     device const float* router_w [[buffer(1)]],
                                     device int* topk_ids [[buffer(2)]],
@@ -1410,12 +1414,12 @@ kernel void udf_spec_greedy_stats_best(device const SampleCandidate* work [[buff
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) partials[tg] = sh[0];
-}
+)UDF_METAL_SRC";
+inline constexpr const char* kMetalKernelsSourcePart3 = R"UDF_METAL_SRC(}
 kernel void udf_spec_greedy_stats_max(device SampleCandidate* partials [[buffer(0)]],
                                       constant SpecParams& p [[buffer(1)]]) {
     SampleCandidate best{-INFINITY, 0x7fffffff};
-)UDF_METAL_SRC";
-inline constexpr const char* kMetalKernelsSourcePart3 = R"UDF_METAL_SRC(    for (uint i = 0u; i < p.sort_width; ++i)
+    for (uint i = 0u; i < p.sort_width; ++i)
         if (spec_before(partials[i], best)) best = partials[i];
     partials[p.sort_width] = best;
 }

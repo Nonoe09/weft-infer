@@ -734,9 +734,9 @@ void run_end_to_end_fixture_test(const std::filesystem::path& file_path,
             const udf::core::DeviceSlice& e, void* f, void* g, const std::int32_t* h,
             const std::int32_t* i, const std::int32_t* j, std::uint32_t k, std::uint32_t l,
             std::uint32_t m, std::uint32_t n, std::uint32_t o, std::uint32_t p, float q,
-            float r) override {
+            float r, const float* s) override {
             return inner_->qk_norm_rope_and_append_kv(
-                a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r);
+                a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s);
         }
         udf::core::Status paged_attention(const void* a, const void* b, const void* c,
                                             const std::int32_t* d, const std::int32_t* e,

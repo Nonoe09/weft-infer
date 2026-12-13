@@ -684,7 +684,8 @@ __global__ void qk_norm_rope_append_kv_kernel(half* __restrict__ q_buf,
                                               bool has_q_norm,
                                               bool has_k_norm,
                                               float rope_theta,
-                                              float rms_eps) {
+                                              float rms_eps,
+                                              const float* __restrict__ inv_freq) {
     const std::uint32_t h = blockIdx.x;
     const std::uint32_t t = blockIdx.y;
     const std::uint32_t total_heads = num_q_heads + num_kv_heads;
@@ -719,7 +720,9 @@ __global__ void qk_norm_rope_append_kv_kernel(half* __restrict__ q_buf,
     const std::uint32_t half_dim = head_dim >> 1;
     const float pos_f = static_cast<float>(positions[t]);
     for (std::uint32_t d = threadIdx.x; d < half_dim; d += blockDim.x) {
-        const float freq = 1.0f / powf(rope_theta, static_cast<float>(2U * d) / head_dim);
+        const float freq =
+            inv_freq ? inv_freq[d]
+                     : 1.0f / powf(rope_theta, static_cast<float>(2U * d) / head_dim);
         float s = 0.0f, c = 0.0f;
         sincosf(pos_f * freq, &s, &c);
         const float x0 = __half2float(vec[d]);
@@ -2268,14 +2271,15 @@ void launch_qk_norm_rope_and_append_kv_f16(void* q_f16,
                                            float rms_eps,
                                            cudaStream_t stream,
                                            const std::uint32_t* arena_kv_off256,
-                                           std::uint32_t arena_v_half_elems) {
+                                           std::uint32_t arena_v_half_elems,
+                                           const float* inv_freq) {
     dim3 grid(num_q_heads + num_kv_heads, num_tokens);
     qk_norm_rope_append_kv_kernel<<<grid, 128, 0, stream>>>(
         static_cast<half*>(q_f16), static_cast<half*>(k_f16), static_cast<const half*>(v_f16),
         q_norm_w_f32, k_norm_w_f32, static_cast<half*>(kv_k_f16), static_cast<half*>(kv_v_f16),
         positions, token_seq_slots, block_table, arena_kv_off256, arena_v_half_elems, num_tokens,
         num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq, has_q_norm, has_k_norm,
-        rope_theta, rms_eps);
+        rope_theta, rms_eps, inv_freq);
 }
 
 void launch_paged_attention_f16(const void* q_f16,

@@ -58,6 +58,7 @@ public:
 
     [[nodiscard]] std::int32_t eos_token_id() const noexcept { return eos_token_id_; }
     [[nodiscard]] std::int32_t im_end_token_id() const noexcept { return im_end_token_id_; }
+    [[nodiscard]] std::int32_t eot_token_id() const noexcept { return eot_token_id_; }
     [[nodiscard]] std::int32_t bos_token_id() const noexcept { return bos_token_id_; }
     [[nodiscard]] std::size_t vocab_size() const noexcept { return vocab_to_id_.size(); }
     [[nodiscard]] std::uint32_t vocab_id_limit() const noexcept {
@@ -91,6 +92,7 @@ private:
     std::int32_t unk_token_id_ = -1;
     std::int32_t im_start_token_id_ = -1;
     std::int32_t im_end_token_id_ = -1;
+    std::int32_t eot_token_id_ = -1;
 };
 
 } // namespace udf::core

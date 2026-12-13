@@ -15,6 +15,9 @@ add_library(udf_core STATIC
     src/paged_kv_layout.cpp
     src/profile_schema.cpp
     src/radix_cache.cpp
+    src/rope.cpp
+    src/chat_template.cpp
+    src/model_advisor.cpp
     src/roofline.cpp
     src/safetensors.cpp
     src/sampler.cpp

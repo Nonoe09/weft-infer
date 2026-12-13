@@ -526,6 +526,29 @@ public:
     std::size_t activation_elem_bytes() const noexcept override { return sizeof(std::uint16_t); }
     bool manages_own_kv_pool() const noexcept override { return true; }
 
+    /// Stages the scaled RoPE table on the device the first time this host pointer
+    /// is seen; the engine reuses one table for the whole run.
+    const float* upload_rope_inv_freq(const float* host, std::uint32_t head_dim) {
+        if (!host || head_dim < 2U) return nullptr;
+        const std::size_t floats = head_dim / 2U;
+        if (!d_rope_inv_freq_) {
+            if (cudaMalloc(reinterpret_cast<void**>(&d_rope_inv_freq_), 64U * sizeof(float)) != cudaSuccess) {
+                d_rope_inv_freq_ = nullptr;
+                return nullptr;
+            }
+            cached_rope_inv_host_ = nullptr;
+        }
+        if (cached_rope_inv_host_ != host || cached_rope_inv_floats_ != floats) {
+            if (cudaMemcpyAsync(d_rope_inv_freq_, host, floats * sizeof(float),
+                                cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                return nullptr;
+            }
+            cached_rope_inv_host_ = host;
+            cached_rope_inv_floats_ = floats;
+        }
+        return d_rope_inv_freq_;
+    }
+
     /// Opens a step for a tail stage, which never calls embedding_lookup.
     core::Status begin_step(std::uint32_t num_tokens, const void* host_scratch) override {
         if (!device_ready_ || !d_scratch_) {
@@ -1509,7 +1532,8 @@ public:
                                             std::uint32_t block_size,
                                             std::uint32_t max_blocks_per_seq,
                                             float rope_theta,
-                                            float rms_eps) override {
+                                            float rms_eps,
+                                            const float* rope_inv_freq = nullptr) override {
         if (!step_active_) {
             return core::Status::NotSupported("Standalone qk_norm_rope outside step");
         }
@@ -1601,7 +1625,7 @@ public:
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.block_table_off),
             num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
             q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps, stream_,
-            layer_kv_off256, v_half_elems);
+            layer_kv_off256, v_half_elems, upload_rope_inv_freq(rope_inv_freq, head_dim));
         return core::Status::Ok();
     }
 
@@ -4429,6 +4453,9 @@ private:
 
     std::uint8_t* d_scratch_ = nullptr;
     std::uint8_t* d_int8_wire_ = nullptr;
+    float* d_rope_inv_freq_ = nullptr;
+    const float* cached_rope_inv_host_ = nullptr;
+    std::size_t cached_rope_inv_floats_ = 0;
     std::uint8_t* d_arena_ = nullptr;
     std::uint8_t* d_hetero_swap_ = nullptr;
     void* h_pinned_hetero_swap_ = nullptr;

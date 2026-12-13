@@ -1,5 +1,7 @@
 #include "udf/core/forward_graph.hpp"
 
+#include "udf/core/rope.hpp"
+
 #include <algorithm>
 #include <cstring>
 
@@ -55,6 +57,11 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
         kv_cache_v_.assign(kv_half_bytes, 0);
     }
     rng_states_.assign(max_seqs, 42);
+    if (rope_scaling_active(cfg_)) {
+        rope_inv_freq_ = compute_rope_inv_freq(cfg_);
+    } else {
+        rope_inv_freq_.clear();
+    }
     all_row_indices_.resize(scratch_plan_.max_tokens);
     for (std::uint32_t i = 0; i < scratch_plan_.max_tokens; ++i)
         all_row_indices_[i] = static_cast<std::int32_t>(i);
@@ -200,7 +207,8 @@ Status MvpEngine::step(const StepBatchInput& input,
                 kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
                 input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
                 cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq(),
-                cfg_.rope_theta, cfg_.rms_norm_eps);
+                cfg_.rope_theta, cfg_.rms_norm_eps,
+                rope_inv_freq_.empty() ? nullptr : rope_inv_freq_.data());
             !st.ok()) {
             return st;
         }

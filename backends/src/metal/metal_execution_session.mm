@@ -95,6 +95,7 @@ struct QkNormRopeParams {
     float rms_eps;
     std::uint32_t arena_v_half_elems;
     std::uint32_t use_arena_kv;
+    std::uint32_t has_inv_freq;
 };
 
 struct PagedAttnParams {
@@ -926,6 +927,9 @@ public:
             last_lm_logits_off_ + num_floats * sizeof(float) > scratch_buf_.length) {
             return core::Status::InvalidArgument("No valid Metal logits snapshot available");
         }
+        // The step's kernels may still be queued; drain before touching the
+        // shared buffer so a tail stage can read its logits back on the host.
+        const_cast<MetalExecutionSession*>(this)->flush_active_encoding();
         const auto* src = reinterpret_cast<const std::uint8_t*>(scratch_buf_.contents) +
                           last_lm_logits_off_;
         std::memcpy(dst, src, num_floats * sizeof(float));
@@ -1000,6 +1004,45 @@ public:
         return core::Status::Ok();
     }
 
+    /// Opens a step for a tail stage, which never calls embedding_lookup. Without
+    /// this the split import path had no host scratch base and no active encoder.
+    core::Status begin_step(std::uint32_t num_tokens, const void* host_scratch) override {
+        if (!dev_ || !scratch_buf_) {
+            return core::Status::NotSupported("MetalExecutionSession not initialized");
+        }
+        if (num_tokens == 0U || num_tokens > scratch_plan_.max_tokens) {
+            return core::Status::InvalidArgument("num_tokens exceeds Metal scratchpad capacity");
+        }
+        abort_active_command_buffer();
+        if (host_scratch) host_scratch_base_ = static_cast<const std::uint8_t*>(host_scratch);
+        step_active_ = true;
+        if (tiered_kv_.active) ++tiered_kv_.step_id;
+        // Activations are injected directly, so there is no embedding to mirror.
+        pending_embed_residual_mirror_ = false;
+        cur_layer_idx_ = 0;
+        kv_meta_copied_this_step_ = false;
+        @autoreleasepool {
+            active_cmd_ = [queue_ commandBufferWithUnretainedReferences];
+            if (!active_cmd_) {
+                step_active_ = false;
+                return core::Status::InternalError("Failed to create MTLCommandBuffer");
+            }
+            active_enc_ =
+                [active_cmd_ computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            if (!active_enc_) {
+                active_cmd_ = nil;
+                step_active_ = false;
+                return core::Status::InternalError("Failed to create MTLComputeCommandEncoder");
+            }
+        }
+        hazard_tracker_.reset();
+        return core::Status::Ok();
+    }
+
+    void bind_host_scratch(const void* base) noexcept override {
+        if (base) host_scratch_base_ = static_cast<const std::uint8_t*>(base);
+    }
+
     core::Status export_residual_f16(const void* residual, void* dst_host,
                                      std::uint32_t num_tokens,
                                      std::uint32_t hidden_size) override {
@@ -1045,6 +1088,7 @@ public:
             // embedding-equivalent state exactly once, never a doubled residual.
             std::memcpy(base + off, src_host, bytes);
         }
+        reopen_active_encoding();
         return core::Status::Ok();
     }
 
@@ -1128,6 +1172,7 @@ public:
         if (cb.status == MTLCommandBufferStatusError) {
             return core::Status::InternalError("Metal INT8 dequantize kernel failed");
         }
+        reopen_active_encoding();
         return core::Status::Ok();
     }
 
@@ -1143,6 +1188,28 @@ public:
             [active_cmd_ waitUntilCompleted];
             active_cmd_ = nil;
         }
+    }
+
+    // Re-opens an encoder after a split import had to flush the in-flight command
+    // buffer (host memcpy must not race queued kernels). Without this the rest of
+    // the tail step would dispatch into a nil encoder and silently do nothing.
+    void reopen_active_encoding() {
+        if (!step_active_ || active_enc_) return;
+        @autoreleasepool {
+            active_cmd_ = [queue_ commandBufferWithUnretainedReferences];
+            if (!active_cmd_) {
+                step_active_ = false;
+                return;
+            }
+            active_enc_ =
+                [active_cmd_ computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            if (!active_enc_) {
+                active_cmd_ = nil;
+                step_active_ = false;
+                return;
+            }
+        }
+        hazard_tracker_.reset();
     }
 
     core::Status rmsnorm_residual(const void* x_ptr,
@@ -1326,7 +1393,8 @@ public:
                                             std::uint32_t block_size,
                                             std::uint32_t max_blocks_per_seq,
                                             float rope_theta,
-                                            float rms_eps) override {
+                                            float rms_eps,
+                                            const float* rope_inv_freq = nullptr) override {
         if (!step_active_) {
             return core::Status::NotSupported("Standalone qk_norm_rope outside step");
         }
@@ -1391,6 +1459,7 @@ public:
             rms_eps,
             v_half_elems,
             1U,
+            rope_inv_freq != nullptr ? 1U : 0U,
         };
 
         const NSUInteger q_bytes =
@@ -1426,6 +1495,11 @@ public:
         [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.block_table_off atIndex:9];
         [active_enc_ setBytes:&p length:sizeof(p) atIndex:10];
         [active_enc_ setBuffer:step_meta_buf_ offset:layer_off256_off atIndex:11];
+        if (rope_inv_freq != nullptr) {
+            [active_enc_ setBytes:rope_inv_freq
+                           length:static_cast<NSUInteger>(head_dim / 2U) * sizeof(float)
+                          atIndex:12];
+        }
         [active_enc_ dispatchThreadgroups:MTLSizeMake(num_q_heads + num_kv_heads, num_tokens, 1)
                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return core::Status::Ok();

@@ -189,7 +189,8 @@ public:
         std::uint32_t block_size,
         std::uint32_t max_blocks_per_seq,
         float rope_theta,
-        float rms_eps) = 0;
+        float rms_eps,
+        const float* rope_inv_freq = nullptr) = 0;
 
     virtual Status paged_attention(const void* q_buf,
                                    const void* kv_cache_k,
@@ -419,6 +420,8 @@ private:
     std::vector<std::uint8_t> kv_cache_k_;
     std::vector<std::uint8_t> kv_cache_v_;
     std::vector<std::uint64_t> rng_states_;
+    // Per-pair RoPE frequencies; populated only when the config needs scaling.
+    std::vector<float> rope_inv_freq_;
 
     // Pre-allocated scratch buffers for generate_tokens convenience loop.
     std::vector<std::int32_t> gen_history_;

@@ -373,6 +373,34 @@ Status parse_safetensors_index_json(std::string_view json_text,
 SafetensorsWeightLoader::SafetensorsWeightLoader(ByteRegionOpener opener)
     : opener_(std::move(opener)) {}
 
+namespace {
+
+// Mixtral spells the MoE block differently from Qwen-MoE. Canonicalising at index
+// time keeps every backend (and the model digest) on one vocabulary.
+std::string canonical_tensor_name(const std::string& name) {
+    const std::string bsm = ".block_sparse_moe.";
+    std::string out = name;
+    const std::size_t pos = out.find(bsm);
+    if (pos == std::string::npos) return out;
+    out.replace(pos, bsm.size(), ".mlp.");
+
+    const std::string experts = ".experts.";
+    const std::size_t ep = out.find(experts);
+    if (ep == std::string::npos) return out;
+    const std::size_t dot = out.find('.', ep + experts.size());
+    if (dot == std::string::npos) return out;
+    const std::string rest = out.substr(dot + 1);
+    const char* mapped = nullptr;
+    if (rest.rfind("w1.", 0) == 0) mapped = "gate_proj.";
+    else if (rest.rfind("w3.", 0) == 0) mapped = "up_proj.";
+    else if (rest.rfind("w2.", 0) == 0) mapped = "down_proj.";
+    if (!mapped) return out;
+    out = out.substr(0, dot + 1) + mapped + rest.substr(3);
+    return out;
+}
+
+}  // namespace
+
 Status SafetensorsWeightLoader::load_single_shard(const std::string& file_path,
                                                   std::uint64_t shard_index) {
     auto reg_res = opener_(file_path);
@@ -389,6 +417,7 @@ Status SafetensorsWeightLoader::load_single_shard(const std::string& file_path,
         return st;
     }
     for (std::size_t i = before; i < tensors_.size(); ++i) {
+        tensors_[i].name = canonical_tensor_name(tensors_[i].name);
         name_to_idx_[tensors_[i].name] = i;
     }
     shards_.push_back(std::move(region));

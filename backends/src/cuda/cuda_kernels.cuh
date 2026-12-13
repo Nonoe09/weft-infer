@@ -199,7 +199,8 @@ void launch_qk_norm_rope_and_append_kv_f16(void* q_f16,
                                            float rms_eps,
                                            cudaStream_t stream,
                                            const std::uint32_t* arena_kv_off256 = nullptr,
-                                           std::uint32_t arena_v_half_elems = 0);
+                                           std::uint32_t arena_v_half_elems = 0,
+                                           const float* inv_freq = nullptr);
 
 void launch_paged_attention_f16(const void* q_f16,
                                 const void* kv_k_f16,

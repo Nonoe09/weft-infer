@@ -99,6 +99,14 @@ udf_configure_test(test_speculative_decoding)
 udf_allow_malloc_new_delete_hooks(test_speculative_decoding)
 add_test(NAME speculative_decoding COMMAND test_speculative_decoding)
 
+# v0.1 Phase A: Llama/Mistral/Mixtral parsing, chat templates and the advisor.
+add_executable(test_model_advisor_and_templates
+    test_model_advisor_and_templates.cpp
+)
+target_link_libraries(test_model_advisor_and_templates PRIVATE udf::core udf::pal udf::backends)
+udf_configure_test(test_model_advisor_and_templates)
+add_test(NAME model_advisor_and_templates COMMAND test_model_advisor_and_templates)
+
 add_executable(test_pp_fault_recovery
     test_pp_fault_recovery.cpp
 )

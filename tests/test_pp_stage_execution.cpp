@@ -1278,6 +1278,137 @@ void test_cross_backend_split(const std::filesystem::path& dir) {
     expect(tail_token == ref_token, "cuda case: cross-backend first token identical");
 }
 
+// Metal must be usable as a tail: the split import path needs a bound host scratch
+// base and an open step even though embedding_lookup never runs on that stage.
+void test_metal_tail(const std::filesystem::path& dir) {
+    if (!udf::backends::is_metal_device_available()) {
+        std::printf("[skip] metal tail: no Metal device\n");
+        return;
+    }
+    const auto opener = mapped_opener();
+
+    udf::core::HfModelLoader full(opener);
+    expect(full.open(dir.string()).ok(), "metal tail: full loader opens");
+    auto full_session = udf::backends::create_metal_execution_session();
+    if (!full_session ||
+        !full_session->load_from_safetensors(full.config(), full.weights(), 8).ok()) {
+        std::printf("[skip] metal tail: Metal full model could not load\n");
+        return;
+    }
+    udf::core::MvpEngine full_engine;
+    expect(full_engine
+               .initialize(full.config(), full_session->model_weights(), full_session.get(), 8, 1,
+                           64)
+               .ok(),
+           "metal tail: full engine initialises");
+
+    udf::core::HfModelLoader tail(opener);
+    expect(tail.open(dir.string()).ok(), "metal tail: tail loader opens");
+    expect(tail.apply_layer_slice({kLayers / 2, kLayers, false, true}).ok(),
+           "metal tail: tail slice applies");
+    auto tail_session = udf::backends::create_metal_execution_session();
+    if (!tail_session ||
+        !tail_session->load_from_safetensors(tail.config(), tail.weights(), 8).ok()) {
+        std::printf("[skip] metal tail: Metal tail could not load\n");
+        return;
+    }
+    udf::core::MvpEngine tail_engine;
+    expect(tail_engine
+               .initialize(tail.config(), tail_session->model_weights(), tail_session.get(), 8, 1,
+                           64)
+               .ok(),
+           "metal tail: tail engine initialises");
+    tail_engine.set_stage_mode(udf::core::MvpEngine::StageMode::Tail);
+
+    const std::vector<std::int32_t> prompt = {3, 17, 42, 99};
+    udf::core::SamplingParams greedy;
+    greedy.temperature = 0.0f;
+
+    std::vector<std::int32_t> positions(prompt.size());
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        positions[i] = static_cast<std::int32_t>(i);
+    }
+    std::vector<std::int32_t> slots(prompt.size(), 0);
+
+    StepDriver full_driver;
+    full_driver.engine = &full_engine;
+    full_driver.sampling = greedy;
+    std::array<float, kVocab> ref{};
+    const std::int32_t ref_token = full_driver.prefill(prompt, positions, slots, nullptr, 0, &ref);
+    // Metal keeps logits device resident; pull them through the snapshot path.
+    expect(full_session->copy_last_step_logits(ref.data(), kVocab).ok(),
+           "metal tail: full logits snapshot");
+    expect(ref[0] != 0.0f || ref[1] != 0.0f, "metal tail: full logits are non-zero");
+
+    // Head variants: CPU head and Metal head, both feeding a Metal tail.
+    const char* heads[] = {"cpu", "metal"};
+    for (const char* head_kind : heads) {
+        std::unique_ptr<udf::backends::IExecutionSession> head_session;
+        udf::core::HfModelLoader head(opener);
+        expect(head.open(dir.string()).ok(), "metal tail: head loader opens");
+        expect(head.apply_layer_slice({0, kLayers / 2, true, false}).ok(),
+               "metal tail: head slice applies");
+        if (std::strcmp(head_kind, "metal") == 0) {
+            head_session = udf::backends::create_metal_execution_session();
+        } else {
+            head_session = udf::backends::create_cpu_execution_session();
+        }
+        if (!head_session ||
+            !head_session->load_from_safetensors(head.config(), head.weights(), 8).ok()) {
+            std::printf("[skip] metal tail: %s head could not load\n", head_kind);
+            continue;
+        }
+        udf::core::MvpEngine head_engine;
+        expect(head_engine
+                   .initialize(head.config(), head_session->model_weights(), head_session.get(), 8,
+                               1, 64)
+                   .ok(),
+               "metal tail: head engine initialises");
+        head_engine.set_stage_mode(udf::core::MvpEngine::StageMode::Head);
+
+        const std::size_t act_bytes = prompt.size() * kHidden * 2;
+        std::vector<std::uint8_t> head_export(act_bytes, 0);
+
+        udf::core::StepBatchInput head_in{};
+        head_in.token_ids = prompt.data();
+        head_in.positions = positions.data();
+        head_in.token_seq_slots = slots.data();
+        head_in.num_tokens = static_cast<std::uint32_t>(prompt.size());
+        std::int32_t last = static_cast<std::int32_t>(prompt.size()) - 1;
+        head_in.last_token_indices = &last;
+        std::int32_t slot0 = 0;
+        head_in.active_seq_slots = &slot0;
+        head_in.num_seqs = 1;
+        udf::core::StepBatchOutput head_out{};
+        head_out.num_seqs = 1;
+        head_out.stage_activation = head_export.data();
+        head_out.stage_activation_bytes = head_export.size();
+        const auto head_st = head_engine.step(head_in, greedy, head_out);
+        expect(head_st.ok(), "metal tail: head prefill runs");
+
+        udf::core::StepBatchInput tail_in = head_in;
+        tail_in.token_ids = nullptr;
+        tail_in.stage_activation = head_export.data();
+        tail_in.stage_activation_bytes = head_out.stage_activation_bytes;
+        std::int32_t tail_token = 0;
+        udf::core::StepBatchOutput tail_out{};
+        tail_out.sampled_token_ids = &tail_token;
+        tail_out.num_seqs = 1;
+        const auto tail_st = tail_engine.step(tail_in, greedy, tail_out);
+        expect(tail_st.ok(), "metal tail: Metal tail prefill runs");
+        if (!tail_st.ok()) {
+            std::fprintf(stderr, "  metal tail error: %s\n", tail_st.message().c_str());
+            continue;
+        }
+        std::array<float, kVocab> split{};
+        expect(tail_session->copy_last_step_logits(split.data(), kVocab).ok(),
+               "metal tail: tail logits snapshot");
+        const double cos = cosine_similarity(ref.data(), split.data(), kVocab);
+        expect(cos > 0.999, "metal tail: head + Metal tail logits match the Metal full model");
+        expect(tail_token == ref_token, "metal tail: first token identical to the full model");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1303,6 +1434,7 @@ int main() {
     test_backend_int8_alignment(tied_dir);
     test_split_loopback(tied_dir);
     test_cross_backend_split(tied_dir);
+    test_metal_tail(tied_dir);
 
     fs::remove_all(root, ec);
     if (g_failures != 0) {
