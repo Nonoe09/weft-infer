@@ -7,6 +7,12 @@ add_library(weft_cli STATIC
     net_probe.cpp
     cmd_pp.cpp
     cmd_recommend.cpp
+    serve/json_util.cpp
+    serve/http_wire.cpp
+    serve/sse_codec.cpp
+    serve/protocol_openai.cpp
+    serve/serve_options.cpp
+    serve/server_app.cpp
     serve_system_api.cpp
 )
 

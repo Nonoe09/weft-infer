@@ -10,10 +10,9 @@
 #include <cstdint>
 #include <string>
 
-namespace weft {
+#include "serve/http_wire.hpp"
 
-inline constexpr const char* kHtmlContentType = "text/html; charset=utf-8";
-inline constexpr const char* kJsonContentType = "application/json";
+namespace weft {
 
 /// Everything the dashboard renders, assembled by the serve loop.
 struct SystemTelemetry {

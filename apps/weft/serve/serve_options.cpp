@@ -1,0 +1,117 @@
+#include "serve/serve_options.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+
+#include "weft_commands.hpp"
+
+namespace weft {
+
+void print_serve_usage(const char* argv0) {
+    std::cout << "Usage: " << argv0 << " --model <hf_model_dir> [options]\n"
+              << speculative_usage
+              << "  --model <dir>         HuggingFace model directory\n"
+              << "  --served-model-name <n> Model ID reported in /v1/models (default: dir name)\n"
+              << "  --host <ip>           Listen address (default: 127.0.0.1)\n"
+              << "  --port <N>            Listen port (default: 8080)\n"
+              << "  --max-concurrency <N> Max concurrent sequences 1..16 (default: 8)\n"
+              << "  --max-seq-len <N>     Max KV tokens per sequence (default: 2048)\n"
+              << "  --prefill-chunk <N>   Interleaved chunk size (default: 512)\n"
+              << "  --backend <mode>      auto | cpu | metal | cuda (default: auto)\n"
+              << "  --profile <json>      Optional profile.json (auto-probes & caches if omitted)\n"
+              << "  --vram-budget <spec>  Hard GPU/unified memory ceiling (e.g. 6144MiB, 8G)\n"
+              << "  --hetero-mode <mode>  auto | cpu_cold | pcie_only\n"
+              << "  --kv-cache-dir <path> NVMe/SSD Tier-2 cold KV cache directory\n"
+              << "  --ram-kv-budget <spec> Host RAM KV cache ceiling\n"
+              << "  --kv-sparse-offload <m> off | int8\n"
+              << "  --kv-sparse-topk <K>  Mode B cold Top-K block budget (default: 64)\n"
+              << "  --kv-tier0-blocks <N> Cap Tier-0 KV blocks (forces Mode A/B tiering)\n"
+              << "  --threads <N>         Override CPU thread count\n"
+              << "  --no-cuda-graph       Disable bucketed CUDA Graph capture/replay\n"
+              << "  --no-radix-cache      Disable immutable Block=16 Radix prefix tree\n"
+              << "  --help                Show this help message\n";
+}
+
+bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const int spec_arg = parse_speculative_option(i, argc, argv, opts.speculative);
+        if (spec_arg < 0) return false;
+        if (spec_arg > 0) continue;
+        if (arg == "--help" || arg == "-h") { opts.show_help = true; return true; }
+        if (arg == "--no-cuda-graph") { opts.enable_cuda_graphs = false; continue; }
+        if (arg == "--no-radix-cache") { opts.enable_radix_cache = false; continue; }
+        if (arg == "--model" && i + 1 < argc) { opts.model_dir = argv[++i]; continue; }
+        if (arg == "--served-model-name" && i + 1 < argc) {
+            opts.served_model_name = argv[++i];
+            continue;
+        }
+        if (arg == "--host" && i + 1 < argc) { opts.host = argv[++i]; continue; }
+        if (arg == "--port" && i + 1 < argc) {
+            opts.port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        if (arg == "--max-concurrency" && i + 1 < argc) {
+            opts.max_concurrency = std::clamp<std::uint32_t>(
+                static_cast<std::uint32_t>(std::stoul(argv[++i])), 1U, 16U);
+            continue;
+        }
+        if (arg == "--max-seq-len" && i + 1 < argc) {
+            opts.max_seq_len = std::max<std::uint32_t>(
+                64U, static_cast<std::uint32_t>(std::stoul(argv[++i])));
+            continue;
+        }
+        if (arg == "--prefill-chunk" && i + 1 < argc) {
+            opts.prefill_chunk = std::max<std::uint32_t>(
+                16U, static_cast<std::uint32_t>(std::stoul(argv[++i])));
+            continue;
+        }
+        if (arg == "--profile" && i + 1 < argc) { opts.profile_path = argv[++i]; continue; }
+        if (arg == "--backend" && i + 1 < argc) { opts.backend = argv[++i]; continue; }
+        if (arg == "--kv-tier0-blocks" && i + 1 < argc) {
+            opts.kv_tier0_blocks = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            opts.kv_tier0_blocks_set = true;
+            continue;
+        }
+        if (arg == "--threads" && i + 1 < argc) {
+            opts.threads = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        if (arg == "--vram-budget" && i + 1 < argc) {
+            auto r = udf::core::parse_vram_budget_string(argv[++i]);
+            if (!r.ok()) { std::cerr << r.status().message() << "\n"; return false; }
+            opts.vram_budget_bytes = r.value();
+            continue;
+        }
+        if (arg == "--hetero-mode" && i + 1 < argc) {
+            auto r = udf::core::parse_hetero_mode_string(argv[++i]);
+            if (!r.ok()) { std::cerr << r.status().message() << "\n"; return false; }
+            opts.hetero_mode = r.value();
+            continue;
+        }
+        if (arg == "--kv-cache-dir" && i + 1 < argc) { opts.kv_cache_dir = argv[++i]; continue; }
+        if (arg == "--ram-kv-budget" && i + 1 < argc) {
+            auto r = udf::core::parse_vram_budget_string(argv[++i]);
+            if (!r.ok()) { std::cerr << r.status().message() << "\n"; return false; }
+            opts.ram_kv_budget_bytes = r.value();
+            continue;
+        }
+        if (arg == "--kv-sparse-offload" && i + 1 < argc) {
+            auto r = udf::core::parse_kv_sparse_offload_string(argv[++i]);
+            if (!r.ok()) { std::cerr << r.status().message() << "\n"; return false; }
+            opts.kv_sparse_offload = r.value();
+            continue;
+        }
+        if (arg == "--kv-sparse-topk" && i + 1 < argc) {
+            opts.kv_sparse_topk = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        std::cerr << "Unknown or incomplete option: " << arg << "\n";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace weft
