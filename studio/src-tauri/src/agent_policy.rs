@@ -30,6 +30,13 @@ Operating rules:
 - Everything is confined to the workspace. Read-only tools are free; edits and shell commands may require approval.
 - Answer in the user's language, terse and concrete. Cite paths and line numbers.";
 
+pub const PURE_CHAT_SYSTEM: &str = "You are Weft Agent, a concise and helpful assistant in a pure chat session.
+
+Operating rules:
+- No workspace folder is bound, so you have no file, shell or project tools in this turn. Never claim to read, edit or run anything.
+- Answer in the user's language, terse and concrete.
+- If the request needs a repository, say exactly what you would need and ask the user to bind a folder in the workspace bar.";
+
 /// `auto_edit` auto-applies file writes (snapshotted) but still asks for shell commands.
 pub fn needs_approval(mode: PermissionMode, tool: &str) -> bool {
     match mode {
@@ -47,18 +54,28 @@ pub fn max_steps(params_json: &str) -> usize {
         .clamp(1, 64)
 }
 
-pub fn build_system(session: &Session, profile: &Profile, context_len: usize) -> String {    let mut system = if session.system_prompt.trim().is_empty() {
-        DEFAULT_SYSTEM.to_string()
-    } else {
+pub fn build_system(session: &Session, profile: &Profile, context_len: usize) -> String {
+    let pure_chat = session.workspace_root.trim().is_empty();
+    let mut system = if !session.system_prompt.trim().is_empty() {
         session.system_prompt.clone()
+    } else if pure_chat {
+        PURE_CHAT_SYSTEM.to_string()
+    } else {
+        DEFAULT_SYSTEM.to_string()
     };
+    let workspace = if pure_chat { "none (pure chat)" } else { session.workspace_root.as_str() };
     system.push_str(&format!(
-        "\n\nRuntime facts:\n- workspace root: {}\n- permission mode: {} (plan = read-only, ask = approve writes, auto_edit = writes auto-applied)\n- endpoint: {}\n- model: {}\n- context window: {context_len} tokens\n",
-        session.workspace_root,
+        "\n\nRuntime facts:\n- workspace root: {workspace}\n- permission mode: {} (plan = read-only, ask = approve writes, auto_edit = writes auto-applied)\n- endpoint: {}\n- model: {}\n- context window: {context_len} tokens\n",
         session.permission_mode.as_str(),
         profile.base_url,
         session.model,
     ));
+    if pure_chat {
+        system.push_str(
+            "- File, shell and project tools are disabled because no folder is bound. Answer without them.\n",
+        );
+        return system;
+    }
     if session.permission_mode == PermissionMode::Plan {
         system.push_str(
             "- You cannot modify files or run shell commands in this turn. Investigate and propose a concrete patch.\n",

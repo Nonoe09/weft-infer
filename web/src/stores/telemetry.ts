@@ -54,6 +54,12 @@ async function tick(): Promise<void> {
   inflight = new AbortController()
   try {
     const data = await api.telemetry(inflight.signal)
+    // A proxy or an older engine can answer 200 with a different JSON shape. One malformed
+    // sample must never reach the views: an unguarded `data.memory` used to unmount the
+    // whole shell as a blank window.
+    if (!data || typeof data !== 'object' || !data.memory || !data.state) {
+      throw new ApiError(200, 'the endpoint did not return a telemetry payload')
+    }
     telemetryStore.set(() => ({ data, error: '', connected: true, lastAt: Date.now() }))
     await refreshCluster()
     schedule(FAST_MS)

@@ -42,7 +42,7 @@ fn fallback_args(name: &str, text: &str) -> Value {
 
 impl Agent {
     pub(crate) async fn execute_call(        &self,
-        ctx: &ToolCtx,
+        ctx: Option<&ToolCtx>,
         call: &ToolCall,
         mode: PermissionMode,
         session_id: &str,
@@ -53,13 +53,34 @@ impl Agent {
         let args = parse_args(&call.name, &call.arguments);
         let summary = tools::args_summary(&call.name, &args);
 
+        // Pure chat has no workspace: refuse a model-emitted call instead of inventing one.
+        let Some(ctx) = ctx else {
+            let message = format!(
+                "no folder is bound, so `{}` cannot run. File and shell tools are disabled in this chat; answer without tools or bind a folder in the workspace bar.",
+                call.name
+            );
+            self.finish_call(
+                session_id,
+                turn_id,
+                call,
+                "error",
+                "no-workspace",
+                message,
+                None,
+                started,
+            )
+            .await;
+            return;
+        };
+
         // A turn can outlive its session (the user deleted it). Never touch the workspace
         // on behalf of a session row that no longer exists.
         match sessions::get(&self.db, session_id) {
             Ok(Some(_)) => {}
             _ => {
                 self.finish_call(
-                    ctx,
+                    session_id,
+                    turn_id,
                     call,
                     "error",
                     "refused",
@@ -74,7 +95,8 @@ impl Agent {
 
         if !tools::is_known(&call.name) {
             self.finish_call(
-                ctx,
+                session_id,
+                turn_id,
                 call,
                 "error",
                 "refused",
@@ -87,7 +109,8 @@ impl Agent {
         }
         if mode == PermissionMode::Plan && tools::is_mutating(&call.name) {
             self.finish_call(
-                ctx,
+                session_id,
+                turn_id,
                 call,
                 "rejected",
                 "plan",
@@ -111,7 +134,7 @@ impl Agent {
                 let diff = match preview {
                     Ok(diff) => diff,
                     Err(e) => {
-                        self.finish_call(ctx, call, "error", "refused", e, None, started).await;
+                        self.finish_call(session_id, turn_id, call, "error", "refused", e, None, started).await;
                         return;
                     }
                 };
@@ -147,7 +170,8 @@ impl Agent {
                     }
                     Decision::Rejected => {
                         self.finish_call(
-                            ctx,
+                            session_id,
+                            turn_id,
                             call,
                             "rejected",
                             "rejected",
@@ -175,11 +199,12 @@ impl Agent {
                 let diff = outcome.diff.as_ref().map(|d| {
                     json!({ "path": d.path, "diff": d.diff, "added": d.added, "removed": d.removed })
                 });
-                self.record(ctx, call, &args, decision, &outcome.summary, duration, &text, diff, "ok");
+                self.record(session_id, turn_id, call, &args, decision, &outcome.summary, duration, &text, diff, "ok");
             }
             Err(e) => {
                 self.record(
-                    ctx,
+                    session_id,
+                    turn_id,
                     call,
                     &args,
                     decision,
@@ -196,7 +221,8 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
-        ctx: &ToolCtx,
+        session_id: &str,
+        turn_id: &str,
         call: &ToolCall,
         args: &Value,
         decision: &str,
@@ -216,8 +242,8 @@ impl Agent {
         });
         let inserted = messages::insert(
             &self.db,
-            &ctx.session_id,
-            &ctx.turn_id,
+            session_id,
+            turn_id,
             "tool",
             output,
             "",
@@ -232,8 +258,8 @@ impl Agent {
         }
         let audited = audit::record(
             &self.db,
-            &ctx.session_id,
-            &ctx.turn_id,
+            session_id,
+            turn_id,
             &call.name,
             &args_text[..cut],
             decision,
@@ -248,8 +274,8 @@ impl Agent {
         }
         self.emit(json!({
             "type": "tool",
-            "session_id": ctx.session_id,
-            "turn_id": ctx.turn_id,
+            "session_id": session_id,
+            "turn_id": turn_id,
             "tool": {
                 "id": call.id,
                 "name": call.name,
@@ -266,7 +292,8 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     async fn finish_call(
         &self,
-        ctx: &ToolCtx,
+        session_id: &str,
+        turn_id: &str,
         call: &ToolCall,
         status: &str,
         decision: &str,
@@ -275,7 +302,7 @@ impl Agent {
         started: Instant,
     ) {
         let duration = started.elapsed().as_millis() as u64;
-        self.record(ctx, call, &json!({}), decision, &message, duration, &message, diff, status);
+        self.record(session_id, turn_id, call, &json!({}), decision, &message, duration, &message, diff, status);
     }
 }
 

@@ -41,10 +41,10 @@ export function Topbar() {
   }, [])
 
   const history = useMemo(() => (data?.perf_history ?? []).slice(-32).map((p) => p.tok_s), [data])
-  const used = data?.memory.vram_used_mb ?? 0
-  const budget = data?.memory.vram_budget_mb ?? 0
+  const used = data?.memory?.vram_used_mb ?? 0
+  const budget = data?.memory?.vram_budget_mb ?? 0
   const ratio = budget > 0 ? Math.min(1, used / budget) : 0
-  const approximate = data?.fidelity.mode === 'approx'
+  const approximate = data?.fidelity?.mode === 'approx'
   const keyTone = !auth.required ? 'neutral' : auth.hasKey && !auth.rejected ? 'exact' : 'approx'
   const keyTitle = !auth.required
     ? 'No API key required — click to store one anyway'

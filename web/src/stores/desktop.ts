@@ -196,6 +196,19 @@ export async function bindWorkspace(): Promise<void> {
   }
 }
 
+/** Drop the folder: the session becomes pure chat, with file and shell tools disabled. */
+export async function unbindWorkspace(): Promise<void> {
+  const session = desktopStore.get().session
+  if (!session) return
+  try {
+    const next = await desktop.sessions.update(session.id, { workspace_root: '' })
+    patch({ session: next, workspace: null })
+    await refreshSessions()
+  } catch (error) {
+    patch({ error: describe(error) })
+  }
+}
+
 export async function saveProfile(input: ProfileInput): Promise<DesktopProfile | null> {
   try {
     const saved = await desktop.profiles.save(input)
@@ -259,6 +272,10 @@ export async function deleteProfile(id: string): Promise<void> {
 
 export function clearDesktopError(): void {
   patch({ error: '' })
+}
+
+export function setDesktopError(message: string): void {
+  patch({ error: message })
 }
 
 export function setActiveMessages(messages: AgentMessage[]): void {

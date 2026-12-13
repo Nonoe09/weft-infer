@@ -1,5 +1,6 @@
 // Composer for the desktop agent. Enter sends, Shift+Enter is a newline, and the send
-// button becomes Stop while a turn is in flight.
+// button becomes Stop while a turn is in flight. Binding a folder is optional: without one
+// the session is pure chat, so the composer must never be the reason a message cannot go out.
 
 import { Send, Square } from 'lucide-react'
 import { useState } from 'react'
@@ -12,8 +13,9 @@ export function DesktopComposer() {
   const { session } = useStore(desktopStore)
   const { running, status } = useAgent()
   const [text, setText] = useState('')
+  const ready = Boolean(session)
   const bound = Boolean(session?.workspace_root)
-  const disabled = !bound || running
+  const disabled = !ready || running
 
   const submit = (): void => {
     if (disabled || text.trim().length === 0) return
@@ -22,11 +24,13 @@ export function DesktopComposer() {
     void sendPrompt(value)
   }
 
-  const placeholder = !bound
-    ? 'Bind a workspace folder to start'
+  const placeholder = !ready
+    ? 'Open or create a session to start'
     : running
       ? 'Agent is working… (Stop to abort)'
-      : 'Describe the task. Enter to send, Shift+Enter for a newline'
+      : bound
+        ? 'Describe the task. Enter to send, Shift+Enter for a newline'
+        : 'Ask anything. Bind a folder when you want file and shell tools'
 
   return (
     <div className="flex-none border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]">
@@ -37,7 +41,7 @@ export function DesktopComposer() {
             rows={1}
             aria-label="Message the agent"
             placeholder={placeholder}
-            disabled={!bound}
+            disabled={!ready}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {
               // Enter during an IME composition commits the candidate, it does not send.
@@ -64,9 +68,9 @@ export function DesktopComposer() {
             <button
               type="button"
               onClick={submit}
-              disabled={!bound || text.trim().length === 0}
+              disabled={!ready || text.trim().length === 0}
               aria-label="Send prompt"
-              title="Send prompt"
+              title={bound ? 'Send prompt' : 'Send prompt (pure chat: no file access)'}
               className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent)] px-2.5 text-[12px] font-medium text-[var(--text-inverse)] disabled:cursor-not-allowed disabled:opacity-40"
             >
               <Send size={12} strokeWidth={2} />
@@ -84,7 +88,9 @@ export function DesktopComposer() {
               <span>{status}</span>
             </>
           ) : null}
-          <span className="ml-auto">snapshots + audit are on</span>
+          <span className="ml-auto">
+            {bound ? 'snapshots + audit are on' : 'pure chat · no file access'}
+          </span>
         </p>
       </div>
     </div>

@@ -1,14 +1,14 @@
 // Workspace header: bind a folder, choose one of the three permission modes, and inspect
 // the stack summary (git state, build markers, docs) without leaving the chat.
 
-import { FolderOpen, Layers, SlidersHorizontal } from 'lucide-react'
+import { FolderOpen, Layers, SlidersHorizontal, X } from 'lucide-react'
 import { useState } from 'react'
 
 import type { PermissionMode } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
-import { bindWorkspace, desktopStore, setPermission } from '../../stores/desktop'
+import { bindWorkspace, desktopStore, setPermission, unbindWorkspace } from '../../stores/desktop'
 import { SessionParamsDialog } from './SessionParamsDialog'
 
 const MODES: { id: PermissionMode; label: string; hint: string }[] = [
@@ -41,6 +41,18 @@ export function WorkspaceBar() {
           {session.workspace_root ? folderName(session.workspace_root) : 'Bind workspace'}
         </span>
       </Button>
+
+      {session.workspace_root ? (
+        <button
+          type="button"
+          onClick={() => void unbindWorkspace()}
+          title="Unbind the folder and continue in pure chat (file and shell tools off)"
+          aria-label="Unbind workspace"
+          className="inline-flex h-6 w-6 flex-none items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+        >
+          <X size={12} strokeWidth={1.5} />
+        </button>
+      ) : null}
 
       <span className="h-4 w-px flex-none bg-[var(--border-subtle)]" />
 

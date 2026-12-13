@@ -63,24 +63,26 @@ export function App() {
 
   return (
     <div className="flex h-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <Rail />
-      <div className="flex min-w-0 flex-1 flex-col">
-        <Topbar />
-        <div className="flex min-h-0 flex-1">
-          <main className="min-h-0 min-w-0 flex-1">
-            <ErrorBoundary resetKey={view}>
-              {view === 'workspace' ? (
-                caps.isDesktop ? <DesktopWorkspace /> : <WorkspaceView />
-              ) : null}
-              {view === 'models' ? <ModelsView /> : null}
-              {view === 'cluster' ? <ClusterView /> : null}
-              {view === 'connect' ? <ConnectView /> : null}
-              {view === 'monitor' ? <MonitorView /> : null}
-            </ErrorBoundary>
-          </main>
-          <PreviewDrawer />
+      <ErrorBoundary resetKey={view}>
+        <Rail />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <Topbar />
+          <div className="flex min-h-0 flex-1">
+            <main className="min-h-0 min-w-0 flex-1">
+              <ErrorBoundary resetKey={view}>
+                {view === 'workspace' ? (
+                  caps.isDesktop ? <DesktopWorkspace /> : <WorkspaceView />
+                ) : null}
+                {view === 'models' ? <ModelsView /> : null}
+                {view === 'cluster' ? <ClusterView /> : null}
+                {view === 'connect' ? <ConnectView /> : null}
+                {view === 'monitor' ? <MonitorView /> : null}
+              </ErrorBoundary>
+            </main>
+            <PreviewDrawer />
+          </div>
         </div>
-      </div>
+      </ErrorBoundary>
       <Toasts />
       {!caps.isDesktop ? <AuthModal /> : null}
       <ApprovalModal request={approval} />

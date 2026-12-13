@@ -5,6 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark light" />
     <script>
+      // Capture boot failures before the app bundle runs: a React crash otherwise leaves an
+      // empty #root with nothing in the UI or the console to explain it.
+      window.__weftBootErrors = []
+      window.addEventListener('error', function (event) {
+        window.__weftBootErrors.push(String((event && (event.message || event.error)) || 'error'))
+      })
+      window.addEventListener('unhandledrejection', function (event) {
+        window.__weftBootErrors.push('rejection: ' + String((event && event.reason) || 'unknown'))
+      })
       // Apply the stored theme before first paint; main.tsx keeps it in sync afterwards.
       try {
         if (localStorage.getItem('weft.console.theme') === 'light') {

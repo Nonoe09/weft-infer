@@ -1,7 +1,7 @@
 build/
 cmake-build-*/
 out/
-models/
+/models/
 .DS_Store
 *.o
 *.a

@@ -103,11 +103,9 @@ impl Agent {
         if prompt.trim().is_empty() {
             return Err("empty prompt".into());
         }
-        if session.workspace_root.trim().is_empty() {
-            return Err("no workspace bound: pick a folder in the workspace bar first".into());
-        }
-        let workspace = Workspace::open(&session.workspace_root).map_err(|e| format!("workspace: {e}"))?;
         let profile = self.profile_for(&session)?;
+        // Resolve the model before anything workspace-dependent: an empty `session.model`
+        // is the normal state after `session_create`, and pure chat must still work.
         if session.model.trim().is_empty() {
             let (ids, _) = llm::models(&profile.base_url, &profile.api_key).await?;
             session.model = ids.first().cloned().unwrap_or_default();
@@ -121,6 +119,17 @@ impl Agent {
             );
         }
 
+        // A session without a folder is pure chat: no tools are offered and the loop never
+        // touches the filesystem. Binding a folder is optional, not a send precondition.
+        let workspace = if session.workspace_root.trim().is_empty() {
+            None
+        } else {
+            Some(
+                Workspace::open(&session.workspace_root)
+                    .map_err(|e| format!("workspace: {e}"))?,
+            )
+        };
+
         let Some(_turn_guard) = self.runtime.start_turn(session_id) else {
             return Err("a turn is already running for this session".into());
         };
@@ -133,15 +142,15 @@ impl Agent {
         let context_len = self.context_window(&profile, &session.model).await;
         let mut system = build_system(&session, &profile, context_len);
         let todos = Arc::new(Mutex::new(self.runtime.todos(session_id)));
-        let ctx = ToolCtx {
-            workspace: workspace.clone(),
+        let ctx = workspace.map(|workspace| ToolCtx {
+            workspace,
             mode: session.permission_mode,
             session_id: session_id.to_string(),
             turn_id: turn_id.to_string(),
             todos: todos.clone(),
             db: self.db.clone(),
             abort: abort.clone(),
-        };
+        });
 
         let user_turns: i64 = self
             .db
@@ -154,8 +163,10 @@ impl Agent {
             })
             .unwrap_or(1);
         if user_turns <= 1 {
-            if let Ok(outcome) = tools::project::project_context(&ctx).await {
-                system.push_str(&format!("\n\n--- auto-injected project context ---\n{}", outcome.output));
+            if let Some(ctx) = ctx.as_ref() {
+                if let Ok(outcome) = tools::project::project_context(ctx).await {
+                    system.push_str(&format!("\n\n--- auto-injected project context ---\n{}", outcome.output));
+                }
             }
         }
 
@@ -165,7 +176,13 @@ impl Agent {
         let configured_max = settings.max_tokens.unwrap_or(4096).clamp(64, 32_768);
         let mut compressed = false;
         let mut steps = 0usize;
-        let tool_schemas = tools::specs(session.permission_mode);
+        // Pure chat sends an empty tool list: the model cannot ask for a tool it was not
+        // offered, and a stray call is refused in `execute_call` anyway.
+        let tool_schemas = if ctx.is_some() {
+            tools::specs(session.permission_mode)
+        } else {
+            Vec::new()
+        };
 
         while steps < steps_limit {
             if abort.load(Ordering::SeqCst) {
@@ -246,8 +263,15 @@ impl Agent {
                 if abort.load(Ordering::SeqCst) {
                     return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
                 }
-                self.execute_call(&ctx, &call, session.permission_mode, session_id, turn_id, &abort)
-                    .await;
+                self.execute_call(
+                    ctx.as_ref(),
+                    &call,
+                    session.permission_mode,
+                    session_id,
+                    turn_id,
+                    &abort,
+                )
+                .await;
                 self.sync_todos(session_id, &todos);
             }
         }

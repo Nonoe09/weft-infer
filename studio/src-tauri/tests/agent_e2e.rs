@@ -212,3 +212,61 @@ async fn output_budget_shrinks_with_the_context_window() {
         "a 1024-token window cannot afford a 4096-token reply (got {max_tokens})"
     );
 }
+
+// ---------------------------------------------------------------- pure chat (no folder)
+
+#[tokio::test]
+async fn pure_chat_sends_no_tools_and_persists_the_reply() {
+    let mut h = Harness::chat("mock-7b").await;
+    h.engine.push(text_script("pong"));
+
+    let events = h.run("Reply with the single word: pong", Auto::Approve).await;
+    assert_eq!(Harness::status(&events), "done");
+
+    // The transcript is the source of truth the UI reloads after `turn_end`.
+    let msgs = messages::list(&h.db, &h.session_id).unwrap();
+    let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, vec!["user", "assistant"]);
+    assert_eq!(msgs[1].content, "pong");
+
+    // Pure chat must not advertise file or shell tools at all.
+    let request = h.engine.last_request().expect("the model was called");
+    let tools = request["tools"].as_array().cloned().unwrap_or_default();
+    assert!(tools.is_empty(), "pure chat offered tools: {tools:?}");
+    let system = request["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(system.contains("pure chat"), "missing pure-chat system note: {system}");
+}
+
+#[tokio::test]
+async fn empty_model_falls_back_to_the_loaded_model() {
+    let mut h = Harness::chat("").await;
+    h.engine.push(text_script("pong"));
+
+    let events = h.run("hi", Auto::Approve).await;
+    assert_eq!(Harness::status(&events), "done");
+
+    let stored = sessions::get(&h.db, &h.session_id).unwrap().unwrap();
+    assert_eq!(stored.model, "mock-7b", "the resolved model must be persisted");
+    let request = h.engine.last_request().expect("the model was called");
+    assert_eq!(request["model"], "mock-7b");
+}
+
+#[tokio::test]
+async fn a_tool_call_without_a_workspace_is_refused_not_executed() {
+    let mut h = Harness::chat("mock-7b").await;
+    h.engine.push(tool_script("c1", "read_file", json!({"path": "secret.txt"})));
+    h.engine.push(text_script("I cannot read files without a workspace."));
+
+    let events = h.run("read secret.txt", Auto::Approve).await;
+    assert_eq!(Harness::status(&events), "done");
+
+    let tools = Harness::tools(&events);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["status"], "error");
+    assert_eq!(tools[0]["decision"], "no-workspace");
+
+    // The refusal is a real tool message, so the model can recover instead of retrying.
+    let msgs = messages::list(&h.db, &h.session_id).unwrap();
+    assert!(msgs.iter().any(|m| m.role == "tool" && m.content.contains("no folder is bound")));
+    assert!(!msgs.iter().any(|m| m.content.contains("secret.txt") && m.role == "assistant" && m.content.contains("contents")));
+}

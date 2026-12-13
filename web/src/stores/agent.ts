@@ -17,6 +17,7 @@ import {
   desktopStore,
   reloadActive,
   setActiveMessages,
+  setDesktopError,
   updateActiveSession,
 } from './desktop'
 
@@ -122,12 +123,19 @@ function onEvent(event: AgentEvent): void {
 export async function attachAgent(): Promise<void> {
   if (!caps.isDesktop || attached) return
   attached = true
-  await listenHost<AgentEvent>('agent:event', onEvent)
-  await listenHost<{ session_id?: string; todos?: TodoItem[] }>('agent:todos', (payload) => {
-    if (payload?.session_id && Array.isArray(payload.todos)) {
-      setFor(payload.session_id, (state) => ({ ...state, todos: payload.todos ?? [] }))
-    }
-  })
+  try {
+    await listenHost<AgentEvent>('agent:event', onEvent)
+    await listenHost<{ session_id?: string; todos?: TodoItem[] }>('agent:todos', (payload) => {
+      if (payload?.session_id && Array.isArray(payload.todos)) {
+        setFor(payload.session_id, (state) => ({ ...state, todos: payload.todos ?? [] }))
+      }
+    })
+  } catch (error) {
+    // Never leave a dead event bridge silent: the UI would run turns into the void.
+    attached = false
+    setDesktopError(describe(error))
+    return
+  }
   window.addEventListener('weft:profile-switched', () => resetAllAgentViews())
 }
 

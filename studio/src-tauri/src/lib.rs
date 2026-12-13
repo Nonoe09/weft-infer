@@ -7,10 +7,13 @@ pub mod agent_tools;
 pub mod approval;
 pub mod commands;
 pub mod context;
+#[cfg(test)]
+mod contract_tests;
 pub mod db;
 pub mod llm;
 pub mod models;
 pub mod proxy;
+pub mod qa;
 pub mod runtime;
 pub mod sandbox;
 pub mod tools;
@@ -29,7 +32,14 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            let db = db::Db::open(&dir.join("weft-studio.db"))?;
+            // Tests point this at a scratch file so a QA run never touches the real store.
+            let db_path = std::env::var_os("WEFT_STUDIO_DB")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| dir.join("weft-studio.db"));
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let db = db::Db::open(&db_path)?;
             db.seed_default_profile()?;
             app.manage(AppState {
                 db: Arc::new(db),
@@ -37,6 +47,7 @@ pub fn run() {
                 approvals: Arc::new(approval::Approvals::new()),
                 http: llm::http(),
             });
+            qa::maybe_start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -64,6 +75,7 @@ pub fn run() {
             commands::agent_todos,
             commands::agent_revert_turn,
             commands::agent_pending_approvals,
+            qa::qa_log,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Weft Studio");

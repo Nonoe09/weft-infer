@@ -309,6 +309,42 @@ impl Harness {
         }
     }
 
+    /// A session with no folder bound, and optionally no model: exactly the state
+    /// `session_create` leaves behind. This used to hard-error before the first token.
+    pub async fn chat(model: &str) -> Self {
+        let engine = MockEngine::start(8192).await;
+        let db = Arc::new(Db::memory().unwrap());
+        let profile = profiles::upsert(
+            &db,
+            &ProfileInput {
+                id: None,
+                name: "mock".into(),
+                base_url: engine.base_url.clone(),
+                api_key: Some("sk-mock".into()),
+            },
+        )
+        .unwrap();
+        let session = sessions::create(&db, &profile.id, model).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "weft-agent-chat-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            engine,
+            db,
+            runtime: Arc::new(SessionRuntime::default()),
+            approvals: Arc::new(Approvals::new()),
+            session_id: session.id,
+            dir,
+            tx,
+            rx,
+            turn: 0,
+            context_length: 8192,
+        }
+    }
+
     pub fn insert_message(&self, role: &str, content: &str) {
         weft_studio_lib::db::messages::insert(
             &self.db,

@@ -31,11 +31,15 @@ interface TauriGlobal {
   }
 }
 
+interface TauriInternals {
+  invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
+}
+
 declare global {
   interface Window {
     __WEFT_API_BASE__?: string
     __TAURI__?: TauriGlobal
-    __TAURI_INTERNALS__?: unknown
+    __TAURI_INTERNALS__?: TauriInternals
   }
 }
 
@@ -86,16 +90,30 @@ export function absoluteUrl(path: string): string {
 /** Rejects (never throws) outside the desktop shell, so browser code paths stay calm. */
 export function invokeHost<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const api = host()?.core?.invoke
-  if (!api) {
-    return Promise.reject(new Error(`native command "${cmd}" needs the desktop shell`))
+  if (api) return api(cmd, args ?? {}).then((value) => value as T)
+  // The IPC bridge exists even when the global API bundle was not injected
+  // (`withGlobalTauri` off); its `invoke` takes the same two arguments, so use it instead
+  // of rejecting a command the shell can actually run.
+  const internals = typeof window === 'undefined' ? undefined : window.__TAURI_INTERNALS__
+  const raw = internals?.invoke
+  if (internals && typeof raw === 'function') {
+    return raw.call(internals, cmd, args ?? {}).then((value) => value as T)
   }
-  return api(cmd, args ?? {}).then((value) => value as T)
+  return Promise.reject(new Error(`native command "${cmd}" needs the desktop shell`))
 }
 
-/** Returns an unlisten function; a no-op in the browser. */
+/**
+ * Returns an unlisten function; a no-op in the browser. In the desktop shell a missing
+ * event bridge is an error, never a silent no-op: without it a turn would run and stream
+ * into nothing, leaving the UI stuck on "working…" with no explanation.
+ */
 export async function listenHost<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
   const api = host()?.event?.listen
-  if (!api) return () => undefined
-  const unlisten = await api(event, (frame) => handler(frame.payload as T))
-  return unlisten
+  if (!api) {
+    if (isDesktopShell()) {
+      throw new Error(`the desktop event bridge is unavailable, so "${event}" cannot arrive`)
+    }
+    return () => undefined
+  }
+  return api(event, (frame) => handler(frame.payload as T))
 }

@@ -67,9 +67,9 @@ export function MonitorView() {
     )
   }
 
-  const used = data.memory.vram_used_mb
-  const budget = data.memory.vram_budget_mb
-  const active = Math.min(data.memory.active_step_mb, used)
+  const used = data.memory?.vram_used_mb ?? 0
+  const budget = data.memory?.vram_budget_mb ?? 0
+  const active = Math.min(data.memory?.active_step_mb ?? 0, used)
   const other = Math.max(0, used - active)
   const free = Math.max(0, budget - used)
   const arena = budget || used || 1

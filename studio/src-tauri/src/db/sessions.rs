@@ -76,7 +76,8 @@ pub fn delete(db: &Db, id: &str) -> rusqlite::Result<()> {
     })
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionPatch {
     pub title: Option<String>,
     pub profile_id: Option<String>,

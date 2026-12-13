@@ -104,7 +104,7 @@ export function DesktopChat() {
     setNote(`turn ${turnId.slice(-6)}: ${parts.join(' · ')}`)
   }
 
-  if (visible.length === 0 && !liveVisible) {
+  if (visible.length === 0 && !liveVisible && !agent.error) {
     return (
       <div className="scroll-y min-h-0 flex-1 p-6">
         <div className="mx-auto mt-10 max-w-[560px] text-center">
@@ -112,7 +112,7 @@ export function DesktopChat() {
           <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-tertiary)]">
             {session?.workspace_root
               ? 'The agent starts by reading the project context, then edits surgically and verifies with real commands. Every write is snapshotted per turn.'
-              : 'Bind a workspace folder in the bar above. The agent can only read and write inside it.'}
+              : 'Ask anything: this session is pure chat. Bind a folder in the bar above when you want the agent to read, edit and run code.'}
           </p>
         </div>
       </div>
