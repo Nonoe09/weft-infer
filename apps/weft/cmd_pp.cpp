@@ -30,6 +30,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "udf/backends/execution_context.hpp"
@@ -39,6 +40,7 @@
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/pp_ledger.hpp"
 #include "udf/core/pp_negotiation.hpp"
+#include "udf/core/pp_recovery.hpp"
 #include "udf/core/roofline.hpp"
 #include "udf/core/sampler.hpp"
 #include "udf/core/stage_contract_io.hpp"
@@ -105,6 +107,10 @@ struct PpOptions {
     std::uint32_t concurrency = 1;
     WirePref wire_pref = WirePref::Auto;
 
+    bool allow_reconnect = false;
+    std::uint32_t recv_timeout_ms = 120000;
+    std::uint32_t reconnect_wait_ms = 60000;
+
     std::uint32_t max_tokens = 64;
     std::uint32_t max_seq_len = 2048;
     std::uint32_t max_batch_tokens = 256;
@@ -133,6 +139,8 @@ void print_pp_usage(const char* argv0) {
         << "  --backend <mode>        auto | cpu | metal | cuda (default: auto)\n"
         << "  --profile <json>        Optional profile.json for the backend planner\n"
         << "  --concurrency <N>       Independent sequences kept in flight: 1|4|8 (default: 1)\n"
+        << "  --pp-allow-reconnect    Keep the transcript and wait for a fresh epoch\n"
+        << "  --recv-timeout-ms <N>   Idle timeout before a stage counts as dead (default: 120000)\n"
         << "  --wire-codec <mode>     auto | fp16 | int8 (default: auto)\n"
         << "  --max-seq-len <N>       KV capacity per sequence (default: 2048)\n"
         << "  --max-batch-tokens <N>  Activation scratch capacity per step (default: 256)\n"
@@ -243,6 +251,8 @@ bool parse_pp_cli(int argc, char** argv, PpOptions& o) {
             }
             continue;
         }
+        if (a == "--pp-allow-reconnect") { o.allow_reconnect = true; continue; }
+        if (a == "--recv-timeout-ms") { const char* v = need("--recv-timeout-ms"); if (!v) return false; o.recv_timeout_ms = static_cast<std::uint32_t>(std::stoul(v)); continue; }
         if (a == "--wire-codec") {
             const char* v = need("--wire-codec");
             if (!v) return false;
@@ -538,10 +548,10 @@ struct StageRuntime {
 bool load_stage(const PpOptions& o, ModelInfo& mi, std::uint32_t split,
                 udf::core::StageRole role, StageRuntime& rt) {
     udf::core::LayerSliceSpec slice;
-    slice.stage_begin = role == udf::core::StageRole::Head ? 0U : split;
+    slice.stage_begin = role == udf::core::StageRole::Head ? 0U : (role == udf::core::StageRole::Local ? 0U : split);
     slice.stage_end = role == udf::core::StageRole::Head ? split : mi.total_layers;
-    slice.load_embed = role == udf::core::StageRole::Head;
-    slice.load_lm_head = role == udf::core::StageRole::Tail;
+    slice.load_embed = role != udf::core::StageRole::Tail;
+    slice.load_lm_head = role != udf::core::StageRole::Head;
     if (auto st = mi.loader.apply_layer_slice(slice); !st.ok()) {
         std::cerr << "Failed to apply layer slice: " << st.message() << "\n";
         return false;
@@ -567,16 +577,21 @@ bool load_stage(const PpOptions& o, ModelInfo& mi, std::uint32_t split,
         std::cerr << "Failed to initialize MvpEngine: " << st.message() << "\n";
         return false;
     }
-    rt.engine.set_stage_mode(role == udf::core::StageRole::Head
-                                 ? udf::core::MvpEngine::StageMode::Head
-                                 : udf::core::MvpEngine::StageMode::Tail);
+    rt.engine.set_stage_mode(
+        role == udf::core::StageRole::Head
+            ? udf::core::MvpEngine::StageMode::Head
+            : (role == udf::core::StageRole::Tail ? udf::core::MvpEngine::StageMode::Tail
+                                                  : udf::core::MvpEngine::StageMode::Full));
     rt.supports_int8 = rt.session->supports_int8_codec();
     rt.contract = mi.base;
     rt.contract.stage_begin = slice.stage_begin;
     rt.contract.stage_end = slice.stage_end;
 
     const auto stats = rt.session->weight_stats();
-    std::cerr << "[pp] role=" << (role == udf::core::StageRole::Head ? "head" : "tail")
+    std::cerr << "[pp] role="
+              << (role == udf::core::StageRole::Head
+                      ? "head"
+                      : (role == udf::core::StageRole::Tail ? "tail" : "local"))
               << " backend=" << rt.backend_name << " layers=[" << rt.contract.stage_begin << ","
               << rt.contract.stage_end << ") of " << mi.total_layers
               << " hidden=" << rt.cfg.hidden_size << " resident_mb="
@@ -743,6 +758,46 @@ bool handshake_tail(udf::pal::IAsyncTransport& t, const udf::core::Psk& psk, Mod
     return true;
 }
 
+udf::core::PpSignal signal_from_io(udf::pal::IoStatus status) {
+    switch (status) {
+        case udf::pal::IoStatus::Ok: return udf::core::PpSignal::Ok;
+        case udf::pal::IoStatus::Timeout: return udf::core::PpSignal::Timeout;
+        case udf::pal::IoStatus::Closed: return udf::core::PpSignal::Closed;
+        case udf::pal::IoStatus::Truncated: return udf::core::PpSignal::Truncated;
+        case udf::pal::IoStatus::Malformed: return udf::core::PpSignal::Malformed;
+        default: return udf::core::PpSignal::Other;
+    }
+}
+
+// Full-model footprint for the post-fault capacity decision: packed weights from
+// the checkpoint metadata plus the exact KV/scratch the engine will allocate.
+struct CapacityEstimate {
+    std::uint64_t weights = 0;
+    std::uint64_t kv = 0;
+    std::uint64_t scratch = 0;
+    std::uint64_t total = 0;
+};
+
+bool estimate_full_model(const PpOptions& o, CapacityEstimate& est) {
+    auto opener = [](const std::string& path)
+        -> udf::core::Result<std::unique_ptr<udf::core::IByteRegion>> {
+        auto r = udf::pal::open_mapped_file_ro(path);
+        if (!r.ok()) return r.status();
+        return std::unique_ptr<udf::core::IByteRegion>(std::move(r.value()));
+    };
+    udf::core::HfModelLoader loader(opener);
+    if (!loader.open(o.model_dir).ok()) return false;
+    for (const auto& t : loader.weights().list_tensors()) est.weights += t.byte_size;
+    const auto& cfg = loader.config();
+    auto sp = udf::core::ActivationScratchpadPlan::build(
+        cfg, std::max(o.max_batch_tokens, 8U), std::max(o.concurrency, 8U), 2);
+    if (sp.ok()) est.scratch = sp.value().total_bytes;
+    auto kv = udf::core::PagedKvPoolPlan::build(cfg, o.max_seq_len, o.concurrency, 0, 2);
+    if (kv.ok()) est.kv = kv.value().total_kv_bytes;
+    est.total = est.weights + est.scratch + est.kv;
+    return true;
+}
+
 bool send_fin(udf::pal::IAsyncTransport& t, const udf::core::Psk& psk, std::uint32_t seq) {
     udf::core::WeftFrameHeader base{};
     base.flags = 1U;
@@ -750,225 +805,260 @@ bool send_fin(udf::pal::IAsyncTransport& t, const udf::core::Psk& psk, std::uint
 }
 
 int run_tail(const PpOptions& o, const udf::core::Psk& psk) {
-    ModelInfo mi(nullptr);
-    if (!open_model(o, mi)) return 1;
-    const std::string backend = planned_backend(o);
-    const std::string profile_path = resolve_or_auto_profile(o.profile_path, true);
-    const std::string node_id = o.node_id.empty() ? ("tail-" + backend) : o.node_id;
-    const udf::core::PpNodeProfile self = build_local_profile(o, mi, backend, node_id, profile_path);
+    for (;;) {
+        ModelInfo mi(nullptr);
+        if (!open_model(o, mi)) return 1;
+        const std::string backend = planned_backend(o);
+        const std::string profile_path = resolve_or_auto_profile(o.profile_path, true);
+        const std::string node_id = o.node_id.empty() ? ("tail-" + backend) : o.node_id;
+        const udf::core::PpNodeProfile self =
+            build_local_profile(o, mi, backend, node_id, profile_path);
 
-    std::string err;
-    auto listener = udf::pal::create_async_listener(o.bind_host, static_cast<std::uint16_t>(o.port),
-                                                   err);
-    if (!listener.ok()) {
-        std::cerr << "listen failed: " << err << " (" << listener.status().message() << ")\n";
-        return 1;
-    }
-    std::cerr << "[pp] tail listening on " << o.bind_host << ":" << o.port << " (psk "
-              << psk.size() << " bytes, concurrency " << o.concurrency << ")\n";
-    auto t = std::move(listener.value());
-    if (!t->accept(udf::pal::Deadline::never()).ok()) {
-        std::cerr << "accept failed\n";
-        return 1;
-    }
-    SplitPlan plan;
-    udf::core::PpNodeProfile head{};
-    udf::core::PpLinkProfile link{};
-    if (!handshake_tail(*t, psk, mi, self, plan, head, link, err)) {
-        std::cerr << "stage handshake failed: " << err << "\n";
-        return 1;
-    }
-    std::cerr << "[pp] handshake ok: split=" << plan.split << " peer=" << head.node_id
-              << " planner_decode_ms=" << plan.costs.decode_ms_per_token
-              << " stage_bytes=" << plan.costs.stage0_bytes << "/" << plan.costs.stage1_bytes
-              << "\n";
-
-    StageRuntime rt;
-    if (!load_stage(o, mi, plan.split, udf::core::StageRole::Tail, rt)) return 1;
-
-    // Tell the head the stage is warm before it starts timing. Without this the
-    // first send would block on our weight upload and pollute TTFT.
-    {
-        udf::core::WeftFrameHeader ready_base{};
-        if (!send_message(*t, psk, udf::core::FrameType::Control, 1, 2, ready_base, nullptr, 0)) {
-            std::cerr << "failed to announce readiness\n";
+        std::string err;
+        auto listener = udf::pal::create_async_listener(
+            o.bind_host, static_cast<std::uint16_t>(o.port), err);
+        if (!listener.ok()) {
+            std::cerr << "listen failed: " << err << " (" << listener.status().message() << ")\n";
             return 1;
         }
-    }
-
-    const std::uint32_t hidden = rt.cfg.hidden_size;
-    const std::uint32_t capacity = std::max(o.max_batch_tokens, 8U);
-    std::vector<std::int32_t> positions(o.max_seq_len);
-    std::vector<std::int32_t> slots(capacity, 0);
-    udf::core::SamplingParams sampling;
-    sampling.temperature = o.temperature;
-    sampling.top_k = o.top_k;
-    sampling.top_p = o.top_p;
-    sampling.repetition_penalty = o.rep_penalty;
-    sampling.seed = o.seed;
-
-    const std::uint32_t frame_budget = o.max_tokens + 16U;
-    std::vector<std::uint32_t> next_mb(o.concurrency, 0U);
-    udf::core::ReplayGuard guard;
-    Received rx;
-    std::vector<std::uint8_t> reply(8);
-    std::vector<std::uint8_t> reply_frame(4 + udf::core::kFrameHeaderBytes + reply.size());
-    std::uint32_t accepted = 0;
-    std::uint32_t seq = 2;
-    std::uint64_t bytes_in = 0;
-    std::uint64_t fp16_frames = 0;
-    std::uint64_t int8_frames = 0;
-    bool dumped = false;
-
-    while (true) {
-        if (!recv_checked(*t, psk, rx, 120000, err)) {
-            std::cerr << "recv failed: " << err << "\n";
+        std::cerr << "[pp] tail listening on " << o.bind_host << ":" << o.port << " (psk "
+                  << psk.size() << " bytes, concurrency " << o.concurrency << ")\n";
+        auto t = std::move(listener.value());
+        if (!t->accept(udf::pal::Deadline::never()).ok()) {
+            std::cerr << "accept failed\n";
             return 1;
         }
-        if (guard.observe(rx.header.session_epoch, rx.header.seq_generation) !=
-            udf::core::FrameReject::Ok) {
-            std::cerr << "replayed or stale frame\n";
+        SplitPlan plan;
+        udf::core::PpNodeProfile head{};
+        udf::core::PpLinkProfile link{};
+        if (!handshake_tail(*t, psk, mi, self, plan, head, link, err)) {
+            std::cerr << "stage handshake failed: " << err << "\n";
             return 1;
         }
-        if (rx.header.frame_type == udf::core::FrameType::Control) {
-            if ((rx.header.flags & 1U) != 0U) {
-                send_fin(*t, psk, ++seq);
+        std::cerr << "[pp] handshake ok: split=" << plan.split << " peer=" << head.node_id
+                  << " planner_decode_ms=" << plan.costs.decode_ms_per_token
+                  << " stage_bytes=" << plan.costs.stage0_bytes << "/" << plan.costs.stage1_bytes
+                  << "\n";
+
+        StageRuntime rt;
+        if (!load_stage(o, mi, plan.split, udf::core::StageRole::Tail, rt)) return 1;
+
+        // Tell the head the stage is warm before it starts timing. Without this the
+        // first send would block on our weight upload and pollute TTFT.
+        {
+            udf::core::WeftFrameHeader ready_base{};
+            if (!send_message(*t, psk, udf::core::FrameType::Control, 1, 2, ready_base, nullptr,
+                              0)) {
+                std::cerr << "failed to announce readiness\n";
+                return 1;
+            }
+        }
+
+        const std::uint32_t hidden = rt.cfg.hidden_size;
+        const std::uint32_t capacity = std::max(o.max_batch_tokens, 8U);
+        std::vector<std::int32_t> positions(o.max_seq_len);
+        std::vector<std::int32_t> slots(capacity, 0);
+        udf::core::SamplingParams sampling;
+        sampling.temperature = o.temperature;
+        sampling.top_k = o.top_k;
+        sampling.top_p = o.top_p;
+        sampling.repetition_penalty = o.rep_penalty;
+        sampling.seed = o.seed;
+
+        const std::uint32_t frame_budget = o.max_tokens + 16U;
+        std::vector<std::uint32_t> next_mb(o.concurrency, 0U);
+        udf::core::ReplayGuard guard;
+        Received rx;
+        // token + tail_ms + the sampler state after this draw, so a degraded head
+        // can resume the exact random stream (RFC-005 §7.1).
+        std::vector<std::uint8_t> reply(16);
+        std::vector<std::uint8_t> reply_frame(4 + udf::core::kFrameHeaderBytes + reply.size());
+        std::uint32_t accepted = 0;
+        std::uint32_t seq = 2;
+        std::uint32_t epoch = 1;
+        std::uint64_t bytes_in = 0;
+        std::uint64_t fp16_frames = 0;
+        std::uint64_t int8_frames = 0;
+        bool dumped = false;
+        int rc = 0;
+
+        while (true) {
+            if (!recv_checked(*t, psk, rx, o.recv_timeout_ms, err)) {
+                std::cerr << "[pp] tail fault: " << err << "\n";
+                rc = 1;
                 break;
             }
-            std::cerr << "unexpected control frame\n";
-            return 1;
-        }
-        const std::uint32_t rows = rx.header.rows;
-        const std::uint32_t req = rx.header.request_id;
-        if (req >= o.concurrency) {
-            std::cerr << "request id " << req << " exceeds --concurrency\n";
-            return 1;
-        }
-        if (rx.header.microbatch_id != next_mb[req]) {
-            std::cerr << "out-of-order microbatch " << rx.header.microbatch_id << " for request "
-                      << req << " (expected " << next_mb[req] << ")\n";
-            return 1;
-        }
-        if (rows == 0U || rows > capacity) {
-            std::cerr << "activation rows " << rows << " exceed capacity " << capacity << "\n";
-            return 1;
-        }
-        const bool int8 = rx.header.codec == udf::core::FrameCodec::Int8;
-        const std::size_t expect_bytes =
-            int8 ? static_cast<std::size_t>(rows) * (hidden + 2U)
-                 : static_cast<std::size_t>(rows) * hidden * sizeof(std::uint16_t);
-        if (rx.header.cols != hidden || rx.header.payload_bytes != expect_bytes ||
-            rx.payload == nullptr) {
-            std::cerr << "malformed activation frame (codec=" << static_cast<int>(rx.header.codec)
-                      << " bytes=" << rx.header.payload_bytes << " expected=" << expect_bytes
-                      << ")\n";
-            return 1;
-        }
-        if (accepted >= frame_budget) {
-            std::cerr << "activation budget exhausted (--max-tokens " << o.max_tokens << ")\n";
-            return 1;
-        }
-        if (rx.header.model_digest != rt.contract.model_digest) {
-            std::cerr << "activation frame carries a different model digest\n";
-            return 1;
-        }
-        const std::uint32_t base_pos = rx.header.token_begin;
-        if (base_pos + rows > o.max_seq_len) {
-            std::cerr << "activating rows beyond the position capacity\n";
-            return 1;
-        }
-        for (std::uint32_t i = 0; i < rows; ++i) {
-            positions[i] = static_cast<std::int32_t>(base_pos + i);
-            slots[i] = static_cast<std::int32_t>(req);
-        }
-        std::int32_t last_idx = static_cast<std::int32_t>(rows - 1);
-        const std::int32_t active_slot = static_cast<std::int32_t>(req);
-
-        udf::core::StepBatchInput in{};
-        in.positions = positions.data();
-        in.token_seq_slots = slots.data();
-        in.num_tokens = rows;
-        in.last_token_indices = &last_idx;
-        in.active_seq_slots = &active_slot;
-        in.num_seqs = 1;
-        in.stage_activation = const_cast<std::uint8_t*>(rx.payload);
-        in.stage_activation_bytes = rx.header.payload_bytes;
-
-        std::int32_t token = 0;
-        udf::core::StepBatchOutput out{};
-        out.sampled_token_ids = &token;
-        out.num_seqs = 1;
-        rt.engine.set_stage_activation_codec(
-            int8 ? udf::core::MvpEngine::StageActivationCodec::Int8
-                 : udf::core::MvpEngine::StageActivationCodec::Fp16);
-        const auto t0 = Clock::now();
-        if (auto st = rt.engine.step(in, sampling, out); !st.ok()) {
-            std::cerr << "tail step failed: " << st.message() << "\n";
-            return 1;
-        }
-        const double step_ms = ms_since(t0);
-
-        if (!o.dump_logits.empty() && !dumped) {
-            std::vector<float> logits(rt.cfg.vocab_size, 0.0f);
-            bool have = rt.session->copy_last_step_logits(logits.data(), logits.size()).ok();
-            if (!have && out.logits) {
-                std::memcpy(logits.data(), out.logits, logits.size() * sizeof(float));
-                have = true;
+            const auto rej = guard.observe(rx.header.session_epoch, rx.header.seq_generation);
+            if (rej == udf::core::FrameReject::StaleEpoch ||
+                rej == udf::core::FrameReject::ReplayedFrame) {
+                std::cerr << "[pp] tail dropped a stale frame (epoch " << rx.header.session_epoch
+                          << ")\n";
+                continue;
             }
-            if (have) {
-                std::ofstream ofs(o.dump_logits, std::ios::binary);
-                ofs.write(reinterpret_cast<const char*>(logits.data()),
-                          static_cast<std::streamsize>(logits.size() * sizeof(float)));
-                dumped = true;
-                std::cerr << "[pp] dumped prefill logits to " << o.dump_logits << "\n";
+            if (rej != udf::core::FrameReject::Ok) {
+                std::cerr << "tail rejected a frame: " << udf::core::frame_reject_name(rej)
+                          << "\n";
+                rc = 1;
+                break;
             }
+            epoch = rx.header.session_epoch;
+            if (rx.header.frame_type == udf::core::FrameType::Control) {
+                if ((rx.header.flags & 1U) != 0U) {
+                    send_fin(*t, psk, ++seq);
+                    break;
+                }
+                std::cerr << "unexpected control frame\n";
+                rc = 1;
+                break;
+            }
+            const std::uint32_t rows = rx.header.rows;
+            const std::uint32_t req = static_cast<std::uint32_t>(rx.header.request_id);
+            if (req >= o.concurrency) {
+                std::cerr << "request id " << req << " exceeds --concurrency\n";
+                rc = 1;
+                break;
+            }
+            if (rx.header.microbatch_id != next_mb[req]) {
+                std::cerr << "out-of-order microbatch " << rx.header.microbatch_id
+                          << " for request " << req << " (expected " << next_mb[req] << ")\n";
+                rc = 1;
+                break;
+            }
+            if (rows == 0U || rows > capacity) {
+                std::cerr << "activation rows " << rows << " exceed capacity " << capacity
+                          << "\n";
+                rc = 1;
+                break;
+            }
+            const bool int8 = rx.header.codec == udf::core::FrameCodec::Int8;
+            const std::size_t expect_bytes =
+                int8 ? static_cast<std::size_t>(rows) * (hidden + 2U)
+                     : static_cast<std::size_t>(rows) * hidden * sizeof(std::uint16_t);
+            if (rx.header.cols != hidden || rx.header.payload_bytes != expect_bytes ||
+                rx.payload == nullptr) {
+                std::cerr << "malformed activation frame (codec="
+                          << static_cast<int>(rx.header.codec)
+                          << " bytes=" << rx.header.payload_bytes << " expected=" << expect_bytes
+                          << ")\n";
+                rc = 1;
+                break;
+            }
+            if (accepted >= frame_budget) {
+                std::cerr << "activation budget exhausted (--max-tokens " << o.max_tokens << ")\n";
+                rc = 1;
+                break;
+            }
+            if (rx.header.model_digest != rt.contract.model_digest) {
+                std::cerr << "activation frame carries a different model digest\n";
+                rc = 1;
+                break;
+            }
+            const std::uint32_t base_pos = rx.header.token_begin;
+            if (base_pos + rows > o.max_seq_len) {
+                std::cerr << "activating rows beyond the position capacity\n";
+                rc = 1;
+                break;
+            }
+            for (std::uint32_t i = 0; i < rows; ++i) {
+                positions[i] = static_cast<std::int32_t>(base_pos + i);
+                slots[i] = static_cast<std::int32_t>(req);
+            }
+            std::int32_t last_idx = static_cast<std::int32_t>(rows - 1);
+            const std::int32_t active_slot = static_cast<std::int32_t>(req);
+
+            udf::core::StepBatchInput in{};
+            in.positions = positions.data();
+            in.token_seq_slots = slots.data();
+            in.num_tokens = rows;
+            in.last_token_indices = &last_idx;
+            in.active_seq_slots = &active_slot;
+            in.num_seqs = 1;
+            in.stage_activation = const_cast<std::uint8_t*>(rx.payload);
+            in.stage_activation_bytes = rx.header.payload_bytes;
+
+            std::int32_t token = 0;
+            udf::core::StepBatchOutput out{};
+            out.sampled_token_ids = &token;
+            out.num_seqs = 1;
+            rt.engine.set_stage_activation_codec(
+                int8 ? udf::core::MvpEngine::StageActivationCodec::Int8
+                     : udf::core::MvpEngine::StageActivationCodec::Fp16);
+            const auto t0 = Clock::now();
+            if (auto st = rt.engine.step(in, sampling, out); !st.ok()) {
+                std::cerr << "tail step failed: " << st.message() << "\n";
+                rc = 1;
+                break;
+            }
+            const double step_ms = ms_since(t0);
+
+            if (!o.dump_logits.empty() && !dumped) {
+                std::vector<float> logits(rt.cfg.vocab_size, 0.0f);
+                bool have = rt.session->copy_last_step_logits(logits.data(), logits.size()).ok();
+                if (!have && out.logits) {
+                    std::memcpy(logits.data(), out.logits, logits.size() * sizeof(float));
+                    have = true;
+                }
+                if (have) {
+                    std::ofstream ofs(o.dump_logits, std::ios::binary);
+                    ofs.write(reinterpret_cast<const char*>(logits.data()),
+                              static_cast<std::streamsize>(logits.size() * sizeof(float)));
+                    dumped = true;
+                    std::cerr << "[pp] dumped prefill logits to " << o.dump_logits << "\n";
+                }
+            }
+
+            std::memcpy(reply.data(), &token, sizeof(token));
+            const float f = static_cast<float>(step_ms);
+            std::memcpy(reply.data() + sizeof(token), &f, sizeof(f));
+            const std::uint64_t rng = rt.engine.sequence_rng_state(req);
+            std::memcpy(reply.data() + sizeof(token) + sizeof(f), &rng, sizeof(rng));
+            udf::core::WeftFrameHeader h{};
+            h.frame_type = udf::core::FrameType::Data;
+            h.codec = udf::core::FrameCodec::Raw;
+            h.session_epoch = epoch;
+            h.seq_generation = ++seq;
+            h.request_id = req;
+            h.microbatch_id = rx.header.microbatch_id;
+            h.rows = 1;
+            h.cols = 1;
+            h.payload_bytes = static_cast<std::uint32_t>(reply.size());
+            const std::size_t frame_len =
+                udf::core::seal_frame_into(h, reply.data(), h.payload_bytes, psk,
+                                           reply_frame.data(), reply_frame.size());
+            if (frame_len == 0U ||
+                !t->send_frame(reply_frame.data(), frame_len,
+                               udf::pal::Deadline::after_ms(60000)).ok()) {
+                std::cerr << "failed to send the sampled token\n";
+                rc = 1;
+                break;
+            }
+            ++next_mb[req];
+            bytes_in += rx.header.payload_bytes;
+            if (int8) ++int8_frames; else ++fp16_frames;
+            ++accepted;
+            std::fprintf(stderr, "[pp] step %u req=%u rows=%u %s tail_ms=%.3f\n", accepted, req,
+                         rows, int8 ? "int8" : "fp16", step_ms);
         }
 
-        std::memcpy(reply.data(), &token, sizeof(token));
-        const float f = static_cast<float>(step_ms);
-        std::memcpy(reply.data() + sizeof(token), &f, sizeof(f));
-        udf::core::WeftFrameHeader h{};
-        h.frame_type = udf::core::FrameType::Data;
-        h.codec = udf::core::FrameCodec::Raw;
-        h.session_epoch = 1;
-        h.seq_generation = ++seq;
-        h.request_id = req;
-        h.microbatch_id = rx.header.microbatch_id;
-        h.rows = 1;
-        h.cols = 1;
-        h.payload_bytes = static_cast<std::uint32_t>(reply.size());
-        const std::size_t frame_len =
-            udf::core::seal_frame_into(h, reply.data(), h.payload_bytes, psk,
-                                       reply_frame.data(), reply_frame.size());
-        if (frame_len == 0U ||
-            !t->send_frame(reply_frame.data(), frame_len,
-                           udf::pal::Deadline::after_ms(60000)).ok()) {
-            std::cerr << "failed to send the sampled token\n";
-            return 1;
-        }
-        ++next_mb[req];
-        bytes_in += rx.header.payload_bytes;
-        if (int8) ++int8_frames; else ++fp16_frames;
-        ++accepted;
-        std::fprintf(stderr, "[pp] step %u req=%u rows=%u %s tail_ms=%.3f\n", accepted, req, rows,
-                     int8 ? "int8" : "fp16", step_ms);
+        std::printf("[pp] json={\"role\":\"tail\",\"steps\":%u,\"activation_bytes_in\":%llu,"
+                    "\"int8_frames\":%llu,\"fp16_frames\":%llu,\"backend\":\"%s\",\"split\":%u,"
+                    "\"concurrency\":%u,\"epoch\":%u}\n",
+                    accepted, static_cast<unsigned long long>(bytes_in),
+                    static_cast<unsigned long long>(int8_frames),
+                    static_cast<unsigned long long>(fp16_frames), rt.backend_name.c_str(),
+                    plan.split, o.concurrency, epoch);
+        t->close();
+        if (rc == 0 || !o.allow_reconnect) return rc;
+        std::cerr << "[pp] tail waiting for a new epoch handshake\n";
     }
-
-    std::printf("[pp] json={\"role\":\"tail\",\"steps\":%u,\"activation_bytes_in\":%llu,"
-                "\"int8_frames\":%llu,\"fp16_frames\":%llu,\"backend\":\"%s\",\"split\":%u,"
-                "\"concurrency\":%u}\n",
-                accepted, static_cast<unsigned long long>(bytes_in),
-                static_cast<unsigned long long>(int8_frames),
-                static_cast<unsigned long long>(fp16_frames), rt.backend_name.c_str(), plan.split,
-                o.concurrency);
-    t->close();
-    return 0;
 }
 
 struct ReqState {
     std::vector<std::int32_t> prompt;
-    std::vector<std::int32_t> positions;  // max_seq_len, prefilled 0..len-1
-    std::vector<std::int32_t> slots;      // max_batch_tokens, all own id
+    std::vector<std::int32_t> transcript;  // prompt + every committed token
+    std::vector<std::int32_t> committed;   // tokens emitted from the reply stream
+    std::vector<std::int32_t> positions;   // max_seq_len, prefilled 0..len-1
+    std::vector<std::int32_t> slots;       // max_batch_tokens, all own id
     std::uint32_t next_pos = 0;
     std::uint32_t generated = 0;
     std::uint32_t microbatch = 0;
@@ -1128,11 +1218,12 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
     };
 
     const std::uint32_t requests = stage_opts.concurrency;
-    std::vector<ReqState> reqs(requests);
     const std::uint32_t prompt_len = static_cast<std::uint32_t>(prompt_tokens.size());
+    std::vector<ReqState> reqs(requests);
     for (std::uint32_t r = 0; r < requests; ++r) {
         ReqState& q = reqs[r];
         q.prompt = prompt_tokens;
+        q.transcript = prompt_tokens;
         q.positions.resize(stage_opts.max_seq_len);
         for (std::uint32_t i = 0; i < stage_opts.max_seq_len; ++i) {
             q.positions[i] = static_cast<std::int32_t>(i);
@@ -1164,14 +1255,88 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
     std::uint64_t fp16_frames = 0;
     std::vector<double> head_ms, net_ms, tail_ms, seal_ms, open_ms, step_ms, ttft_ms, token_ms;
 
+    // --- failure recovery state (RFC-005 §7.1) --------------------------------
+    udf::core::PpRecoveryState recovery(1U);
+    std::uint32_t epoch = recovery.session_epoch();
+    std::vector<udf::core::PpCommitRecord> commit(requests);
+    for (std::uint32_t r = 0; r < requests; ++r) {
+        commit[r].request_id = r;
+        commit[r].session_epoch = epoch;
+        commit[r].prompt_len = prompt_len;
+        commit[r].rng_state = sampling.seed;
+    }
+    ModelInfo local_mi(nullptr);
+    StageRuntime local_rt;
+    bool local_ready = false;
+    bool using_local = false;
+    double recovery_ms = 0.0;
+    double fault_at = 0.0;
+    std::uint32_t recovered_tokens = 0;
+    std::uint32_t recovery_count = 0;
+    bool recovery_timed = false;
+    std::string fault_name = "none";
+    std::string action_name = "none";
+
     const auto t_run0 = Clock::now();
     for (auto& q : reqs) q.admit = ms_since(t_run0);
 
-    auto send_one = [&](std::uint32_t idx, ReqState& q) -> bool {
+    auto finish_token = [&](std::uint32_t idx, std::int32_t token, double latency,
+                            double tail_step_ms) {
+        ReqState& q = reqs[idx];
+        ++q.generated;
+        ++generated_total;
+        q.transcript.push_back(token);
+        q.committed.push_back(token);
+        commit[idx].committed_tokens = q.generated;
+        commit[idx].session_epoch = epoch;
+        commit[idx].sampler_step = q.generated;
+        // Position rule: prompt + committed - 1 is where the next input token goes.
+        q.next_pos = prompt_len + q.generated - 1U;
+        commit[idx].kv_written_len =
+            q.need_prefill ? prompt_len : prompt_len + q.generated - 1U;
+        if (q.need_prefill) {
+            q.need_prefill = false;
+            q.ttft = ms_since(t_run0) - q.admit;
+            ttft_ms.push_back(q.ttft);
+        } else {
+            q.token_ms.push_back(latency);
+            token_ms.push_back(latency);
+        }
+        if (requests == 1U && !is_stop(token)) {
+            std::cout << decoder.push_token(token) << std::flush;
+        }
+        head_ms.push_back(q.last_head_ms);
+        seal_ms.push_back(q.last_seal_ms);
+        net_ms.push_back(q.last_send_ms);
+        tail_ms.push_back(tail_step_ms);
+        step_ms.push_back(q.last_head_ms + q.last_send_ms + tail_step_ms);
+        if (using_local) {
+            if (!recovery_timed) {
+                recovery_ms = ms_since(t_run0) - fault_at;
+                recovery_timed = true;
+            }
+            ++recovered_tokens;
+        }
+        if (is_stop(token) || q.generated >= stage_opts.max_tokens) {
+            q.done = true;
+            --active;
+        } else {
+            q.pending = token;
+        }
+    };
+
+    // Sends one microbatch for request `idx`. Returns Ok on success, a transport
+    // signal on a recoverable fault, or Other when local execution itself failed.
+    auto send_one = [&](std::uint32_t idx, ReqState& q) -> udf::core::PpSignal {
         q.step_begin = ms_since(t_run0);
         const bool prefill = q.need_prefill;
-        const std::uint32_t rows = prefill ? prompt_len : 1U;
-        // A prefill starts at position 0; only decode steps advance next_pos.
+        const std::uint32_t rows =
+            prefill ? static_cast<std::uint32_t>(q.transcript.size()) : 1U;
+        if (rows > capacity) {
+            std::cerr << "transcript of " << rows << " tokens exceeds --max-batch-tokens "
+                      << capacity << "\n";
+            return udf::core::PpSignal::Other;
+        }
         const std::uint32_t start_pos = prefill ? 0U : q.next_pos;
         const std::size_t fp16_bytes =
             static_cast<std::size_t>(rows) * hidden * sizeof(std::uint16_t);
@@ -1180,7 +1345,7 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
                                              : fp16_bytes;
 
         udf::core::StepBatchInput in{};
-        in.token_ids = prefill ? q.prompt.data() : &q.pending;
+        in.token_ids = prefill ? q.transcript.data() : &q.pending;
         if (prefill) {
             in.positions = q.positions.data();
         } else {
@@ -1208,22 +1373,22 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
         const auto t_step0 = Clock::now();
         if (auto st = rt.engine.step(in, sampling, out); !st.ok()) {
             std::cerr << "head step failed: " << st.message() << "\n";
-            return false;
+            return udf::core::PpSignal::Other;
         }
         const double head_step = ms_since(t_step0);
         if (out.stage_activation_bytes != wire_bytes) {
             std::cerr << "head produced " << out.stage_activation_bytes << " bytes, expected "
                       << wire_bytes << "\n";
-            return false;
+            return udf::core::PpSignal::Other;
         }
 
         udf::core::WeftFrameHeader h{};
         h.frame_type = udf::core::FrameType::Data;
         h.codec = int8 ? udf::core::FrameCodec::Int8 : udf::core::FrameCodec::Fp16;
-        h.session_epoch = 1;
+        h.session_epoch = epoch;
         h.seq_generation = ++seq;
         h.request_id = idx;
-        h.microbatch_id = q.microbatch;
+        h.microbatch_id = static_cast<std::uint16_t>(q.microbatch);
         h.token_begin = start_pos;
         h.token_end = start_pos + rows;
         h.stage_begin = rt.contract.stage_begin;
@@ -1240,20 +1405,22 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
         const double seal = ms_since(t_seal0);
         if (frame_len == 0U) {
             std::cerr << "frame buffer too small for the activation\n";
-            return false;
+            return udf::core::PpSignal::Other;
         }
 
         if (!ledger.admit(idx, q.microbatch, wire_bytes).ok()) {
             std::cerr << "credit window rejected the microbatch\n";
-            return false;
+            return udf::core::PpSignal::Other;
         }
         const auto t_send0 = Clock::now();
-        if (!t->send_frame(frame_buf.data(), frame_len,
-                           udf::pal::Deadline::after_ms(60000)).ok()) {
-            std::cerr << "failed to send activations\n";
-            return false;
-        }
+        const auto io = t->send_frame(frame_buf.data(), frame_len,
+                                      udf::pal::Deadline::after_ms(60000));
         const double send = ms_since(t_send0);
+        if (!io.ok()) {
+            (void)ledger.complete(idx, q.microbatch);
+            std::cerr << "[pp] send failed: " << udf::pal::io_status_name(io.status) << "\n";
+            return signal_from_io(io.status);
+        }
 
         q.last_send = ms_since(t_run0);
         q.last_head_ms = head_step;
@@ -1261,58 +1428,69 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
         q.last_send_ms = send;
         q.in_flight = true;
         ++q.microbatch;
-        if (!prefill) ++q.next_pos;
         if (prefill) prefill_bytes += wire_bytes;
         else decode_bytes += wire_bytes;
         if (int8) ++int8_frames; else ++fp16_frames;
-        return true;
+        return udf::core::PpSignal::Ok;
     };
 
-    while (active > 0U) {
+    // One round of the remote pipeline: admit what fits, then collect one reply.
+    auto remote_round = [&]() -> udf::core::PpSignal {
         bool sent = false;
         for (std::uint32_t r = 0; r < requests; ++r) {
             ReqState& q = reqs[r];
             if (q.done || q.in_flight) continue;
-            const std::uint32_t rows = q.need_prefill ? prompt_len : 1U;
-            const std::size_t upper = static_cast<std::size_t>(rows) * hidden *
-                                      sizeof(std::uint16_t);
+            const std::size_t upper =
+                static_cast<std::size_t>(q.need_prefill ? q.transcript.size() : 1U) * hidden *
+                sizeof(std::uint16_t);
             if (!ledger.can_admit(r, upper)) continue;
-            if (!send_one(r, q)) return 1;
+            const auto sig = send_one(r, q);
+            if (sig != udf::core::PpSignal::Ok) return sig;
             sent = true;
         }
         if (ledger.slots_in_flight() == 0U) {
             if (!sent) {
                 std::cerr << "scheduler stalled with no request in flight\n";
-                return 1;
+                return udf::core::PpSignal::Other;
             }
-            continue;
+            return udf::core::PpSignal::Ok;
         }
 
         const auto t_recv0 = Clock::now();
-        if (!recv_checked(*t, psk, rx, 120000, err)) {
-            std::cerr << "failed to receive the sampled token: " << err << "\n";
-            return 1;
+        if (!recv_checked(*t, psk, rx, stage_opts.recv_timeout_ms, err)) {
+            std::cerr << "[pp] recv fault: " << err << "\n";
+            return udf::core::PpSignal::Closed;
         }
         const double recv = ms_since(t_recv0);
-        if (guard.observe(rx.header.session_epoch, rx.header.seq_generation) !=
-            udf::core::FrameReject::Ok) {
-            std::cerr << "replayed or stale reply frame\n";
-            return 1;
+        // Old-epoch residue is dropped without touching the ledger or KV state.
+        if (rx.header.session_epoch != epoch) {
+            std::cerr << "[pp] dropping a frame from epoch " << rx.header.session_epoch
+                      << " while running epoch " << epoch << "\n";
+            return udf::core::PpSignal::Ok;
         }
-        const std::uint32_t req = rx.header.request_id;
+        const auto rej = guard.observe(rx.header.session_epoch, rx.header.seq_generation);
+        if (rej == udf::core::FrameReject::StaleEpoch ||
+            rej == udf::core::FrameReject::ReplayedFrame) {
+            return udf::core::PpSignal::Ok;
+        }
+        if (rej != udf::core::FrameReject::Ok) {
+            std::cerr << "[pp] reply rejected: " << udf::core::frame_reject_name(rej) << "\n";
+            return udf::core::PpSignal::Malformed;
+        }
+        const std::uint64_t req = rx.header.request_id;
         if (req >= requests || rx.header.payload_bytes < 4U || rx.payload == nullptr) {
-            std::cerr << "malformed reply frame\n";
-            return 1;
+            std::cerr << "[pp] malformed reply frame\n";
+            return udf::core::PpSignal::Malformed;
         }
         ReqState& q = reqs[req];
         const std::uint32_t mb = rx.header.microbatch_id;
         if (!q.in_flight || mb + 1U != q.microbatch) {
-            std::cerr << "reply for an unexpected microbatch\n";
-            return 1;
+            std::cerr << "[pp] reply for an unexpected microbatch\n";
+            return udf::core::PpSignal::Malformed;
         }
-        if (!ledger.complete(req, mb).ok()) {
+        if (!ledger.complete(static_cast<std::uint32_t>(req), mb).ok()) {
             std::cerr << "ledger rejected the completed microbatch\n";
-            return 1;
+            return udf::core::PpSignal::Other;
         }
         std::int32_t token = 0;
         std::memcpy(&token, rx.payload, sizeof(token));
@@ -1320,40 +1498,250 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
         if (rx.header.payload_bytes >= 8U) {
             std::memcpy(&tail_step_ms, rx.payload + sizeof(token), sizeof(tail_step_ms));
         }
+        std::uint64_t tail_rng = 0;
+        if (rx.header.payload_bytes >= 16U) {
+            std::memcpy(&tail_rng, rx.payload + 8U, sizeof(tail_rng));
+        } else {
+            tail_rng = commit[req].rng_state;
+        }
+        commit[req].rng_state = tail_rng;
         const double latency = ms_since(t_run0) - q.step_begin;
         q.in_flight = false;
-        ++q.generated;
-        ++generated_total;
-        if (q.need_prefill) {
-            q.need_prefill = false;
-            q.ttft = ms_since(t_run0) - q.admit;
-            ttft_ms.push_back(q.ttft);
-        } else {
-            q.token_ms.push_back(latency);
-            token_ms.push_back(latency);
-        }
-        if (requests == 1U && !is_stop(token)) {
-            std::cout << decoder.push_token(token) << std::flush;
-        }
-        head_ms.push_back(q.last_head_ms);
-        seal_ms.push_back(q.last_seal_ms);
-        net_ms.push_back(q.last_send_ms + recv);
-        tail_ms.push_back(tail_step_ms);
+        q.last_send_ms += recv;
         open_ms.push_back(rx.open_ms);
-        step_ms.push_back(q.last_head_ms + q.last_send_ms + recv + tail_step_ms);
+        finish_token(static_cast<std::uint32_t>(req), token, latency,
+                     static_cast<double>(tail_step_ms));
+        return udf::core::PpSignal::Ok;
+    };
 
-        if (is_stop(token) || q.generated >= stage_opts.max_tokens) {
-            q.done = true;
-            --active;
-        } else {
-            q.pending = token;
+    // Local degraded execution: one synchronous step per active request.
+    auto local_round = [&]() -> bool {
+        for (std::uint32_t r = 0; r < requests; ++r) {
+            ReqState& q = reqs[r];
+            if (q.done) continue;
+            const bool prefill = q.need_prefill;
+            const std::uint32_t rows =
+                prefill ? static_cast<std::uint32_t>(q.transcript.size()) : 1U;
+            if (rows > capacity) {
+                std::cerr << "local replay needs " << rows << " rows > --max-batch-tokens\n";
+                return false;
+            }
+            udf::core::StepBatchInput in{};
+            in.token_ids = prefill ? q.transcript.data() : &q.pending;
+            if (prefill) {
+                in.positions = q.positions.data();
+            } else {
+                q.decode_pos = static_cast<std::int32_t>(q.next_pos);
+                in.positions = &q.decode_pos;
+            }
+            in.token_seq_slots = q.slots.data();
+            in.num_tokens = rows;
+            std::int32_t last_idx = static_cast<std::int32_t>(rows - 1);
+            in.last_token_indices = &last_idx;
+            const std::int32_t slot = static_cast<std::int32_t>(r);
+            in.active_seq_slots = &slot;
+            in.num_seqs = 1;
+
+            std::int32_t token = 0;
+            udf::core::StepBatchOutput out{};
+            out.sampled_token_ids = &token;
+            out.num_seqs = 1;
+            const auto t_step0 = Clock::now();
+            local_rt.engine.set_stage_activation_codec(
+                udf::core::MvpEngine::StageActivationCodec::Fp16);
+            if (auto st = local_rt.engine.step(in, sampling, out); !st.ok()) {
+                std::cerr << "local replay step failed: " << st.message() << "\n";
+                return false;
+            }
+            const double step = ms_since(t_step0);
+            q.last_head_ms = step;
+            q.last_seal_ms = 0.0;
+            q.last_send_ms = 0.0;
+            commit[r].rng_state = local_rt.engine.sequence_rng_state(r);
+            finish_token(r, token, step, 0.0);
         }
+        return true;
+    };
+
+    // Build a whole-model stage on this node, verify the committed prefix by
+    // teacher forcing, and resume. Returns false when the budget cannot hold it.
+    auto degrade_local = [&](const CapacityEstimate& est, bool& insufficient) -> bool {
+        insufficient = false;
+        const std::uint64_t usable =
+            stage_opts.vram_budget_bytes ? stage_opts.vram_budget_bytes
+                                         : stage_opts.usable_memory_bytes;
+        udf::core::PpRecoveryBudget budget;
+        budget.required_full_model_bytes = est.total;
+        budget.usable_bytes = usable;
+        budget.allow_reconnect = stage_opts.allow_reconnect;
+        budget.peer_may_reconnect = stage_opts.allow_reconnect;
+        const auto action = udf::core::PpRecoveryState::decide(budget);
+        action_name = udf::core::pp_recovery_action_name(action);
+        std::cerr << "[pp] recovery decision=" << action_name << " required_bytes=" << est.total
+                  << " usable_bytes=" << usable << "\n";
+        if (action == udf::core::PpRecoveryAction::FailInsufficientCapacity) {
+            insufficient = true;
+            return false;
+        }
+        if (action == udf::core::PpRecoveryAction::AwaitReconnect) {
+            return false;  // handled by the reconnect path
+        }
+        if (!open_model(stage_opts, local_mi)) {
+            insufficient = true;
+            return false;
+        }
+        if (!load_stage(stage_opts, local_mi, local_mi.total_layers,
+                        udf::core::StageRole::Local, local_rt)) {
+            insufficient = true;
+            return false;
+        }
+        local_ready = true;
+        // Replay every active transcript from row 0 and restore the sampler state.
+        for (std::uint32_t r = 0; r < requests; ++r) {
+            ReqState& q = reqs[r];
+            q.in_flight = false;
+            q.microbatch = 0;
+            if (q.done) continue;
+            q.transcript.clear();
+            q.transcript.insert(q.transcript.end(), q.prompt.begin(), q.prompt.end());
+            q.transcript.insert(q.transcript.end(), q.committed.begin(), q.committed.end());
+            q.need_prefill = true;
+            q.pending = -1;
+            std::cerr << "[pp] replay request " << r << ": prompt+" << q.generated
+                      << " committed = " << q.transcript.size() << " rows\n";
+            if (auto st = local_rt.engine.set_sequence_rng_state(r, commit[r].rng_state);
+                !st.ok()) {
+                std::cerr << "[pp] cannot restore the sampler state: " << st.message() << "\n";
+                return false;
+            }
+        }
+        using_local = true;
+        return true;
+    };
+
+    // Reconnect to the peer, redo the PSK + contract handshake on a new epoch and
+    // replay the transcript remotely. Any reuse of unverified old KV is refused.
+    auto reconnect = [&]() -> bool {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(stage_opts.reconnect_wait_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::string cerr_text;
+            auto conn = udf::pal::create_async_connector(host, port, cerr_text);
+            if (conn.ok()) {
+                auto fresh = std::move(conn.value());
+                if (fresh->connect(udf::pal::Deadline::after_ms(2000)).ok()) {
+                    SplitPlan replan;
+                    udf::core::PpNodeProfile rtail{};
+                    if (handshake_head(*fresh, psk, mi, self, link, placement_policy(stage_opts),
+                                       static_cast<std::int32_t>(plan.split), replan, rtail,
+                                       err)) {
+                        if (replan.split != plan.split) {
+                            std::cerr << "[pp] peer re-planned to split=" << replan.split
+                                      << "; refusing to reuse the loaded shard\n";
+                            fresh->close();
+                            return false;
+                        }
+                        t = std::move(fresh);
+                        recovery.reattach(recovery.session_epoch());
+                        epoch = recovery.session_epoch();
+                        guard.reset();
+                        ledger.reset();
+                        seq = 2;
+                        for (std::uint32_t r = 0; r < requests; ++r) {
+                            ReqState& q = reqs[r];
+                            q.in_flight = false;
+                            q.microbatch = 0;
+                            commit[r].session_epoch = epoch;
+                            if (q.done) continue;
+                            q.transcript.clear();
+                            q.transcript.insert(q.transcript.end(), q.prompt.begin(),
+                                                q.prompt.end());
+                            q.transcript.insert(q.transcript.end(), q.committed.begin(),
+                                                q.committed.end());
+                            q.need_prefill = true;
+                            q.pending = -1;
+                        }
+                        std::cerr << "[pp] reconnected on epoch " << epoch
+                                  << "; replaying the committed transcript\n";
+                        return true;
+                    }
+                    fresh->close();
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        return false;
+    };
+
+    while (active > 0U) {
+        if (using_local) {
+            if (!local_round()) return 1;
+            continue;
+        }
+        const auto sig = remote_round();
+        if (sig == udf::core::PpSignal::Ok) continue;
+        if (sig == udf::core::PpSignal::Other) return 1;
+
+        // Recoverable transport fault.
+        const auto kind = udf::core::classify_signal(sig);
+        fault_name = udf::core::pp_fault_kind_name(kind);
+        fault_at = ms_since(t_run0);
+        ++recovery_count;
+        t->close();
+        epoch = recovery.trip(kind);
+        ledger.reset();
+        for (auto& q : reqs) q.in_flight = false;
+        std::cerr << "[pp] fault=" << fault_name << " epoch=" << epoch
+                  << " committed=" << generated_total << "\n";
+
+        CapacityEstimate est;
+        const bool measured = estimate_full_model(stage_opts, est);
+        const std::uint64_t usable =
+            stage_opts.vram_budget_bytes ? stage_opts.vram_budget_bytes
+                                         : stage_opts.usable_memory_bytes;
+        udf::core::PpRecoveryBudget budget;
+        budget.required_full_model_bytes = measured ? est.total : 0;
+        budget.usable_bytes = usable;
+        budget.allow_reconnect = stage_opts.allow_reconnect;
+        budget.peer_may_reconnect = stage_opts.allow_reconnect;
+        const auto action = udf::core::PpRecoveryState::decide(budget);
+        action_name = udf::core::pp_recovery_action_name(action);
+
+        if (action == udf::core::PpRecoveryAction::DegradeLocal) {
+            bool insufficient = false;
+            if (degrade_local(est, insufficient)) continue;
+            if (!insufficient) {
+                std::cerr << "[pp] local replay could not be started\n";
+                return 1;
+            }
+            // fall through to the structured capacity error
+        } else if (action == udf::core::PpRecoveryAction::AwaitReconnect) {
+            if (reconnect()) continue;
+        }
+
+        // Structured, non-hanging refusal: keep the committed prefix and exit.
+        std::uint64_t committed_tokens = 0;
+        for (const auto& c : commit) committed_tokens += c.committed_tokens;
+        std::printf("[pp] json={\"role\":\"head\",\"error\":\"insufficient_capacity\","
+                    "\"fault\":\"%s\",\"action\":\"%s\",\"prompt_tokens\":%u,"
+                    "\"committed_tokens\":%llu,\"required_bytes\":%llu,"
+                    "\"usable_bytes\":%llu,\"split\":%u}\n",
+                    fault_name.c_str(), action_name.c_str(), prompt_len,
+                    static_cast<unsigned long long>(committed_tokens),
+                    static_cast<unsigned long long>(measured ? est.total : 0),
+                    static_cast<unsigned long long>(usable), plan.split);
+        std::cerr << "[pp] insufficient capacity for local degradation: "
+                  << (measured ? est.total : 0) << " bytes required, " << usable
+                  << " usable; committed prefix kept (" << committed_tokens << " tokens)\n";
+        t->close();
+        return 3;
     }
     const double wall_ms = ms_since(t_run0);
     if (requests == 1U) std::cout << decoder.flush() << "\n";
 
-    send_fin(*t, psk, ++seq);
-    t->close();
+    if (!using_local) {
+        send_fin(*t, psk, ++seq);
+        t->close();
+    }
 
     const double agg_tok_s =
         wall_ms > 0.0 ? static_cast<double>(generated_total) * 1000.0 / wall_ms : 0.0;
@@ -1391,20 +1779,29 @@ int run_head(const PpOptions& o, const udf::core::Psk& psk) {
     std::printf("[pp] activation_bytes prefill=%llu decode=%llu\n",
                 static_cast<unsigned long long>(prefill_bytes),
                 static_cast<unsigned long long>(decode_bytes));
+    std::printf("[pp] recovery faults=%u last=%s action=%s degraded=%s recovery_ms=%.3f "
+                "recovered_tokens=%u epoch=%u\n",
+                recovery_count, fault_name.c_str(), action_name.c_str(),
+                using_local ? "yes" : "no", recovery_ms, recovered_tokens, epoch);
     std::printf("[pp] json={\"role\":\"head\",\"split\":%u,\"backend\":\"%s\","
                 "\"concurrency\":%u,\"prompt_tokens\":%u,\"generated\":%llu,"
                 "\"ttft_mean_ms\":%.3f,\"ttft_p95_ms\":%.3f,\"tpot_mean_ms\":%.3f,"
                 "\"tpot_p50_ms\":%.3f,\"tpot_p95_ms\":%.3f,\"agg_tok_s\":%.2f,"
                 "\"head_ms\":%.3f,\"net_ms\":%.3f,\"tail_ms\":%.3f,\"seal_ms\":%.3f,"
                 "\"activation_prefill_bytes\":%llu,\"activation_decode_bytes\":%llu,"
-                "\"int8_frames\":%llu,\"fp16_frames\":%llu}\n",
+                "\"int8_frames\":%llu,\"fp16_frames\":%llu,\"faults\":%u,"
+                "\"last_fault\":\"%s\",\"recovery_action\":\"%s\","
+                "\"degraded\":%s,\"recovery_ms\":%.3f,\"recovered_tokens\":%u}\n",
                 plan.split, rt.backend_name.c_str(), requests, prompt_len,
                 static_cast<unsigned long long>(generated_total), ttft_mean, ttft_p95,
                 tpot_mean, tpot_p50, tpot_p95, agg_tok_s, head_avg, net_avg, tail_avg,
                 seal_avg, static_cast<unsigned long long>(prefill_bytes),
                 static_cast<unsigned long long>(decode_bytes),
                 static_cast<unsigned long long>(int8_frames),
-                static_cast<unsigned long long>(fp16_frames));
+                static_cast<unsigned long long>(fp16_frames), recovery_count,
+                fault_name.c_str(), action_name.c_str(), using_local ? "true" : "false",
+                recovery_ms, recovered_tokens);
+    (void)local_ready;
     return 0;
 }
 
