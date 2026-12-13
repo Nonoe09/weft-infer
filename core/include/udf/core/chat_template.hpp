@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace udf::core {
@@ -28,9 +29,28 @@ enum class ChatTemplateKind : std::uint8_t {
 [[nodiscard]] ChatTemplateKind detect_chat_template(std::string_view model_type,
                                                     std::string_view tokenizer_config_json);
 
+/// One historical function call (assistant turn) or its result (tool turn).
+struct ChatToolCall {
+    std::string id;         // provider call id (may be empty for text-only models)
+    std::string name;
+    std::string arguments;  // raw JSON text of the arguments object
+};
+
 struct ChatMessage {
-    std::string role;  // "system" | "user" | "assistant"
+    std::string role;  // "system" | "user" | "assistant" | "tool"
     std::string content;
+    std::vector<ChatToolCall> tool_calls;  // assistant history
+    std::string tool_call_id;              // tool result -> which call
+
+    ChatMessage() = default;
+    ChatMessage(std::string role_in, std::string content_in)
+        : role(std::move(role_in)), content(std::move(content_in)) {}
+    ChatMessage(std::string role_in, std::string content_in, std::vector<ChatToolCall> calls,
+                std::string call_id)
+        : role(std::move(role_in)),
+          content(std::move(content_in)),
+          tool_calls(std::move(calls)),
+          tool_call_id(std::move(call_id)) {}
 };
 
 /// Renders a full prompt ending with the assistant header so the model continues

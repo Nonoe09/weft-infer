@@ -26,7 +26,9 @@ struct PerfPoint {
 struct SystemTelemetry {
     bool loaded = false;
     std::string state;          // empty | loading | ready | failed
-    std::string state_message;  // human readable reason when not ready
+    std::string state_message;   // human readable reason when not ready
+    std::string loading_stage;   // draining | loading_weights | building_kv | ready | failed
+    std::string last_error;      // last failed load, empty when none
     std::string fidelity = "exact";
     std::string fidelity_reasons;  // comma separated, empty when exact
     std::uint32_t waiting_interactive = 0;
@@ -70,6 +72,10 @@ struct SystemTelemetry {
     double last_tok_s = 0.0;
     double last_achieved_bw_gbps = 0.0;
     double last_eta_bw = 0.0;
+    /// Decode speed of requests currently streaming (0 when idle).
+    double live_tok_s = 0.0;
+    /// True when the server requires an API key on /v1/*.
+    bool auth_required = false;
 };
 
 /// Flat compatibility snapshot (the original /health body).

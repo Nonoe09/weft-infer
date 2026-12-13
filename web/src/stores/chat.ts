@@ -65,12 +65,27 @@ export const chatStore = createStore<ChatState>(load())
 
 let saveTimer: number | null = null
 
+function writeStorage(sessions: Session[], activeId: string): void {
+  let list = sessions.slice(0, MAX_SESSIONS)
+  for (;;) {
+    try {
+      localStorage.setItem(KEY, JSON.stringify({ sessions: list, activeId }))
+      return
+    } catch {
+      // Quota exhausted: shed the oldest sessions and try again. The in-memory session
+      // stays intact, so the console never dies on a full disk.
+      if (list.length <= 1) return
+      list = list.slice(0, Math.max(1, Math.floor(list.length / 2)))
+    }
+  }
+}
+
 function persist(): void {
   if (saveTimer !== null) return
   saveTimer = window.setTimeout(() => {
     saveTimer = null
     const { sessions, activeId } = chatStore.get()
-    localStorage.setItem(KEY, JSON.stringify({ sessions: sessions.slice(0, MAX_SESSIONS), activeId }))
+    writeStorage(sessions, activeId)
   }, 250)
 }
 
@@ -89,6 +104,11 @@ function patchMessage(sessionId: string, messageId: string, patch: Partial<ChatM
     ...session,
     messages: session.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)),
   }))
+}
+
+function messageById(sessionId: string, messageId: string): ChatMessage | undefined {
+  const session = chatStore.get().sessions.find((entry) => entry.id === sessionId)
+  return session?.messages.find((message) => message.id === messageId)
 }
 
 function active(): Session {
@@ -171,7 +191,7 @@ async function runCompletion(session: Session, assistantId: string, model: strin
         } catch {
           return
         }
-        const message = active().messages.find((m) => m.id === assistantId)
+        const message = messageById(session.id, assistantId)
         if (!message) return
         if (chunk.choices?.[0]?.delta?.content) sawContent = true
         applyChunk(session.id, assistantId, chunk, message)
@@ -187,7 +207,7 @@ async function runCompletion(session: Session, assistantId: string, model: strin
     }
   } finally {
     controller = null
-    const done = active().messages.find((m) => m.id === assistantId)
+    const done = messageById(session.id, assistantId)
     if (done && !done.content && !done.error) {
       patchMessage(session.id, assistantId, { stopped: !sawContent })
     }
@@ -250,8 +270,10 @@ export const chat = {
   regenerate: async (model: string): Promise<void> => {
     if (chatStore.get().streamingId) return
     const session = active()
-    const lastUser = [...session.messages].reverse().find((m) => m.role === 'user')
-    if (!lastUser) return
+    const lastUserIndex = session.messages.map((m) => m.role).lastIndexOf('user')
+    if (lastUserIndex < 0) return
+    const lastUser = session.messages[lastUserIndex]!
+    const kept = session.messages.slice(0, lastUserIndex + 1)
     const assistant: ChatMessage = {
       ...lastUser,
       id: makeId('m'),
@@ -266,9 +288,9 @@ export const chat = {
     }
     patchSession(session.id, (s) => ({
       ...s,
-      messages: [...s.messages.filter((m) => m.role === 'user'), assistant],
+      messages: [...kept, assistant],
     }))
-    await runCompletion({ ...session, messages: [{ ...lastUser }, assistant] }, assistant.id, model)
+    await runCompletion({ ...session, messages: [...kept, assistant] }, assistant.id, model)
   },
   clearError: (): void => chatStore.set((s) => ({ ...s, error: '' })),
 }

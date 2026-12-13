@@ -36,7 +36,13 @@ function body(model: string, priority: Priority): ChatRequest {
   }
 }
 
-function snippet(tool: Tool, origin: string, model: string, priority: Priority): string {
+function snippet(
+  tool: Tool,
+  origin: string,
+  model: string,
+  priority: Priority,
+  authRequired: boolean,
+): string {
   const payload = JSON.stringify(body(model, priority))
   if (tool.id === 'claude') {
     return `export ANTHROPIC_BASE_URL=${origin}
@@ -69,7 +75,7 @@ curl -s ${origin}/v1/responses -H 'content-type: application/json' \\
   -d '{"model":"${model}","input":"hi","max_output_tokens":16}'`
   }
   return `base_url = ${origin}/v1
-api_key  = weft   # any non-empty string
+api_key  = ${authRequired ? '$WEFT_API_KEY' : 'weft'}
 model    = ${model}
 
 curl -s ${origin}${tool.endpoint} \\
@@ -86,6 +92,7 @@ export function ConnectView() {
 
   const origin = useMemo(() => absoluteUrl('/').replace(/\/$/, ''), [])
   const model = telemetry.data?.model || 'Qwen2.5-7B-Instruct-AWQ'
+  const authRequired = telemetry.data?.auth_required === true
   const tool = TOOLS.find((entry) => entry.id === selected) ?? TOOLS[0]!
 
   const probe = async (): Promise<void> => {
@@ -168,13 +175,21 @@ export function ConnectView() {
           </Field>
         </div>
 
+        {authRequired ? (
+          <p className="mb-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] px-2 py-1.5 text-[11px] text-[var(--text-secondary)]">
+            This server requires an API key on <span className="font-mono">/v1/*</span>. Send it as{' '}
+            <span className="font-mono">Authorization: Bearer $WEFT_API_KEY</span> or{' '}
+            <span className="font-mono">x-api-key</span>.
+          </p>
+        ) : null}
+
         <Card className="p-3">
           <div className="mb-1 flex items-center justify-between">
             <SectionTitle>Setup</SectionTitle>
-            <CopyButton text={snippet(tool, origin, model, priority)} label="copy all" />
+            <CopyButton text={snippet(tool, origin, model, priority, authRequired)} label="copy all" />
           </div>
           <pre className="scroll-y max-h-[320px] whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            {snippet(tool, origin, model, priority)}
+            {snippet(tool, origin, model, priority, authRequired)}
           </pre>
         </Card>
 

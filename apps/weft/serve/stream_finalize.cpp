@@ -1,0 +1,164 @@
+#include <cstring>
+#include <string>
+#include <string_view>
+
+#include "serve/http_handler.hpp"
+
+namespace weft {
+
+namespace {
+
+const char* protocol_reason(ServeProtocol proto, const char* finish_reason) {
+    if (proto == ServeProtocol::AnthropicMessages) {
+        return std::strcmp(finish_reason, "length") == 0 ? "max_tokens" : "end_turn";
+    }
+    return finish_reason;
+}
+
+const char* priority_name(udf::core::RequestPriority p) {
+    switch (p) {
+        case udf::core::RequestPriority::Interactive: return "interactive";
+        case udf::core::RequestPriority::Background: return "background";
+        case udf::core::RequestPriority::Agent: break;
+    }
+    return "agent";
+}
+
+}  // namespace
+
+std::string WeftServeHandler::receipt_json(const ActiveRequest& ar,
+                                          std::uint32_t radix_reused) const {
+    const double ttft = (ar.first_token_ms > 0.0 && ar.started_ms > 0.0)
+                            ? ar.first_token_ms - ar.started_ms
+                            : 0.0;
+    const double decode_ms =
+        (ar.first_token_ms > 0.0) ? (now_ms() - ar.first_token_ms) : 0.0;
+    const double tps = (ar.emitted > 0U && decode_ms > 1.0)
+                           ? static_cast<double>(ar.emitted) * 1000.0 / decode_ms
+                           : 0.0;
+    const char* fidelity = ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode) : "exact";
+    char buf[192];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"ttft_ms\":%.2f,\"tok_s\":%.2f,\"radix_reused\":%u,\"fidelity\":\"%s\"}",
+                  ttft, tps, radix_reused, fidelity);
+    return std::string(buf);
+}
+
+void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reason,
+                                     const ServeOutboundEv& ev) {
+    ar.scratch_a.clear();
+    ar.scratch_b.clear();
+    if (ar.reasoner.enabled()) {
+        ar.reasoner.finish(ar.scratch_a, ar.scratch_b);
+        ar.reasoning_text += ar.scratch_b;
+        if (!ar.scratch_a.empty()) emit_fragment(ar, ar.scratch_a);
+    }
+    ToolCall call;
+    const ToolCall* call_ptr = nullptr;
+    if (ar.tools_enabled) {
+        ar.scratch_a.clear();
+        ar.scratch_c.clear();
+        ar.tool_splitter.finish(ar.scratch_a, ar.scratch_c);
+        ar.tool_args += ar.scratch_c;
+        if (!ar.scratch_a.empty()) emit_fragment(ar, ar.scratch_a);
+        if (ar.tool_splitter.saw_call() && extract_tool_call(ar.tool_args, call)) {
+            call_ptr = &call;
+        }
+        // Fallback for checkpoints that answer with the bare JSON object instead of the
+        // documented marker: only for the non-streaming body, where nothing was flushed.
+        if (!call_ptr && !ar.stream) {
+            std::size_t begin = ar.full_text.find_first_not_of(" \n\r\t");
+            if (begin != std::string::npos &&
+                (ar.full_text[begin] == '{' || ar.full_text[begin] == '[')) {
+                if (extract_tool_call(std::string_view(ar.full_text).substr(begin), call)) {
+                    call_ptr = &call;
+                }
+            }
+        }
+    }
+
+    UsageTotals usage;
+    usage.prompt_tokens = ev.prompt_tokens != 0U ? ev.prompt_tokens
+                                                 : static_cast<std::uint32_t>(0);
+    usage.completion_tokens = ev.generated_tokens;
+    usage.cached_tokens = ev.prefix_cached_tokens;
+
+    StreamIds ids;
+    ids.request_id = ar.request_id;
+    ids.created_ts = ar.created_ts;
+    ids.message_id = ar.message_id;
+    ids.is_chat = (ar.proto == ServeProtocol::OpenAiChat);
+    if (ar.rt) ids.model = ar.rt->model_id();
+
+    const char* reason = call_ptr ? "tool_calls" : protocol_reason(ar.proto, finish_reason);
+    const std::uint64_t conn = ar.conn_id;
+    const bool keep_alive = ar.keep_alive;
+
+    const std::string receipt = receipt_json(ar, ev.prefix_cached_tokens);
+    if (ar.stream) {
+        std::string tail;
+        switch (ar.proto) {
+            case ServeProtocol::OpenAiChat:
+            case ServeProtocol::OpenAiCompletion:
+                if (call_ptr) {
+                    tail = sse_event(openai_tool_call_chunk(ids, *call_ptr));
+                    tail += sse_event(
+                        openai_stream_chunk(ids, "", false, "tool_calls", receipt.c_str()));
+                } else {
+                    tail = sse_event(
+                        openai_stream_chunk(ids, "", false, finish_reason, receipt.c_str()));
+                }
+                if (ar.include_usage) {
+                    tail += sse_event(openai_usage_chunk(ids, usage));
+                }
+                tail += sse_done();
+                break;
+            case ServeProtocol::AnthropicMessages:
+                tail = call_ptr ? anthropic_tool_stop(ids, *call_ptr, usage)
+                                : anthropic_stream_stop(ids, reason, usage.completion_tokens);
+                break;
+            case ServeProtocol::Responses:
+                tail = responses_stream_stop(ids, ar.full_text, usage);
+                break;
+        }
+        // The chunked terminator must stay outside the chunk payload, otherwise the
+        // browser sees ERR_INCOMPLETE_CHUNKED_ENCODING instead of a clean end of body.
+        (void)keep_alive;
+        server_->send_response_bytes(conn, wrap_http_chunk(tail) + "0\r\n\r\n", true);
+    } else {
+        std::string body;
+        switch (ar.proto) {
+            case ServeProtocol::OpenAiChat:
+            case ServeProtocol::OpenAiCompletion:
+                body = openai_completion_body_ex(
+                    ids, call_ptr ? std::string_view{} : std::string_view(ar.full_text), reason,
+                    usage, ar.reasoning_text, call_ptr, receipt.c_str());
+                break;
+            case ServeProtocol::AnthropicMessages:
+                body = call_ptr
+                           ? anthropic_tool_body(ids, std::string_view{}, *call_ptr, usage)
+                           : anthropic_message_body(ids, ar.full_text, reason, usage);
+                break;
+            case ServeProtocol::Responses:
+                body = responses_body(ids, ar.full_text, usage);
+                break;
+        }
+        std::string extra = "X-Weft-Fidelity: ";
+        extra += ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode) : "exact";
+        extra += "\r\nX-Weft-Priority: ";
+        extra += priority_name(ar.priority);
+        extra += "\r\n";
+        server_->send_response_bytes(
+            conn, make_http_json_response(200, "OK", body, keep_alive, extra), !keep_alive);
+    }
+
+    const std::uint64_t rid = ar.request_id;
+    auto it = active_reqs_.find(rid);
+    if (it != active_reqs_.end()) {
+        if (it->second.rt) it->second.rt->unregister_request(rid);
+        conn_to_req_.erase(conn);
+        active_reqs_.erase(it);
+    }
+}
+
+}  // namespace weft

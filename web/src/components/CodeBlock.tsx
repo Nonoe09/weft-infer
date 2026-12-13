@@ -2,6 +2,7 @@ import { Check, Copy, ExternalLink } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 
 import { ui } from '../stores/ui'
+import { highlight } from '../lib/highlight'
 
 export function CopyButton({ text, label }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false)
@@ -56,7 +57,10 @@ export function CodeBlock({
         </span>
       </div>
       <pre className="scroll-y max-h-[420px] overflow-x-auto p-3 text-[12px] leading-relaxed">
-        <code className="font-mono">{code}</code>
+        <code
+          className="font-mono"
+          dangerouslySetInnerHTML={{ __html: highlight(code, language) }}
+        />
       </pre>
       {children}
     </div>

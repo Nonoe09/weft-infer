@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -36,8 +37,9 @@ namespace weft {
 
 class WeftServeHandler final : public udf::pal::IHttpServerHandler {
 public:
-    WeftServeHandler(ModelSupervisor& supervisor, udf::pal::IHttpServer* server)
-        : supervisor_(supervisor), server_(server) {}
+    WeftServeHandler(ModelSupervisor& supervisor, udf::pal::IHttpServer* server,
+                     std::string api_key = {})
+        : supervisor_(supervisor), server_(server), api_key_(std::move(api_key)) {}
 
     void on_http_request(const udf::pal::HttpRequest& req) override;
     void on_connection_closed(std::uint64_t conn_id) override;
@@ -65,6 +67,8 @@ private:
         std::string full_text;
         std::string message_id;
         bool aborted = false;
+        bool include_usage = false;
+        double last_emit_ms = 0.0;
         udf::core::RequestPriority priority = udf::core::RequestPriority::Agent;
         bool tools_enabled = false;
         udf::core::ReasoningStream reasoner;
@@ -77,6 +81,8 @@ private:
     };
 
     void handle_inference(const udf::pal::HttpRequest& req, std::string_view path);
+    [[nodiscard]] bool authorized(const udf::pal::HttpRequest& req) const;
+    void handle_preflight(const udf::pal::HttpRequest& req);
     void submit(const udf::pal::HttpRequest& req, const std::shared_ptr<LoadedModelRuntime>& rt,
                 ServeProtocol proto, const ParsedOpenAiRequest& parsed);
 
@@ -100,6 +106,7 @@ private:
 
     ModelSupervisor& supervisor_;
     udf::pal::IHttpServer* server_ = nullptr;
+    std::string api_key_;
     std::uint64_t next_req_id_ = 1;
     std::unordered_map<std::uint64_t, ActiveRequest> active_reqs_;
     std::unordered_map<std::uint64_t, std::uint64_t> conn_to_req_;

@@ -15,6 +15,14 @@ inline constexpr const char* kHtmlContentType = "text/html; charset=utf-8";
 inline constexpr const char* kJsonContentType = "application/json";
 inline constexpr const char* kSseContentType = "text/event-stream; charset=utf-8";
 
+/// Sent on every response so browser clients on another origin can call the engine.
+inline constexpr const char* kCorsHeaders =
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key\r\n"
+    "Access-Control-Expose-Headers: X-Weft-Fidelity, X-Weft-Priority\r\n"
+    "Access-Control-Max-Age: 600\r\n";
+
 /// Absolute value of a monotonic clock in milliseconds (shared origin per process).
 [[nodiscard]] double now_ms() noexcept;
 

@@ -121,7 +121,11 @@ LoadedModelRuntime::~LoadedModelRuntime() {
 std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOptions& opts_in,
                                                                std::string model_dir,
                                                                udf::pal::IHttpServer* server,
-                                                               std::string& err) {
+                                                               std::string& err,
+                                                               const StageCallback& stage) {
+    const auto report = [&stage](std::string_view value) {
+        if (stage) stage(value);
+    };
     ServeCliOptions opts = opts_in;
     auto rt = std::make_shared<LoadedModelRuntime>();
     rt->model_dir_ = std::move(model_dir);
@@ -181,9 +185,11 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     kv_tier.kv_sparse_topk = opts.kv_sparse_topk;
     if (opts.kv_tier0_blocks_set) kv_tier.tier0_kv_blocks_cap = opts.kv_tier0_blocks;
 
+    report("loading_weights");
     rt->session_ = create_session(opts_in, loader, kv_tier, engine_max_seqs, max_batch_tokens, err);
     if (!rt->session_) return nullptr;
 
+    report("building_kv");
     rt->engine_ = std::make_unique<udf::core::MvpEngine>();
     if (auto st = rt->engine_->initialize(loader.config(), rt->session_->model_weights(),
                                           rt->session_.get(), max_batch_tokens, engine_max_seqs,

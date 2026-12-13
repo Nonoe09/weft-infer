@@ -60,10 +60,24 @@ std::string render_chat_prompt(ChatTemplateKind kind,
                 out += "<|im_end|>\n";
             }
             for (const auto& m : messages) {
+                if (m.role == "tool") {
+                    // Qwen2.5 tool result turn.
+                    out += "<|im_start|>tool\n<tool_response>\n";
+                    out += m.content;
+                    out += "\n</tool_response><|im_end|>\n";
+                    continue;
+                }
                 out += "<|im_start|>";
                 out += std::string(trim_role(m.role));
                 out += "\n";
                 out += m.content;
+                for (const auto& call : m.tool_calls) {
+                    out += "<tool_call>\n{\"name\":\"";
+                    out += call.name;
+                    out += "\",\"arguments\":";
+                    out += call.arguments.empty() ? "{}" : call.arguments;
+                    out += "}\n</tool_call>";
+                }
                 out += "<|im_end|>\n";
             }
             out += "<|im_start|>assistant\n";
@@ -78,10 +92,24 @@ std::string render_chat_prompt(ChatTemplateKind kind,
                 out += "<|eot_id|>";
             }
             for (const auto& m : messages) {
+                if (m.role == "tool") {
+                    // Llama 3.1 uses the ipython role for tool observations.
+                    out += "<|start_header_id|>ipython<|end_header_id|>\n\n";
+                    out += m.content;
+                    out += "<|eot_id|>";
+                    continue;
+                }
                 out += "<|start_header_id|>";
                 out += std::string(trim_role(m.role));
                 out += "<|end_header_id|>\n\n";
                 out += m.content;
+                for (const auto& call : m.tool_calls) {
+                    out += "<|python_tag|>{\"name\":\"";
+                    out += call.name;
+                    out += "\",\"parameters\":";
+                    out += call.arguments.empty() ? "{}" : call.arguments;
+                    out += "}";
+                }
                 out += "<|eot_id|>";
             }
             out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
@@ -98,6 +126,16 @@ std::string render_chat_prompt(ChatTemplateKind kind,
                 }
                 if (m.role == "assistant") {
                     out += m.content;
+                    if (!m.tool_calls.empty()) {
+                        out += "[TOOL_CALLS] [";
+                        for (std::size_t i = 0; i < m.tool_calls.size(); ++i) {
+                            if (i) out += ",";
+                            out += "{\"name\":\"" + m.tool_calls[i].name + "\",\"arguments\":";
+                            out += m.tool_calls[i].arguments.empty() ? "{}" : m.tool_calls[i].arguments;
+                            out += "}";
+                        }
+                        out += "]";
+                    }
                     out += "</s>";
                     first = false;
                     continue;
@@ -109,7 +147,15 @@ std::string render_chat_prompt(ChatTemplateKind kind,
                     out += "\n\n";
                     pending_system.clear();
                 }
-                out += m.content;
+                if (m.role == "tool") {
+                    out += "[TOOL_RESULTS] {\"call_id\":\"";
+                    out += m.tool_call_id;
+                    out += "\",\"content\":\"";
+                    out += m.content;
+                    out += "\"} [/TOOL_RESULTS]";
+                } else {
+                    out += m.content;
+                }
                 out += " [/INST]";
                 first = false;
             }

@@ -16,6 +16,8 @@ ToolMarkerSpec tool_marker_spec(ToolMarkerKind kind) noexcept {
             return ToolMarkerSpec{"<tool_call>", "</tool_call>", false};
         case ToolMarkerKind::LlamaPythonTag:
             return ToolMarkerSpec{"<|python_tag|>", {}, true};
+        case ToolMarkerKind::MistralToolCalls:
+            return ToolMarkerSpec{"[TOOL_CALLS]", {}, true};
         case ToolMarkerKind::None:
             break;
     }

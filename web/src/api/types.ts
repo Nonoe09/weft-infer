@@ -12,6 +12,8 @@ export interface TelemetryState {
   loaded: boolean
   phase: ModelPhase
   message: string
+  loading_stage: string
+  last_error: string
 }
 
 export interface FidelityInfo {
@@ -69,6 +71,8 @@ export interface PerfInfo {
   tok_s: number
   achieved_bw_gbps: number
   eta_bw: number
+  /** Decode speed of requests streaming right now (0 when idle). */
+  live_tok_s: number
 }
 
 export interface PerfPoint {
@@ -82,6 +86,7 @@ export interface Telemetry {
   backend: string
   model: string
   template: string
+  auth_required: boolean
   state: TelemetryState
   fidelity: FidelityInfo
   priority_queue: PriorityQueue
@@ -190,7 +195,8 @@ export interface LoadRequest {
 
 export interface LoadResponse {
   status: string
-  model: string
+  model?: string
+  model_dir?: string
 }
 
 export interface UnloadResponse {

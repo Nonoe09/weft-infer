@@ -15,6 +15,20 @@
 
 namespace weft {
 
+/// One tool definition supplied by the client (function calling).
+struct ParsedToolDef {
+    std::string name;
+    std::string description;
+    std::string input_schema;  // raw JSON of the parameter schema
+};
+
+/// One historical function call, from an assistant turn or a provider's tool_use block.
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;  // raw JSON text of the arguments object
+};
+
 struct ParsedOpenAiRequest {
     bool is_chat = false;
     bool stream = false;
@@ -32,8 +46,17 @@ struct ParsedOpenAiRequest {
     bool tools_requested = false;
     /// True when the request asked for thinking/reasoning output.
     bool reasoning_requested = false;
+    /// `stream_options.include_usage`: emit a final usage-only chunk.
+    bool include_usage = false;
+    /// Tool definitions from the request, and whether tool parsing should be active.
+    std::vector<ParsedToolDef> tools;
+    bool tool_choice_none = false;
     std::string error_msg;
 };
+
+/// System-message preamble that teaches the model the tool-call marker for `chat_kind`.
+[[nodiscard]] std::string build_tools_preamble(udf::core::ChatTemplateKind chat_kind,
+                                               const std::vector<ParsedToolDef>& tools);
 
 /// Renders chat `messages` through `chat_kind` (or takes `prompt` verbatim for the
 /// legacy completion endpoint). Returns false with `out.error_msg` set.

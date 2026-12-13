@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -44,10 +45,13 @@ public:
     LoadedModelRuntime& operator=(const LoadedModelRuntime&) = delete;
 
     /// Loads `model_dir` and starts the engine thread. Returns nullptr with `err` set.
+    using StageCallback = std::function<void(std::string_view)>;
+
     static std::shared_ptr<LoadedModelRuntime> create(const ServeCliOptions& opts,
                                                       std::string model_dir,
                                                       udf::pal::IHttpServer* server,
-                                                      std::string& err);
+                                                      std::string& err,
+                                                      const StageCallback& stage = {});
 
     // ---- queue surface (HTTP thread -> engine thread) ----
     [[nodiscard]] std::int32_t acquire_payload_slot();

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <iostream>
 
@@ -16,6 +17,7 @@ void print_serve_usage(const char* argv0) {
               << "  --models-dir <dir>    Root allowed for /v1/models/load (default: --model's parent)\n"
               << "  --served-model-name <n> Model ID reported in /v1/models (default: dir name)\n"
               << "  --host <ip>           Listen address (default: 127.0.0.1)\n"
+              << "  --api-key <key>       Require Bearer/x-api-key on /v1/* (env: WEFT_API_KEY)\n"
               << "  --port <N>            Listen port (default: 8080)\n"
               << "  --max-concurrency <N> Max concurrent sequences 1..16 (default: 8)\n"
               << "  --max-seq-len <N>     Max KV tokens per sequence (default: 2048)\n"
@@ -51,6 +53,7 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
             continue;
         }
         if (arg == "--host" && i + 1 < argc) { opts.host = argv[++i]; continue; }
+        if (arg == "--api-key" && i + 1 < argc) { opts.api_key = argv[++i]; continue; }
         if (arg == "--port" && i + 1 < argc) {
             opts.port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
             continue;
@@ -112,6 +115,9 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
         }
         std::cerr << "Unknown or incomplete option: " << arg << "\n";
         return false;
+    }
+    if (opts.api_key.empty()) {
+        if (const char* env = std::getenv("WEFT_API_KEY"); env && *env) opts.api_key = env;
     }
     return true;
 }

@@ -1,6 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -15,6 +19,15 @@ struct HttpRequest {
     std::string target;
     std::string body;
     bool keep_alive = true;
+    /// Lowercased header names, in wire order. Values are trimmed.
+    std::vector<std::pair<std::string, std::string>> headers;
+
+    [[nodiscard]] std::string_view header(std::string_view name) const {
+        for (const auto& entry : headers) {
+            if (entry.first == name) return entry.second;
+        }
+        return {};
+    }
 };
 
 class IHttpServerHandler {

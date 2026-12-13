@@ -24,6 +24,9 @@ namespace weft {
 /// `{"object":"list","data":[...]}` for `GET /v1/models`.
 [[nodiscard]] std::string openai_models_json(std::string_view model_id);
 
+/// Usage-only streaming chunk (`stream_options.include_usage`).
+[[nodiscard]] std::string openai_usage_chunk(const StreamIds& ids, const UsageTotals& usage);
+
 /// One function call split out of the model's textual output.
 struct ToolCall {
     std::string name;

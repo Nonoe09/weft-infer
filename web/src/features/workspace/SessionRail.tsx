@@ -1,9 +1,10 @@
-import { MessageSquarePlus, Search, Settings2, Trash2 } from 'lucide-react'
+import { Download, FileJson, MessageSquarePlus, Search, Settings2, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 
 import { Badge, Button, Field, Select, TextInput } from '../../components/controls'
 import { useStore } from '../../stores/createStore'
 import { chat, chatStore } from '../../stores/chat'
+import { downloadText, sessionJson, sessionMarkdown } from '../../lib/export'
 import { fmtRelative } from '../../lib/format'
 import type { Priority } from '../../api/types'
 
@@ -163,6 +164,36 @@ export function SessionRail() {
           )
         })}
       </ul>
+
+      <div className="flex items-center gap-1 border-t border-[var(--border-subtle)] px-2 py-1.5">
+        <span className="mr-auto text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
+          export
+        </span>
+        <button
+          type="button"
+          title="Export as Markdown"
+          onClick={() => {
+            const session = sessions.find((entry) => entry.id === activeId)
+            if (!session) return
+            downloadText(`${session.title.slice(0, 40) || 'session'}.md`, 'text/markdown', sessionMarkdown(session))
+          }}
+          className="rounded-[4px] p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <Download size={12} strokeWidth={1.5} />
+        </button>
+        <button
+          type="button"
+          title="Export as JSON"
+          onClick={() => {
+            const session = sessions.find((entry) => entry.id === activeId)
+            if (!session) return
+            downloadText(`${session.title.slice(0, 40) || 'session'}.json`, 'application/json', sessionJson(session))
+          }}
+          className="rounded-[4px] p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <FileJson size={12} strokeWidth={1.5} />
+        </button>
+      </div>
 
       <div className="border-t border-[var(--border-subtle)]">
         <button

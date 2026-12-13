@@ -1,5 +1,5 @@
 import { Activity } from 'lucide-react'
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { LineChart } from '../../components/charts'
 import { Badge, Card, SectionTitle } from '../../components/controls'
@@ -37,14 +37,24 @@ function Segment({ label, value, total, color }: { label: string; value: number;
 
 export function MonitorView() {
   const { data } = useStore(telemetryStore)
+  const [live, setLive] = useState<number[]>([])
+
+  // One sample per poll while a request is actually decoding; the server computes the
+  // rate from live token emission, so this is measured, not interpolated.
+  useEffect(() => {
+    const rate = data?.perf.live_tok_s ?? 0
+    if (rate > 0.5) setLive((previous) => [...previous, rate].slice(-32))
+  }, [data])
 
   const series = useMemo(() => {
     const history = data?.perf_history ?? []
-    return [
+    const base = [
       { label: 'decode tok/s', values: history.map((point) => point.tok_s) },
       { label: 'TTFT ms', values: history.map((point) => point.ttft_ms) },
     ]
-  }, [data])
+    if (live.length >= 2) base.push({ label: 'live tok/s', values: live })
+    return base
+  }, [data, live])
 
   if (!data) {
     return (

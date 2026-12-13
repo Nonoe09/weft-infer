@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -93,12 +94,34 @@ std::string_view trim_ascii(std::string_view sv) {
     return sv;
 }
 
-bool try_parse_http_request(std::string& read_buf, HttpRequest& out_req, bool& out_bad_request) {
-    out_bad_request = false;
+// Hard protocol limits: a hostile or broken client must never be able to grow the
+// reactor's buffers without bound.
+constexpr std::size_t kMaxHeaderBytes = 64U * 1024U;
+constexpr std::size_t kMaxBodyBytes = 16U * 1024U * 1024U;
+constexpr std::uint64_t kIdleConnTimeoutMs = 120'000U;
+
+std::uint64_t mono_ms() noexcept {
+    using namespace std::chrono;
+    static const auto origin = steady_clock::now();
+    return static_cast<std::uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now() - origin).count());
+}
+
+enum class ParseOutcome {
+    NeedMore,
+    Ok,
+    Bad,
+    HeaderTooLarge,
+    BodyTooLarge,
+};
+
+ParseOutcome try_parse_http_request(std::string& read_buf, HttpRequest& out_req) {
     const std::size_t hdr_end = read_buf.find("\r\n\r\n");
     if (hdr_end == std::string::npos) {
-        return false;
+        if (read_buf.size() > kMaxHeaderBytes) return ParseOutcome::HeaderTooLarge;
+        return ParseOutcome::NeedMore;
     }
+    if (hdr_end > kMaxHeaderBytes) return ParseOutcome::HeaderTooLarge;
 
     const std::string_view hdr_view(read_buf.data(), hdr_end);
     const std::size_t line_end = hdr_view.find("\r\n");
@@ -106,15 +129,9 @@ bool try_parse_http_request(std::string& read_buf, HttpRequest& out_req, bool& o
         (line_end == std::string_view::npos) ? hdr_view : hdr_view.substr(0, line_end);
 
     const std::size_t sp1 = req_line.find(' ');
-    if (sp1 == std::string_view::npos) {
-        out_bad_request = true;
-        return false;
-    }
+    if (sp1 == std::string_view::npos) return ParseOutcome::Bad;
     const std::size_t sp2 = req_line.find(' ', sp1 + 1);
-    if (sp2 == std::string_view::npos) {
-        out_bad_request = true;
-        return false;
-    }
+    if (sp2 == std::string_view::npos) return ParseOutcome::Bad;
 
     out_req.method.assign(req_line.substr(0, sp1));
     out_req.target.assign(req_line.substr(sp1 + 1, sp2 - sp1 - 1));
@@ -138,8 +155,10 @@ bool try_parse_http_request(std::string& read_buf, HttpRequest& out_req, bool& o
         }
         const std::string key = to_lower_ascii(trim_ascii(hline.substr(0, colon)));
         const std::string_view val = trim_ascii(hline.substr(colon + 1));
+        out_req.headers.emplace_back(key, std::string(val));
         if (key == "content-length") {
             content_length = static_cast<std::size_t>(std::strtoull(std::string(val).c_str(), nullptr, 10));
+            if (content_length > kMaxBodyBytes) return ParseOutcome::BodyTooLarge;
         } else if (key == "transfer-encoding") {
             if (to_lower_ascii(val).find("chunked") != std::string::npos) {
                 chunked = true;
@@ -161,7 +180,7 @@ bool try_parse_http_request(std::string& read_buf, HttpRequest& out_req, bool& o
         for (;;) {
             const std::size_t crlf = read_buf.find("\r\n", cur);
             if (crlf == std::string::npos) {
-                return false;
+                return ParseOutcome::NeedMore;
             }
             const std::string hex_sz = read_buf.substr(cur, crlf - cur);
             const std::size_t semi = hex_sz.find(';');
@@ -170,27 +189,29 @@ bool try_parse_http_request(std::string& read_buf, HttpRequest& out_req, bool& o
             cur = crlf + 2;
             if (chunk_sz == 0) {
                 if (cur + 2 > read_buf.size()) {
-                    return false;
+                    return ParseOutcome::NeedMore;
                 }
                 cur += 2;
                 out_req.body = std::move(decoded);
                 read_buf.erase(0, cur);
-                return true;
+                return ParseOutcome::Ok;
             }
             if (cur + chunk_sz + 2 > read_buf.size()) {
-                return false;
+                return ParseOutcome::NeedMore;
             }
+            if (decoded.size() + chunk_sz > kMaxBodyBytes) return ParseOutcome::BodyTooLarge;
             decoded.append(read_buf, cur, chunk_sz);
             cur += chunk_sz + 2;
         }
     }
 
     if (read_buf.size() < body_start + content_length) {
-        return false;
+        if (read_buf.size() > body_start + kMaxBodyBytes) return ParseOutcome::BodyTooLarge;
+        return ParseOutcome::NeedMore;
     }
     out_req.body.assign(read_buf, body_start, content_length);
     read_buf.erase(0, body_start + content_length);
-    return true;
+    return ParseOutcome::Ok;
 }
 
 struct ConnState {
@@ -201,6 +222,7 @@ struct ConnState {
     std::size_t write_sent = 0;
     bool close_after_flush = false;
     bool closed_notified = false;
+    std::uint64_t last_activity_ms = mono_ms();
 };
 
 class ReactorHttpServer final : public IHttpServer {
@@ -384,6 +406,7 @@ public:
                 }
             }
             handler->on_reactor_tick();
+            reap_idle(handler);
             flush_outgoing_queue();
         }
 #elif defined(__linux__)
@@ -415,6 +438,7 @@ public:
                 }
             }
             handler->on_reactor_tick();
+            reap_idle(handler);
             flush_outgoing_queue();
         }
 #else
@@ -445,6 +469,7 @@ public:
                 }
             }
             handler->on_reactor_tick();
+            reap_idle(handler);
             flush_outgoing_queue();
         }
 #endif
@@ -469,7 +494,8 @@ private:
 #elif defined(__linux__)
         if (reactor_fd_ >= 0) {
             epoll_event ev{};
-            ev.events = EPOLLIN | EPOLLRDHUP | (want_write ? EPOLLOUT : 0);
+            ev.events = static_cast<std::uint32_t>(EPOLLIN | EPOLLRDHUP);
+            if (want_write) ev.events |= static_cast<std::uint32_t>(EPOLLOUT);
             ev.data.fd = fd;
             ::epoll_ctl(reactor_fd_, EPOLL_CTL_MOD, fd, &ev);
         }
@@ -477,6 +503,18 @@ private:
         (void)fd;
         (void)want_write;
 #endif
+    }
+
+    /// Closes connections that have been silent for too long (slowloris / dead peers).
+    void reap_idle(IHttpServerHandler* handler) {
+        const std::uint64_t now = mono_ms();
+        std::vector<std::uint64_t> victims;
+        for (const auto& entry : conns_) {
+            if (now - entry.second.last_activity_ms > kIdleConnTimeoutMs) {
+                victims.push_back(entry.first);
+            }
+        }
+        for (const std::uint64_t cid : victims) close_conn(cid, handler, true);
     }
 
     void accept_pending() {
@@ -589,17 +627,31 @@ private:
         for (;;) {
             HttpRequest req;
             req.conn_id = cid;
-            bool bad_req = false;
-            if (!try_parse_http_request(it->second.read_buf, req, bad_req)) {
-                if (bad_req) {
-                    static constexpr std::string_view kBad =
-                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    it->second.write_buf.append(kBad);
+            const ParseOutcome outcome = try_parse_http_request(it->second.read_buf, req);
+            if (outcome != ParseOutcome::Ok) {
+                std::string_view status;
+                switch (outcome) {
+                    case ParseOutcome::Bad:
+                        status = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        break;
+                    case ParseOutcome::HeaderTooLarge:
+                        status = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        break;
+                    case ParseOutcome::BodyTooLarge:
+                        status = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        break;
+                    default:
+                        break;
+                }
+                if (!status.empty()) {
+                    it->second.write_buf.append(status);
                     it->second.close_after_flush = true;
+                    it->second.read_buf.clear();
                     handle_write(fd);
                 }
                 break;
             }
+            it->second.last_activity_ms = mono_ms();
             handler->on_http_request(req);
             if (conns_.find(cid) == conns_.end()) {
                 return;

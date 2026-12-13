@@ -14,6 +14,8 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
               : state == ModelState::Failed ? "failed"
                                             : "ready";
     t.state_message = supervisor_.state_message();
+    t.loading_stage = supervisor_.loading_stage();
+    t.last_error = supervisor_.last_error();
 
     if (auto rt = supervisor_.current()) {
         std::lock_guard<std::mutex> lk(rt->health().mu);
@@ -47,6 +49,19 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.waiting_background = h.sched.waiting_background;
         t.fidelity = udf::core::fidelity_mode_name(rt->fidelity().mode);
         t.fidelity_reasons = udf::core::fidelity_reason_names(rt->fidelity().reasons);
+    }
+
+    t.auth_required = !api_key_.empty();
+    {
+        const double now = now_ms();
+        double live = 0.0;
+        for (const auto& entry : active_reqs_) {
+            const auto& ar = entry.second;
+            if (!ar.stream || ar.first_token_ms <= 0.0 || ar.emitted == 0U) continue;
+            const double seconds = (now - ar.first_token_ms) / 1000.0;
+            if (seconds > 0.2) live += static_cast<double>(ar.emitted) / seconds;
+        }
+        t.live_tok_s = live;
     }
 
     const auto history = supervisor_.perf_history();

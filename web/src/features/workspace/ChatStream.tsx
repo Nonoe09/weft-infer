@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react'
+import { ArrowDown } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 
 import { useStore } from '../../stores/createStore'
 import { chat, chatStore } from '../../stores/chat'
@@ -10,6 +11,8 @@ export function ChatStream() {
   const telemetry = useStore(telemetryStore)
   const session = sessions.find((s) => s.id === activeId)
   const bottom = useRef<HTMLDivElement>(null)
+  const scroller = useRef<HTMLDivElement>(null)
+  const [showJump, setShowJump] = useState(false)
   const messages = session?.messages ?? []
   const lastId = messages[messages.length - 1]?.id ?? ''
 
@@ -27,8 +30,18 @@ export function ChatStream() {
 
   const model = telemetry.data?.model ?? ''
 
+  const atBottom = (): boolean => {
+    const node = scroller.current
+    if (!node) return true
+    return node.scrollHeight - node.scrollTop - node.clientHeight < 80
+  }
+
   return (
-    <div className="scroll-y min-h-0 flex-1">
+    <div
+      ref={scroller}
+      className="scroll-y relative min-h-0 flex-1"
+      onScroll={() => setShowJump(!atBottom())}
+    >
       <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-4">
         {messages.length === 0 ? (
           <p className="py-10 text-center text-[13px] text-[var(--text-tertiary)]">
@@ -47,6 +60,16 @@ export function ChatStream() {
         ))}
         <div ref={bottom} />
       </div>
+      {showJump ? (
+        <button
+          type="button"
+          onClick={() => bottom.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })}
+          className="sticky bottom-3 left-1/2 z-10 flex h-7 -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11px] text-[var(--text-secondary)]"
+        >
+          <ArrowDown size={12} strokeWidth={1.5} />
+          jump to latest
+        </button>
+      ) : null}
     </div>
   )
 }

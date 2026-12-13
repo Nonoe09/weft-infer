@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -22,7 +23,9 @@
 #include <thread>
 #include <vector>
 
+#include "serve/api_anthropic.hpp"
 #include "serve/api_openai.hpp"
+#include "serve/protocol_openai.hpp"
 #include "serve/http_handler.hpp"
 #include "serve/model_supervisor.hpp"
 #include "udf/core/scheduler.hpp"
@@ -276,6 +279,16 @@ std::string body_of(const std::string& response) {
     return pos == std::string::npos ? std::string() : response.substr(pos + 4);
 }
 
+bool wait_ready(std::uint16_t port, int attempts = 100) {
+    for (int i = 0; i < attempts; ++i) {
+        const auto body = body_of(http_get(port, "/v1/system/telemetry"));
+        if (body.find("\"phase\":\"ready\"") != std::string::npos) return true;
+        if (body.find("\"phase\":\"failed\"") != std::string::npos) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+}
+
 std::string chat_body(const char* priority = nullptr) {
     std::string body =
         R"({"model":"m","messages":[{"role":"user","content":"hello world"}],"max_tokens":8,"stream":false)";
@@ -334,8 +347,14 @@ int main() {
     // 3. Three load -> infer -> unload cycles over HTTP.
     for (int cycle = 1; cycle <= 3; ++cycle) {
         const auto load = http_post(port, "/v1/models/load", R"({"model_dir":"m1"})");
-        expect(has(status_of(load), "200"), "load answers 200");
-        expect(has(body_of(load), "\"status\":\"ready\""), "load reports ready");
+        expect(has(status_of(load), "202"), "load answers 202 Accepted");
+        expect(has(body_of(load), "\"status\":\"loading\""), "load reports loading");
+        // The reactor must answer while the worker loads: this call would hang if the swap
+        // ran inline.
+        const auto during = http_get(port, "/v1/system/telemetry");
+        expect(has(status_of(during), "200"), "telemetry answers during load");
+        expect(has(body_of(during), "loading_stage"), "telemetry exposes loading_stage");
+        expect(wait_ready(port), "load reaches ready");
 
         const auto infer = http_post(port, "/v1/chat/completions", chat_body());
         expect(has(status_of(infer), "200"), "chat completion answers 200");
@@ -347,8 +366,8 @@ int main() {
         expect(has(body_of(telemetry), "\"loaded\":true"), "telemetry reports loaded");
 
         const auto unload = http_post(port, "/v1/models/unload", "{}");
-        expect(has(status_of(unload), "200"), "unload answers 200");
-        expect(has(body_of(unload), "\"status\":\"empty\""), "unload reports empty");
+        expect(has(status_of(unload), "202"), "unload answers 202");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
         const auto after = http_post(port, "/v1/chat/completions", chat_body());
         expect(has(status_of(after), "503"), "inference after unload answers 503");
@@ -357,7 +376,8 @@ int main() {
     // 4. One round trip per protocol on a freshly loaded model.
     {
         const auto load = http_post(port, "/v1/models/load", R"({"model_dir":"m1"})");
-        expect(has(status_of(load), "200"), "load for protocol round trips");
+        expect(has(status_of(load), "202"), "load for protocol round trips answers 202");
+        expect(wait_ready(port), "protocol round trip model ready");
 
         const auto anthropic = http_post(
             port, "/v1/messages",
@@ -381,7 +401,8 @@ int main() {
         expect(has(body_of(cluster), "\"mode\":\"single\""), "cluster reports single node");
 
         const auto unload = http_post(port, "/v1/models/unload", "{}");
-        expect(has(status_of(unload), "200"), "final unload");
+        expect(has(status_of(unload), "202"), "final unload accepted");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
 
     // 5. Tool-call splitter output maps onto the OpenAI tool_calls shape.
@@ -414,6 +435,115 @@ int main() {
         expect(admission_rank(RequestPriority::Background, kPriorityAgeingTicks) ==
                    admission_rank(RequestPriority::Agent, 0),
                "aged background is promoted to agent");
+    }
+
+
+    // 6. Oversized payload is refused before the body is buffered.
+    {
+        const std::string big =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 20000000\r\n"
+            "Connection: close\r\n\r\n";
+        const auto r = http_raw(port, big);
+        expect(has(status_of(r), "413"), "oversized Content-Length answers 413");
+        const auto still = http_get(port, "/health");
+        expect(has(status_of(still), "200"), "server survives a refused payload");
+    }
+
+    // 7. Two-round tool calling renders a closed loop in the prompt (ChatML + Anthropic).
+    {
+        weft::ParsedOpenAiRequest parsed;
+        const std::string body = R"({
+          "messages":[
+            {"role":"user","content":"weather in SF?"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function",
+              "function":{"name":"get_weather","arguments":"{\"city\":\"SF\"}"}}]},
+            {"role":"tool","tool_call_id":"call_1","name":"get_weather","content":"18C sunny"}
+          ],
+          "tools":[{"type":"function","function":{"name":"get_weather",
+            "description":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+        })";
+        const bool ok = weft::parse_openai_request(
+            body, true, udf::core::ChatTemplateKind::ChatML, parsed);
+        expect(ok, "tool history parses");
+        expect(has(parsed.prompt_text, "<tool_call>"), "assistant tool_call is rendered");
+        expect(has(parsed.prompt_text, "\"name\":\"get_weather\""), "call name is rendered");
+        expect(has(parsed.prompt_text, "<tool_response>"), "tool result is rendered");
+        expect(has(parsed.prompt_text, "18C sunny"), "tool result content survives");
+        expect(has(parsed.prompt_text, "<tools>"), "tool definitions reach the prompt");
+
+        weft::ParsedOpenAiRequest disabled;
+        const std::string none_body = R"({"tool_choice":"none",
+          "messages":[{"role":"user","content":"hi"}],
+          "tools":[{"type":"function","function":{"name":"x","parameters":{}}}]})";
+        expect(weft::parse_openai_request(none_body, true,
+                                          udf::core::ChatTemplateKind::ChatML, disabled),
+               "tool_choice none parses");
+        expect(!disabled.tools_requested, "tool_choice none disables tool preamble");
+
+        weft::ParsedOpenAiRequest anthro;
+        const std::string anthro_body = R"({
+          "max_tokens":64,
+          "tools":[{"name":"get_weather","description":"weather",
+                    "input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],
+          "messages":[
+            {"role":"user","content":[{"type":"text","text":"weather in SF?"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1",
+              "name":"get_weather","input":{"city":"SF"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1",
+              "content":[{"type":"text","text":"18C sunny"}]}]}
+          ]
+        })";
+        expect(weft::parse_anthropic_request(anthro_body, udf::core::ChatTemplateKind::ChatML,
+                                             anthro),
+               "anthropic tool history parses");
+        expect(has(anthro.prompt_text, "<tool_call>"), "anthropic tool_use is rendered");
+        expect(has(anthro.prompt_text, "<tool_response>"), "anthropic tool_result is rendered");
+
+        weft::StreamIds ids;
+        ids.request_id = 9;
+        ids.created_ts = 12;
+        ids.model = "m";
+        ids.message_id = "msg_9";
+        weft::ToolCall call;
+        expect(weft::extract_tool_call(R"([{"name":"get_weather","arguments":{"city":"SF"}}])",
+                                       call),
+               "mistral array call extracts");
+        expect(call.name == "get_weather", "mistral call name");
+        const auto tool_tail = weft::anthropic_tool_stop(ids, call, weft::UsageTotals{10, 3, 0});
+        expect(has(tool_tail, "\"type\":\"tool_use\""), "anthropic tool_use block");
+        expect(has(tool_tail, "input_json_delta"), "anthropic input_json_delta");
+        expect(has(tool_tail, "\"stop_reason\":\"tool_use\""), "anthropic stop_reason tool_use");
+    }
+
+    // 8. API key enforcement on /v1/* only.
+    {
+        auto auth_server = udf::pal::create_http_server();
+        expect(auth_server != nullptr, "auth server created");
+        expect(auth_server->bind_and_listen("127.0.0.1", 0).ok(), "auth server binds");
+        weft::ServeCliOptions auth_opts;
+        auth_opts.models_dir = tmp.string();
+        auth_opts.api_key = "s3cret";
+        weft::ModelSupervisor auth_supervisor(auth_opts, auth_server.get());
+        weft::WeftServeHandler auth_handler(auth_supervisor, auth_server.get(), "s3cret");
+        std::thread auth_loop([&]() { (void)auth_server->run_loop(&auth_handler); });
+        const std::uint16_t auth_port = auth_server->bound_port();
+
+        const auto denied = http_post(auth_port, "/v1/models/local", "{}");
+        expect(has(status_of(denied), "401"), "missing api key gets 401");
+        const auto health = http_get(auth_port, "/health");
+        expect(has(status_of(health), "200"), "health stays public");
+
+        const std::string ok_req =
+            "GET /v1/models/local HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n"
+            "Connection: close\r\n\r\n";
+        expect(has(status_of(http_raw(auth_port, ok_req)), "200"), "bearer key accepted");
+        const std::string xkey =
+            "GET /v1/models/local HTTP/1.1\r\nHost: x\r\nx-api-key: s3cret\r\n"
+            "Connection: close\r\n\r\n";
+        expect(has(status_of(http_raw(auth_port, xkey)), "200"), "x-api-key accepted");
+
+        auth_server->stop();
+        auth_loop.join();
     }
 
     server->stop();

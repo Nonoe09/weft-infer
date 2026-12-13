@@ -79,6 +79,16 @@ std::string openai_completion_body_ex(const StreamIds& ids, std::string_view tex
     return oss.str();
 }
 
+std::string openai_usage_chunk(const StreamIds& ids, const UsageTotals& usage) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"weft-" << ids.request_id << "\",\"object\":\"chat.completion.chunk\","
+        << "\"created\":" << ids.created_ts << ",\"model\":\"" << json_escape(ids.model)
+        << "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" << usage.prompt_tokens
+        << ",\"completion_tokens\":" << usage.completion_tokens
+        << ",\"total_tokens\":" << (usage.prompt_tokens + usage.completion_tokens) << "}}";
+    return oss.str();
+}
+
 std::string openai_models_json(std::string_view model_id) {
     if (model_id.empty()) return "{\"object\":\"list\",\"data\":[]}";
     return "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_id) +
@@ -87,6 +97,11 @@ std::string openai_models_json(std::string_view model_id) {
 
 bool extract_tool_call(std::string_view json, ToolCall& out) {
     std::size_t p = skip_ws(json, 0);
+    if (p < json.size() && json[p] == '[') {
+        // Mistral emits an array of calls; the first entry is what we surface today.
+        ++p;
+        p = skip_ws(json, p);
+    }
     if (p >= json.size() || json[p] != '{') return false;
     ++p;
     out.name.clear();

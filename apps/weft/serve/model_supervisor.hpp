@@ -13,6 +13,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #include "serve/model_runtime.hpp"
@@ -41,12 +43,24 @@ struct ServePerfSample {
 class ModelSupervisor {
 public:
     ModelSupervisor(ServeCliOptions opts, udf::pal::IHttpServer* server);
+    ~ModelSupervisor();
+    ModelSupervisor(const ModelSupervisor&) = delete;
+    ModelSupervisor& operator=(const ModelSupervisor&) = delete;
 
-    /// Drains the previous runtime, then loads `model_dir`. `override_opts` (optional)
-    /// applies per-request backend knobs such as a VRAM budget for this load only.
-    /// On failure there is no ready model: the server answers 503 with `err`.
+    /// Blocking load used at startup (before the reactor is serving anything).
     bool load(const std::string& model_dir, std::string& err,
               const ServeCliOptions* override_opts = nullptr);
+
+    /// Starts a background swap. Returns false with `err` when a job is already running.
+    /// The reactor thread never blocks: progress is published through state/stage.
+    bool begin_load(const std::string& model_dir, const ServeCliOptions* override_opts,
+                    std::string& err);
+    bool begin_unload(std::string& err);
+    /// Joins the background worker (shutdown path). Safe to call repeatedly.
+    void join_background();
+
+    [[nodiscard]] std::string loading_stage() const;
+    [[nodiscard]] std::string last_error() const;
     /// Drains and drops the current runtime; the server keeps answering with 503.
     bool unload(std::string& err);
 
@@ -70,6 +84,9 @@ public:
 private:
     void publish(std::shared_ptr<LoadedModelRuntime> rt);
     void retire_current();
+    void run_load(std::string model_dir, ServeCliOptions load_opts);
+    void run_unload();
+    void set_stage(const std::string& stage);
 
     mutable std::mutex mu_;
     std::mutex switch_mu_;
@@ -81,7 +98,11 @@ private:
 
     ModelState state_ = ModelState::Empty;
     std::string state_message_;
+    std::string loading_stage_ = "empty";
+    std::string last_error_;
     std::uint64_t load_count_ = 0;
+    bool job_running_ = false;
+    std::thread job_thread_;
 
     mutable std::mutex perf_mu_;
     std::deque<ServePerfSample> perf_;

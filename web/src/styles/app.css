@@ -202,3 +202,18 @@
     animation: none;
   }
 }
+
+/* Syntax highlighting for rendered code blocks (see lib/highlight.ts). */
+.hl-comment {
+  color: var(--text-tertiary);
+  font-style: italic;
+}
+.hl-string {
+  color: var(--exact);
+}
+.hl-number {
+  color: var(--chart-2);
+}
+.hl-keyword {
+  color: var(--chart-1);
+}

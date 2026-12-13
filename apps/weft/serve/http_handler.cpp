@@ -8,13 +8,6 @@ namespace weft {
 
 namespace {
 
-const char* protocol_reason(ServeProtocol proto, const char* finish_reason) {
-    if (proto == ServeProtocol::AnthropicMessages) {
-        return std::strcmp(finish_reason, "length") == 0 ? "max_tokens" : "end_turn";
-    }
-    return finish_reason;
-}
-
 const char* priority_name(udf::core::RequestPriority p) {
     switch (p) {
         case udf::core::RequestPriority::Interactive: return "interactive";
@@ -38,9 +31,54 @@ void WeftServeHandler::send_error(std::uint64_t conn_id, int code, std::string_v
     send_json(conn_id, code, status_text, error_json(message, type), keep_alive);
 }
 
+namespace {
+
+bool constant_time_equal(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+}  // namespace
+
+bool WeftServeHandler::authorized(const udf::pal::HttpRequest& req) const {
+    if (api_key_.empty()) return true;
+    const std::string_view bearer = req.header("authorization");
+    if (bearer.size() > 7 && bearer.substr(0, 7) == "Bearer ") {
+        if (constant_time_equal(bearer.substr(7), api_key_)) return true;
+    }
+    return constant_time_equal(req.header("x-api-key"), api_key_);
+}
+
+void WeftServeHandler::handle_preflight(const udf::pal::HttpRequest& req) {
+    server_->send_response_bytes(
+        req.conn_id,
+        "HTTP/1.1 204 No Content\r\n" + std::string(kCorsHeaders) +
+            "Content-Length: 0\r\nConnection: " +
+            std::string(req.keep_alive ? "keep-alive" : "close") + "\r\n\r\n",
+        !req.keep_alive);
+}
+
 void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
     const std::string_view path =
         std::string_view(req.target).substr(0, req.target.find('?'));
+
+    if (req.method == "OPTIONS") {
+        handle_preflight(req);
+        return;
+    }
+
+    // `/` and `/health` stay public: the console page itself cannot carry a header, and a
+    // probe must work before credentials are configured.
+    const bool protected_path = path.rfind("/v1/", 0) == 0;
+    if (protected_path && !authorized(req)) {
+        send_error(req.conn_id, 401, "Unauthorized", "Missing or invalid API key",
+                   "authentication_error", req.keep_alive);
+        return;
+    }
 
     if (req.method == "GET" && (path == "/" || path == "/index.html")) {
         server_->send_response_bytes(
@@ -126,12 +164,13 @@ void WeftServeHandler::handle_inference(const udf::pal::HttpRequest& req,
     }
 
     if (!rt) {
-        const bool loading = supervisor_.state() == ModelState::Loading;
-        send_error(req.conn_id, loading ? 409 : 503,
-                   loading ? "Conflict" : "Service Unavailable",
-                   loading ? "A model load is in progress"
-                           : "No model loaded; POST /v1/models/load first",
-                   loading ? "conflict_error" : "service_unavailable", req.keep_alive);
+        const ModelState state = supervisor_.state();
+        const char* message = state == ModelState::Loading ? "model loading"
+                              : state == ModelState::Failed
+                                  ? "model failed to load; see /v1/system/telemetry"
+                                  : "no model loaded; POST /v1/models/load first";
+        send_error(req.conn_id, 503, "Service Unavailable", message, "service_unavailable",
+                   req.keep_alive);
         return;
     }
     submit(req, rt, proto, parsed);
@@ -187,18 +226,29 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
     ar.stream = parsed.stream;
     ar.keep_alive = req.keep_alive;
     ar.priority = parsed.priority;
+    ar.include_usage = parsed.include_usage;
+    ar.last_emit_ms = now_ms();
     ar.stop_strings = parsed.stop_strings;
     for (const auto& s : ar.stop_strings) {
         ar.max_stop_len = std::max(ar.max_stop_len, s.size());
     }
     ar.decoder = udf::core::BpeTokenizer::StreamingDecoder(&rt->tokenizer(), true);
-    if (proto == ServeProtocol::OpenAiChat) {
+    if (proto == ServeProtocol::OpenAiChat || proto == ServeProtocol::AnthropicMessages) {
         ar.reasoner.reset(udf::core::ReasoningMarkers::ThinkTag);
         if (parsed.tools_requested) {
             ar.tools_enabled = true;
-            ar.tool_splitter.reset(rt->chat_kind() == udf::core::ChatTemplateKind::Llama3
-                                       ? udf::core::ToolMarkerKind::LlamaPythonTag
-                                       : udf::core::ToolMarkerKind::QwenToolCall);
+            switch (rt->chat_kind()) {
+                case udf::core::ChatTemplateKind::Llama3:
+                    ar.tool_splitter.reset(udf::core::ToolMarkerKind::LlamaPythonTag);
+                    break;
+                case udf::core::ChatTemplateKind::Mistral:
+                    ar.tool_splitter.reset(udf::core::ToolMarkerKind::MistralToolCalls);
+                    break;
+                case udf::core::ChatTemplateKind::ChatML:
+                case udf::core::ChatTemplateKind::Raw:
+                    ar.tool_splitter.reset(udf::core::ToolMarkerKind::QwenToolCall);
+                    break;
+            }
         }
     }
     ar.message_id = (proto == ServeProtocol::AnthropicMessages ? "msg_" : "resp_") +
@@ -256,6 +306,17 @@ void WeftServeHandler::on_reactor_tick() {
         while (rt->pop_event(ev)) {
             handle_event(rt, ev);
         }
+    }
+
+    // Keep proxies and browsers from timing out during a long prefill: one SSE comment
+    // frame every 5 s on every open stream that produced nothing.
+    const double now = now_ms();
+    for (auto& entry : active_reqs_) {
+        ActiveRequest& ar = entry.second;
+        if (!ar.stream || ar.conn_id == 0) continue;
+        if (now - ar.last_emit_ms < 5000.0) continue;
+        server_->send_response_bytes(ar.conn_id, wrap_http_chunk(": ping\n\n"), false);
+        ar.last_emit_ms = now;
     }
 }
 
@@ -361,24 +422,6 @@ void WeftServeHandler::handle_text_piece(ActiveRequest& ar, const std::string& p
     }
 }
 
-std::string WeftServeHandler::receipt_json(const ActiveRequest& ar,
-                                          std::uint32_t radix_reused) const {
-    const double ttft = (ar.first_token_ms > 0.0 && ar.started_ms > 0.0)
-                            ? ar.first_token_ms - ar.started_ms
-                            : 0.0;
-    const double decode_ms =
-        (ar.first_token_ms > 0.0) ? (now_ms() - ar.first_token_ms) : 0.0;
-    const double tps = (ar.emitted > 0U && decode_ms > 1.0)
-                           ? static_cast<double>(ar.emitted) * 1000.0 / decode_ms
-                           : 0.0;
-    const char* fidelity = ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode) : "exact";
-    char buf[192];
-    std::snprintf(buf, sizeof(buf),
-                  "{\"ttft_ms\":%.2f,\"tok_s\":%.2f,\"radix_reused\":%u,\"fidelity\":\"%s\"}",
-                  ttft, tps, radix_reused, fidelity);
-    return std::string(buf);
-}
-
 void WeftServeHandler::record_perf(const ActiveRequest& ar) {
     if (ar.started_ms <= 0.0) return;
     const double now = now_ms();
@@ -394,104 +437,6 @@ void WeftServeHandler::record_perf(const ActiveRequest& ar) {
         }
     }
     supervisor_.record_request(ttft, tps, bw);
-}
-
-void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reason,
-                                     const ServeOutboundEv& ev) {
-    ar.scratch_a.clear();
-    ar.scratch_b.clear();
-    if (ar.reasoner.enabled()) {
-        ar.reasoner.finish(ar.scratch_a, ar.scratch_b);
-        ar.reasoning_text += ar.scratch_b;
-        if (!ar.scratch_a.empty()) emit_fragment(ar, ar.scratch_a);
-    }
-    ToolCall call;
-    const ToolCall* call_ptr = nullptr;
-    if (ar.tools_enabled) {
-        ar.scratch_a.clear();
-        ar.scratch_c.clear();
-        ar.tool_splitter.finish(ar.scratch_a, ar.scratch_c);
-        ar.tool_args += ar.scratch_c;
-        if (!ar.scratch_a.empty()) emit_fragment(ar, ar.scratch_a);
-        if (ar.tool_splitter.saw_call() && extract_tool_call(ar.tool_args, call)) {
-            call_ptr = &call;
-        }
-    }
-
-    UsageTotals usage;
-    usage.prompt_tokens = ev.prompt_tokens != 0U ? ev.prompt_tokens
-                                                 : static_cast<std::uint32_t>(0);
-    usage.completion_tokens = ev.generated_tokens;
-    usage.cached_tokens = ev.prefix_cached_tokens;
-
-    StreamIds ids;
-    ids.request_id = ar.request_id;
-    ids.created_ts = ar.created_ts;
-    ids.message_id = ar.message_id;
-    ids.is_chat = (ar.proto == ServeProtocol::OpenAiChat);
-    if (ar.rt) ids.model = ar.rt->model_id();
-
-    const char* reason = call_ptr ? "tool_calls" : protocol_reason(ar.proto, finish_reason);
-    const std::uint64_t conn = ar.conn_id;
-    const bool keep_alive = ar.keep_alive;
-
-    const std::string receipt = receipt_json(ar, ev.prefix_cached_tokens);
-    if (ar.stream) {
-        std::string tail;
-        switch (ar.proto) {
-            case ServeProtocol::OpenAiChat:
-            case ServeProtocol::OpenAiCompletion:
-                if (call_ptr) {
-                    tail = sse_event(openai_tool_call_chunk(ids, *call_ptr));
-                    tail += sse_event(
-                        openai_stream_chunk(ids, "", false, "tool_calls", receipt.c_str()));
-                } else {
-                    tail = sse_event(
-                        openai_stream_chunk(ids, "", false, finish_reason, receipt.c_str()));
-                }
-                tail += sse_done();
-                break;
-            case ServeProtocol::AnthropicMessages:
-                tail = anthropic_stream_stop(ids, reason, usage.completion_tokens);
-                break;
-            case ServeProtocol::Responses:
-                tail = responses_stream_stop(ids, ar.full_text, usage);
-                break;
-        }
-        // The chunked terminator must stay outside the chunk payload, otherwise the
-        // browser sees ERR_INCOMPLETE_CHUNKED_ENCODING instead of a clean end of body.
-        (void)keep_alive;
-        server_->send_response_bytes(conn, wrap_http_chunk(tail) + "0\r\n\r\n", true);
-    } else {
-        std::string body;
-        switch (ar.proto) {
-            case ServeProtocol::OpenAiChat:
-            case ServeProtocol::OpenAiCompletion:
-                body = openai_completion_body_ex(ids, ar.full_text, reason, usage,
-                                                 ar.reasoning_text, call_ptr, receipt.c_str());
-                break;
-            case ServeProtocol::AnthropicMessages:
-                body = anthropic_message_body(ids, ar.full_text, reason, usage);
-                break;
-            case ServeProtocol::Responses:
-                body = responses_body(ids, ar.full_text, usage);
-                break;
-        }
-        std::string extra = "X-Weft-Fidelity: ";
-        extra += ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode) : "exact";
-        extra += "\r\nX-Weft-Priority: ";
-        extra += priority_name(ar.priority);
-        extra += "\r\n";        server_->send_response_bytes(
-            conn, make_http_json_response(200, "OK", body, keep_alive, extra), !keep_alive);
-    }
-
-    const std::uint64_t rid = ar.request_id;
-    auto it = active_reqs_.find(rid);
-    if (it != active_reqs_.end()) {
-        if (it->second.rt) it->second.rt->unregister_request(rid);
-        conn_to_req_.erase(conn);
-        active_reqs_.erase(it);
-    }
 }
 
 }  // namespace weft

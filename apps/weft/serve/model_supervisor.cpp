@@ -17,6 +17,27 @@ constexpr std::size_t kPerfHistoryPoints = 60;
 ModelSupervisor::ModelSupervisor(ServeCliOptions opts, udf::pal::IHttpServer* server)
     : opts_(std::move(opts)), server_(server) {}
 
+ModelSupervisor::~ModelSupervisor() { join_background(); }
+
+void ModelSupervisor::join_background() {
+    if (job_thread_.joinable()) job_thread_.join();
+}
+
+void ModelSupervisor::set_stage(const std::string& stage) {
+    std::lock_guard<std::mutex> lk(mu_);
+    loading_stage_ = stage;
+}
+
+std::string ModelSupervisor::loading_stage() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return loading_stage_;
+}
+
+std::string ModelSupervisor::last_error() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_error_;
+}
+
 std::string ModelSupervisor::models_root() const {
     std::error_code ec;
     std::filesystem::path root;
@@ -52,17 +73,25 @@ bool ModelSupervisor::load(const std::string& model_dir, std::string& err,
         std::lock_guard<std::mutex> lk(mu_);
         state_ = ModelState::Loading;
         state_message_ = "loading " + model_dir;
+        loading_stage_ = "draining";
+        last_error_.clear();
     }
 
     retire_current();
+    set_stage("loading_weights");
 
     std::string local_err;
     const ServeCliOptions load_opts = override_opts ? *override_opts : opts_;
-    auto rt = LoadedModelRuntime::create(load_opts, model_dir, server_, local_err);
+    auto rt = LoadedModelRuntime::create(load_opts, model_dir, server_, local_err,
+                                         [this](std::string_view stage) {
+                                             set_stage(std::string(stage));
+                                         });
     if (!rt) {
         std::lock_guard<std::mutex> lk(mu_);
         state_ = ModelState::Failed;
         state_message_ = local_err;
+        last_error_ = local_err;
+        loading_stage_ = "failed";
         err = local_err;
         return false;
     }
@@ -77,6 +106,8 @@ void ModelSupervisor::publish(std::shared_ptr<LoadedModelRuntime> rt) {
     ++load_count_;
     state_ = ModelState::Ready;
     state_message_ = "ready";
+    loading_stage_ = "ready";
+    job_running_ = false;
     // Reap drained runtimes that no request references any more.
     draining_.erase(std::remove_if(draining_.begin(), draining_.end(),
                                    [](const std::shared_ptr<LoadedModelRuntime>& r) {
@@ -91,6 +122,7 @@ bool ModelSupervisor::unload(std::string& err) {
     std::lock_guard<std::mutex> lk(mu_);
     state_ = ModelState::Empty;
     state_message_ = "no model loaded";
+    loading_stage_ = "empty";
     err.clear();
     return true;
 }
@@ -144,6 +176,94 @@ std::vector<ServePerfSample> ModelSupervisor::perf_history() const {
 std::uint64_t ModelSupervisor::load_count() const {
     std::lock_guard<std::mutex> lk(mu_);
     return load_count_;
+}
+
+bool ModelSupervisor::begin_load(const std::string& model_dir,
+                                 const ServeCliOptions* override_opts, std::string& err) {
+    std::lock_guard<std::mutex> job_lk(switch_mu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (job_running_ || state_ == ModelState::Loading) {
+            err = "a model operation is already in progress";
+            return false;
+        }
+        job_running_ = true;
+        state_ = ModelState::Loading;
+        state_message_ = "loading " + model_dir;
+        loading_stage_ = "draining";
+        last_error_.clear();
+    }
+    join_background();
+    const ServeCliOptions load_opts = override_opts ? *override_opts : opts_;
+    job_thread_ = std::thread([this, model_dir, load_opts]() { run_load(model_dir, load_opts); });
+    return true;
+}
+
+bool ModelSupervisor::begin_unload(std::string& err) {
+    std::lock_guard<std::mutex> job_lk(switch_mu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (job_running_ || state_ == ModelState::Loading) {
+            err = "a model operation is already in progress";
+            return false;
+        }
+        if (!current_) {
+            state_ = ModelState::Empty;
+            loading_stage_ = "empty";
+            err.clear();
+            return true;
+        }
+        job_running_ = true;
+        state_ = ModelState::Empty;
+        state_message_ = "unloading";
+        loading_stage_ = "draining";
+    }
+    join_background();
+    job_thread_ = std::thread([this]() { run_unload(); });
+    return true;
+}
+
+void ModelSupervisor::run_load(std::string model_dir, ServeCliOptions load_opts) {
+    set_stage("draining");
+    retire_current();
+
+    std::string local_err;
+    auto rt = LoadedModelRuntime::create(load_opts, model_dir, server_, local_err,
+                                         [this](std::string_view stage) {
+                                             set_stage(std::string(stage));
+                                         });
+    if (!rt) {
+        std::lock_guard<std::mutex> lk(mu_);
+        state_ = ModelState::Failed;
+        state_message_ = local_err;
+        last_error_ = local_err;
+        loading_stage_ = "failed";
+        job_running_ = false;
+        return;
+    }
+    publish(std::move(rt));
+}
+
+void ModelSupervisor::run_unload() {
+    set_stage("draining");
+    {
+        std::shared_ptr<LoadedModelRuntime> old;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            old = std::move(current_);
+            current_.reset();
+        }
+        if (old) {
+            old->drain();
+            std::lock_guard<std::mutex> lk(mu_);
+            draining_.push_back(std::move(old));
+        }
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = ModelState::Empty;
+    state_message_ = "no model loaded";
+    loading_stage_ = "empty";
+    job_running_ = false;
 }
 
 }  // namespace weft

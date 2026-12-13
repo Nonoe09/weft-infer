@@ -2,26 +2,111 @@
 
 #include <cstdlib>
 #include <sstream>
+#include <utility>
 #include <vector>
 
+#include "serve/api_openai.hpp"
 #include "serve/json_util.hpp"
+#include "serve/protocol_openai.hpp"
 #include "serve/sse_codec.hpp"
 
 namespace weft {
 
 namespace {
 
-struct Block {
-    std::string role;
+struct BlockIn {
     std::string text;
+    std::vector<ParsedToolCall> tool_uses;
+    std::vector<std::pair<std::string, std::string>> tool_results;  // tool_use_id, content
 };
 
-/// Parses a content value that is either a string or an array of `{"type","text"}`.
-void parse_content_value(std::string_view body, std::size_t& p, std::string& out) {
-    out.clear();
+/// Parses one text block object's `text`, one `tool_use`, or one `tool_result`.
+void parse_block(std::string_view body, std::size_t& p, BlockIn& out) {
+    if (p >= body.size() || body[p] != '{') {
+        p = skip_json_value(body, p);
+        return;
+    }
+    ++p;
+    std::string type;
+    std::string text;
+    std::string id;
+    std::string name;
+    std::string input;
+    std::string tool_use_id;
+    while (p < body.size()) {
+        p = skip_ws(body, p);
+        if (body[p] == '}') {
+            ++p;
+            break;
+        }
+        if (body[p] == ',') {
+            ++p;
+            continue;
+        }
+        std::string key;
+        if (!parse_json_string(body, p, key)) return;
+        p = skip_ws(body, p);
+        if (p >= body.size() || body[p] != ':') return;
+        p = skip_ws(body, p + 1);
+        if (key == "type" && p < body.size() && body[p] == '"') {
+            (void)parse_json_string(body, p, type);
+        } else if (key == "text" && p < body.size() && body[p] == '"') {
+            (void)parse_json_string(body, p, text);
+        } else if (key == "id" && p < body.size() && body[p] == '"') {
+            (void)parse_json_string(body, p, id);
+        } else if (key == "name" && p < body.size() && body[p] == '"') {
+            (void)parse_json_string(body, p, name);
+        } else if (key == "input") {
+            const std::size_t end = skip_json_value(body, p);
+            input.assign(body.substr(p, end - p));
+            p = end;
+        } else if (key == "tool_use_id" && p < body.size() && body[p] == '"') {
+            (void)parse_json_string(body, p, tool_use_id);
+        } else if (key == "content" && type == "tool_result") {
+            // tool_result content is a string or an array of text blocks.
+            if (p < body.size() && body[p] == '"') {
+                (void)parse_json_string(body, p, text);
+            } else if (p < body.size() && body[p] == '[') {
+                ++p;
+                while (p < body.size()) {
+                    p = skip_ws(body, p);
+                    if (body[p] == ']') {
+                        ++p;
+                        break;
+                    }
+                    if (body[p] == ',') {
+                        ++p;
+                        continue;
+                    }
+                    if (body[p] == '{') {
+                        BlockIn inner;
+                        parse_block(body, p, inner);
+                        text += inner.text;
+                    } else {
+                        p = skip_json_value(body, p);
+                    }
+                }
+            } else {
+                p = skip_json_value(body, p);
+            }
+        } else {
+            p = skip_json_value(body, p);
+        }
+    }
+    if (type == "tool_use" && !name.empty()) {
+        out.tool_uses.push_back(ParsedToolCall{id, name, input.empty() ? "{}" : input});
+    } else if (type == "tool_result") {
+        out.tool_results.emplace_back(tool_use_id, text);
+    } else {
+        out.text += text;
+    }
+}
+
+/// Reads `content`, which is a string or an array of Anthropic content blocks.
+void parse_blocks(std::string_view body, std::size_t& p, BlockIn& out) {
     if (p >= body.size()) return;
     if (body[p] == '"') {
-        (void)parse_json_string(body, p, out);
+        (void)parse_json_string(body, p, out.text);
         return;
     }
     if (body[p] != '[') {
@@ -39,37 +124,17 @@ void parse_content_value(std::string_view body, std::size_t& p, std::string& out
             ++p;
             continue;
         }
-        if (body[p] != '{') {
-            p = skip_json_value(body, p);
-            continue;
-        }
-        ++p;
-        std::string type;
-        std::string text;
-        while (p < body.size()) {
-            p = skip_ws(body, p);
-            if (body[p] == '}') {
-                ++p;
-                break;
-            }
-            if (body[p] == ',') {
-                ++p;
-                continue;
-            }
-            std::string mk;
-            if (!parse_json_string(body, p, mk)) return;
-            p = skip_ws(body, p);
-            if (p < body.size() && body[p] == ':') p = skip_ws(body, p + 1);
-            if (mk == "type" && p < body.size() && body[p] == '"') {
-                (void)parse_json_string(body, p, type);
-            } else if (mk == "text" && p < body.size() && body[p] == '"') {
-                (void)parse_json_string(body, p, text);
-            } else {
-                p = skip_json_value(body, p);
-            }
-        }
-        if (type.empty() || type == "text") out.append(text);
+        parse_block(body, p, out);
     }
+}
+
+struct MsgIn {
+    std::string role;
+    BlockIn blocks;
+};
+
+std::string call_id_for(const StreamIds& ids) {
+    return "toolu_" + std::to_string(ids.request_id);
 }
 
 }  // namespace
@@ -84,7 +149,7 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
     }
     ++p;
 
-    std::vector<Block> messages;
+    std::vector<MsgIn> messages;
     std::string system;
     out.max_tokens = 0;
 
@@ -108,7 +173,9 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
         p = skip_ws(body, p + 1);
 
         if (key == "system") {
-            parse_content_value(body, p, system);
+            BlockIn sys;
+            parse_blocks(body, p, sys);
+            system = sys.text;
         } else if (key == "max_tokens" && p < body.size()) {
             const std::size_t end_v = skip_json_value(body, p);
             out.max_tokens = static_cast<std::uint32_t>(
@@ -158,6 +225,52 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
                     p = skip_json_value(body, p);
                 }
             }
+        } else if (key == "tools" && p < body.size() && body[p] == '[') {
+            ++p;
+            while (p < body.size()) {
+                p = skip_ws(body, p);
+                if (body[p] == ']') {
+                    ++p;
+                    break;
+                }
+                if (body[p] == ',') {
+                    ++p;
+                    continue;
+                }
+                if (body[p] != '{') {
+                    p = skip_json_value(body, p);
+                    continue;
+                }
+                ++p;
+                ParsedToolDef def;
+                while (p < body.size()) {
+                    p = skip_ws(body, p);
+                    if (body[p] == '}') {
+                        ++p;
+                        break;
+                    }
+                    if (body[p] == ',') {
+                        ++p;
+                        continue;
+                    }
+                    std::string mk;
+                    if (!parse_json_string(body, p, mk)) break;
+                    p = skip_ws(body, p);
+                    if (p < body.size() && body[p] == ':') p = skip_ws(body, p + 1);
+                    if (mk == "name" && p < body.size() && body[p] == '"') {
+                        (void)parse_json_string(body, p, def.name);
+                    } else if (mk == "description" && p < body.size() && body[p] == '"') {
+                        (void)parse_json_string(body, p, def.description);
+                    } else if (mk == "input_schema") {
+                        const std::size_t end = skip_json_value(body, p);
+                        def.input_schema.assign(body.substr(p, end - p));
+                        p = end;
+                    } else {
+                        p = skip_json_value(body, p);
+                    }
+                }
+                if (!def.name.empty()) out.tools.push_back(std::move(def));
+            }
         } else if (key == "messages" && p < body.size() && body[p] == '[') {
             ++p;
             while (p < body.size()) {
@@ -175,7 +288,7 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
                     continue;
                 }
                 ++p;
-                Block block;
+                MsgIn msg;
                 while (p < body.size()) {
                     p = skip_ws(body, p);
                     if (body[p] == '}') {
@@ -191,14 +304,14 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
                     p = skip_ws(body, p);
                     if (p < body.size() && body[p] == ':') p = skip_ws(body, p + 1);
                     if (mk == "role" && p < body.size() && body[p] == '"') {
-                        (void)parse_json_string(body, p, block.role);
+                        (void)parse_json_string(body, p, msg.role);
                     } else if (mk == "content") {
-                        parse_content_value(body, p, block.text);
+                        parse_blocks(body, p, msg.blocks);
                     } else {
                         p = skip_json_value(body, p);
                     }
                 }
-                if (!block.role.empty()) messages.push_back(std::move(block));
+                if (!msg.role.empty()) messages.push_back(std::move(msg));
             }
         } else {
             p = skip_json_value(body, p);
@@ -211,11 +324,33 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
     }
     if (out.max_tokens == 0U) out.max_tokens = 512U;
 
+    out.tools_requested = !out.tools.empty();
+
     std::vector<udf::core::ChatMessage> rendered;
-    rendered.reserve(messages.size() + 1);
-    if (!system.empty()) rendered.push_back(udf::core::ChatMessage{"system", system});
-    for (const auto& m : messages) {
-        rendered.push_back(udf::core::ChatMessage{m.role, m.text});
+    std::string system_text = system;
+    if (out.tools_requested) {
+        const std::string preamble = build_tools_preamble(chat_kind, out.tools);
+        system_text = system_text.empty() ? preamble : system_text + "\n\n" + preamble;
+    }
+    if (!system_text.empty()) {
+        rendered.push_back(udf::core::ChatMessage{"system", system_text, {}, {}});
+    }
+    for (const auto& msg : messages) {
+        if (msg.role == "assistant") {
+            udf::core::ChatMessage converted{"assistant", msg.blocks.text, {}, {}};
+            for (const auto& call : msg.blocks.tool_uses) {
+                converted.tool_calls.push_back(
+                    udf::core::ChatToolCall{call.id, call.name, call.arguments});
+            }
+            rendered.push_back(std::move(converted));
+            continue;
+        }
+        for (const auto& result : msg.blocks.tool_results) {
+            rendered.push_back(udf::core::ChatMessage{"tool", result.second, {}, result.first});
+        }
+        if (!msg.blocks.text.empty()) {
+            rendered.push_back(udf::core::ChatMessage{"user", msg.blocks.text, {}, {}});
+        }
     }
     out.prompt_text = udf::core::render_chat_prompt(chat_kind, rendered, system);
     return true;
@@ -258,6 +393,35 @@ std::string anthropic_stream_stop(const StreamIds&, const char* stop_reason,
     return out;
 }
 
+std::string anthropic_tool_stop(const StreamIds& ids, const ToolCall& call,
+                                const UsageTotals& usage) {
+    std::string out =
+        sse_event_named("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+
+    std::string start = "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"";
+    start += json_escape(call_id_for(ids));
+    start += "\",\"name\":\"";
+    start += json_escape(call.name);
+    start += "\",\"input\":{}}}";
+    out += sse_event_named("content_block_start", start);
+
+    std::string delta =
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"";
+    delta += json_escape(call.arguments_json);
+    delta += "\"}}";
+    out += sse_event_named("content_block_delta", delta);
+    out += sse_event_named("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":1}");
+
+    std::string message_delta =
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},"
+        "\"usage\":{\"output_tokens\":";
+    message_delta += std::to_string(usage.completion_tokens);
+    message_delta += "}}";
+    out += sse_event_named("message_delta", message_delta);
+    out += sse_event_named("message_stop", "{\"type\":\"message_stop\"}");
+    return out;
+}
+
 std::string anthropic_message_body(const StreamIds& ids, std::string_view text,
                                    const char* stop_reason, const UsageTotals& usage) {
     std::ostringstream oss;
@@ -265,6 +429,23 @@ std::string anthropic_message_body(const StreamIds& ids, std::string_view text,
         << "\"role\":\"assistant\",\"model\":\"" << json_escape(ids.model)
         << "\",\"content\":[{\"type\":\"text\",\"text\":\"" << json_escape(text) << "\"}],"
         << "\"stop_reason\":\"" << stop_reason << "\",\"stop_sequence\":null,"
+        << "\"usage\":{\"input_tokens\":" << usage.prompt_tokens
+        << ",\"output_tokens\":" << usage.completion_tokens << "}}";
+    return oss.str();
+}
+
+std::string anthropic_tool_body(const StreamIds& ids, std::string_view text, const ToolCall& call,
+                                const UsageTotals& usage) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << json_escape(ids.message_id) << "\",\"type\":\"message\","
+        << "\"role\":\"assistant\",\"model\":\"" << json_escape(ids.model) << "\",\"content\":[";
+    if (!text.empty()) {
+        oss << "{\"type\":\"text\",\"text\":\"" << json_escape(text) << "\"},";
+    }
+    oss << "{\"type\":\"tool_use\",\"id\":\"" << json_escape(call_id_for(ids)) << "\",\"name\":\""
+        << json_escape(call.name) << "\",\"input\":"
+        << (call.arguments_json.empty() ? "{}" : call.arguments_json) << "}],"
+        << "\"stop_reason\":\"tool_use\",\"stop_sequence\":null,"
         << "\"usage\":{\"input_tokens\":" << usage.prompt_tokens
         << ",\"output_tokens\":" << usage.completion_tokens << "}}";
     return oss.str();

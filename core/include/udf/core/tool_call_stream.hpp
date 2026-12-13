@@ -21,6 +21,7 @@ enum class ToolMarkerKind : std::uint8_t {
     None = 0,        // never enter a call (parsers disabled)
     QwenToolCall = 1,   // <tool_call> {json} </tool_call>
     LlamaPythonTag = 2, // <|python_tag|> {json}   (call ends at balanced braces)
+    MistralToolCalls = 3, // [TOOL_CALLS] [{json}, ...] (array is captured verbatim)
 };
 
 struct ToolMarkerSpec {

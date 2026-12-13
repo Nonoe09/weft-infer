@@ -18,6 +18,7 @@ add_library(weft_cli STATIC
     serve/http_handler.cpp
     serve/telemetry_snapshot.cpp
     serve/stream_pump.cpp
+    serve/stream_finalize.cpp
     serve/api_control.cpp
     serve/api_openai.cpp
     serve/api_anthropic.cpp

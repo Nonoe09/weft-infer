@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include "serve/api_openai.hpp"
 #include "serve/protocol_openai.hpp"
 #include "serve/stream_types.hpp"
 #include "udf/core/chat_template.hpp"
@@ -28,6 +29,14 @@ namespace weft {
 /// `content_block_stop` + `message_delta` + `message_stop`: closes the stream.
 [[nodiscard]] std::string anthropic_stream_stop(const StreamIds& ids, const char* stop_reason,
                                                 std::uint32_t output_tokens);
+
+/// `content_block_stop` + `tool_use` block + `message_delta(tool_use)` + `message_stop`.
+[[nodiscard]] std::string anthropic_tool_stop(const StreamIds& ids, const ToolCall& call,
+                                              const UsageTotals& usage);
+
+/// Non-streaming body that returns a `tool_use` content block.
+[[nodiscard]] std::string anthropic_tool_body(const StreamIds& ids, std::string_view text,
+                                              const ToolCall& call, const UsageTotals& usage);
 
 /// Non-streaming message body.
 [[nodiscard]] std::string anthropic_message_body(const StreamIds& ids, std::string_view text,

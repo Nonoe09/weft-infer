@@ -97,15 +97,6 @@ ControlResult bad_request(std::string message) {
     return r;
 }
 
-ControlResult internal_error(std::string message) {
-    ControlResult r;
-    r.handled = true;
-    r.code = 500;
-    r.status_text = "Internal Server Error";
-    r.body = error_json(message, "server_error");
-    return r;
-}
-
 std::string read_whole_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return {};
@@ -268,10 +259,19 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         }
 
         const std::string root = supervisor.models_root();
-        const std::filesystem::path candidate =
-            std::filesystem::path(requested).is_absolute() || root.empty()
-                ? std::filesystem::path(requested)
-                : std::filesystem::path(root) / requested;
+        std::error_code probe_ec;
+        std::filesystem::path candidate;
+        if (std::filesystem::path(requested).is_absolute()) {
+            candidate = std::filesystem::path(requested);
+        } else {
+            // Accept both `models/<name>` (relative to the process CWD, as in the CLI)
+            // and a bare `<name>` (relative to --models-dir).
+            candidate = std::filesystem::current_path(probe_ec) / requested;
+            if (probe_ec || !std::filesystem::exists(candidate)) {
+                candidate = root.empty() ? std::filesystem::path(requested)
+                                         : std::filesystem::path(root) / requested;
+            }
+        }
 
         std::error_code ec;
         const auto canon = std::filesystem::weakly_canonical(candidate, ec);
@@ -310,23 +310,40 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         }
 
         std::string err;
-        if (!supervisor.load(canon_str, err, overridden ? &overrides : nullptr)) {
-            return internal_error(err);
+        if (!supervisor.begin_load(canon_str, overridden ? &overrides : nullptr, err)) {
+            ControlResult r;
+            r.handled = true;
+            r.code = 409;
+            r.status_text = "Conflict";
+            r.body = error_json(err, "conflict_error");
+            return r;
         }
 
+        // 202: the swap runs on the supervisor's worker thread; progress is visible in
+        // /v1/system/telemetry (state.loading_stage).
         ControlResult r;
         r.handled = true;
-        r.body = "{\"status\":\"ready\",\"model\":\"" +
-                 json_escape(supervisor.current_model_id()) + "\"}";
+        r.code = 202;
+        r.status_text = "Accepted";
+        r.body = "{\"status\":\"loading\",\"model_dir\":\"" + json_escape(canon_str) + "\"}";
         return r;
     }
 
     if (req.method == "POST" && path == "/v1/models/unload") {
         std::string err;
-        (void)supervisor.unload(err);
+        if (!supervisor.begin_unload(err)) {
+            ControlResult r;
+            r.handled = true;
+            r.code = 409;
+            r.status_text = "Conflict";
+            r.body = error_json(err, "conflict_error");
+            return r;
+        }
         ControlResult r;
         r.handled = true;
-        r.body = "{\"status\":\"empty\"}";
+        r.code = 202;
+        r.status_text = "Accepted";
+        r.body = "{\"status\":\"unloading\"}";
         return r;
     }
 

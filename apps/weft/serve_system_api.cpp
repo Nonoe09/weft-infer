@@ -121,6 +121,8 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_kv(out, "model", t.model);
     out += ',';
     append_kv(out, "template", t.chat_template);
+    out += ',';
+    append_bool(out, "auth_required", t.auth_required);
 
     out += ",\"state\":{";
     append_bool(out, "loaded", t.loaded);
@@ -128,6 +130,10 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_kv(out, "phase", t.state.empty() ? "empty" : t.state);
     out += ',';
     append_kv(out, "message", t.state_message);
+    out += ',';
+    append_kv(out, "loading_stage", t.loading_stage.empty() ? "empty" : t.loading_stage);
+    out += ',';
+    append_kv(out, "last_error", t.last_error);
     out += '}';
 
     out += ",\"fidelity\":{";
@@ -211,6 +217,8 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_num(out, "achieved_bw_gbps", t.last_achieved_bw_gbps, 2);
     out += ',';
     append_num(out, "eta_bw", t.last_eta_bw, 4);
+    out += ',';
+    append_num(out, "live_tok_s", t.live_tok_s, 2);
     out += '}';
 
     out += ",\"perf_history\":[";

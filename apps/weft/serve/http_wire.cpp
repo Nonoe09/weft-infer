@@ -18,6 +18,7 @@ std::string make_http_json_response(int code, std::string_view status_text,
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status_text << "\r\n"
         << "Content-Type: " << kJsonContentType << "\r\n"
+        << kCorsHeaders
         << extra_headers
         << "Content-Length: " << json_body.size() << "\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
@@ -32,6 +33,7 @@ std::string make_http_response(int code, std::string_view status_text,
     oss << "HTTP/1.1 " << code << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Cache-Control: no-store\r\n"
+        << kCorsHeaders
         << extra_headers
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
@@ -44,6 +46,7 @@ std::string make_http_sse_headers(bool keep_alive, std::string_view extra_header
     oss << "HTTP/1.1 200 OK\r\n"
         << "Content-Type: " << kSseContentType << "\r\n"
         << "Cache-Control: no-cache\r\n"
+        << kCorsHeaders
         << extra_headers
         << "Transfer-Encoding: chunked\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n";

@@ -65,7 +65,7 @@ export async function loadModel(
   catalogStore.set((s) => ({ ...s, busyModel: modelDir }))
   try {
     const result = await api.loadModel({ model_dir: modelDir, ...knobs })
-    ui.toast(`Loaded ${result.model}`, 'success')
+    ui.toast(`Loading ${result.model_dir ?? result.model ?? modelDir}…`, 'info')
     await refreshCatalog()
     await refreshTelemetry()
     return true
@@ -82,7 +82,7 @@ export async function unloadModel(): Promise<boolean> {
   catalogStore.set((s) => ({ ...s, busyModel: '__unload__' }))
   try {
     await api.unloadModel()
-    ui.toast('Model unloaded', 'success')
+    ui.toast('Unloading…', 'info')
     await refreshCatalog()
     await refreshTelemetry()
     return true

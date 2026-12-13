@@ -21,6 +21,8 @@ struct ServeCliOptions {
     std::string models_dir;
     std::string served_model_name;
     std::string host = "127.0.0.1";
+    /// Bearer / x-api-key value required on /v1/* when non-empty.
+    std::string api_key;
     std::uint16_t port = 8080;
     std::string profile_path;
     std::string backend = "auto";

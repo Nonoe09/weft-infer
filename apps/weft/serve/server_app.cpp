@@ -61,14 +61,21 @@ int run_serve(const ServeCliOptions& opts_in) {
               << " prefill_chunk=" << opts.prefill_chunk << "\n"
               << std::flush;
 
+    if (opts.api_key.empty() && opts.host != "127.0.0.1" && opts.host != "localhost" &&
+        opts.host != "::1") {
+        std::cerr << "[weft serve] WARNING: no --api-key set while listening on " << opts.host
+                  << "; every /v1/* endpoint is reachable by anyone who can reach this port\n";
+    }
+
     g_active_http_server = http_server.get();
     std::signal(SIGINT, weft_serve_sig_handler);
     std::signal(SIGTERM, weft_serve_sig_handler);
 
-    WeftServeHandler handler(supervisor, http_server.get());
+    WeftServeHandler handler(supervisor, http_server.get(), opts.api_key);
     (void)http_server->run_loop(&handler);
 
     g_active_http_server = nullptr;
+    supervisor.join_background();
     std::string err;
     (void)supervisor.unload(err);
     return 0;
