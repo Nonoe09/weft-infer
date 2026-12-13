@@ -1,4 +1,5 @@
-import { ApiError } from './client'
+import { authHeaders } from './auth'
+import { ApiError, reportStatus } from './client'
 import { absoluteUrl } from './hostBridge'
 import type { SseFrame } from './types'
 
@@ -29,10 +30,15 @@ export async function streamSse(
 ): Promise<void> {
   const response = await fetch(absoluteUrl(path), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      ...authHeaders(),
+    },
     body: JSON.stringify({ ...(body as object), stream: true }),
     signal,
   })
+  reportStatus(response.status)
   if (!response.ok) throw new ApiError(response.status, await failureMessage(response))
   if (!response.body) throw new ApiError(0, 'This browser cannot stream responses')
 

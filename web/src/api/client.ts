@@ -1,8 +1,13 @@
+import { authHeaders } from './auth'
 import { absoluteUrl } from './hostBridge'
 import type {
   AdvisorReport,
   ChatRequest,
+  ClusterConnectRequest,
+  ClusterConnectResponse,
+  ClusterDisconnectResponse,
   ClusterInfo,
+  Health,
   LoadRequest,
   LoadResponse,
   LocalModelsResponse,
@@ -19,6 +24,24 @@ export class ApiError extends Error {
     this.status = status
   }
 }
+
+/**
+ * One observer for `401 Unauthorized` on any `/v1/*` call. The auth store subscribes to
+ * it so a rejected key pauses the telemetry timer and opens the key prompt instead of
+ * letting a 1 s poll loop hammer the server.
+ */
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
+/** Used by the SSE transport too, so a 401 on a stream also pauses polling. */
+export function reportStatus(status: number): void {
+  if (status === 401) unauthorizedHandler?.()
+}
+
+const noteStatus = reportStatus
 
 interface ErrorBody {
   error?: { message?: string; type?: string }
@@ -53,8 +76,13 @@ async function readJson(response: Response): Promise<ParsedBody> {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(absoluteUrl(path), {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(),
+      ...(init?.headers ?? {}),
+    },
   })
+  noteStatus(response.status)
   const parsed = await readJson(response)
   if (!response.ok) {
     throw new ApiError(response.status, messageOf(parsed.body, `HTTP ${response.status}`))
@@ -66,6 +94,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  /** Public probe: tells the console whether `/v1/*` needs a key. Never 401s. */
+  health: (signal?: AbortSignal): Promise<Health> => request<Health>('/health', { signal }),
+
+  /**
+   * Validates a candidate key against a real protected endpoint without touching the
+   * stored key or the 401 observer, so a wrong guess stays inside the prompt.
+   */
+  verifyKey: async (key: string): Promise<{ ok: boolean; status: number }> => {
+    try {
+      const response = await fetch(absoluteUrl('/v1/system/telemetry'), {
+        headers: { Accept: 'application/json', Authorization: `Bearer ${key}` },
+      })
+      return { ok: response.status === 200, status: response.status }
+    } catch {
+      return { ok: false, status: 0 }
+    }
+  },
+
   telemetry: (signal?: AbortSignal): Promise<Telemetry> =>
     request<Telemetry>('/v1/system/telemetry', { signal }),
 
@@ -74,6 +120,18 @@ export const api = {
 
   cluster: (signal?: AbortSignal): Promise<ClusterInfo> =>
     request<ClusterInfo>('/v1/system/cluster', { signal }),
+
+  connectCluster: (body: ClusterConnectRequest): Promise<ClusterConnectResponse> =>
+    request<ClusterConnectResponse>('/v1/cluster/connect', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  disconnectCluster: (): Promise<ClusterDisconnectResponse> =>
+    request<ClusterDisconnectResponse>('/v1/cluster/disconnect', {
+      method: 'POST',
+      body: '{}',
+    }),
 
   localModels: (signal?: AbortSignal): Promise<LocalModelsResponse> =>
     request<LocalModelsResponse>('/v1/models/local', { signal }),
@@ -84,14 +142,15 @@ export const api = {
   unloadModel: (): Promise<UnloadResponse> =>
     request<UnloadResponse>('/v1/models/unload', { method: 'POST', body: '{}' }),
 
-  /** Real, minimal round trip used by the Connect view probe. */
+  /** Real, minimal round trip used by the Connect view probe (uses the stored key). */
   probe: async (path: string, body: ChatRequest): Promise<ProbeResult> => {
     const started = performance.now()
     const response = await fetch(absoluteUrl(path), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ ...body, stream: false, max_tokens: 1 }),
     })
+    noteStatus(response.status)
     const text = await response.text()
     return {
       ok: response.ok,

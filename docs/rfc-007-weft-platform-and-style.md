@@ -164,3 +164,85 @@ for both single-node and mesh states.
   `server_app::run()`.
 - Any new endpoint is a new function in the owning module, registered in one table.
 - The console never infers state; absent data renders an explicit empty state.
+
+## 8. Field report — Checkpoint 2B (M3 head ↔ RTX 3090 tail)
+
+Measured on 2026-12-13. Head: Apple M3, `weft serve --models-dir models` started empty on
+port 8090 (Metal, `backend=auto`). Tail: `zcp@192.168.1.102`, RTX 3090,
+`weft pp --role tail --model models/Qwen2.5-0.5B-Instruct-AWQ --split auto --backend cuda
+--port 47830 --pp-allow-reconnect`. Both nodes ran the same checkpoint bytes (Qwen2.5
+0.5B AWQ, 24 layers).
+
+`POST /v1/cluster/connect` (`split=auto`, `policy=balanced`, `wire_codec=auto`,
+`backend=metal`) returned `202` and reached `hetero_pp_active` within one poll interval.
+The 5B-1 oracle cut after layer 0: the head keeps `embed + [0,1)`, the tail runs
+`[1,24) + lm_head`. Live `GET /v1/system/cluster`:
+
+```json
+{
+  "mode": "hetero_pp_active",
+  "state": "ready",
+  "loading_stage": "ready",
+  "model": "Qwen2.5-0.5B-Instruct-AWQ",
+  "session_epoch": 1,
+  "split": 1,
+  "policy": "balanced",
+  "wire_codec": "fp16",
+  "local_node": {
+    "device": "metal", "backend": "metal",
+    "layer_begin": 0, "layer_end": 1, "total_layers": 24,
+    "has_embed": true, "has_lm_head": false,
+    "vram_used_mb": 0.0, "step_ms": 13.715
+  },
+  "peer_node": {
+    "host": "192.168.1.102", "port": 47830,
+    "device": "cuda", "backend": "cuda",
+    "layer_begin": 1, "layer_end": 24,
+    "has_embed": false, "has_lm_head": true,
+    "tail_step_ms": 13.715, "alive": true
+  },
+  "link": {
+    "bandwidth_mbps": 5.594,
+    "rtt_p50_ms": 4.45, "rtt_p95_ms": 6.371,
+    "active_codec": "fp16", "last_payload_bytes": 118272,
+    "int8_saved_ratio": 0.0, "hmac_ms": 0.0167
+  },
+  "recovery": { "last_fault": "none", "recovery_ms": 0.0, "replayed_tokens": 0, "degraded": false }
+}
+```
+
+### 8.1 Baseline (no fault)
+
+One SSE request to `/v1/chat/completions` with `temperature: 0`, a fixed prompt and
+`max_tokens: 64`: **38 chunks, 58 bytes, `data: [DONE]` present**, final text
+`The first 8 prime numbers are: 2, 3, 5, 7, 11, 13, 17, 19.`
+
+### 8.2 `kill -9` of the tail after 7 data frames
+
+The same request was issued again and the tail was killed with `SIGKILL` once 7 SSE data
+frames had arrived. Result:
+
+- the HTTP stream was **not** broken: still 38 chunks, 58 bytes, `[DONE]`, `curl` exit 0;
+- the concatenated text is **byte-identical** to the baseline (0 duplicated, 0 skipped
+  tokens), verified with `cmp`;
+- the head bumped the epoch and switched to its local path:
+
+```json
+{
+  "mode": "degraded_local",
+  "session_epoch": 2,
+  "peer_node": { "host": "192.168.1.102", "port": 47830, "alive": false },
+  "link": { "bandwidth_mbps": 7.62, "rtt_p95_ms": 4.115, "active_codec": "fp16" },
+  "recovery": {
+    "last_fault": "closed",
+    "recovery_ms": 1213.763,
+    "replayed_tokens": 31,
+    "degraded": true
+  }
+}
+```
+
+Interpretation: `last_fault=closed` is the peer socket closing; `recovery_ms` is the gap
+from fault detection to the first token produced on the surviving stage;
+`replayed_tokens` is the committed prefix re-seeded into the local KV. The epoch bump
+(`1 → 2`) invalidates every stale frame, which is what keeps the replay exact.

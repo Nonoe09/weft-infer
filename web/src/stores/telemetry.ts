@@ -1,9 +1,14 @@
-// The console's single telemetry timer. Every view reads this store; nobody polls the
-// engine on its own. Polling pauses while the tab is hidden and backs off to 5 s after a
-// failure (design system section 4, "disconnected").
+// The console's single timer. Every view reads these stores; nobody polls the engine on
+// its own. One tick refreshes telemetry and the cluster topology, so the mesh page, the
+// topbar badge and the KPIs always describe the same instant.
+//
+// Polling pauses while the tab is hidden, backs off to 5 s after a failure (design
+// system section 4, "disconnected") and stops entirely when the server rejects the API
+// key: a 401 must open the key prompt, never a request storm at 1 Hz.
 
 import { ApiError, api } from '../api/client'
 import type { Telemetry } from '../api/types'
+import { refreshCluster } from './cluster'
 import { createStore } from './createStore'
 
 export interface TelemetryState {
@@ -26,14 +31,20 @@ export const telemetryStore = createStore<TelemetryState>({
 let timer: number | null = null
 let inflight: AbortController | null = null
 let started = false
+let paused = false
+
+function clearTimer(): void {
+  if (timer !== null) window.clearTimeout(timer)
+  timer = null
+}
 
 function schedule(delay: number): void {
-  if (timer !== null) window.clearTimeout(timer)
+  clearTimer()
   timer = window.setTimeout(() => void tick(), delay)
 }
 
 async function tick(): Promise<void> {
-  if (!started) return
+  if (!started || paused) return
   if (document.hidden) {
     schedule(FAST_MS)
     return
@@ -43,11 +54,14 @@ async function tick(): Promise<void> {
   try {
     const data = await api.telemetry(inflight.signal)
     telemetryStore.set(() => ({ data, error: '', connected: true, lastAt: Date.now() }))
+    await refreshCluster()
     schedule(FAST_MS)
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return
     const message = err instanceof ApiError ? err.message : 'engine unreachable'
     telemetryStore.set((s) => ({ ...s, error: message, connected: false }))
+    // The 401 observer pauses the timer; do not schedule another round in that case.
+    if (paused) return
     schedule(SLOW_MS)
   }
 }
@@ -57,21 +71,39 @@ export function startTelemetry(): void {
   started = true
   void tick()
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) void tick()
+    if (!document.hidden && !paused) void tick()
   })
 }
 
 export function stopTelemetry(): void {
   started = false
-  if (timer !== null) window.clearTimeout(timer)
-  timer = null
+  clearTimer()
   inflight?.abort()
   inflight = null
 }
 
+/** Suspend the timer (missing/rejected API key). Idempotent. */
+export function pauseTelemetry(): void {
+  paused = true
+  clearTimer()
+  inflight?.abort()
+  inflight = null
+}
+
+/** Resume after a key was accepted, with an immediate sample. */
+export function resumeTelemetry(): void {
+  paused = false
+  if (!started) return
+  clearTimer()
+  void tick()
+}
+
+export function telemetryPaused(): boolean {
+  return paused
+}
+
 /** Force an immediate poll (used after load/unload so the UI does not lag a second). */
 export async function refreshTelemetry(): Promise<void> {
-  if (timer !== null) window.clearTimeout(timer)
-  timer = null
+  clearTimer()
   await tick()
 }

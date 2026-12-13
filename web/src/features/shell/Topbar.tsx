@@ -1,4 +1,4 @@
-import { ChevronDown, Power, Zap } from 'lucide-react'
+import { ChevronDown, KeyRound, Power, Zap } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 
 import type { Telemetry } from '../../api/types'
@@ -6,7 +6,9 @@ import { Sparkline } from '../../components/charts'
 import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
+import { authStore, openAuth } from '../../stores/auth'
 import { unloadModel } from '../../stores/catalog'
+import { clusterStore } from '../../stores/cluster'
 import { telemetryStore } from '../../stores/telemetry'
 import { ui, uiStore } from '../../stores/ui'
 import { fmtMb, fmtNum } from '../../lib/format'
@@ -19,6 +21,8 @@ function stateDot(data: Telemetry | null): string {
 
 export function Topbar() {
   const { data, connected } = useStore(telemetryStore)
+  const cluster = useStore(clusterStore).data
+  const auth = useStore(authStore)
   const { switcherOpen } = useStore(uiStore)
   const [confirmUnload, setConfirmUnload] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -39,6 +43,27 @@ export function Topbar() {
   const budget = data?.memory.vram_budget_mb ?? 0
   const ratio = budget > 0 ? Math.min(1, used / budget) : 0
   const approximate = data?.fidelity.mode === 'approx'
+  const keyTone = !auth.required ? 'neutral' : auth.hasKey && !auth.rejected ? 'exact' : 'approx'
+  const keyTitle = !auth.required
+    ? 'No API key required — click to store one anyway'
+    : auth.hasKey && !auth.rejected
+      ? 'API key stored and accepted — click to change or clear it'
+      : 'This server requires an API key on /v1/* — click to enter it'
+  const meshBadge =
+    cluster && cluster.mode !== 'single_node' ? (
+      <button
+        type="button"
+        onClick={() => ui.setView('cluster')}
+        title="Open the Cluster view"
+        className="flex-none"
+      >
+        <Badge tone={cluster.mode === 'degraded_local' ? 'approx' : 'exact'} className="normal-case">
+          {cluster.mode === 'degraded_local'
+            ? `Degraded · Ep ${cluster.session_epoch}`
+            : `PP · Ep ${cluster.session_epoch}`}
+        </Badge>
+      </button>
+    ) : null
 
   return (
     <header className="flex h-[var(--topbar-h)] flex-none items-center gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3">
@@ -59,6 +84,8 @@ export function Topbar() {
           offline
         </Badge>
       ) : null}
+
+      {meshBadge}
 
       <div className="flex-1" />
 
@@ -93,6 +120,16 @@ export function Topbar() {
         </span>
         <Sparkline values={history} width={64} height={16} stroke="var(--chart-2)" />
       </div>
+
+      <Button
+        variant="ghost"
+        onClick={openAuth}
+        title={keyTitle}
+        aria-label="API key"
+        className={keyTone === 'approx' ? 'text-[var(--approx)]' : keyTone === 'exact' ? 'text-[var(--exact)]' : ''}
+      >
+        <KeyRound size={13} strokeWidth={1.5} />
+      </Button>
 
       <Button
         variant="ghost"

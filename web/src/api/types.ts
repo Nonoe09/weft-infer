@@ -3,7 +3,7 @@
 //   telemetry  apps/weft/serve/telemetry_snapshot.cpp + serve_system_api.cpp
 //   models     apps/weft/serve/api_control.cpp (list_local_models / load / unload)
 //   advisor    core/src/model_advisor.cpp (advisor_report_to_json)
-//   cluster    apps/weft/serve/api_control.cpp (cluster_json)
+//   cluster    apps/weft/serve/api_cluster.cpp (build_cluster_json + connect/disconnect)
 //   chat       apps/weft/serve/api_openai.cpp + api_anthropic.cpp + api_responses.cpp
 
 export type ModelPhase = 'empty' | 'loading' | 'ready' | 'failed'
@@ -161,28 +161,123 @@ export interface AdvisorReport {
   }
 }
 
-export interface ClusterNode {
-  node_id: string
-  role: string
+// ---- GET /health (public) : build_health_json in apps/weft/serve_system_api.cpp
+
+export interface Health {
+  status: string
   backend: string
-  usable_memory_bytes: number
-  vram_budget_bytes: number
-  max_concurrency: number
-  stage_begin: number
-  stage_end: number
+  model: string
+  vram_used_mb: number
+  vram_budget_mb: number
+  kv_blocks_free: number
+  kv_blocks_total: number
+  kv_tiering_active: boolean
+  auth_required: boolean
+  cluster_mode: string
+  kv_sparse_active: boolean
+  kv_disk_read_bytes: number
+  kv_swaps_out: number
+  kv_swaps_in: number
+  radix_cached_blocks: number
+  radix_prefix_hits: number
+  radix_tokens_reused: number
+  radix_evictions: number
+  scheduler_steps: number
+  decode_steps: number
+  spec_mean_accepted_len: number
+  spec_acceptance_rate: number
 }
 
-/** `mode` is `single` today; `link`/`session_epoch` are rendered only when present. */
+// ---- GET /v1/system/cluster : build_cluster_json in serve/api_cluster.cpp
+
+/** `mode_name()` in api_cluster.cpp: RuntimeMode + PpHeadStats::degraded. */
+export type ClusterMode = 'single_node' | 'hetero_pp_active' | 'degraded_local'
+
+export interface ClusterLocalNode {
+  device: string
+  backend: string
+  layer_begin: number
+  layer_end: number
+  total_layers: number
+  has_embed: boolean
+  has_lm_head: boolean
+  vram_used_mb: number
+  step_ms: number
+}
+
+export interface ClusterPeerNode {
+  host: string
+  port: number
+  device: string
+  backend: string
+  layer_begin: number
+  layer_end: number
+  has_embed: boolean
+  has_lm_head: boolean
+  tail_step_ms: number
+  alive: boolean
+}
+
+export interface ClusterLink {
+  bandwidth_mbps: number
+  rtt_p50_ms: number
+  rtt_p95_ms: number
+  active_codec: string
+  last_payload_bytes: number
+  int8_saved_ratio: number
+  hmac_ms: number
+}
+
+export interface ClusterRecovery {
+  last_fault: string
+  recovery_ms: number
+  replayed_tokens: number
+  degraded: boolean
+}
+
+/** `peer_node` is `null` until a tail has been attached. */
 export interface ClusterInfo {
-  mode: 'single' | 'mesh'
-  nodes: ClusterNode[]
+  mode: ClusterMode
+  state: ModelPhase
+  loading_stage: string
   model: string
-  session_epoch?: number
-  link?: {
-    decode_rtt_ms?: number
-    decode_bw_bytes_per_ms?: number
-    wire_flags?: number
-  }
+  model_dir: string
+  session_epoch: number
+  split: number
+  policy: string
+  wire_codec: string
+  local_node: ClusterLocalNode
+  peer_node: ClusterPeerNode | null
+  link: ClusterLink
+  recovery: ClusterRecovery
+}
+
+// ---- POST /v1/cluster/{connect,disconnect} : handle_cluster_request
+
+export type ClusterPolicy = 'balanced' | 'capacity'
+export type ClusterWireCodec = 'auto' | 'fp16' | 'int8'
+export type ClusterBackend = 'auto' | 'cpu' | 'metal' | 'cuda'
+
+export interface ClusterConnectRequest {
+  model_dir: string
+  peer_host: string
+  peer_port: number
+  psk: string
+  split?: string
+  policy?: ClusterPolicy
+  wire_codec?: ClusterWireCodec
+  backend?: ClusterBackend
+  vram_budget_mib?: number
+}
+
+export interface ClusterConnectResponse {
+  status: string
+  model_dir: string
+  peer: string
+}
+
+export interface ClusterDisconnectResponse {
+  status: string
 }
 
 export interface LoadRequest {

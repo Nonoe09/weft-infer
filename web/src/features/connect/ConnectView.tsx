@@ -1,90 +1,20 @@
-import { CheckCircle2, PlugZap, XCircle } from 'lucide-react'
+import { CheckCircle2, KeyRound, PlugZap, XCircle } from 'lucide-react'
 import { useMemo, useState } from 'react'
 
 import { ApiError, api } from '../../api/client'
-import type { ChatRequest, Priority } from '../../api/types'
+import type { Priority } from '../../api/types'
 import { CopyButton } from '../../components/CodeBlock'
 import { Badge, Button, Card, Field, SectionTitle, Select } from '../../components/controls'
 import { absoluteUrl } from '../../api/hostBridge'
 import { useStore } from '../../stores/createStore'
+import { authStore, openAuth } from '../../stores/auth'
 import { telemetryStore } from '../../stores/telemetry'
 import { fmtNum } from '../../lib/format'
-
-interface Tool {
-  id: string
-  name: string
-  endpoint: string
-  note: string
-}
-
-const TOOLS: Tool[] = [
-  { id: 'claude', name: 'Claude Code', endpoint: '/v1/messages', note: 'ANTHROPIC_BASE_URL' },
-  { id: 'codex', name: 'Codex CLI', endpoint: '/v1/responses', note: 'OpenAI Responses API' },
-  { id: 'cursor', name: 'Cursor / Cline', endpoint: '/v1/chat/completions', note: 'OpenAI-compatible base URL' },
-  { id: 'curl', name: 'cURL', endpoint: '/v1/chat/completions', note: 'three protocols' },
-]
-
-function body(model: string, priority: Priority): ChatRequest {
-  return {
-    model,
-    messages: [{ role: 'user', content: 'ping' }],
-    stream: false,
-    max_tokens: 1,
-    temperature: 0,
-    top_p: 1,
-    priority,
-  }
-}
-
-function snippet(
-  tool: Tool,
-  origin: string,
-  model: string,
-  priority: Priority,
-  authRequired: boolean,
-): string {
-  const payload = JSON.stringify(body(model, priority))
-  if (tool.id === 'claude') {
-    return `export ANTHROPIC_BASE_URL=${origin}
-export ANTHROPIC_AUTH_TOKEN=weft
-claude -p "hello"
-
-# raw
-curl -s ${origin}/v1/messages \\
-  -H 'content-type: application/json' \\
-  -d '{"model":"${model}","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'`
-  }
-  if (tool.id === 'codex') {
-    return `export OPENAI_BASE_URL=${origin}/v1
-export OPENAI_API_KEY=weft
-
-curl -s ${origin}/v1/responses \\
-  -H 'content-type: application/json' \\
-  -d '{"model":"${model}","input":"hi","max_output_tokens":64}'`
-  }
-  if (tool.id === 'curl') {
-    return `# chat (OpenAI)
-curl -s ${origin}/v1/chat/completions -H 'content-type: application/json' -d '${payload}'
-
-# anthropic
-curl -s ${origin}/v1/messages -H 'content-type: application/json' \\
-  -d '{"model":"${model}","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
-
-# responses
-curl -s ${origin}/v1/responses -H 'content-type: application/json' \\
-  -d '{"model":"${model}","input":"hi","max_output_tokens":16}'`
-  }
-  return `base_url = ${origin}/v1
-api_key  = ${authRequired ? '$WEFT_API_KEY' : 'weft'}
-model    = ${model}
-
-curl -s ${origin}${tool.endpoint} \\
-  -H 'content-type: application/json' \\
-  -d '${payload}'`
-}
+import { KEY_PLACEHOLDER, TOOLS, probeBody, snippet } from './snippets'
 
 export function ConnectView() {
   const telemetry = useStore(telemetryStore)
+  const auth = useStore(authStore)
   const [selected, setSelected] = useState('claude')
   const [priority, setPriority] = useState<Priority>('agent')
   const [result, setResult] = useState<{ ok: boolean; status: number; latencyMs: number; fidelity: string; detail: string } | null>(null)
@@ -99,7 +29,7 @@ export function ConnectView() {
     setProbing(true)
     setResult(null)
     try {
-      const response = await api.probe(tool.endpoint, body(model, priority))
+      const response = await api.probe(tool.endpoint, probeBody(model, priority))
       setResult({
         ok: response.ok,
         status: response.status,
@@ -176,11 +106,21 @@ export function ConnectView() {
         </div>
 
         {authRequired ? (
-          <p className="mb-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] px-2 py-1.5 text-[11px] text-[var(--text-secondary)]">
-            This server requires an API key on <span className="font-mono">/v1/*</span>. Send it as{' '}
-            <span className="font-mono">Authorization: Bearer $WEFT_API_KEY</span> or{' '}
-            <span className="font-mono">x-api-key</span>.
-          </p>
+          <div className="mb-2 flex flex-wrap items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] px-2 py-1.5 text-[11px] text-[var(--text-secondary)]">
+            <span>
+              This server requires a key on <span className="font-mono">/v1/*</span>: send
+              {' '}
+              <span className="font-mono">Authorization: Bearer {KEY_PLACEHOLDER}</span> or{' '}
+              <span className="font-mono">x-api-key: {KEY_PLACEHOLDER}</span>.
+            </span>
+            <Button
+              variant="secondary"
+              onClick={openAuth}
+              icon={<KeyRound size={11} strokeWidth={1.5} />}
+            >
+              {auth.hasKey ? 'Replace key' : 'Enter key'}
+            </Button>
+          </div>
         ) : null}
 
         <Card className="p-3">

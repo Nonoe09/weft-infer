@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { Toasts } from './components/feedback'
+import { AuthModal } from './features/shell/AuthModal'
 import { ClusterView } from './features/cluster/ClusterView'
 import { ConnectView } from './features/connect/ConnectView'
 import { ModelsView } from './features/models/ModelsView'
@@ -12,6 +13,7 @@ import { Rail } from './features/shell/Rail'
 import { Topbar } from './features/shell/Topbar'
 import { useStore } from './stores/createStore'
 import { refreshAll } from './stores/catalog'
+import { bootstrapAuth } from './stores/auth'
 import { startTelemetry } from './stores/telemetry'
 import { applyTheme, uiStore } from './stores/ui'
 
@@ -23,8 +25,17 @@ export function App() {
   }, [theme])
 
   useEffect(() => {
-    startTelemetry()
-    void refreshAll()
+    let cancelled = false
+    // `/health` first: when the server enforces a key and none is stored, this opens the
+    // prompt and the telemetry timer stays paused instead of polling 401s.
+    void bootstrapAuth().then((ready) => {
+      if (cancelled) return
+      startTelemetry()
+      if (ready) void refreshAll()
+    })
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   return (
@@ -44,6 +55,7 @@ export function App() {
       </div>
       <PreviewDrawer />
       <Toasts />
+      <AuthModal />
     </div>
   )
 }
