@@ -1,6 +1,7 @@
 #include "serve/model_supervisor.hpp"
 
 #include <algorithm>
+#include <iostream>
 #include <filesystem>
 #include <utility>
 
@@ -139,7 +140,9 @@ std::string ModelSupervisor::state_message() const {
 
 std::string ModelSupervisor::current_model_id() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return current_ ? current_->model_id() : std::string();
+    if (current_) return current_->model_id();
+    if (cluster_) return cluster_->model_id();
+    return std::string();
 }
 
 std::shared_ptr<LoadedModelRuntime> ModelSupervisor::current() const {
@@ -223,8 +226,20 @@ bool ModelSupervisor::begin_unload(std::string& err) {
     return true;
 }
 
+void ModelSupervisor::retire_cluster() {
+    std::shared_ptr<ClusterRuntime> old;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        old = std::move(cluster_);
+        cluster_.reset();
+        mode_ = RuntimeMode::SingleNode;
+    }
+    if (old) old->disconnect();
+}
+
 void ModelSupervisor::run_load(std::string model_dir, ServeCliOptions load_opts) {
     set_stage("draining");
+    retire_cluster();
     retire_current();
 
     std::string local_err;
@@ -246,6 +261,7 @@ void ModelSupervisor::run_load(std::string model_dir, ServeCliOptions load_opts)
 
 void ModelSupervisor::run_unload() {
     set_stage("draining");
+    retire_cluster();
     {
         std::shared_ptr<LoadedModelRuntime> old;
         {
@@ -259,6 +275,123 @@ void ModelSupervisor::run_unload() {
             draining_.push_back(std::move(old));
         }
     }
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = ModelState::Empty;
+    state_message_ = "no model loaded";
+    loading_stage_ = "empty";
+    job_running_ = false;
+}
+
+RuntimeMode ModelSupervisor::mode() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return mode_;
+}
+
+std::shared_ptr<ClusterRuntime> ModelSupervisor::cluster() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return cluster_;
+}
+
+bool ModelSupervisor::begin_cluster_connect(const ClusterConnectOptions& cfg, std::string& err) {
+    std::lock_guard<std::mutex> job_lk(switch_mu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (job_running_ || state_ == ModelState::Loading) {
+            err = "a model operation is already in progress";
+            return false;
+        }
+        job_running_ = true;
+        state_ = ModelState::Loading;
+        state_message_ = "connecting cluster head to " + cfg.peer_host;
+        loading_stage_ = "draining";
+        last_error_.clear();
+    }
+    join_background();
+    job_thread_ = std::thread([this, cfg]() { run_cluster_connect(cfg); });
+    return true;
+}
+
+bool ModelSupervisor::begin_cluster_disconnect(std::string& err) {
+    std::lock_guard<std::mutex> job_lk(switch_mu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (job_running_ || state_ == ModelState::Loading) {
+            err = "a model operation is already in progress";
+            return false;
+        }
+        if (!cluster_) return true;
+        job_running_ = true;
+        state_ = ModelState::Loading;
+        state_message_ = "disconnecting the cluster head";
+        loading_stage_ = "draining";
+    }
+    join_background();
+    job_thread_ = std::thread([this]() { run_cluster_disconnect(); });
+    return true;
+}
+
+void ModelSupervisor::publish_cluster(std::shared_ptr<ClusterRuntime> rt) {
+    std::lock_guard<std::mutex> lk(mu_);
+    cluster_ = std::move(rt);
+    mode_ = RuntimeMode::ClusterHead;
+    ++load_count_;
+    state_ = ModelState::Ready;
+    state_message_ = "pipeline parallel ready";
+    loading_stage_ = "ready";
+    job_running_ = false;
+}
+
+void ModelSupervisor::run_cluster_connect(ClusterConnectOptions cfg) {
+    set_stage("draining");
+    retire_cluster();
+    retire_current();
+
+    pp::PpOptions o;
+    o.role = "head";
+    o.model_dir = cfg.model_dir;
+    o.backend = cfg.backend;
+    o.peer = cfg.peer_host + ":" + std::to_string(cfg.peer_port);
+    o.psk = cfg.psk;
+    if (cfg.split == "auto") {
+        o.split_auto = true;
+    } else {
+        o.split = static_cast<std::uint32_t>(std::stoul(cfg.split));
+    }
+    o.policy = cfg.policy;
+    o.vram_budget_bytes = cfg.vram_budget_bytes;
+    o.max_seq_len = cfg.max_seq_len;
+    o.max_batch_tokens = cfg.max_batch_tokens;
+    o.max_tokens = cfg.max_tokens;
+    o.recv_timeout_ms = cfg.recv_timeout_ms;
+    o.allow_reconnect = cfg.allow_reconnect;
+    o.concurrency = 1;
+    if (cfg.wire_codec == "fp16") o.wire_pref = pp::WirePref::Fp16;
+    else if (cfg.wire_codec == "int8") o.wire_pref = pp::WirePref::Int8;
+    else o.wire_pref = pp::WirePref::Auto;
+
+    udf::core::Psk psk;
+    psk.assign(cfg.psk.begin(), cfg.psk.end());
+    auto rt = std::make_shared<ClusterRuntime>(o, psk);
+    std::string local_err;
+    const bool ok = rt->connect(local_err, [this](std::string_view stage) {
+        set_stage(std::string(stage));
+    });
+    if (!ok) {
+        std::cerr << "[weft serve] cluster connect failed: " << local_err << "\n";
+        std::lock_guard<std::mutex> lk(mu_);
+        state_ = ModelState::Failed;
+        state_message_ = local_err;
+        last_error_ = local_err;
+        loading_stage_ = "failed";
+        job_running_ = false;
+        return;
+    }
+    publish_cluster(std::move(rt));
+}
+
+void ModelSupervisor::run_cluster_disconnect() {
+    set_stage("draining");
+    retire_cluster();
     std::lock_guard<std::mutex> lk(mu_);
     state_ = ModelState::Empty;
     state_message_ = "no model loaded";

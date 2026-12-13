@@ -118,6 +118,11 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
         return;
     }
 
+    if (const auto cluster = handle_cluster_request(req, supervisor_); cluster.handled) {
+        send_json(req.conn_id, cluster.code, cluster.status_text, cluster.body, req.keep_alive);
+        return;
+    }
+
     if (const auto control = handle_control_request(req, supervisor_); control.handled) {
         send_json(req.conn_id, control.code, control.status_text, control.body, req.keep_alive);
         return;
@@ -134,7 +139,10 @@ void WeftServeHandler::handle_inference(const udf::pal::HttpRequest& req,
     }
 
     auto rt = supervisor_.current();
-    const auto chat_kind = rt ? rt->chat_kind() : udf::core::ChatTemplateKind::ChatML;
+    auto cluster = supervisor_.cluster();
+    const auto chat_kind = rt ? rt->chat_kind()
+                              : (cluster ? cluster->chat_kind()
+                                         : udf::core::ChatTemplateKind::ChatML);
     ServeProtocol proto = ServeProtocol::OpenAiChat;
     ParsedOpenAiRequest parsed;
     bool ok = false;
@@ -163,7 +171,7 @@ void WeftServeHandler::handle_inference(const udf::pal::HttpRequest& req,
         return;
     }
 
-    if (!rt) {
+    if (!rt && !cluster) {
         const ModelState state = supervisor_.state();
         const char* message = state == ModelState::Loading ? "model loading"
                               : state == ModelState::Failed
@@ -171,6 +179,10 @@ void WeftServeHandler::handle_inference(const udf::pal::HttpRequest& req,
                                   : "no model loaded; POST /v1/models/load first";
         send_error(req.conn_id, 503, "Service Unavailable", message, "service_unavailable",
                    req.keep_alive);
+        return;
+    }
+    if (cluster) {
+        submit_cluster(req, cluster, proto, parsed);
         return;
     }
     submit(req, rt, proto, parsed);
@@ -296,7 +308,7 @@ std::string WeftServeHandler::stream_headers(const LoadedModelRuntime& rt,
     extra += udf::core::fidelity_mode_name(rt.fidelity().mode);
     extra += "\r\nX-Weft-Priority: ";
     extra += priority_name(static_cast<udf::core::RequestPriority>(priority));
-    extra += "\r\n";
+    extra += "\r\nX-Weft-Cluster-Mode: single\r\n";
     return make_http_sse_headers(true, extra);
 }
 
@@ -305,6 +317,12 @@ void WeftServeHandler::on_reactor_tick() {
         ServeOutboundEv ev;
         while (rt->pop_event(ev)) {
             handle_event(rt, ev);
+        }
+    }
+    if (auto cluster = supervisor_.cluster()) {
+        ServeOutboundEv ev;
+        while (cluster->pop_event(ev)) {
+            handle_event(nullptr, ev);
         }
     }
 
@@ -331,6 +349,8 @@ void WeftServeHandler::on_connection_closed(std::uint64_t conn_id) {
     if (ar.rt) {
         ar.rt->push_abort(rid);
         ar.rt->wake_engine();
+    } else if (auto cluster = supervisor_.cluster()) {
+        cluster->abort(rid);
     }
     erase_active(rit);
 }

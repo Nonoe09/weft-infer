@@ -76,6 +76,8 @@ struct SystemTelemetry {
     double live_tok_s = 0.0;
     /// True when the server requires an API key on /v1/*.
     bool auth_required = false;
+    /// single_node | hetero_pp_active | degraded_local (from the cluster snapshot).
+    std::string cluster_mode = "single_node";
 };
 
 /// Flat compatibility snapshot (the original /health body).

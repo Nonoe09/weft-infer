@@ -51,6 +51,18 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.fidelity_reasons = udf::core::fidelity_reason_names(rt->fidelity().reasons);
     }
 
+    if (auto cluster = supervisor_.cluster()) {
+        const auto cs = cluster->stats();
+        t.cluster_mode = cs.degraded ? "degraded_local" : "hetero_pp_active";
+        if (!supervisor_.current()) {
+            t.backend = cs.backend;
+            t.model = cs.model_id;
+            t.device_kind = cs.backend;
+            t.device_name = cs.backend;
+            t.fidelity = cs.wire_codec == "int8" ? "approx" : "exact";
+            t.fidelity_reasons = cs.wire_codec == "int8" ? "int8_activations" : "";
+        }
+    }
     t.auth_required = !api_key_.empty();
     {
         const double now = now_ms();

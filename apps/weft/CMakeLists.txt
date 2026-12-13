@@ -6,6 +6,12 @@ add_library(weft_cli STATIC
     cmd_bench.cpp
     net_probe.cpp
     cmd_pp.cpp
+    pp/pp_stage.cpp
+    pp/pp_stage_wire.cpp
+    pp/pp_head_session.cpp
+    pp/pp_head_generate.cpp
+    pp/pp_head_recover.cpp
+    pp/pp_tail_server.cpp
     cmd_recommend.cpp
     serve/json_util.cpp
     serve/http_wire.cpp
@@ -15,6 +21,9 @@ add_library(weft_cli STATIC
     serve/server_app.cpp
     serve/model_runtime.cpp
     serve/model_supervisor.cpp
+    serve/cluster_runtime.cpp
+    serve/api_cluster.cpp
+    serve/http_handler_cluster.cpp
     serve/http_handler.cpp
     serve/telemetry_snapshot.cpp
     serve/stream_pump.cpp

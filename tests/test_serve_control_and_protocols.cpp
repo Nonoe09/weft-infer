@@ -398,7 +398,12 @@ int main() {
         expect(has(background, "X-Weft-Priority: background"), "priority echoed");
 
         const auto cluster = http_get(port, "/v1/system/cluster");
-        expect(has(body_of(cluster), "\"mode\":\"single\""), "cluster reports single node");
+        const auto cluster_body = body_of(cluster);
+        expect(has(cluster_body, "\"mode\":\"single_node\""), "cluster reports single node");
+        expect(has(cluster_body, "\"local_node\":{"), "cluster reports the local stage");
+        expect(has(cluster_body, "\"peer_node\":null"), "single node has no peer");
+        expect(has(cluster_body, "\"link\":{"), "cluster reports the link block");
+        expect(has(cluster_body, "\"recovery\":{"), "cluster reports the recovery block");
 
         const auto unload = http_post(port, "/v1/models/unload", "{}");
         expect(has(status_of(unload), "202"), "final unload accepted");

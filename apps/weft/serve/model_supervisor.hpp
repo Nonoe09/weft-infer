@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "serve/cluster_runtime.hpp"
 #include "serve/model_runtime.hpp"
 #include "serve/serve_options.hpp"
 
@@ -31,6 +32,27 @@ enum class ModelState : std::uint8_t {
     Loading = 1,  // a load is in progress; inference returns 409
     Ready = 2,
     Failed = 3,  // last load failed; the previous model (if any) stayed served
+};
+
+/// Which runtime serves inference: a local engine or the PP head of a two-node pipeline.
+enum class RuntimeMode : std::uint8_t { SingleNode = 0, ClusterHead = 1 };
+
+/// Body of POST /v1/cluster/connect, already validated by the control route.
+struct ClusterConnectOptions {
+    std::string model_dir;
+    std::string peer_host;
+    std::uint16_t peer_port = 0;
+    std::string psk;
+    std::string split = "auto";
+    std::string policy = "balanced";
+    std::string wire_codec = "auto";
+    std::string backend = "auto";
+    std::uint64_t vram_budget_bytes = 0;
+    std::uint32_t max_seq_len = 2048;
+    std::uint32_t max_batch_tokens = 512;
+    std::uint32_t max_tokens = 512;
+    std::uint32_t recv_timeout_ms = 120000;
+    bool allow_reconnect = true;
 };
 
 struct ServePerfSample {
@@ -56,6 +78,12 @@ public:
     bool begin_load(const std::string& model_dir, const ServeCliOptions* override_opts,
                     std::string& err);
     bool begin_unload(std::string& err);
+    /// Async ClusterHead bring-up: draining -> connecting_peer -> handshaking ->
+    /// loading_weights -> awaiting_tail -> ready. Never blocks the reactor.
+    bool begin_cluster_connect(const ClusterConnectOptions& cfg, std::string& err);
+    bool begin_cluster_disconnect(std::string& err);
+    [[nodiscard]] RuntimeMode mode() const;
+    [[nodiscard]] std::shared_ptr<ClusterRuntime> cluster() const;
     /// Joins the background worker (shutdown path). Safe to call repeatedly.
     void join_background();
 
@@ -84,6 +112,10 @@ public:
 private:
     void publish(std::shared_ptr<LoadedModelRuntime> rt);
     void retire_current();
+    void retire_cluster();
+    void run_cluster_connect(ClusterConnectOptions cfg);
+    void run_cluster_disconnect();
+    void publish_cluster(std::shared_ptr<ClusterRuntime> rt);
     void run_load(std::string model_dir, ServeCliOptions load_opts);
     void run_unload();
     void set_stage(const std::string& stage);
@@ -95,6 +127,8 @@ private:
 
     std::shared_ptr<LoadedModelRuntime> current_;
     std::vector<std::shared_ptr<LoadedModelRuntime>> draining_;
+    std::shared_ptr<ClusterRuntime> cluster_;
+    RuntimeMode mode_ = RuntimeMode::SingleNode;
 
     ModelState state_ = ModelState::Empty;
     std::string state_message_;

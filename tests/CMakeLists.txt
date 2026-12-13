@@ -162,3 +162,13 @@ add_executable(test_serve_control_and_protocols
 target_link_libraries(test_serve_control_and_protocols PRIVATE weft_cli udf::core udf::pal udf::backends)
 udf_configure_test(test_serve_control_and_protocols)
 add_test(NAME serve_control_and_protocols COMMAND test_serve_control_and_protocols)
+
+# Sprint 2A: elastic pipeline parallel through `weft serve` -- async connect, live
+# topology, real socket generation, a tail that dies mid-stream and the degraded
+# local path that must reproduce the exact same tokens.
+add_executable(test_serve_cluster_pp
+    test_serve_cluster_pp.cpp
+)
+target_link_libraries(test_serve_cluster_pp PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_serve_cluster_pp)
+add_test(NAME serve_cluster_pp COMMAND test_serve_cluster_pp)

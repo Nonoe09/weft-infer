@@ -36,7 +36,8 @@ std::string WeftServeHandler::receipt_json(const ActiveRequest& ar,
     const double tps = (ar.emitted > 0U && decode_ms > 1.0)
                            ? static_cast<double>(ar.emitted) * 1000.0 / decode_ms
                            : 0.0;
-    const char* fidelity = ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode) : "exact";
+    const char* fidelity = ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode)
+                                 : (ar.fidelity_text.empty() ? "exact" : ar.fidelity_text.c_str());
     char buf[192];
     std::snprintf(buf, sizeof(buf),
                   "{\"ttft_ms\":%.2f,\"tok_s\":%.2f,\"radix_reused\":%u,\"fidelity\":\"%s\"}",
@@ -89,6 +90,7 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
     ids.message_id = ar.message_id;
     ids.is_chat = (ar.proto == ServeProtocol::OpenAiChat);
     if (ar.rt) ids.model = ar.rt->model_id();
+    else if (!ar.model_id_text.empty()) ids.model = ar.model_id_text;
 
     const char* reason = call_ptr ? "tool_calls" : protocol_reason(ar.proto, finish_reason);
     const std::uint64_t conn = ar.conn_id;
@@ -144,9 +146,20 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
                 break;
         }
         std::string extra = "X-Weft-Fidelity: ";
-        extra += ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode) : "exact";
+        extra += ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode)
+                       : (ar.fidelity_text.empty() ? "exact" : ar.fidelity_text.c_str());
+        if (!ar.fidelity_reason.empty()) {
+            extra += "\r\nX-Weft-Fidelity-Reason: ";
+            extra += ar.fidelity_reason;
+        }
         extra += "\r\nX-Weft-Priority: ";
         extra += priority_name(ar.priority);
+        extra += "\r\nX-Weft-Cluster-Mode: ";
+        extra += ar.cluster_mode.empty() ? "single" : ar.cluster_mode;
+        if (!ar.cluster_mode.empty()) {
+            extra += "\r\nX-Weft-Session-Epoch: ";
+            extra += std::to_string(ar.session_epoch);
+        }
         extra += "\r\n";
         server_->send_response_bytes(
             conn, make_http_json_response(200, "OK", body, keep_alive, extra), !keep_alive);

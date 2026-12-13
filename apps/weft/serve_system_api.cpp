@@ -85,6 +85,10 @@ std::string build_health_json(const SystemTelemetry& t) {
     out += ',';
     append_bool(out, "kv_tiering_active", t.kv_tiering_active);
     out += ',';
+    append_bool(out, "auth_required", t.auth_required);
+    out += ',';
+    append_kv(out, "cluster_mode", t.cluster_mode);
+    out += ',';
     append_bool(out, "kv_sparse_active", t.kv_sparse_active);
     out += ',';
     append_u64(out, "kv_disk_read_bytes", t.kv_disk_read_bytes);

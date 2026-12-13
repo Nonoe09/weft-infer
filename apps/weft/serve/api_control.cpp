@@ -202,28 +202,6 @@ std::string list_local_models(const ModelSupervisor& sup) {
     return out;
 }
 
-std::string cluster_json(const ModelSupervisor& sup) {
-    const auto rt = sup.current();
-    const auto& opts = sup.options();
-    std::uint64_t usable = 0;
-    std::uint64_t vram_budget = opts.vram_budget_bytes;
-    std::string backend = opts.backend;
-    std::uint32_t max_concurrency = opts.max_concurrency;
-    if (rt) {
-        std::lock_guard<std::mutex> lk(rt->health().mu);
-        usable = rt->health().usable_ram_bytes;
-        backend = rt->health().backend;
-    }
-    std::string out = "{\"mode\":\"single\",\"nodes\":[{";
-    out += "\"node_id\":\"local\",\"role\":\"both\",\"backend\":\"" + json_escape(backend) + "\",";
-    out += "\"usable_memory_bytes\":" + std::to_string(usable) + ",";
-    out += "\"vram_budget_bytes\":" + std::to_string(vram_budget) + ",";
-    out += "\"max_concurrency\":" + std::to_string(max_concurrency) + ",";
-    out += "\"stage_begin\":0,\"stage_end\":0}],";
-    out += "\"model\":\"" + json_escape(sup.current_model_id()) + "\"}";
-    return out;
-}
-
 }  // namespace
 
 ControlResult handle_control_request(const udf::pal::HttpRequest& req,
@@ -235,13 +213,6 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         ControlResult r;
         r.handled = true;
         r.body = list_local_models(supervisor);
-        return r;
-    }
-
-    if (req.method == "GET" && path == "/v1/system/cluster") {
-        ControlResult r;
-        r.handled = true;
-        r.body = cluster_json(supervisor);
         return r;
     }
 

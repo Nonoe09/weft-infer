@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "serve/api_anthropic.hpp"
+#include "serve/api_cluster.hpp"
 #include "serve/api_control.hpp"
 #include "serve/api_openai.hpp"
 #include "serve/api_responses.hpp"
@@ -78,6 +79,13 @@ private:
         std::string scratch_a;
         std::string scratch_b;
         std::string scratch_c;
+        // Cluster mode identity: the runtime may be remote, so the stream cannot ask it
+        // for these after the fact.
+        std::string model_id_text;
+        std::string fidelity_text = "exact";
+        std::string fidelity_reason;
+        std::string cluster_mode;  // "" = single node, else pp|degraded
+        std::uint32_t session_epoch = 0;
     };
 
     void handle_inference(const udf::pal::HttpRequest& req, std::string_view path);
@@ -85,6 +93,9 @@ private:
     void handle_preflight(const udf::pal::HttpRequest& req);
     void submit(const udf::pal::HttpRequest& req, const std::shared_ptr<LoadedModelRuntime>& rt,
                 ServeProtocol proto, const ParsedOpenAiRequest& parsed);
+    void submit_cluster(const udf::pal::HttpRequest& req,
+                        const std::shared_ptr<ClusterRuntime>& cluster, ServeProtocol proto,
+                        const ParsedOpenAiRequest& parsed);
 
     void handle_event(const std::shared_ptr<LoadedModelRuntime>& rt, const ServeOutboundEv& ev);
     void handle_text_piece(ActiveRequest& ar, const std::string& piece);
@@ -102,6 +113,10 @@ private:
                     std::string_view message, const char* type, bool keep_alive);
     [[nodiscard]] std::string stream_headers(const LoadedModelRuntime& rt,
                                              std::uint8_t priority) const;
+    [[nodiscard]] std::string stream_headers_cluster(const std::string& mode, std::uint32_t epoch,
+                                                      const std::string& fidelity,
+                                                      const std::string& reason,
+                                                      std::uint8_t priority) const;
     [[nodiscard]] SystemTelemetry snapshot_telemetry() const;
 
     ModelSupervisor& supervisor_;

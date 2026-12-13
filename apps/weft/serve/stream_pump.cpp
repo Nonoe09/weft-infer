@@ -13,7 +13,7 @@ void WeftServeHandler::emit_fragment(ActiveRequest& ar, std::string_view frag) {
     StreamIds ids;
     ids.request_id = ar.request_id;
     ids.created_ts = ar.created_ts;
-    ids.model = ar.rt->model_id();
+    ids.model = ar.rt ? std::string_view(ar.rt->model_id()) : std::string_view(ar.model_id_text);
     ids.message_id = ar.message_id;
     ids.is_chat = (ar.proto == ServeProtocol::OpenAiChat);
 
@@ -50,7 +50,8 @@ void WeftServeHandler::route_piece(ActiveRequest& ar, std::string_view piece) {
                 StreamIds ids;
                 ids.request_id = ar.request_id;
                 ids.created_ts = ar.created_ts;
-                ids.model = ar.rt->model_id();
+                ids.model = ar.rt ? std::string_view(ar.rt->model_id())
+                                  : std::string_view(ar.model_id_text);
                 ids.message_id = ar.message_id;
                 ids.is_chat = true;
                 server_->send_response_bytes(
