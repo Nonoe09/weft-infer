@@ -17,6 +17,8 @@ namespace weft {
 struct ServeCliOptions {
     SpeculativeOptions speculative;
     std::string model_dir;
+    /// Root directory that `/v1/models/load` may resolve model directories under.
+    std::string models_dir;
     std::string served_model_name;
     std::string host = "127.0.0.1";
     std::uint16_t port = 8080;

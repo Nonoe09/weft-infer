@@ -1,0 +1,37 @@
+#pragma once
+
+// OpenAI Responses API adapter (`POST /v1/responses`): request parsing plus the
+// `response.*` SSE event sequence.
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "serve/protocol_openai.hpp"
+#include "serve/stream_types.hpp"
+#include "udf/core/chat_template.hpp"
+
+namespace weft {
+
+/// Parses a Responses body (`input` as a string or role/content items, optional
+/// `instructions` and `max_output_tokens`) into the common request shape.
+[[nodiscard]] bool parse_responses_request(std::string_view body,
+                                           udf::core::ChatTemplateKind chat_kind,
+                                           ParsedOpenAiRequest& out);
+
+/// `response.created` + `response.in_progress`.
+[[nodiscard]] std::string responses_stream_start(const StreamIds& ids,
+                                                 std::uint32_t input_tokens);
+
+/// One `response.output_text.delta`.
+[[nodiscard]] std::string responses_stream_text(const StreamIds& ids, std::string_view text);
+
+/// `response.output_text.done` + `response.completed`.
+[[nodiscard]] std::string responses_stream_stop(const StreamIds& ids, std::string_view text,
+                                                const UsageTotals& usage);
+
+/// Non-streaming response object.
+[[nodiscard]] std::string responses_body(const StreamIds& ids, std::string_view text,
+                                         const UsageTotals& usage);
+
+}  // namespace weft

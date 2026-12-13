@@ -86,6 +86,30 @@ bool parse_openai_request(std::string_view body, bool is_chat,
             const std::size_t end_v = skip_json_value(body, p);
             out.seed = std::strtoull(std::string(body.substr(p, end_v - p)).c_str(), nullptr, 10);
             p = end_v;
+        } else if ((key == "priority" || key == "service_tier") && p < body.size()) {
+            std::string tier;
+            if (body[p] == '"') {
+                (void)parse_json_string(body, p, tier);
+            } else {
+                p = skip_json_value(body, p);
+            }
+            if (tier == "interactive" || tier == "default") {
+                out.priority = udf::core::RequestPriority::Interactive;
+            } else if (tier == "background" || tier == "batch") {
+                out.priority = udf::core::RequestPriority::Background;
+            } else {
+                out.priority = udf::core::RequestPriority::Agent;
+            }
+        } else if (key == "tools" && p < body.size()) {
+            if (body[p] == '[') {
+                const std::size_t begin = skip_ws(body, p + 1);
+                out.tools_requested = begin < body.size() && body[begin] != ']';
+            }
+            p = skip_json_value(body, p);
+        } else if (key == "reasoning_effort" || key == "enable_thinking" ||
+                   key == "thinking") {
+            out.reasoning_requested = body.substr(p, 4) != "null";
+            p = skip_json_value(body, p);
         } else if (key == "stop" && p < body.size()) {
             if (body[p] == '"') {
                 std::string s;

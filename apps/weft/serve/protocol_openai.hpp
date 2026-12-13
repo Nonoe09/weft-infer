@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "udf/core/chat_template.hpp"
+#include "udf/core/scheduler.hpp"
 
 namespace weft {
 
@@ -25,6 +26,12 @@ struct ParsedOpenAiRequest {
     float rep_penalty = 1.0f;
     std::uint64_t seed = 42;
     std::vector<std::string> stop_strings;
+    /// Admission class (RFC-007 section 4); echoed as `X-Weft-Priority`.
+    udf::core::RequestPriority priority = udf::core::RequestPriority::Agent;
+    /// True when the request declared tools, which enables tool-call splitting.
+    bool tools_requested = false;
+    /// True when the request asked for thinking/reasoning output.
+    bool reasoning_requested = false;
     std::string error_msg;
 };
 

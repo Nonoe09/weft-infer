@@ -122,6 +122,31 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     out += ',';
     append_kv(out, "template", t.chat_template);
 
+    out += ",\"state\":{";
+    append_bool(out, "loaded", t.loaded);
+    out += ',';
+    append_kv(out, "phase", t.state.empty() ? "empty" : t.state);
+    out += ',';
+    append_kv(out, "message", t.state_message);
+    out += '}';
+
+    out += ",\"fidelity\":{";
+    append_kv(out, "mode", t.fidelity);
+    out += ',';
+    append_kv(out, "reasons", t.fidelity_reasons);
+    out += '}';
+
+    out += ",\"priority_queue\":{";
+    append_u64(out, "interactive", t.waiting_interactive);
+    out += ',';
+    append_u64(out, "agent", t.waiting_agent);
+    out += ',';
+    append_u64(out, "background", t.waiting_background);
+    out += ',';
+    append_u64(out, "waiting", static_cast<std::uint64_t>(t.waiting_interactive) +
+                                   t.waiting_agent + t.waiting_background);
+    out += '}';
+
     out += ",\"device\":{";
     append_kv(out, "name", t.device_name);
     out += ',';
@@ -187,6 +212,19 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     out += ',';
     append_num(out, "eta_bw", t.last_eta_bw, 4);
     out += '}';
+
+    out += ",\"perf_history\":[";
+    for (std::size_t i = 0; i < t.perf_history.size(); ++i) {
+        if (i != 0U) out += ',';
+        out += '{';
+        append_num(out, "at_ms", t.perf_history[i].ts_ms, 0);
+        out += ',';
+        append_num(out, "ttft_ms", t.perf_history[i].ttft_ms, 2);
+        out += ',';
+        append_num(out, "tok_s", t.perf_history[i].tok_s, 2);
+        out += '}';
+    }
+    out += ']';
 
     out += '}';
     return out;

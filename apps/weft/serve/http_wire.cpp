@@ -13,10 +13,12 @@ double now_ms() noexcept {
 }
 
 std::string make_http_json_response(int code, std::string_view status_text,
-                                    std::string_view json_body, bool keep_alive) {
+                                    std::string_view json_body, bool keep_alive,
+                                    std::string_view extra_headers) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status_text << "\r\n"
         << "Content-Type: " << kJsonContentType << "\r\n"
+        << extra_headers
         << "Content-Length: " << json_body.size() << "\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
         << json_body;
@@ -25,22 +27,24 @@ std::string make_http_json_response(int code, std::string_view status_text,
 
 std::string make_http_response(int code, std::string_view status_text,
                                std::string_view content_type, std::string_view body,
-                               bool keep_alive) {
+                               bool keep_alive, std::string_view extra_headers) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Cache-Control: no-store\r\n"
+        << extra_headers
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
         << body;
     return oss.str();
 }
 
-std::string make_http_sse_headers(bool keep_alive) {
+std::string make_http_sse_headers(bool keep_alive, std::string_view extra_headers) {
     std::ostringstream oss;
     oss << "HTTP/1.1 200 OK\r\n"
         << "Content-Type: " << kSseContentType << "\r\n"
         << "Cache-Control: no-cache\r\n"
+        << extra_headers
         << "Transfer-Encoding: chunked\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n";
     return oss.str();

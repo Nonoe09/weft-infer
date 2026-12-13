@@ -9,13 +9,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "serve/http_wire.hpp"
 
 namespace weft {
 
+/// One point of the rolling throughput history the dashboard plots.
+struct PerfPoint {
+    double ts_ms = 0.0;
+    double ttft_ms = 0.0;
+    double tok_s = 0.0;
+};
+
 /// Everything the dashboard renders, assembled by the serve loop.
 struct SystemTelemetry {
+    bool loaded = false;
+    std::string state;          // empty | loading | ready | failed
+    std::string state_message;  // human readable reason when not ready
+    std::string fidelity = "exact";
+    std::string fidelity_reasons;  // comma separated, empty when exact
+    std::uint32_t waiting_interactive = 0;
+    std::uint32_t waiting_agent = 0;
+    std::uint32_t waiting_background = 0;
+    std::vector<PerfPoint> perf_history;
     std::string backend;
     std::string model;
     std::string chat_template;

@@ -13,6 +13,15 @@ add_library(weft_cli STATIC
     serve/protocol_openai.cpp
     serve/serve_options.cpp
     serve/server_app.cpp
+    serve/model_runtime.cpp
+    serve/model_supervisor.cpp
+    serve/http_handler.cpp
+    serve/telemetry_snapshot.cpp
+    serve/stream_pump.cpp
+    serve/api_control.cpp
+    serve/api_openai.cpp
+    serve/api_anthropic.cpp
+    serve/api_responses.cpp
     serve_system_api.cpp
 )
 

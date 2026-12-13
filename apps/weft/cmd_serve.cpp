@@ -1,5 +1,5 @@
 // `weft serve` entry point: CLI parsing and forwarding only. The runtime lives in
-// serve/server_app.cpp and the request handling in serve/http_handler.hpp.
+// serve/server_app.cpp and the request handling in serve/http_handler.cpp.
 
 #include "serve/server_app.hpp"
 #include "serve/serve_options.hpp"
@@ -12,9 +12,9 @@ int cmd_serve(int argc, char** argv) {
         print_serve_usage(argv[0]);
         return 1;
     }
-    if (opts.show_help || opts.model_dir.empty()) {
+    if (opts.show_help) {
         print_serve_usage(argv[0]);
-        return opts.show_help ? 0 : 1;
+        return 0;
     }
     return run_serve(opts);
 }

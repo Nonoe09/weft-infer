@@ -153,3 +153,12 @@ add_test(NAME pp_stage_execution COMMAND test_pp_stage_execution)
 # plays both endpoints and must complete the PSK handshake plus both directions.
 add_test(NAME cluster_net_selftest
          COMMAND $<TARGET_FILE:weft> profile --net-selftest --psk ctest-psk)
+
+# A4/A5: serve control plane (empty start, traversal guard, hot swap) and the three
+# wire protocols, exercised over a real loopback server with a synthetic checkpoint.
+add_executable(test_serve_control_and_protocols
+    test_serve_control_and_protocols.cpp
+)
+target_link_libraries(test_serve_control_and_protocols PRIVATE weft_cli udf::core udf::pal udf::backends)
+udf_configure_test(test_serve_control_and_protocols)
+add_test(NAME serve_control_and_protocols COMMAND test_serve_control_and_protocols)
