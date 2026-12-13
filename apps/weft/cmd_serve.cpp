@@ -1,5 +1,6 @@
 #include "udf/core/chat_template.hpp"
 #include "udf/core/model_advisor.hpp"
+#include "serve_system_api.hpp"
 #include "weft_commands.hpp"
 #include "speculative_support.hpp"
 
@@ -477,6 +478,25 @@ std::string make_http_json_response(int code,
     return oss.str();
 }
 
+std::string make_http_response(int code, std::string_view status_text,
+                               std::string_view content_type, std::string_view body,
+                               bool keep_alive) {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 " << code << " " << status_text << "\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "Cache-Control: no-store\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
+        << body;
+    return oss.str();
+}
+
+double now_ms() {
+    using namespace std::chrono;
+    static const auto t0 = steady_clock::now();
+    return duration<double, std::milli>(steady_clock::now() - t0).count();
+}
+
 std::string make_http_sse_headers(bool keep_alive) {
     std::ostringstream oss;
     oss << "HTTP/1.1 200 OK\r\n"
@@ -532,6 +552,17 @@ struct HealthSnapshot {
     std::mutex mu;
     std::string backend;
     std::string model;
+    std::string chat_template;
+    std::string device_name;
+    std::string device_kind;
+    double device_bw_gbps = 0.0;
+    double active_step_mb = 0.0;
+    double last_ttft_ms = 0.0;
+    double last_tok_s = 0.0;
+    double last_achieved_bw_gbps = 0.0;
+    double last_eta_bw = 0.0;
+    std::uint64_t ram_bytes = 0;
+    std::uint64_t usable_ram_bytes = 0;
     double vram_used_mb = 0.0;
     double vram_budget_mb = 0.0;
     std::uint32_t kv_blocks_free = 0;
@@ -551,6 +582,9 @@ struct ActiveHttpConnRequest {
     bool stream = false;
     bool keep_alive = true;
     std::uint64_t created_ts = 0;
+    double started_ms = 0.0;
+    double first_token_ms = 0.0;
+    std::uint32_t emitted = 0;
     std::vector<std::string> stop_strings;
     std::size_t max_stop_len = 0;
     udf::core::BpeTokenizer::StreamingDecoder decoder{nullptr, true};
@@ -591,43 +625,31 @@ public:
             std::string_view(req.target).substr(0, req.target.find('?'));
 
         if (req.method == "GET" && path == "/health") {
-            std::string body;
-            {
-                std::lock_guard<std::mutex> lk(health_.mu);
-                std::ostringstream oss;
-                oss << std::fixed << std::setprecision(1)
-                    << "{\"status\":\"ok\",\"backend\":\"" << json_escape(health_.backend)
-                    << "\",\"model\":\"" << json_escape(health_.model)
-                    << "\",\"vram_used_mb\":" << health_.vram_used_mb
-                    << ",\"vram_budget_mb\":" << health_.vram_budget_mb
-                    << ",\"kv_blocks_free\":" << health_.kv_blocks_free
-                    << ",\"kv_blocks_total\":" << health_.kv_blocks_total
-                    << ",\"kv_tiering_active\":" << (health_.kv_tiering_active ? "true" : "false")
-                    << ",\"kv_sparse_active\":" << (health_.kv_sparse_active ? "true" : "false")
-                    << ",\"kv_disk_read_bytes\":" << health_.kv_disk_read_bytes
-                    << ",\"kv_swaps_out\":" << health_.kv_swaps_out
-                    << ",\"kv_swaps_in\":" << health_.kv_swaps_in
-                    << ",\"radix_cached_blocks\":" << health_.sched.radix.cached_blocks
-                    << ",\"radix_prefix_hits\":" << health_.sched.radix.prefix_hits
-                    << ",\"radix_tokens_reused\":" << health_.sched.radix.cached_tokens_reused
-                    << ",\"radix_evictions\":" << health_.sched.radix.evictions
-                    << ",\"scheduler_steps\":" << health_.sched.total_steps
-                    << ",\"decode_steps\":" << health_.sched.total_decode_steps
-                    << ",\"spec_mean_accepted_len\":" << health_.sched.mean_accepted
-                    << ",\"spec_acceptance_rate\":" << health_.sched.acceptance
-                    << ",\"spec_draft_steps\":" << health_.sched.spec_proposed
-                    << ",\"spec_verify_steps\":" << health_.sched.spec_verify_steps
-                    << ",\"spec_bypassed_steps\":" << health_.sched.spec_bypassed_steps
-                    << ",\"spec_speedup_vs_ar\":null"
-                    << ",\"prefill_steps\":" << health_.sched.total_prefill_steps
-                    << ",\"bucket_padded_steps\":" << health_.sched.total_bucket_padded_steps
-                    << "}";
-                body = oss.str();
-            }
+            const std::string body = build_health_json(snapshot_telemetry());
             server_->send_response_bytes(
                 req.conn_id,
                 make_http_json_response(200, "OK", body, req.keep_alive),
                 !req.keep_alive);
+            return;
+        }
+
+        if (req.method == "GET" && path == "/v1/system/telemetry") {
+            const std::string body = build_telemetry_json(snapshot_telemetry());
+            server_->send_response_bytes(
+                req.conn_id,
+                make_http_json_response(200, "OK", body, req.keep_alive),
+                !req.keep_alive);
+            return;
+        }
+
+        // The dashboard ships inside the binary: a headless server needs no asset
+        // directory and no network.
+        if (req.method == "GET" && (path == "/" || path == "/index.html")) {
+            std::string page = make_http_response(200, "OK", kHtmlContentType,
+                                                  std::string_view(ui_index_html(),
+                                                                   ui_index_html_size()),
+                                                  req.keep_alive);
+            server_->send_response_bytes(req.conn_id, page, !req.keep_alive);
             return;
         }
 
@@ -742,6 +764,7 @@ public:
         }
         active.decoder = udf::core::BpeTokenizer::StreamingDecoder(&tokenizer_, true);
         active_reqs_[rid] = std::move(active);
+        active_reqs_[rid].started_ms = now_ms();
         conn_to_req_[req.conn_id] = rid;
 
         if (parsed.stream) {
@@ -783,6 +806,8 @@ public:
             }
             auto& ar = rit->second;
             if (ev.kind == udf::core::StepEventKind::Token) {
+                if (ar.first_token_ms <= 0.0) ar.first_token_ms = now_ms();
+                ++ar.emitted;
                 const std::string piece = ar.decoder.push_token(ev.token_id);
                 handle_text_piece(ar, piece);
                 if (ar.aborted) {
@@ -796,6 +821,7 @@ public:
                     ar.stop_pending.clear();
                 }
                 const char* reason = (ev.stopped_by_eos || ar.aborted) ? "stop" : "length";
+                record_request_perf(ar);
                 finalize_connection(rit, reason, ev);
             } else if (ev.kind == udf::core::StepEventKind::Aborted) {
                 conn_to_req_.erase(ar.conn_id);
@@ -818,6 +844,65 @@ public:
     }
 
 private:
+    [[nodiscard]] SystemTelemetry snapshot_telemetry() const {
+        SystemTelemetry t;
+        {
+            std::lock_guard<std::mutex> lk(health_.mu);
+            t.backend = health_.backend;
+            t.model = health_.model;
+            t.chat_template = health_.chat_template;
+            t.device_name = health_.device_name;
+            t.device_kind = health_.device_kind;
+            t.device_bw_gbps = health_.device_bw_gbps;
+            t.active_step_mb = health_.active_step_mb;
+            t.vram_used_mb = health_.vram_used_mb;
+            t.vram_budget_mb = health_.vram_budget_mb;
+            t.kv_blocks_free = health_.kv_blocks_free;
+            t.kv_blocks_total = health_.kv_blocks_total;
+            t.kv_tiering_active = health_.kv_tiering_active;
+            t.kv_sparse_active = health_.kv_sparse_active;
+            t.kv_disk_read_bytes = health_.kv_disk_read_bytes;
+            t.kv_swaps_out = health_.kv_swaps_out;
+            t.kv_swaps_in = health_.kv_swaps_in;
+            t.radix_cached_blocks = health_.sched.radix.cached_blocks;
+            t.radix_prefix_hits = health_.sched.radix.prefix_hits;
+            t.radix_tokens_reused = health_.sched.radix.cached_tokens_reused;
+            t.radix_evictions = health_.sched.radix.evictions;
+            t.scheduler_steps = health_.sched.total_steps;
+            t.decode_steps = health_.sched.total_decode_steps;
+            t.spec_mean_accepted = health_.sched.mean_accepted;
+            t.spec_acceptance = health_.sched.acceptance;
+            t.last_ttft_ms = health_.last_ttft_ms;
+            t.last_tok_s = health_.last_tok_s;
+            t.last_achieved_bw_gbps = health_.last_achieved_bw_gbps;
+            t.last_eta_bw = health_.last_eta_bw;
+            t.ram_bytes = health_.ram_bytes;
+            t.usable_ram_bytes = health_.usable_ram_bytes;
+        }
+        return t;
+    }
+
+    // Records the completed request's latency and bandwidth efficiency so the
+    // dashboard has live numbers without recomputing anything on the page.
+    void record_request_perf(const ActiveHttpConnRequest& ar) {
+        const double now = now_ms();
+        if (ar.started_ms <= 0.0) return;
+        std::lock_guard<std::mutex> lk(health_.mu);
+        if (ar.first_token_ms > 0.0) health_.last_ttft_ms = ar.first_token_ms - ar.started_ms;
+        const double decode_ms = now - (ar.first_token_ms > 0.0 ? ar.first_token_ms : ar.started_ms);
+        if (ar.emitted > 0U && decode_ms > 1.0) {
+            const double tps = static_cast<double>(ar.emitted) * 1000.0 / decode_ms;
+            health_.last_tok_s = tps;
+            // Per-token weight traffic approximates the achieved device bandwidth.
+            const double step_gb = health_.active_step_mb / 1024.0;
+            health_.last_achieved_bw_gbps = tps * step_gb;
+            health_.last_eta_bw = health_.device_bw_gbps > 0.0
+                                      ? std::min(1.0, health_.last_achieved_bw_gbps /
+                                                          health_.device_bw_gbps)
+                                      : 0.0;
+        }
+    }
+
     void emit_sse_delta(const ActiveHttpConnRequest& ar,
                         std::string_view text,
                         bool include_role,
@@ -1136,6 +1221,25 @@ int cmd_serve(int argc, char** argv) {
         static_cast<double>(draft.session && draft.joint_device_budget_bytes ? draft.joint_device_budget_bytes : session->wired_budget_bytes()) / (1024.0 * 1024.0);
     health.kv_blocks_free = engine.free_kv_block_count();
     health.kv_blocks_total = engine.total_kv_block_count();
+    health.chat_template = udf::core::chat_template_name(
+        udf::core::detect_chat_template(loader.config().model_name, tok_cfg_json));
+    health.active_step_mb =
+        static_cast<double>(session->weight_stats().active_decode_weight_bytes) / (1024.0 * 1024.0);
+    health.device_bw_gbps = resolve_baseline_bw_gbps(opts.profile_path, health.backend);
+    health.device_kind = health.backend;
+    health.device_name = health.backend == "cuda" ? "CUDA device"
+                         : health.backend == "metal" ? "Apple Metal GPU"
+                                                     : "CPU";
+    {
+        std::string profile_text;
+        read_text_file(opts.profile_path, profile_text);
+        const auto hw = udf::core::advisor_hardware_from_profile_json(profile_text);
+        health.ram_bytes = hw.ram_bytes;
+        health.usable_ram_bytes = (hw.ram_bytes / 10U) * 8U;
+        if (!hw.device_name.empty()) health.device_name = hw.device_name;
+        if (hw.device_bw_gbps > 0.0) health.device_bw_gbps = hw.device_bw_gbps;
+        if (!hw.backend.empty()) health.device_kind = hw.backend;
+    }
     {
         const auto arena = session->arena_telemetry();
         health.kv_tiering_active = arena.kv_tiering_active;

@@ -100,6 +100,15 @@ udf_allow_malloc_new_delete_hooks(test_speculative_decoding)
 add_test(NAME speculative_decoding COMMAND test_speculative_decoding)
 
 # v0.1 Phase A: Llama/Mistral/Mixtral parsing, chat templates and the advisor.
+# Phase B: the embedded dashboard and the system JSON APIs it consumes.
+add_executable(test_serve_ui_and_system_api
+    test_serve_ui_and_system_api.cpp
+)
+target_link_libraries(test_serve_ui_and_system_api PRIVATE weft_cli udf::core udf::pal ${CMAKE_DL_LIBS})
+target_compile_definitions(test_serve_ui_and_system_api PRIVATE UDF_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+udf_configure_test(test_serve_ui_and_system_api)
+add_test(NAME serve_ui_and_system_api COMMAND test_serve_ui_and_system_api)
+
 add_executable(test_model_advisor_and_templates
     test_model_advisor_and_templates.cpp
 )

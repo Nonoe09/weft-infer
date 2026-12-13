@@ -1,0 +1,227 @@
+#include "serve_system_api.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+
+#include "ui/weft_ui_embedded.hpp"
+
+namespace weft {
+
+namespace {
+
+std::string json_escape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (const char ch : text) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(ch) < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                    out += buf;
+                } else {
+                    out += ch;
+                }
+        }
+    }
+    return out;
+}
+
+void append_kv(std::string& out, const char* key, const std::string& value) {
+    out += '"';
+    out += key;
+    out += "\":\"";
+    out += json_escape(value);
+    out += '"';
+}
+
+void append_num(std::string& out, const char* key, double value, int digits = 2) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s:%.*f", "", digits, value);
+    out += '"';
+    out += key;
+    out += "\":";
+    std::snprintf(buf, sizeof(buf), "%.*f", digits, value);
+    out += buf;
+}
+
+void append_u64(std::string& out, const char* key, std::uint64_t value) {
+    out += '"';
+    out += key;
+    out += "\":";
+    out += std::to_string(value);
+}
+
+void append_bool(std::string& out, const char* key, bool value) {
+    out += '"';
+    out += key;
+    out += "\":";
+    out += value ? "true" : "false";
+}
+
+}  // namespace
+
+std::string build_health_json(const SystemTelemetry& t) {
+    std::string out = "{";
+    append_kv(out, "status", "ok");
+    out += ',';
+    append_kv(out, "backend", t.backend);
+    out += ',';
+    append_kv(out, "model", t.model);
+    out += ',';
+    append_num(out, "vram_used_mb", t.vram_used_mb, 1);
+    out += ',';
+    append_num(out, "vram_budget_mb", t.vram_budget_mb, 1);
+    out += ',';
+    append_u64(out, "kv_blocks_free", t.kv_blocks_free);
+    out += ',';
+    append_u64(out, "kv_blocks_total", t.kv_blocks_total);
+    out += ',';
+    append_bool(out, "kv_tiering_active", t.kv_tiering_active);
+    out += ',';
+    append_bool(out, "kv_sparse_active", t.kv_sparse_active);
+    out += ',';
+    append_u64(out, "kv_disk_read_bytes", t.kv_disk_read_bytes);
+    out += ',';
+    append_u64(out, "kv_swaps_out", t.kv_swaps_out);
+    out += ',';
+    append_u64(out, "kv_swaps_in", t.kv_swaps_in);
+    out += ',';
+    append_u64(out, "radix_cached_blocks", t.radix_cached_blocks);
+    out += ',';
+    append_u64(out, "radix_prefix_hits", t.radix_prefix_hits);
+    out += ',';
+    append_u64(out, "radix_tokens_reused", t.radix_tokens_reused);
+    out += ',';
+    append_u64(out, "radix_evictions", t.radix_evictions);
+    out += ',';
+    append_u64(out, "scheduler_steps", t.scheduler_steps);
+    out += ',';
+    append_u64(out, "decode_steps", t.decode_steps);
+    out += ',';
+    append_num(out, "spec_mean_accepted_len", t.spec_mean_accepted, 3);
+    out += ',';
+    append_num(out, "spec_acceptance_rate", t.spec_acceptance, 4);
+    out += '}';
+    return out;
+}
+
+std::string build_telemetry_json(const SystemTelemetry& t) {
+    std::string out = "{";
+    append_kv(out, "status", "ok");
+    out += ',';
+    append_kv(out, "backend", t.backend);
+    out += ',';
+    append_kv(out, "model", t.model);
+    out += ',';
+    append_kv(out, "template", t.chat_template);
+
+    out += ",\"device\":{";
+    append_kv(out, "name", t.device_name);
+    out += ',';
+    append_kv(out, "kind", t.device_kind);
+    out += ',';
+    append_num(out, "bw_gbps", t.device_bw_gbps, 1);
+    out += '}';
+
+    out += ",\"memory\":{";
+    append_u64(out, "ram_bytes", t.ram_bytes);
+    out += ',';
+    append_u64(out, "usable_ram_bytes", t.usable_ram_bytes);
+    out += ',';
+    append_num(out, "vram_used_mb", t.vram_used_mb, 1);
+    out += ',';
+    append_num(out, "vram_budget_mb", t.vram_budget_mb, 1);
+    out += ',';
+    append_num(out, "active_step_mb", t.active_step_mb, 1);
+    out += '}';
+
+    out += ",\"kv\":{";
+    append_u64(out, "blocks_free", t.kv_blocks_free);
+    out += ',';
+    append_u64(out, "blocks_total", t.kv_blocks_total);
+    out += ',';
+    append_bool(out, "tiering", t.kv_tiering_active);
+    out += ',';
+    append_bool(out, "sparse", t.kv_sparse_active);
+    out += ',';
+    append_u64(out, "disk_read_bytes", t.kv_disk_read_bytes);
+    out += ',';
+    append_u64(out, "swaps_out", t.kv_swaps_out);
+    out += ',';
+    append_u64(out, "swaps_in", t.kv_swaps_in);
+    out += '}';
+
+    out += ",\"radix\":{";
+    append_u64(out, "cached_blocks", t.radix_cached_blocks);
+    out += ',';
+    append_u64(out, "prefix_hits", t.radix_prefix_hits);
+    out += ',';
+    append_u64(out, "tokens_reused", t.radix_tokens_reused);
+    out += ',';
+    append_u64(out, "evictions", t.radix_evictions);
+    out += '}';
+
+    out += ",\"scheduler\":{";
+    append_u64(out, "steps", t.scheduler_steps);
+    out += ',';
+    append_u64(out, "decode_steps", t.decode_steps);
+    out += ',';
+    append_num(out, "spec_mean_accepted", t.spec_mean_accepted, 3);
+    out += ',';
+    append_num(out, "spec_acceptance", t.spec_acceptance, 4);
+    out += '}';
+
+    out += ",\"perf\":{";
+    append_num(out, "ttft_ms", t.last_ttft_ms, 2);
+    out += ',';
+    append_num(out, "tok_s", t.last_tok_s, 2);
+    out += ',';
+    append_num(out, "achieved_bw_gbps", t.last_achieved_bw_gbps, 2);
+    out += ',';
+    append_num(out, "eta_bw", t.last_eta_bw, 4);
+    out += '}';
+
+    out += '}';
+    return out;
+}
+
+const char* ui_index_html() noexcept { return ui::kIndexHtml; }
+std::size_t ui_index_html_size() noexcept { return ui::kIndexHtmlSize; }
+
+bool ui_html_looks_valid(std::string* why) {
+    auto fail = [&](const char* message) {
+        if (why) *why = message;
+        return false;
+    };
+    const std::string html(ui_index_html(), ui_index_html_size());
+    if (html.size() < 4096U) return fail("dashboard is unexpectedly small");
+    if (html.find("<!doctype html>") == std::string::npos) return fail("missing doctype");
+    if (html.find("id=\"tab-chat\"") == std::string::npos) return fail("missing chat tab");
+    if (html.find("id=\"tab-sys\"") == std::string::npos) return fail("missing system tab");
+    if (html.find("/v1/chat/completions") == std::string::npos) {
+        return fail("chat tab does not call /v1/chat/completions");
+    }
+    if (html.find("/v1/system/telemetry") == std::string::npos) {
+        return fail("telemetry panel does not poll /v1/system/telemetry");
+    }
+    if (html.find("/v1/system/recommend") == std::string::npos) {
+        return fail("advisor tab does not call /v1/system/recommend");
+    }
+    if (html.find("http://") != std::string::npos || html.find("https://") != std::string::npos) {
+        return fail("dashboard references an external URL (must work offline)");
+    }
+    if (html.find("<script src") != std::string::npos) {
+        return fail("dashboard loads an external script");
+    }
+    if (why) why->clear();
+    return true;
+}
+
+}  // namespace weft

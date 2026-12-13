@@ -1,0 +1,73 @@
+#pragma once
+
+// System-facing HTTP payloads: the embedded dashboard and the JSON snapshots that
+// `GET /health`, `GET /v1/system/telemetry` and `GET /v1/system/recommend` expose.
+//
+// Kept free of the serve loop so the payloads can be unit tested without sockets,
+// a model or a tokenizer.
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace weft {
+
+inline constexpr const char* kHtmlContentType = "text/html; charset=utf-8";
+inline constexpr const char* kJsonContentType = "application/json";
+
+/// Everything the dashboard renders, assembled by the serve loop.
+struct SystemTelemetry {
+    std::string backend;
+    std::string model;
+    std::string chat_template;
+    std::string device_name;
+    std::string device_kind;  // metal / cuda / cpu
+
+    double device_bw_gbps = 0.0;
+    double vram_used_mb = 0.0;
+    double vram_budget_mb = 0.0;
+    double active_step_mb = 0.0;
+
+    std::uint64_t ram_bytes = 0;
+    std::uint64_t usable_ram_bytes = 0;
+
+    std::uint32_t kv_blocks_free = 0;
+    std::uint32_t kv_blocks_total = 0;
+    bool kv_tiering_active = false;
+    bool kv_sparse_active = false;
+    std::uint64_t kv_disk_read_bytes = 0;
+    std::uint64_t kv_swaps_out = 0;
+    std::uint64_t kv_swaps_in = 0;
+
+    std::uint64_t radix_cached_blocks = 0;
+    std::uint64_t radix_prefix_hits = 0;
+    std::uint64_t radix_tokens_reused = 0;
+    std::uint64_t radix_evictions = 0;
+
+    std::uint64_t scheduler_steps = 0;
+    std::uint64_t decode_steps = 0;
+    double spec_mean_accepted = 0.0;
+    double spec_acceptance = 0.0;
+
+    // Rolling figures from the most recently completed request.
+    double last_ttft_ms = 0.0;
+    double last_tok_s = 0.0;
+    double last_achieved_bw_gbps = 0.0;
+    double last_eta_bw = 0.0;
+};
+
+/// Flat compatibility snapshot (the original /health body).
+[[nodiscard]] std::string build_health_json(const SystemTelemetry& t);
+
+/// Nested snapshot for the dashboard: device / memory / kv / radix / scheduler / perf.
+[[nodiscard]] std::string build_telemetry_json(const SystemTelemetry& t);
+
+/// The embedded single-file dashboard.
+[[nodiscard]] const char* ui_index_html() noexcept;
+[[nodiscard]] std::size_t ui_index_html_size() noexcept;
+
+/// Structural sanity check used by the integration test: doctype, both tabs, the
+/// endpoints the page calls, and no external network references.
+[[nodiscard]] bool ui_html_looks_valid(std::string* why = nullptr);
+
+}  // namespace weft
