@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Badge, Button, TextInput } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
+import { caps, updateActiveSession } from '../../stores/desktop'
 import { catalogStore, loadModel, refreshCatalog } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
 import { fmtBytes } from '../../lib/format'
@@ -34,7 +35,12 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
     const model = filtered[index]
     if (!model || model.loaded) return
     void loadModel(model.path).then((ok) => {
-      if (ok) onClose()
+      if (ok) {
+        // The agent pins the session model; a load that does not update it would keep the
+        // old id (and its old context window) for every following request.
+        if (caps.isDesktop) void updateActiveSession({ model: model.id })
+        onClose()
+      }
     })
   }
 

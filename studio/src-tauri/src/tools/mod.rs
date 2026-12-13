@@ -13,6 +13,7 @@ use crate::sandbox::Workspace;
 pub mod edit;
 pub mod fs_tools;
 pub mod project;
+pub mod revert;
 pub mod search;
 pub mod shell;
 

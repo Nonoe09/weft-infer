@@ -1,5 +1,5 @@
 import { authHeaders } from './auth'
-import { absoluteUrl } from './hostBridge'
+import { absoluteUrl, invokeHost, isDesktopShell } from './hostBridge'
 import type {
   AdvisorReport,
   ChatRequest,
@@ -14,6 +14,76 @@ import type {
   Telemetry,
   UnloadResponse,
 } from './types'
+
+interface ProxyEnvelope {
+  status: number
+  headers: Record<string, string>
+  body: string
+}
+
+let lastProfileHint = 0
+
+/** At most one profile-manager pop-up per 30 s, so a flapping host cannot spam it. */
+function hintProfiles(reason: string): void {
+  const now = Date.now()
+  if (now - lastProfileHint < 30_000) return
+  lastProfileHint = now
+  window.dispatchEvent(new CustomEvent('weft:open-profiles', { detail: { reason } }))
+}
+
+function headerRecord(raw: HeadersInit | undefined): Record<string, string> {  const out: Record<string, string> = {}
+  if (!raw) return out
+  if (raw instanceof Headers) raw.forEach((value, key) => (out[key] = value))
+  else if (Array.isArray(raw)) raw.forEach(([key, value]) => (out[key] = value))
+  else
+    Object.entries(raw).forEach(([key, value]) => {
+      if (typeof value === 'string') out[key] = value
+    })
+  return out
+}
+
+/**
+ * One transport for both modes. In a browser this is a plain fetch; in the desktop shell
+ * it goes through the Rust proxy, which attaches the active profile's key. The key never
+ * becomes visible to JavaScript.
+ */
+async function transport(path: string, init?: RequestInit): Promise<Response> {
+  if (!isDesktopShell()) return fetch(absoluteUrl(path), init)
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const headers = headerRecord(init?.headers)
+  let body: unknown = null
+  if (typeof init?.body === 'string' && init.body.length > 0) {
+    try {
+      body = JSON.parse(init.body)
+    } catch {
+      body = init.body
+    }
+  }
+  try {
+    const envelope = await invokeHost<ProxyEnvelope>('profile_http_request', {
+      method,
+      path,
+      headers,
+      body,
+    })
+    const responseHeaders = new Headers()
+    for (const [key, value] of Object.entries(envelope.headers)) responseHeaders.set(key, value)
+    if (!responseHeaders.has('content-type')) responseHeaders.set('content-type', 'application/json')
+    const nullBody = envelope.status === 204 || envelope.status === 205 || envelope.status === 304
+    return new Response(nullBody ? null : envelope.body, {
+      status: envelope.status,
+      headers: responseHeaders,
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const lower = message.toLowerCase()
+    if (lower.includes('active profile')) hintProfiles('missing-profile')
+    else if (lower.includes('profile request failed') || lower.includes('error sending request')) {
+      hintProfiles('unreachable')
+    }
+    throw error
+  }
+}
 
 export class ApiError extends Error {
   readonly status: number
@@ -74,7 +144,7 @@ async function readJson(response: Response): Promise<ParsedBody> {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(absoluteUrl(path), {
+  const response = await transport(path, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -103,7 +173,7 @@ export const api = {
    */
   verifyKey: async (key: string): Promise<{ ok: boolean; status: number }> => {
     try {
-      const response = await fetch(absoluteUrl('/v1/system/telemetry'), {
+      const response = await transport('/v1/system/telemetry', {
         headers: { Accept: 'application/json', Authorization: `Bearer ${key}` },
       })
       return { ok: response.status === 200, status: response.status }
@@ -145,7 +215,7 @@ export const api = {
   /** Real, minimal round trip used by the Connect view probe (uses the stored key). */
   probe: async (path: string, body: ChatRequest): Promise<ProbeResult> => {
     const started = performance.now()
-    const response = await fetch(absoluteUrl(path), {
+    const response = await transport(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ ...body, stream: false, max_tokens: 1 }),

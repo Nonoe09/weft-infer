@@ -1,51 +1,61 @@
-// Live agent turn: streamed text, tool timeline, todo board and the pending approval.
-// Events arrive from Rust (`agent:event`); nothing here is persisted — SQLite is.
-
-import { useSyncExternalStore } from 'react'
+// Live agent state, bucketed per session. Every event carries a session_id and is applied
+// to that bucket only; switching sessions is a pure view change, so a running turn in A
+// can never paint a Stop button, stream text, todo board or approval onto B.
 
 import {
   desktop,
   type AgentEvent,
   type ApprovalRequest,
+  type RevertReport,
   type TodoItem,
   type ToolView,
 } from '../api/desktop'
 import { listenHost } from '../api/hostBridge'
-import { caps, desktopStore, reloadActive, setActiveMessages, updateActiveSession } from './desktop'
-import { createStore } from './createStore'
+import { createStore, useStore } from './createStore'
+import {
+  caps,
+  desktopStore,
+  reloadActive,
+  setActiveMessages,
+  updateActiveSession,
+} from './desktop'
 
-export interface AgentState {
+export interface SessionAgent {
   running: boolean
-  attaching: boolean
   content: string
   reasoning: string
   tools: ToolView[]
   todos: TodoItem[]
-  approval: ApprovalRequest | null
+  approvals: ApprovalRequest[]
   turnId: string
   status: string
   error: string
   compressed: boolean
 }
 
-const initial: AgentState = {
+export interface AgentState {
+  bySession: Record<string, SessionAgent>
+}
+
+const EMPTY: SessionAgent = {
   running: false,
-  attaching: false,
   content: '',
   reasoning: '',
   tools: [],
   todos: [],
-  approval: null,
+  approvals: [],
   turnId: '',
   status: '',
   error: '',
   compressed: false,
 }
 
-export const agentStore = createStore<AgentState>(initial)
+export const agentStore = createStore<AgentState>({ bySession: {} })
 
-function set(update: Partial<AgentState>): void {
-  agentStore.set((state) => ({ ...state, ...update }))
+function setFor(sessionId: string, update: (state: SessionAgent) => SessionAgent): void {
+  agentStore.set((state) => ({
+    bySession: { ...state.bySession, [sessionId]: update(state.bySession[sessionId] ?? EMPTY) },
+  }))
 }
 
 function describe(error: unknown): string {
@@ -55,48 +65,56 @@ function describe(error: unknown): string {
 let attached = false
 
 function onEvent(event: AgentEvent): void {
-  const sessionId = desktopStore.get().activeSessionId
+  const sessionId = event.session_id
+  const active = desktopStore.get().activeSessionId
   switch (event.type) {
     case 'turn_start':
-      set({ running: true, turnId: event.turn_id, status: 'running', error: '' })
+      setFor(sessionId, () => ({ ...EMPTY, running: true, turnId: event.turn_id, status: 'running' }))
       break
     case 'delta':
-      if (event.session_id !== sessionId) return
-      if (event.kind === 'reasoning') set({ reasoning: agentStore.get().reasoning + event.text })
-      else set({ content: agentStore.get().content + event.text })
+      setFor(sessionId, (state) =>
+        event.kind === 'reasoning'
+          ? { ...state, reasoning: state.reasoning + event.text }
+          : { ...state, content: state.content + event.text },
+      )
       break
     case 'tool':
-      if (event.session_id !== sessionId) return
-      set({ tools: [...agentStore.get().tools.filter((t) => t.id !== event.tool.id), event.tool] })
+      setFor(sessionId, (state) => ({
+        ...state,
+        tools: [...state.tools.filter((tool) => tool.id !== event.tool.id), event.tool],
+      }))
       break
     case 'todos':
-      if (event.session_id !== sessionId) return
-      set({ todos: event.todos })
+      setFor(sessionId, (state) => ({ ...state, todos: event.todos }))
       break
     case 'approval':
-      set({ approval: event.request })
+      setFor(sessionId, (state) =>
+        state.approvals.some((request) => request.id === event.request.id)
+          ? state
+          : { ...state, approvals: [...state.approvals, event.request] },
+      )
       break
     case 'compacted':
-      if (event.session_id === sessionId) set({ compressed: true })
+      setFor(sessionId, (state) => ({ ...state, compressed: true }))
       break
     case 'reverted':
-      if (event.session_id === sessionId) void reloadActive()
+      if (sessionId === active) void reloadActive()
       break
     case 'turn_end':
-      if (event.session_id !== sessionId) return
-      set({
+      setFor(sessionId, (state) => ({
+        ...state,
         running: false,
         status: event.status,
         error: event.error,
         turnId: event.turn_id,
-        approval: null,
+        approvals: [],
         // The transcript is reloaded from SQLite; the live buffer would duplicate it.
         content: '',
         reasoning: '',
         tools: [],
-        compressed: agentStore.get().compressed || event.compressed,
-      })
-      void reloadActive()
+        compressed: state.compressed || event.compressed,
+      }))
+      if (sessionId === active) void reloadActive()
       break
   }
 }
@@ -104,15 +122,13 @@ function onEvent(event: AgentEvent): void {
 export async function attachAgent(): Promise<void> {
   if (!caps.isDesktop || attached) return
   attached = true
-  set({ attaching: true })
-  try {
-    await listenHost<AgentEvent>('agent:event', onEvent)
-    await listenHost<{ todos?: TodoItem[] }>('agent:todos', (payload) => {
-      if (payload && Array.isArray(payload.todos)) set({ todos: payload.todos })
-    })
-  } finally {
-    set({ attaching: false })
-  }
+  await listenHost<AgentEvent>('agent:event', onEvent)
+  await listenHost<{ session_id?: string; todos?: TodoItem[] }>('agent:todos', (payload) => {
+    if (payload?.session_id && Array.isArray(payload.todos)) {
+      setFor(payload.session_id, (state) => ({ ...state, todos: payload.todos ?? [] }))
+    }
+  })
+  window.addEventListener('weft:profile-switched', () => resetAllAgentViews())
 }
 
 async function retitle(prompt: string): Promise<void> {
@@ -125,10 +141,11 @@ async function retitle(prompt: string): Promise<void> {
 
 export async function sendPrompt(prompt: string): Promise<void> {
   const session = desktopStore.get().session
-  if (!session || agentStore.get().running) return
+  if (!session) return
+  if (agentStore.get().bySession[session.id]?.running) return
   const text = prompt.trim()
   if (!text) return
-  set({ ...initial, running: true, status: 'starting' })
+  setFor(session.id, () => ({ ...EMPTY, running: true, status: 'starting' }))
   setActiveMessages([
     ...desktopStore.get().messages,
     {
@@ -149,7 +166,7 @@ export async function sendPrompt(prompt: string): Promise<void> {
     await retitle(text)
     await desktop.agent.send(session.id, text)
   } catch (error) {
-    set({ running: false, status: 'error', error: describe(error) })
+    setFor(session.id, (state) => ({ ...state, running: false, status: 'error', error: describe(error) }))
   }
 }
 
@@ -158,50 +175,66 @@ export async function abortTurn(): Promise<void> {
   if (!session) return
   try {
     await desktop.agent.abort(session.id)
-    set({ status: 'aborting' })
+    setFor(session.id, (state) => ({ ...state, status: 'aborting' }))
   } catch (error) {
-    set({ error: describe(error) })
+    setFor(session.id, (state) => ({ ...state, error: describe(error) }))
   }
+}
+
+/** Delete flow: cancel the turn first, release its approvals, then drop the bucket. */
+export async function abortSession(sessionId: string): Promise<void> {
+  try {
+    await desktop.agent.abort(sessionId)
+  } catch {
+    // The session may have no running turn; the backend abort is idempotent.
+  }
+  resetAgentView(sessionId)
 }
 
 export async function resolveApproval(approved: boolean, trustPrefix?: string): Promise<void> {
-  const request = agentStore.get().approval
+  const session = desktopStore.get().session
+  if (!session) return
+  const request = agentStore.get().bySession[session.id]?.approvals[0]
   if (!request) return
-  set({ approval: null })
+  setFor(session.id, (state) => ({
+    ...state,
+    approvals: state.approvals.filter((entry) => entry.id !== request.id),
+  }))
   try {
     await desktop.agent.approve(request.id, approved, trustPrefix)
   } catch (error) {
-    set({ error: describe(error) })
+    setFor(session.id, (state) => ({ ...state, error: describe(error) }))
   }
 }
 
-export async function revertTurn(turnId: string): Promise<string> {
+export async function revertTurn(turnId: string, force = false): Promise<RevertReport | null> {
   const session = desktopStore.get().session
-  if (!session) return ''
+  if (!session) return null
   try {
-    const report = await desktop.agent.revert(session.id, turnId)
+    const report = await desktop.agent.revert(session.id, turnId, force)
     await reloadActive()
-    const summary = `restored ${report.restored.length} · deleted ${report.deleted.length}`
-    return report.failed.length > 0 ? `${summary} · failed ${report.failed.length}` : summary
+    return report
   } catch (error) {
-    set({ error: describe(error) })
-    return ''
+    setFor(session.id, (state) => ({ ...state, error: describe(error) }))
+    return null
   }
 }
 
-export function resetAgentView(): void {
-  set({ ...initial })
+export function resetAgentView(sessionId: string): void {
+  agentStore.set((state) => {
+    const next = { ...state.bySession }
+    delete next[sessionId]
+    return { bySession: next }
+  })
 }
 
-/** Convenience hook so components subscribe to a single slice of the store. */
-export function useAgent(): AgentState {
-  return useSyncExternalStore(agentStore.subscribe, agentStore.get, agentStore.get)
+export function resetAllAgentViews(): void {
+  agentStore.set(() => ({ bySession: {} }))
 }
 
-/**
- * Tool events only carry per-turn data; the persisted transcript is the source of truth
- * after a turn ends, so live tools are cleared on the next send (see sendPrompt).
- */
-export function liveTools(): ToolView[] {
-  return agentStore.get().tools
+/** The active session's slice; a stable empty object keeps renders cheap. */
+export function useAgent(): SessionAgent {
+  const state = useStore(agentStore)
+  const { activeSessionId } = useStore(desktopStore)
+  return state.bySession[activeSessionId] ?? EMPTY
 }

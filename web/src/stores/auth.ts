@@ -7,6 +7,7 @@
 
 import { hasApiKey, readApiKey, writeApiKey } from '../api/auth'
 import { api, setUnauthorizedHandler } from '../api/client'
+import { isDesktopShell } from '../api/hostBridge'
 import { refreshAll } from './catalog'
 import { createStore } from './createStore'
 import { pauseTelemetry, resumeTelemetry } from './telemetry'
@@ -35,6 +36,19 @@ export const authStore = createStore<AuthState>({
 /** The single 401 observer: stop the timer before the next poll can fire. */
 setUnauthorizedHandler(() => {
   pauseTelemetry()
+  if (isDesktopShell()) {
+    // The desktop shell never shows the browser key prompt. The active profile's key is
+    // managed in SQLite; point the user at the profile manager instead.
+    authStore.set((s) => ({
+      ...s,
+      required: true,
+      rejected: true,
+      open: false,
+      error: 'The active profile was rejected (401). Check its API key in Profiles.',
+    }))
+    window.dispatchEvent(new CustomEvent('weft:open-profiles', { detail: { reason: 'auth' } }))
+    return
+  }
   authStore.set((s) => ({
     ...s,
     required: true,
@@ -61,6 +75,23 @@ export function closeAuth(): void {
  * must wait for a key before touching `/v1/*`.
  */
 export async function bootstrapAuth(): Promise<boolean> {
+  if (isDesktopShell()) {
+    // Legacy desktop builds wrote the key into localStorage. The Rust proxy owns the
+    // credential now, so remove that copy instead of leaving a second plaintext key.
+    if (hasApiKey()) {
+      writeApiKey('')
+      authStore.set((s) => ({ ...s, hasKey: false }))
+    }
+    // The Rust proxy already carries the profile credential; there is nothing to prompt
+    // for. A missing profile surfaces through the profile manager instead.
+    try {
+      const health = await api.health()
+      authStore.set((s) => ({ ...s, required: health.auth_required, rejected: false, open: false }))
+    } catch {
+      // Telemetry will show the connection error.
+    }
+    return true
+  }
   try {
     const health = await api.health()
     // `/health` is authoritative, but a 401 already observed in this session still

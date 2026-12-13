@@ -11,7 +11,7 @@ use crate::agent::Agent;
 use crate::agent_policy::needs_approval;
 use crate::approval::Decision;
 use crate::context;
-use crate::db::{audit, messages};
+use crate::db::{audit, messages, sessions};
 use crate::models::{ApprovalRequest, PermissionMode, ToolCall};
 use crate::tools::{self, ToolCtx};
 use crate::util::new_id;
@@ -52,6 +52,25 @@ impl Agent {
         let started = Instant::now();
         let args = parse_args(&call.name, &call.arguments);
         let summary = tools::args_summary(&call.name, &args);
+
+        // A turn can outlive its session (the user deleted it). Never touch the workspace
+        // on behalf of a session row that no longer exists.
+        match sessions::get(&self.db, session_id) {
+            Ok(Some(_)) => {}
+            _ => {
+                self.finish_call(
+                    ctx,
+                    call,
+                    "error",
+                    "refused",
+                    "the session no longer exists; refusing to change the workspace".to_string(),
+                    None,
+                    started,
+                )
+                .await;
+                return;
+            }
+        }
 
         if !tools::is_known(&call.name) {
             self.finish_call(
@@ -107,7 +126,8 @@ impl Agent {
                     diff: diff.as_ref().map(|d| d.diff.clone()).unwrap_or_default(),
                     added: diff.as_ref().map(|d| d.added).unwrap_or(0),
                     removed: diff.as_ref().map(|d| d.removed).unwrap_or(0),
-                    trustable: call.name == tools::RUN_SHELL,
+                    trustable: call.name == tools::RUN_SHELL
+                        && crate::runtime::command_is_trustable(&command),
                 };
                 let announce = |req: &ApprovalRequest| {
                     self.sink.emit(
@@ -186,15 +206,31 @@ impl Agent {
         diff: Option<Value>,
         status: &str,
     ) {
-        let _ = messages::insert(
-            &self.db, &ctx.session_id, &ctx.turn_id, "tool", output, "", &[], &call.id, "{}",
+        let args_summary = tools::args_summary(&call.name, args);
+        let stats = json!({
+            "decision": decision,
+            "duration_ms": duration,
+            "name": call.name,
+            "args_summary": args_summary,
+            "status": status,
+        });
+        let inserted = messages::insert(
+            &self.db,
+            &ctx.session_id,
+            &ctx.turn_id,
+            "tool",
+            output,
+            "",
+            &[],
+            &call.id,
+            &stats.to_string(),
         );
         let args_text = args.to_string();
         let mut cut = args_text.len().min(8_000);
         while cut > 0 && !args_text.is_char_boundary(cut) {
             cut -= 1;
         }
-        let _ = audit::record(
+        let audited = audit::record(
             &self.db,
             &ctx.session_id,
             &ctx.turn_id,
@@ -204,6 +240,12 @@ impl Agent {
             summary,
             duration,
         );
+        let mut final_status = status.to_string();
+        let mut final_output = output.to_string();
+        if inserted.is_err() || audited.is_err() {
+            final_status = "error".to_string();
+            final_output.push_str("\n[warning] this tool result could not be recorded (was the session deleted?)");
+        }
         self.emit(json!({
             "type": "tool",
             "session_id": ctx.session_id,
@@ -211,10 +253,10 @@ impl Agent {
             "tool": {
                 "id": call.id,
                 "name": call.name,
-                "args_summary": tools::args_summary(&call.name, args),
-                "status": status,
+                "args_summary": args_summary,
+                "status": final_status,
                 "decision": decision,
-                "output": output,
+                "output": final_output,
                 "diff": diff,
                 "duration_ms": duration,
             }

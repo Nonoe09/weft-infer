@@ -8,7 +8,7 @@ use similar::TextDiff;
 
 use super::{ToolCtx, ToolOutcome, ToolResult};
 use crate::models::DiffPayload;
-use crate::util::{atomic_write, truncate_middle};
+use crate::util::{atomic_write, sha256_hex, truncate_middle};
 
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -39,9 +39,20 @@ fn snapshot(
     rel: &str,
     existed: bool,
     previous: Option<&str>,
+    post_content: &str,
 ) -> Result<(), String> {
-    crate::db::snapshots::record(&ctx.db, &ctx.session_id, &ctx.turn_id, rel, existed, previous)
-        .map_err(|e| format!("snapshot failed: {e}"))
+    let root = ctx.workspace.root().to_string_lossy().to_string();
+    crate::db::snapshots::record(
+        &ctx.db,
+        &ctx.session_id,
+        &ctx.turn_id,
+        rel,
+        &root,
+        existed,
+        previous,
+        &sha256_hex(post_content.as_bytes()),
+    )
+    .map_err(|e| format!("snapshot failed: {e}"))
 }
 
 fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -154,7 +165,7 @@ pub fn edit_file(ctx: &ToolCtx, args: &Value) -> ToolResult {
         return Err("the replacement produced no change".into());
     }
     let (diff, added, removed) = unified_diff(&canonical_rel, &before, &after);
-    snapshot(ctx, &canonical_rel, true, Some(&before))?;
+    snapshot(ctx, &canonical_rel, true, Some(&before), &after)?;
     atomic_write(&path, after.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
     let (shown, _) = truncate_middle(&diff, 24 * 1024);
     Ok(ToolOutcome {
@@ -194,7 +205,7 @@ pub fn write_file(ctx: &ToolCtx, args: &Value) -> ToolResult {
     }
     let before = previous.clone().unwrap_or_default();
     let (diff, added, removed) = unified_diff(&canonical_rel, &before, content);
-    snapshot(ctx, &canonical_rel, previous.is_some(), previous.as_deref())?;
+    snapshot(ctx, &canonical_rel, previous.is_some(), previous.as_deref(), content)?;
     atomic_write(&path, content.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
     let verb = if previous.is_some() { "overwrote" } else { "created" };
     let (shown, _) = truncate_middle(&diff, 24 * 1024);
@@ -243,38 +254,6 @@ pub fn preview(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Option<DiffPay
         return Ok(Some(DiffPayload { path: canonical_rel, diff, added, removed }));
     }
     Ok(None)
-}
-
-/// Restore every file touched in a turn. Snapshots are replayed in reverse so repeated
-/// edits of one file unwind to the original content.
-pub fn revert_turn(
-    db: &crate::db::Db,
-    workspace: &crate::sandbox::Workspace,
-    session_id: &str,
-    turn_id: &str,
-) -> Result<crate::models::RevertReport, String> {
-    let snapshots = crate::db::snapshots::for_turn(db, session_id, turn_id)
-        .map_err(|e| format!("snapshot lookup failed: {e}"))?;
-    let mut report = crate::models::RevertReport { restored: Vec::new(), deleted: Vec::new(), failed: Vec::new() };
-    for snap in snapshots.iter().rev() {
-        let Ok(path) = workspace.resolve(&snap.rel_path) else {
-            report.failed.push(format!("{} (outside workspace)", snap.rel_path));
-            continue;
-        };
-        if snap.existed {
-            let content = snap.prev_content.clone().unwrap_or_default();
-            match atomic_write(&path, content.as_bytes()) {
-                Ok(()) => report.restored.push(snap.rel_path.clone()),
-                Err(e) => report.failed.push(format!("{}: {e}", snap.rel_path)),
-            }
-        } else if path.exists() {
-            match fs::remove_file(&path) {
-                Ok(()) => report.deleted.push(snap.rel_path.clone()),
-                Err(e) => report.failed.push(format!("{}: {e}", snap.rel_path)),
-            }
-        }
-    }
-    Ok(report)
 }
 
 #[cfg(test)]
@@ -329,35 +308,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("matches 2 times"));
         assert!(err.contains("lines 1, 2"));
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn edit_is_snapshotted_and_revert_restores_the_original() {
-        let (dir, c) = setup("revert", "alpha\nbeta\n");
-
-        let out = edit_file(
-            &c,
-            &serde_json::json!({"path": "code.txt", "old_string": "beta", "new_string": "gamma"}),
-        )
-        .unwrap();
-        assert!(out.diff.as_ref().unwrap().diff.contains("+gamma"));
-        assert_eq!(fs::read_to_string(dir.join("code.txt")).unwrap(), "alpha\ngamma\n");
-
-        let report = revert_turn(&c.db, &c.workspace, &c.session_id, "t").unwrap();
-        assert_eq!(report.restored, vec!["code.txt"]);
-        assert_eq!(fs::read_to_string(dir.join("code.txt")).unwrap(), "alpha\nbeta\n");
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn revert_deletes_files_created_during_the_turn() {
-        let (dir, c) = setup("create", "base\n");
-        write_file(&c, &serde_json::json!({"path": "new.txt", "content": "fresh\n"})).unwrap();
-        assert!(dir.join("new.txt").exists());
-        let report = revert_turn(&c.db, &c.workspace, &c.session_id, "t").unwrap();
-        assert_eq!(report.deleted, vec!["new.txt"]);
-        assert!(!dir.join("new.txt").exists());
         fs::remove_dir_all(&dir).ok();
     }
 

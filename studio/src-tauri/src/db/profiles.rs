@@ -60,13 +60,26 @@ pub fn upsert(db: &Db, input: &ProfileInput) -> rusqlite::Result<Profile> {
     db.with(|conn| {
         let existing = match &input.id {
             Some(id) => conn
-                .query_row("SELECT api_key FROM profiles WHERE id = ?1", params![id], |r| {
-                    r.get::<_, String>(0)
-                })
+                .query_row(
+                    "SELECT api_key, base_url FROM profiles WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
                 .optional()?,
             None => None,
         };
-        let key = input.api_key.clone().unwrap_or(existing.unwrap_or_default());
+        let (old_key, old_base) = existing.unwrap_or_default();
+        // A key is scoped to a host. Rewriting base_url without supplying a new key must
+        // clear the old one instead of sending it to the new server.
+        let host_changed = !old_base.is_empty() && old_base != base;
+        let provided = input.api_key.as_deref().map(str::trim).unwrap_or("");
+        let key = if !provided.is_empty() {
+            provided.to_string()
+        } else if host_changed {
+            String::new()
+        } else {
+            old_key
+        };
         let id = input.id.clone().unwrap_or_else(|| new_id("prof"));
         conn.execute(
             "INSERT INTO profiles (id,name,base_url,api_key,is_active,created_at,updated_at)
@@ -183,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_key_keeps_the_stored_secret() {
+    fn blank_key_keeps_the_stored_secret_for_the_same_host() {
         let db = Db::memory().unwrap();
         let created = upsert(&db, &input("a", "http://x")).unwrap();
         let updated = upsert(
@@ -198,6 +211,36 @@ mod tests {
         .unwrap();
         assert_eq!(updated.api_key, "sk-test");
         assert_eq!(updated.name, "a2");
+    }
+
+    #[test]
+    fn changing_the_host_drops_the_old_key() {
+        let db = Db::memory().unwrap();
+        let created = upsert(&db, &input("a", "http://x")).unwrap();
+        let moved = upsert(
+            &db,
+            &ProfileInput {
+                id: Some(created.id.clone()),
+                name: "a".into(),
+                base_url: "http://y".into(),
+                api_key: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.base_url, "http://y");
+        assert_eq!(moved.api_key, "", "a key must never follow a host change");
+
+        let with_new = upsert(
+            &db,
+            &ProfileInput {
+                id: Some(created.id.clone()),
+                name: "a".into(),
+                base_url: "http://y".into(),
+                api_key: Some("sk-new".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(with_new.api_key, "sk-new");
     }
 
     #[test]

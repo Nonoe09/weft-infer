@@ -164,6 +164,11 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
                 onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
               />
             </Field>
+            {editing && target && form.baseUrl.trim() !== target.base_url && form.apiKey.length === 0 ? (
+              <p className="mt-1 text-[10px] text-[var(--approx)]">
+                Changing the host clears the stored key. Enter the new server&apos;s key to save it.
+              </p>
+            ) : null}
           </div>
         </div>
 

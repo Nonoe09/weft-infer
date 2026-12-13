@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
-use crate::agent_policy::{build_system, max_steps};
+use crate::agent_policy::{build_system, max_steps, tuning};
 use crate::approval::Approvals;
 use crate::context;
 use crate::db::{messages, profiles, sessions, Db};
@@ -121,6 +121,9 @@ impl Agent {
             );
         }
 
+        let Some(_turn_guard) = self.runtime.start_turn(session_id) else {
+            return Err("a turn is already running for this session".into());
+        };
         let abort = self.runtime.begin(session_id);
         self.emit(json!({ "type": "turn_start", "session_id": session_id, "turn_id": turn_id }));
 
@@ -157,6 +160,9 @@ impl Agent {
         }
 
         let steps_limit = max_steps(&session.params_json);
+        let settings = tuning(&session.params_json);
+        let temperature = settings.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
+        let configured_max = settings.max_tokens.unwrap_or(4096).clamp(64, 32_768);
         let mut compressed = false;
         let mut steps = 0usize;
         let tool_schemas = tools::specs(session.permission_mode);
@@ -176,6 +182,10 @@ impl Agent {
 
             let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
             let wire = context::build_chat(&live, &system);
+            // Leave room for the reply: a 75% history plus 4K output cannot fit an 8K model.
+            let used = context::estimate_messages(&live) + context::estimate_tokens(&system);
+            let budget = context_len.saturating_sub(used).saturating_sub(512);
+            let max_tokens = configured_max.min(budget.max(64) as u32);
             let mut on_delta = |kind: &str, text: &str| {
                 self.emit(json!({
                     "type": "delta", "session_id": session_id, "turn_id": turn_id,
@@ -188,8 +198,8 @@ impl Agent {
                 model: &session.model,
                 messages: &wire,
                 tools: &tool_schemas,
-                temperature: 0.2,
-                max_tokens: 4096,
+                temperature,
+                max_tokens,
                 abort: abort.clone(),
             };
             let mut outcome = match llm::stream_chat(request, &mut on_delta).await {

@@ -5,7 +5,7 @@ import { PanelLeft } from 'lucide-react'
 
 import { Button } from '../../components/controls'
 import { useStore } from '../../stores/createStore'
-import { agentStore } from '../../stores/agent'
+import { useAgent } from '../../stores/agent'
 import { desktopStore } from '../../stores/desktop'
 import { ui, uiStore } from '../../stores/ui'
 import { TodoStrip } from '../agent/TodoStrip'
@@ -17,7 +17,7 @@ import { WorkspaceBar } from './WorkspaceBar'
 export function DesktopWorkspace() {
   const { railNarrow: narrow, sessionsOpen } = useStore(uiStore)
   const { booted, error, session } = useStore(desktopStore)
-  const { todos } = useStore(agentStore)
+  const { todos } = useAgent()
 
   return (
     <div className="flex h-full min-h-0">

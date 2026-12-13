@@ -1,7 +1,7 @@
 // Workspace header: bind a folder, choose one of the three permission modes, and inspect
 // the stack summary (git state, build markers, docs) without leaving the chat.
 
-import { FolderOpen, Layers } from 'lucide-react'
+import { FolderOpen, Layers, SlidersHorizontal } from 'lucide-react'
 import { useState } from 'react'
 
 import type { PermissionMode } from '../../api/desktop'
@@ -9,6 +9,7 @@ import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
 import { bindWorkspace, desktopStore, setPermission } from '../../stores/desktop'
+import { SessionParamsDialog } from './SessionParamsDialog'
 
 const MODES: { id: PermissionMode; label: string; hint: string }[] = [
   { id: 'plan', label: 'Plan', hint: 'Read-only: investigate, propose a patch, change nothing' },
@@ -24,6 +25,7 @@ function folderName(root: string): string {
 export function WorkspaceBar() {
   const { session, workspace } = useStore(desktopStore)
   const [summaryOpen, setSummaryOpen] = useState(false)
+  const [paramsOpen, setParamsOpen] = useState(false)
   if (!session) return null
   const mode = session.permission_mode
 
@@ -73,6 +75,14 @@ export function WorkspaceBar() {
       ) : null}
       <Button
         variant="ghost"
+        onClick={() => setParamsOpen(true)}
+        icon={<SlidersHorizontal size={13} strokeWidth={1.5} />}
+        title="Session model, system prompt and sampling parameters"
+      >
+        Params
+      </Button>
+      <Button
+        variant="ghost"
         onClick={() => setSummaryOpen(true)}
         disabled={!session.workspace_root}
         icon={<Layers size={13} strokeWidth={1.5} />}
@@ -80,6 +90,8 @@ export function WorkspaceBar() {
       >
         Stack
       </Button>
+
+      <SessionParamsDialog open={paramsOpen} onClose={() => setParamsOpen(false)} />
 
       <Modal open={summaryOpen} title="Workspace summary" onClose={() => setSummaryOpen(false)} width={560}>
         <div className="space-y-2 text-[11px]">

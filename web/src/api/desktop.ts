@@ -125,6 +125,20 @@ export interface RevertReport {
   restored: string[]
   deleted: string[]
   failed: string[]
+  conflicts: string[]
+  already_reverted: boolean
+}
+
+export interface TurnState {
+  turn_id: string
+  files: number
+  reverted: boolean
+}
+
+export interface ProxyEnvelope {
+  status: number
+  headers: Record<string, string>
+  body: string
 }
 
 export interface WorkspaceSummary {
@@ -159,7 +173,16 @@ export type AgentEvent =
   | { type: 'todos'; session_id: string; todos: TodoItem[] }
   | { type: 'approval'; session_id: string; request: ApprovalRequest }
   | { type: 'compacted'; session_id: string }
-  | { type: 'reverted'; session_id: string; turn_id: string; restored: string[]; deleted: string[]; failed: string[] }
+  | {
+      type: 'reverted'
+      session_id: string
+      turn_id: string
+      restored: string[]
+      deleted: string[]
+      failed: string[]
+      conflicts: string[]
+      already_reverted: boolean
+    }
   | {
       type: 'turn_end'
       session_id: string
@@ -195,6 +218,8 @@ export const desktop = {
     get: (id: string) => invokeHost<SessionDetail>('session_get', { id }),
     update: (id: string, patch: SessionPatch) => invokeHost<DesktopSession>('session_update', { id, patch }),
     remove: (id: string) => invokeHost<void>('session_delete', { id }),
+    turnStates: (sessionId: string) =>
+      invokeHost<TurnState[]>('session_turn_states', { sessionId }),
     snapshots: (sessionId: string, turnId: string) =>
       invokeHost<string[]>('session_snapshots', { sessionId, turnId }),
   },
@@ -210,7 +235,22 @@ export const desktop = {
     approve: (approvalId: string, approved: boolean, trustPrefix?: string) =>
       invokeHost<boolean>('agent_approve', { approvalId, approved, trustPrefix: trustPrefix ?? null }),
     todos: (sessionId: string) => invokeHost<TodoItem[]>('agent_todos', { sessionId }),
-    revert: (sessionId: string, turnId: string) =>
-      invokeHost<RevertReport>('agent_revert_turn', { sessionId, turnId }),
+    revert: (sessionId: string, turnId: string, force = false) =>
+      invokeHost<RevertReport>('agent_revert_turn', { sessionId, turnId, force }),
+  },
+
+  proxy: {
+    request: (
+      method: string,
+      path: string,
+      headers?: Record<string, string>,
+      body?: unknown,
+    ) =>
+      invokeHost<ProxyEnvelope>('profile_http_request', {
+        method,
+        path,
+        headers: headers ?? null,
+        body: body ?? null,
+      }),
   },
 }

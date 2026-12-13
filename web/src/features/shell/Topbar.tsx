@@ -7,6 +7,7 @@ import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
 import { authStore, openAuth } from '../../stores/auth'
+import { caps } from '../../stores/desktop'
 import { unloadModel } from '../../stores/catalog'
 import { clusterStore } from '../../stores/cluster'
 import { telemetryStore } from '../../stores/telemetry'
@@ -173,15 +174,17 @@ export function Topbar() {
         <Sparkline values={history} width={64} height={16} stroke="var(--chart-2)" />
       </div>
 
-      <Button
-        variant="ghost"
-        onClick={openAuth}
-        title={keyTitle}
-        aria-label="API key"
-        className={keyTone === 'approx' ? 'text-[var(--approx)]' : keyTone === 'exact' ? 'text-[var(--exact)]' : ''}
-      >
-        <KeyRound size={14} strokeWidth={1.5} />
-      </Button>
+      {!caps.isDesktop ? (
+        <Button
+          variant="ghost"
+          onClick={openAuth}
+          title={keyTitle}
+          aria-label="API key"
+          className={keyTone === 'approx' ? 'text-[var(--approx)]' : keyTone === 'exact' ? 'text-[var(--exact)]' : ''}
+        >
+          <KeyRound size={14} strokeWidth={1.5} />
+        </Button>
+      ) : null}
 
       <Button
         variant="ghost"

@@ -5,12 +5,12 @@ import { Send, Square } from 'lucide-react'
 import { useState } from 'react'
 
 import { useStore } from '../../stores/createStore'
-import { abortTurn, agentStore, sendPrompt } from '../../stores/agent'
+import { abortTurn, sendPrompt, useAgent } from '../../stores/agent'
 import { desktopStore } from '../../stores/desktop'
 
 export function DesktopComposer() {
   const { session } = useStore(desktopStore)
-  const { running, status } = useStore(agentStore)
+  const { running, status } = useAgent()
   const [text, setText] = useState('')
   const bound = Boolean(session?.workspace_root)
   const disabled = !bound || running
@@ -40,6 +40,8 @@ export function DesktopComposer() {
             disabled={!bound}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {
+              // Enter during an IME composition commits the candidate, it does not send.
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()
                 submit()

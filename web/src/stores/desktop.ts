@@ -11,10 +11,14 @@ import {
   type ProfileProbe,
   type SessionPatch,
   type SessionSummary,
+  type TurnState,
   type WorkspaceSummary,
 } from '../api/desktop'
 import { hostCapabilities, setDesktopOrigin } from '../api/hostBridge'
 import { createStore } from './createStore'
+import { refreshAll, resetCatalog } from './catalog'
+import { refreshCluster, resetCluster } from './cluster'
+import { restartTelemetry } from './telemetry'
 
 export const caps = hostCapabilities()
 
@@ -29,6 +33,7 @@ export interface DesktopState {
   session: DesktopSession | null
   messages: AgentMessage[]
   workspace: WorkspaceSummary | null
+  turnStates: Record<string, TurnState>
 }
 
 export const desktopStore = createStore<DesktopState>({
@@ -42,6 +47,7 @@ export const desktopStore = createStore<DesktopState>({
   session: null,
   messages: [],
   workspace: null,
+  turnStates: {},
 })
 
 function patch(update: Partial<DesktopState>): void {
@@ -60,7 +66,7 @@ export function activeProfile(): DesktopProfile | null {
 export async function refreshProfiles(): Promise<void> {
   const profiles = await desktop.profiles.list()
   const active = profiles.find((p) => p.is_active) ?? profiles[0] ?? null
-  if (active) setDesktopOrigin(active.base_url)
+  setDesktopOrigin(active?.base_url ?? '')
   patch({ profiles, activeProfileId: active?.id ?? '' })
 }
 
@@ -71,7 +77,14 @@ export async function refreshSessions(query = ''): Promise<void> {
 
 export async function selectSession(id: string): Promise<void> {
   const detail = await desktop.sessions.get(id)
-  patch({ activeSessionId: id, session: detail.session, messages: detail.messages, workspace: null })
+  const states = await desktop.sessions.turnStates(id).catch(() => [])
+  patch({
+    activeSessionId: id,
+    session: detail.session,
+    messages: detail.messages,
+    workspace: null,
+    turnStates: turnStateMap(states),
+  })
   if (detail.session.workspace_root) {
     try {
       const workspace = await desktop.workspace.summary(detail.session.workspace_root)
@@ -82,15 +95,31 @@ export async function selectSession(id: string): Promise<void> {
   }
 }
 
+function turnStateMap(states: TurnState[]): Record<string, TurnState> {
+  return Object.fromEntries(states.map((state) => [state.turn_id, state]))
+}
+
 /** Re-read the active session after a turn so persisted messages replace the live view. */
 export async function reloadActive(): Promise<void> {
   const id = desktopStore.get().activeSessionId
   if (!id) return
   try {
     const detail = await desktop.sessions.get(id)
-    patch({ session: detail.session, messages: detail.messages })
+    const states = await desktop.sessions.turnStates(id).catch(() => [])
+    patch({ session: detail.session, messages: detail.messages, turnStates: turnStateMap(states) })
   } catch (error) {
     patch({ error: describe(error) })
+  }
+}
+
+export async function refreshTurnStates(): Promise<void> {
+  const id = desktopStore.get().activeSessionId
+  if (!id) return
+  try {
+    const states = await desktop.sessions.turnStates(id)
+    patch({ turnStates: turnStateMap(states) })
+  } catch {
+    // The transcript still renders; the Revert button stays enabled on stale data only.
   }
 }
 
@@ -171,6 +200,7 @@ export async function saveProfile(input: ProfileInput): Promise<DesktopProfile |
   try {
     const saved = await desktop.profiles.save(input)
     await refreshProfiles()
+    await refreshBackendViews()
     return saved
   } catch (error) {
     patch({ error: describe(error) })
@@ -178,13 +208,31 @@ export async function saveProfile(input: ProfileInput): Promise<DesktopProfile |
   }
 }
 
+async function refreshBackendViews(): Promise<void> {
+  // The console may be pointed at a different host now: drop every cached view before
+  // asking the new profile for its data.
+  restartTelemetry()
+  resetCatalog()
+  resetCluster()
+  await Promise.all([refreshAll(), refreshCluster()])
+}
+
 export async function activateProfile(id: string): Promise<void> {
   try {
+    const session = desktopStore.get().session
+    if (session) {
+      try {
+        await desktop.agent.abort(session.id)
+      } catch {
+        // A turn may not be running; abort is idempotent.
+      }
+    }
     await desktop.profiles.activate(id)
     await refreshProfiles()
-    const session = desktopStore.get().session
+    window.dispatchEvent(new CustomEvent('weft:profile-switched'))
     // Switching target re-points the current session, which is the whole point of the pill.
     if (session) await updateActiveSession({ profile_id: id, model: '' })
+    await refreshBackendViews()
   } catch (error) {
     patch({ error: describe(error) })
   }
@@ -203,6 +251,7 @@ export async function deleteProfile(id: string): Promise<void> {
   try {
     await desktop.profiles.remove(id)
     await refreshProfiles()
+    await refreshBackendViews()
   } catch (error) {
     patch({ error: describe(error) })
   }

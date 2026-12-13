@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use common::{hang_script, reasoning_tool_script, text_script, tool_script, Auto, Harness};
 use serde_json::json;
-use weft_studio_lib::db::{audit, messages};
+use weft_studio_lib::db::{audit, messages, sessions};
 use weft_studio_lib::models::PermissionMode;
 use weft_studio_lib::sandbox::Workspace;
-use weft_studio_lib::tools::edit::revert_turn;
+use weft_studio_lib::tools::revert::revert_turn;
 
 const BUGGY: &str = "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n";
 const FIXED: &str = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
@@ -100,7 +100,7 @@ async fn auto_edit_applies_without_asking_and_revert_restores_the_file() {
 
     let turn = Harness::turn_id(&events);
     let workspace = Workspace::open(&h.dir).unwrap();
-    let report = revert_turn(&h.db, &workspace, &h.session_id, &turn).unwrap();
+    let report = revert_turn(&h.db, &workspace, &h.session_id, &turn, false).unwrap();
     assert_eq!(report.restored, vec!["src/main.rs"]);
     assert!(report.failed.is_empty());
     assert_eq!(h.read("src/main.rs"), BUGGY, "revert restores the pre-turn content");
@@ -122,7 +122,7 @@ async fn write_file_is_snapshotted_and_revert_deletes_a_new_file() {
 
     let turn = Harness::turn_id(&events);
     let workspace = Workspace::open(&h.dir).unwrap();
-    let report = revert_turn(&h.db, &workspace, &h.session_id, &turn).unwrap();
+    let report = revert_turn(&h.db, &workspace, &h.session_id, &turn, false).unwrap();
     assert_eq!(report.deleted, vec!["docs/notes.md"]);
     assert!(!h.dir.join("docs/notes.md").exists());
 }
@@ -169,4 +169,46 @@ async fn unknown_tools_are_refused_without_touching_disk() {
     let tools = Harness::tools(&events);
     assert_eq!(tools[0]["status"], "error");
     assert!(tools[0]["output"].as_str().unwrap_or("").contains("unknown tool"));
+}
+
+#[tokio::test]
+async fn session_params_are_passed_to_the_model() {
+    let mut h = Harness::new(PermissionMode::Ask, &[("README.md", "x\n")], 8192).await;
+    h.update_session(sessions::SessionPatch {
+        system_prompt: Some("SYSTEM-MARKER-PARAMS".into()),
+        params_json: Some(r#"{"temperature":1.25,"max_tokens":321,"max_steps":4}"#.into()),
+        ..Default::default()
+    });
+    h.engine.push(text_script("done"));
+
+    let events = h.run("hello", Auto::Approve).await;
+    assert_eq!(Harness::status(&events), "done");
+    let request = h.engine.last_request().expect("a model request was made");
+    assert_eq!(request["temperature"], 1.25);
+    assert_eq!(request["max_tokens"], 321);
+    assert_eq!(request["model"], "mock-7b");
+    let system = request["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(system.contains("SYSTEM-MARKER-PARAMS"), "system prompt leaked away: {system}");
+    assert!(system.contains("context window: 8192"));
+}
+
+#[tokio::test]
+async fn output_budget_shrinks_with_the_context_window() {
+    let mut h = Harness::new(PermissionMode::Ask, &[("README.md", "x\n")], 1024).await;
+    h.update_session(sessions::SessionPatch {
+        params_json: Some(r#"{"max_tokens":4096}"#.into()),
+        ..Default::default()
+    });
+    h.engine.push(text_script("ok"));
+
+    let long_prompt = "word ".repeat(700);
+    let events = h.run(&long_prompt, Auto::Approve).await;
+    assert_eq!(Harness::status(&events), "done");
+    let request = h.engine.last_request().expect("a model request was made");
+    let max_tokens = request["max_tokens"].as_u64().unwrap_or(0);
+    assert!(max_tokens >= 64, "must keep a usable floor");
+    assert!(
+        max_tokens < 600,
+        "a 1024-token window cannot afford a 4096-token reply (got {max_tokens})"
+    );
 }

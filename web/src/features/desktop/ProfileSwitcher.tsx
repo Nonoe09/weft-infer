@@ -31,6 +31,16 @@ export function ProfileSwitcher() {
     }
   }, [open])
 
+  useEffect(() => {
+    // A 401 or a missing profile surfaces through the console; the fix lives here.
+    const openManager = (): void => {
+      setOpen(false)
+      setManage(true)
+    }
+    window.addEventListener('weft:open-profiles', openManager)
+    return () => window.removeEventListener('weft:open-profiles', openManager)
+  }, [])
+
   if (!caps.nativeProfiles) return null
 
   return (

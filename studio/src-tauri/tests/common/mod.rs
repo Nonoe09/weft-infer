@@ -324,6 +324,10 @@ impl Harness {
         .unwrap();
     }
 
+    pub fn update_session(&self, patch: sessions::SessionPatch) {
+        sessions::update(&self.db, &self.session_id, &patch).unwrap();
+    }
+
     pub async fn run(&mut self, prompt: &str, auto: Auto) -> Vec<(String, Value)> {
         self.turn += 1;
         let turn_id = format!("turn_{}", self.turn);

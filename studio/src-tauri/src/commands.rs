@@ -1,6 +1,7 @@
 // Tauri commands: the only surface the webview can call. Every path is validated here or
 // in the tool layer; the webview never receives an API key or arbitrary fs access.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -11,8 +12,8 @@ use crate::agent::Agent;
 use crate::approval::Decision;
 use crate::db::{audit, messages, profiles, sessions, snapshots, Db};
 use crate::models::{
-    ProfileInput, ProfileProbe, ProfileView, RevertReport, SearchHit, Session, SessionDetail,
-    SessionSummary, TodoItem, WorkspaceSummary,
+    ProfileInput, ProfileProbe, ProfileView, ProxyResponse, RevertReport, SearchHit, Session,
+    SessionDetail, SessionSummary, TodoItem, TurnState, WorkspaceSummary,
 };
 use crate::runtime::SessionRuntime;
 use crate::sandbox::Workspace;
@@ -22,6 +23,7 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub runtime: Arc<SessionRuntime>,
     pub approvals: Arc<crate::approval::Approvals>,
+    pub http: reqwest::Client,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -101,14 +103,35 @@ pub fn session_update(
     id: String,
     patch: sessions::SessionPatch,
 ) -> Result<Session, String> {
-    sessions::update(&state.db, &id, &patch)
+    let before = sessions::get(&state.db, &id)
         .map_err(err)?
-        .ok_or_else(|| format!("session {id} not found"))
+        .ok_or_else(|| format!("session {id} not found"))?;
+    let updated = sessions::update(&state.db, &id, &patch)
+        .map_err(err)?
+        .ok_or_else(|| format!("session {id} not found"))?;
+    if updated.workspace_root != before.workspace_root || updated.profile_id != before.profile_id {
+        // A turn bound to the old directory/profile must not keep writing.
+        state.runtime.abort(&id);
+        state.approvals.cancel_session(&id);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
 pub fn session_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    // Cancel the in-flight turn and release any approval parked on a oneshot first.
+    state.runtime.abort(&id);
+    state.approvals.cancel_session(&id);
+    state.runtime.forget(&id);
     sessions::delete(&state.db, &id).map_err(err)
+}
+
+#[tauri::command]
+pub fn session_turn_states(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<TurnState>, String> {
+    snapshots::turn_states(&state.db, &session_id).map_err(err)
 }
 
 #[tauri::command]
@@ -162,6 +185,9 @@ pub fn agent_send(
     if prompt.trim().is_empty() {
         return Err("prompt is empty".into());
     }
+    if state.runtime.is_running(&session_id) {
+        return Err("a turn is already running for this session".into());
+    }
     let turn_id = new_id("turn");
     let agent = Agent {
         db: state.db.clone(),
@@ -208,25 +234,44 @@ pub fn agent_revert_turn(
     state: State<'_, AppState>,
     session_id: String,
     turn_id: String,
+    force: Option<bool>,
 ) -> Result<RevertReport, String> {
     let session = sessions::get(&state.db, &session_id)
         .map_err(err)?
         .ok_or_else(|| format!("session {session_id} not found"))?;
     let workspace = Workspace::open(&session.workspace_root).map_err(err)?;
-    let report = crate::tools::edit::revert_turn(&state.db, &workspace, &session_id, &turn_id)?;
+    let forced = force.unwrap_or(false);
+    let report = crate::tools::revert::revert_turn(
+        &state.db,
+        &workspace,
+        &session_id,
+        &turn_id,
+        forced,
+    )?;
     let summary = format!(
-        "restored {} · deleted {} · failed {}",
+        "restored {} · deleted {} · failed {} · conflicts {} · already_reverted {}",
         report.restored.len(),
         report.deleted.len(),
-        report.failed.len()
+        report.failed.len(),
+        report.conflicts.len(),
+        report.already_reverted
     );
+    let decision = if report.already_reverted {
+        "already_reverted"
+    } else if !report.failed.is_empty() {
+        "partial"
+    } else if forced && !report.conflicts.is_empty() {
+        "forced"
+    } else {
+        "auto"
+    };
     let _ = audit::record(
         &state.db,
         &session_id,
         &turn_id,
         "agent_revert_turn",
-        &json!({ "turn_id": turn_id }).to_string(),
-        if report.failed.is_empty() { "auto" } else { "partial" },
+        &json!({ "turn_id": turn_id, "force": forced }).to_string(),
+        decision,
         &summary,
         0,
     );
@@ -239,9 +284,32 @@ pub fn agent_revert_turn(
             "restored": report.restored,
             "deleted": report.deleted,
             "failed": report.failed,
+            "conflicts": report.conflicts,
+            "already_reverted": report.already_reverted,
         }),
     );
     Ok(report)
+}
+
+#[tauri::command]
+pub async fn profile_http_request(
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+    method: String,
+    path: String,
+    headers: Option<HashMap<String, String>>,
+    body: Option<serde_json::Value>,
+) -> Result<ProxyResponse, String> {
+    let profile = match profile_id {
+        Some(id) => profiles::get(&state.db, &id)
+            .map_err(err)?
+            .ok_or_else(|| format!("profile {id} not found"))?,
+        None => profiles::active(&state.db)
+            .map_err(err)?
+            .ok_or_else(|| "no active profile: add one in the profile manager".to_string())?,
+    };
+    let http = state.http.clone();
+    crate::proxy::forward(&http, &profile, &method, &path, headers, body).await
 }
 
 /// Kept for the UI: which approvals are currently waiting (diagnostics only).

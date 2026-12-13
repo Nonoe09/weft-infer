@@ -55,6 +55,10 @@ export const clusterStore = createStore<ClusterState>({
   lastPair: readPair(),
 })
 
+export function resetCluster(): void {
+  clusterStore.set((s) => ({ ...s, data: null, error: '', lastAt: 0 }))
+}
+
 function messageOf(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback
 }

@@ -14,7 +14,7 @@ import { WorkspaceView } from './features/workspace/WorkspaceView'
 import { Rail } from './features/shell/Rail'
 import { Topbar } from './features/shell/Topbar'
 import { useStore } from './stores/createStore'
-import { agentStore, attachAgent } from './stores/agent'
+import { attachAgent, useAgent } from './stores/agent'
 import { bootDesktop, caps } from './stores/desktop'
 import { refreshAll } from './stores/catalog'
 import { bootstrapAuth } from './stores/auth'
@@ -23,7 +23,7 @@ import { applyTheme, ui, uiStore } from './stores/ui'
 
 export function App() {
   const { view, theme } = useStore(uiStore)
-  const approval = useStore(agentStore).approval
+  const approval = useAgent().approvals[0] ?? null
 
   useEffect(() => {
     applyTheme(theme)
@@ -82,7 +82,7 @@ export function App() {
         </div>
       </div>
       <Toasts />
-      <AuthModal />
+      {!caps.isDesktop ? <AuthModal /> : null}
       <ApprovalModal request={approval} />
     </div>
   )

@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react'
 import { Badge, Button, TextInput } from '../../components/controls'
 import { fmtRelative } from '../../lib/format'
 import { useStore } from '../../stores/createStore'
+import { abortSession } from '../../stores/agent'
 import { deleteSession, desktopStore, newSession, refreshSessions, selectSession } from '../../stores/desktop'
 
 export function DesktopSessionRail({
@@ -96,7 +97,9 @@ export function DesktopSessionRail({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void deleteSession(session.id)}
+                  onClick={() => {
+                    void abortSession(session.id).then(() => deleteSession(session.id))
+                  }}
                   title="Delete session"
                   aria-label={`Delete ${session.title}`}
                   className="flex-none rounded-[4px] p-1 text-[var(--text-tertiary)] opacity-0 group-hover:opacity-100 hover:text-[var(--error-text)]"

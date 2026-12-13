@@ -6,6 +6,18 @@ use crate::tools;
 
 pub const DEFAULT_MAX_STEPS: usize = 16;
 
+/// Session-local inference tuning, persisted in `sessions.params_json`.
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+pub struct Tuning {
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub max_steps: Option<usize>,
+}
+
+pub fn tuning(params_json: &str) -> Tuning {
+    serde_json::from_str(params_json).unwrap_or_default()
+}
+
 pub const DEFAULT_SYSTEM: &str = "You are Weft Agent, an autonomous software engineer working inside the user's project workspace.
 
 Operating rules:
@@ -29,10 +41,8 @@ pub fn needs_approval(mode: PermissionMode, tool: &str) -> bool {
 
 /// `params_json.max_steps`, clamped so a bad value cannot spin forever.
 pub fn max_steps(params_json: &str) -> usize {
-    serde_json::from_str::<serde_json::Value>(params_json)
-        .ok()
-        .and_then(|v| v.get("max_steps").and_then(serde_json::Value::as_u64))
-        .map(|v| v as usize)
+    tuning(params_json)
+        .max_steps
         .unwrap_or(DEFAULT_MAX_STEPS)
         .clamp(1, 64)
 }
@@ -116,6 +126,14 @@ mod tests {
         assert_eq!(max_steps("{}"), DEFAULT_MAX_STEPS);
         assert_eq!(max_steps(r#"{"max_steps": 4}"#), 4);
         assert_eq!(max_steps(r#"{"max_steps": 999}"#), 64);
+    }
+
+    #[test]
+    fn tuning_reads_session_params() {
+        let parsed = tuning(r#"{"temperature":1.25,"max_tokens":768,"max_steps":3}"#);
+        assert_eq!(parsed.temperature, Some(1.25));
+        assert_eq!(parsed.max_tokens, Some(768));
+        assert_eq!(tuning("not json").temperature, None);
     }
 
     #[test]

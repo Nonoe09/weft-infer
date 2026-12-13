@@ -10,6 +10,7 @@ pub mod context;
 pub mod db;
 pub mod llm;
 pub mod models;
+pub mod proxy;
 pub mod runtime;
 pub mod sandbox;
 pub mod tools;
@@ -34,11 +35,13 @@ pub fn run() {
                 db: Arc::new(db),
                 runtime: Arc::new(runtime::SessionRuntime::default()),
                 approvals: Arc::new(approval::Approvals::new()),
+                http: llm::http(),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::host_info,
+            commands::profile_http_request,
             commands::profile_list,
             commands::profile_save,
             commands::profile_delete,
@@ -51,6 +54,7 @@ pub fn run() {
             commands::session_update,
             commands::session_delete,
             commands::session_snapshots,
+            commands::session_turn_states,
             commands::audit_list,
             commands::workspace_pick,
             commands::workspace_summary,

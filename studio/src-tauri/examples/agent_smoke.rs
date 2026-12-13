@@ -21,7 +21,7 @@ use weft_studio_lib::db::{messages, profiles, sessions, snapshots, Db};
 use weft_studio_lib::models::{PermissionMode, ProfileInput};
 use weft_studio_lib::runtime::SessionRuntime;
 use weft_studio_lib::sandbox::Workspace;
-use weft_studio_lib::tools::edit::revert_turn;
+use weft_studio_lib::tools::revert::revert_turn;
 
 struct ConsoleSink;
 
@@ -231,7 +231,7 @@ async fn main() {
     let mut revert_reports = Vec::new();
     for turn in &turn_ids {
         let workspace = Workspace::open(&dir).unwrap();
-        match revert_turn(&db, &workspace, &session.id, turn) {
+        match revert_turn(&db, &workspace, &session.id, turn, false) {
             Ok(report) => revert_reports.push(report),
             Err(e) => println!("[smoke] revert {turn}: {e}"),
         }

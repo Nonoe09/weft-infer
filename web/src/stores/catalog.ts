@@ -28,6 +28,19 @@ export const catalogStore = createStore<CatalogState>({
   hardwareError: '',
 })
 
+/** Forget a previous profile's catalogue before fetching the next one. */
+export function resetCatalog(): void {
+  catalogStore.set(() => ({
+    models: [],
+    root: '',
+    report: null,
+    loading: false,
+    error: '',
+    busyModel: '',
+    hardwareError: '',
+  }))
+}
+
 export async function refreshCatalog(): Promise<void> {
   catalogStore.set((s) => ({ ...s, loading: true, error: '' }))
   try {

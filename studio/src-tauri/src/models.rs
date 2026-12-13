@@ -188,11 +188,32 @@ pub struct ToolEvent {
     pub duration_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct RevertReport {
     pub restored: Vec<String>,
     pub deleted: Vec<String>,
     pub failed: Vec<String>,
+    /// Files whose current hash/workspace no longer matches the snapshot preflight.
+    pub conflicts: Vec<String>,
+    /// The turn was already reverted; nothing was written.
+    pub already_reverted: bool,
+}
+
+/// One turn's snapshot state, for disabling the Revert button after it has run.
+#[derive(Clone, Debug, Serialize)]
+pub struct TurnState {
+    pub turn_id: String,
+    pub files: i64,
+    pub reverted: bool,
+}
+
+/// Result of a proxied HTTP call. The API key never crosses into JavaScript: only the
+/// response status, selected headers and body do.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProxyResponse {
+    pub status: u16,
+    pub headers: std::collections::HashMap<String, String>,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, Serialize)]

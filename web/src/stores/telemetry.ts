@@ -32,6 +32,7 @@ let timer: number | null = null
 let inflight: AbortController | null = null
 let started = false
 let paused = false
+let listening = false
 
 function clearTimer(): void {
   if (timer !== null) window.clearTimeout(timer)
@@ -70,9 +71,23 @@ export function startTelemetry(): void {
   if (started) return
   started = true
   void tick()
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !paused) void tick()
-  })
+  if (!listening) {
+    listening = true
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !paused) void tick()
+    })
+  }
+}
+
+/** Drop stale state and immediately poll the (possibly new) active profile again. */
+export function restartTelemetry(): void {
+  pauseTelemetry()
+  inflight?.abort()
+  inflight = null
+  started = false
+  paused = false
+  telemetryStore.set(() => ({ data: null, error: '', connected: false, lastAt: 0 }))
+  startTelemetry()
 }
 
 export function stopTelemetry(): void {
