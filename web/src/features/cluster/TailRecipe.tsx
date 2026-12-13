@@ -10,7 +10,7 @@ export function TailRecipe({ command }: { command: string }) {
         Run this on the second machine with the same checkpoint bytes and the same psk, then
         press Connect Cluster. It reacts to the form as you type.
       </p>
-      <pre className="scroll-y whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+      <pre className="scroll-y rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--text-secondary)]">
         {command}
       </pre>
       <p className="mt-2 text-[10px] leading-relaxed text-[var(--text-tertiary)]">

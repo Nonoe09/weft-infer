@@ -15,7 +15,7 @@ import { useStore } from './stores/createStore'
 import { refreshAll } from './stores/catalog'
 import { bootstrapAuth } from './stores/auth'
 import { startTelemetry } from './stores/telemetry'
-import { applyTheme, uiStore } from './stores/ui'
+import { applyTheme, ui, uiStore } from './stores/ui'
 
 export function App() {
   const { view, theme } = useStore(uiStore)
@@ -23,6 +23,19 @@ export function App() {
   useEffect(() => {
     applyTheme(theme)
   }, [theme])
+
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 1023px)')
+    const sync = (): void => ui.setNarrow(query.matches)
+    sync()
+    query.addEventListener('change', sync)
+    return () => query.removeEventListener('change', sync)
+  }, [])
+
+  useEffect(() => {
+    // A drawer is a transient surface: changing view must not leave it floating.
+    ui.setSessionsOpen(false)
+  }, [view])
 
   useEffect(() => {
     let cancelled = false
@@ -43,17 +56,19 @@ export function App() {
       <Rail />
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar />
-        <main className="min-h-0 flex-1">
-          <ErrorBoundary resetKey={view}>
-            {view === 'workspace' ? <WorkspaceView /> : null}
-            {view === 'models' ? <ModelsView /> : null}
-            {view === 'cluster' ? <ClusterView /> : null}
-            {view === 'connect' ? <ConnectView /> : null}
-            {view === 'monitor' ? <MonitorView /> : null}
-          </ErrorBoundary>
-        </main>
+        <div className="flex min-h-0 flex-1">
+          <main className="min-h-0 min-w-0 flex-1">
+            <ErrorBoundary resetKey={view}>
+              {view === 'workspace' ? <WorkspaceView /> : null}
+              {view === 'models' ? <ModelsView /> : null}
+              {view === 'cluster' ? <ClusterView /> : null}
+              {view === 'connect' ? <ConnectView /> : null}
+              {view === 'monitor' ? <MonitorView /> : null}
+            </ErrorBoundary>
+          </main>
+          <PreviewDrawer />
+        </div>
       </div>
-      <PreviewDrawer />
       <Toasts />
       <AuthModal />
     </div>

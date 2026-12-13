@@ -10,8 +10,8 @@ import { LayerBar, type StageRange } from './LayerBar'
 function Row({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-baseline justify-between gap-2">
-      <span className="text-[var(--text-tertiary)]">{label}</span>
-      <span className="tnum text-right text-[var(--text-secondary)]">{value}</span>
+      <span className="shrink-0 text-[var(--text-tertiary)]">{label}</span>
+      <span className="tnum min-w-0 truncate text-right text-[var(--text-secondary)]">{value}</span>
     </div>
   )
 }
@@ -63,7 +63,7 @@ function StageCard({
 
 function LinkBridge({ link, alive }: { link: ClusterLink; alive: boolean }) {
   return (
-    <div className="flex w-full flex-none flex-col justify-center rounded-[var(--radius-md)] border border-dashed border-[var(--border-strong)] px-2 py-2 lg:w-[200px]">
+    <div className="flex w-full min-w-0 flex-none flex-col justify-center rounded-[var(--radius-md)] border border-dashed border-[var(--border-strong)] px-2 py-2 lg:w-[200px]">
       <div className="mb-1 flex items-center justify-between gap-1">
         <span className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
           PP link

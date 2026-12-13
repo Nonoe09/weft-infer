@@ -24,11 +24,12 @@ export function Composer() {
 
   return (
     <div className="flex-none border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-      <div className="mx-auto w-full max-w-[760px] px-4 py-3">
+      <div className="mx-auto w-full max-w-[760px] px-3 py-2.5 sm:px-4 sm:py-3">
         <div className="flex items-end gap-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 focus-within:border-[var(--border-strong)]">
           <textarea
             value={text}
             rows={1}
+            aria-label="Message the model"
             placeholder={loaded ? 'Message the model…  (Enter to send, Shift+Enter for newline)' : 'Load a model to start'}
             disabled={!loaded}
             onChange={(event) => setText(event.target.value)}
@@ -44,7 +45,9 @@ export function Composer() {
             <button
               type="button"
               onClick={() => chat.stop()}
-              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--error)] px-2.5 text-[12px] font-medium text-white"
+              aria-label="Stop generating"
+              title="Stop generating"
+              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--error)] px-2.5 text-[12px] font-medium text-[var(--text-inverse)]"
             >
               <Square size={12} strokeWidth={2} />
               Stop
@@ -54,6 +57,7 @@ export function Composer() {
               type="button"
               onClick={submit}
               disabled={!loaded || text.trim().length === 0}
+              aria-label="Send message"
               className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent)] px-2.5 text-[12px] font-medium text-[var(--text-inverse)] disabled:opacity-30"
             >
               <Send size={12} strokeWidth={1.5} />
@@ -61,11 +65,11 @@ export function Composer() {
             </button>
           )}
         </div>
-        <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-tertiary)]">
-          <span>
+        <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-[var(--text-tertiary)]">
+          <span className="min-w-0 truncate">
             {loaded ? `${model} · priority ${priority}` : 'engine idle'}
           </span>
-          <span className="tnum">{text.length} chars</span>
+          <span className="tnum flex-none">{text.length} chars</span>
         </div>
       </div>
     </div>

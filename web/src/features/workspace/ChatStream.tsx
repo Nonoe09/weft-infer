@@ -42,7 +42,7 @@ export function ChatStream() {
       className="scroll-y relative min-h-0 flex-1"
       onScroll={() => setShowJump(!atBottom())}
     >
-      <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-4">
+      <div className="mx-auto flex w-full max-w-[760px] min-w-0 flex-col gap-4 px-3 py-4 sm:px-4">
         {messages.length === 0 ? (
           <p className="py-10 text-center text-[13px] text-[var(--text-tertiary)]">
             Ask anything. Parameters live on the left; the receipt under each reply is measured
@@ -64,7 +64,8 @@ export function ChatStream() {
         <button
           type="button"
           onClick={() => bottom.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })}
-          className="sticky bottom-3 left-1/2 z-10 flex h-7 -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11px] text-[var(--text-secondary)]"
+          className="sticky bottom-3 left-1/2 z-10 flex h-7 -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11px] text-[var(--text-secondary)] shadow-[var(--shadow-overlay)]"
+          aria-label="Jump to the latest message"
         >
           <ArrowDown size={12} strokeWidth={1.5} />
           jump to latest

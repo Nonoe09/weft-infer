@@ -30,7 +30,7 @@ export function LayerBar({ total, stages }: { total: number; stages: StageRange[
         <span className="tnum text-[10px] text-[var(--text-tertiary)]">{total} layers</span>
       </div>
 
-      <div className="relative mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+      <div className="relative mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]" role="img" aria-label={`Layer distribution across ${total} layers`}>
         {stages.map((stage) => (
           <span
             key={`bar-${stage.label}`}
@@ -43,6 +43,11 @@ export function LayerBar({ total, stages }: { total: number; stages: StageRange[
             className="absolute top-0 h-full border-r border-[var(--bg-canvas)] last:border-r-0"
           />
         ))}
+      </div>
+
+      <div className="tnum mt-1 flex items-center justify-between text-[9px] text-[var(--text-tertiary)]">
+        <span>L0</span>
+        <span>L{total}</span>
       </div>
 
       <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">

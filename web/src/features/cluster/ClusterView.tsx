@@ -1,7 +1,7 @@
 import { Network, RefreshCw } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
-import { Badge, Button, SectionTitle } from '../../components/controls'
+import { Badge, Button } from '../../components/controls'
 import { ErrorBanner, Skeleton } from '../../components/feedback'
 import { fmtRelative } from '../../lib/format'
 import { clusterStore, refreshCluster } from '../../stores/cluster'
@@ -31,10 +31,12 @@ export function ClusterView() {
   }
 
   return (
-    <div className="scroll-y h-full p-4">
+    <div className="scroll-y h-full p-3 sm:p-4">
       <div className="mb-3 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <SectionTitle>Cluster mesh</SectionTitle>
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-tertiary)]">
+            Cluster mesh
+          </h2>
           {data ? (
             <Badge tone={data.mode === 'degraded_local' ? 'approx' : 'neutral'}>{data.mode}</Badge>
           ) : null}

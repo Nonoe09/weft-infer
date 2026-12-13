@@ -11,15 +11,36 @@
 
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-tertiary: #71717a;
+  --text-tertiary: #7e7e88;
   --text-inverse: #09090b;
 
   --accent: #fafafa;
   --exact: #10b981;
   --approx: #f59e0b;
   --error: #ef4444;
+  --error-text: #f87171;
   --chart-1: #3b82f6;
   --chart-2: #06b6d4;
+
+  /* semantic badge fills: tinted, never glowing */
+  --badge-neutral-bg: rgba(255, 255, 255, 0.04);
+  --badge-exact-bg: color-mix(in srgb, var(--exact) 13%, transparent);
+  --badge-approx-bg: color-mix(in srgb, var(--approx) 13%, transparent);
+  --badge-error-bg: color-mix(in srgb, var(--error) 13%, transparent);
+  --badge-accent-bg: color-mix(in srgb, var(--chart-1) 13%, transparent);
+
+  /* syntax highlighting (lib/highlight.ts); tuned per theme for AA contrast */
+  --syntax-comment: #8b8b95;
+  --syntax-string: #6ee7b7;
+  --syntax-number: #67e8f9;
+  --syntax-keyword: #93c5fd;
+  --syntax-function: #7dd3fc;
+
+  /* chart chrome */
+  --grid-line: rgba(255, 255, 255, 0.07);
+  --axis-line: rgba(255, 255, 255, 0.16);
+  --focus-ring: #60a5fa;
+  --shadow-overlay: 0 1px 0 rgba(0, 0, 0, 0.5);
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -54,16 +75,34 @@
   --bg-surface: #ffffff;
   --bg-elevated: #f4f4f5;
   --bg-hover: #ededef;
-  --border-subtle: rgba(9, 9, 11, 0.08);
-  --border-strong: rgba(9, 9, 11, 0.16);
+  --border-subtle: rgba(9, 9, 11, 0.1);
+  --border-strong: rgba(9, 9, 11, 0.2);
   --text-primary: #18181b;
   --text-secondary: #52525b;
-  --text-tertiary: #7c7c86;
+  --text-tertiary: #67676f;
   --text-inverse: #fafafa;
   --accent: #18181b;
-  --exact: #059669;
+  --exact: #047857;
   --approx: #b45309;
-  --error: #dc2626;
+  --error: #b91c1c;
+  --error-text: #b91c1c;
   --chart-1: #2563eb;
-  --chart-2: #0891b2;
+  --chart-2: #0e7490;
+
+  --badge-neutral-bg: rgba(9, 9, 11, 0.04);
+  --badge-exact-bg: color-mix(in srgb, var(--exact) 10%, transparent);
+  --badge-approx-bg: color-mix(in srgb, var(--approx) 10%, transparent);
+  --badge-error-bg: color-mix(in srgb, var(--error) 9%, transparent);
+  --badge-accent-bg: color-mix(in srgb, var(--chart-1) 9%, transparent);
+
+  --syntax-comment: #6b7280;
+  --syntax-string: #047857;
+  --syntax-number: #0e7490;
+  --syntax-keyword: #1d4ed8;
+  --syntax-function: #0369a1;
+
+  --grid-line: rgba(9, 9, 11, 0.08);
+  --axis-line: rgba(9, 9, 11, 0.2);
+  --focus-ring: #2563eb;
+  --shadow-overlay: 0 1px 0 rgba(9, 9, 11, 0.08);
 }

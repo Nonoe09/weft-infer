@@ -19,6 +19,8 @@ export interface UiState {
   view: ViewId
   theme: Theme
   railCollapsed: boolean
+  railNarrow: boolean
+  sessionsOpen: boolean
   switcherOpen: boolean
   preview: PreviewRequest | null
   toasts: Toast[]
@@ -32,10 +34,16 @@ function initialTheme(): Theme {
   return stored === 'light' ? 'light' : 'dark'
 }
 
+function initialNarrow(): boolean {
+  return window.matchMedia('(max-width: 1023px)').matches
+}
+
 export const uiStore = createStore<UiState>({
   view: 'workspace',
   theme: initialTheme(),
   railCollapsed: false,
+  railNarrow: initialNarrow(),
+  sessionsOpen: false,
   switcherOpen: false,
   preview: null,
   previewOpen: false,
@@ -58,6 +66,8 @@ export const ui = {
       return { ...s, theme }
     }),
   toggleRail: (): void => uiStore.set((s) => ({ ...s, railCollapsed: !s.railCollapsed })),
+  setNarrow: (narrow: boolean): void => uiStore.set((s) => ({ ...s, railNarrow: narrow })),
+  setSessionsOpen: (open: boolean): void => uiStore.set((s) => ({ ...s, sessionsOpen: open })),
   openSwitcher: (open: boolean): void => uiStore.set((s) => ({ ...s, switcherOpen: open })),
   openPreview: (request: PreviewRequest | null): void =>
     uiStore.set((s) => ({ ...s, preview: request, previewOpen: request !== null })),

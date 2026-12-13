@@ -11,43 +11,52 @@ import { ui, uiStore } from '../../stores/ui'
  * console's storage and cookies, so it is deliberately absent.
  */
 export function PreviewDrawer() {
-  const { preview, previewOpen } = useStore(uiStore)
+  const { preview, previewOpen, theme } = useStore(uiStore)
   const [mode, setMode] = useState<'rendered' | 'source'>('rendered')
   const documentText = useMemo(() => {
     if (!preview) return ''
     if (preview.language === 'svg') {
-      return `<!doctype html><html><body style="margin:0;display:grid;place-items:center;height:100vh;background:#0b0b0c">${preview.source}</body></html>`
+      const canvas = theme === 'light' ? '#ffffff' : '#0b0b0c'
+      return `<!doctype html><html><body style="margin:0;display:grid;place-items:center;height:100vh;background:${canvas}">${preview.source}</body></html>`
     }
     return preview.source
-  }, [preview])
+  }, [preview, theme])
 
   if (!previewOpen || !preview) return null
 
   return (
-    <aside className="fixed bottom-0 right-0 top-[var(--topbar-h)] z-30 flex w-[420px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-      <div className="flex h-9 flex-none items-center gap-2 border-b border-[var(--border-subtle)] px-2">
-        <span className="text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+    <aside
+      aria-label="Live preview"
+      className="fixed top-[var(--topbar-h)] right-0 bottom-0 z-30 flex w-full flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] xl:static xl:h-full xl:min-h-0 xl:w-[420px] xl:max-w-[42vw] xl:flex-none"
+    >
+      <div className="scroll-x flex h-9 flex-none items-center gap-2 border-b border-[var(--border-subtle)] px-2">
+        <span className="truncate text-[11px] tracking-[0.06em] uppercase text-[var(--text-tertiary)]">
           preview · {preview.language}
         </span>
-        <div className="ml-auto flex items-center gap-1">
-          {(['rendered', 'source'] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              onClick={() => setMode(value)}
-              className={`h-6 rounded-[4px] px-2 text-[10px] uppercase ${
-                mode === value
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {value}
-            </button>
-          ))}
+        <div className="ml-auto flex flex-none items-center gap-1">
+          <div className="flex items-center rounded-[4px] border border-[var(--border-subtle)] p-0.5">
+            {(['rendered', 'source'] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setMode(value)}
+                aria-pressed={mode === value}
+                title={`Show ${value}`}
+                className={`h-5 rounded-[3px] px-2 text-[10px] uppercase transition-colors ${
+                  mode === value
+                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {value}
+              </button>
+            ))}
+          </div>
           <CopyButton text={documentText} label="copy" />
           <button
             type="button"
             aria-label="Close preview"
+            title="Close preview"
             onClick={() => ui.openPreview(null)}
             className="rounded-[4px] p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
@@ -63,7 +72,7 @@ export function PreviewDrawer() {
           className="min-h-0 flex-1 border-0 bg-white"
         />
       ) : (
-        <pre className="scroll-y min-h-0 flex-1 whitespace-pre-wrap p-3 font-mono text-[11px] text-[var(--text-secondary)]">
+        <pre className="scroll-y min-h-0 flex-1 p-3 font-mono text-[11px] whitespace-pre-wrap break-words text-[var(--text-secondary)]">
           {preview.source}
         </pre>
       )}

@@ -33,7 +33,7 @@ export class ErrorBoundary extends Component<Props, State> {
     return (
       <div className="p-4">
         <div className="rounded-[var(--radius-md)] border border-[var(--error)] p-3">
-          <p className="text-[12px] font-medium text-[var(--error)]">This view failed to render</p>
+          <p className="text-[12px] font-medium text-[var(--error-text)]">This view failed to render</p>
           <p className="mt-1 font-mono text-[11px] text-[var(--text-secondary)]">{this.state.error}</p>
           <button
             type="button"

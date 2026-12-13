@@ -99,7 +99,10 @@ export function AuthModal() {
       </div>
 
       {error ? (
-        <p className="mt-2 rounded-[var(--radius-sm)] border border-[var(--error)] px-2 py-1.5 text-[11px] text-[var(--error)]">
+        <p
+          role="alert"
+          className="mt-2 rounded-[var(--radius-sm)] border border-[var(--error)] bg-[var(--badge-error-bg)] px-2 py-1.5 text-[11px] break-words text-[var(--error-text)]"
+        >
           {error}
         </p>
       ) : null}

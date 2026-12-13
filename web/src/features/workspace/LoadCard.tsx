@@ -20,7 +20,7 @@ export function LoadCard() {
         The engine is running but its arena is empty. Load one of the checkpoints found in{' '}
         <span className="font-mono text-[11px]">models-dir</span> to start generating.
       </p>
-      {error ? <p className="mb-2 text-[11px] text-[var(--error)]">{error}</p> : null}
+      {error ? <p className="mb-2 text-[11px] text-[var(--error-text)]">{error}</p> : null}
       {candidates.length === 0 ? (
         <p className="text-[12px] text-[var(--text-tertiary)]">
           No checkpoints discovered. Restart with <span className="font-mono">--models-dir</span>{' '}

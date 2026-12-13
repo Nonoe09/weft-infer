@@ -76,6 +76,7 @@ export function PairingFields({ draft, models, visible, set, toggleVisible }: Pa
           <button
             type="button"
             aria-label={visible ? 'Hide psk' : 'Show psk'}
+            title={visible ? 'Hide psk' : 'Show psk'}
             onClick={toggleVisible}
             className="absolute right-1 top-1 grid h-5 w-6 place-items-center rounded-[4px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >

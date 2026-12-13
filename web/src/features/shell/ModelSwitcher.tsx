@@ -12,6 +12,7 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
   const { models, loading, busyModel } = useStore(catalogStore)
   const telemetry = useStore(telemetryStore)
   const [query, setQuery] = useState('')
+  const [active, setActive] = useState(0)
 
   useEffect(() => {
     if (open) void refreshCatalog()
@@ -23,12 +24,40 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
     return models.filter((model) => model.id.toLowerCase().includes(needle))
   }, [models, query])
 
+  useEffect(() => {
+    setActive(0)
+  }, [query, open])
+
+  const current = telemetry.data?.model
+  const loaded = telemetry.data?.state.loaded === true
+  const pick = (index: number): void => {
+    const model = filtered[index]
+    if (!model || model.loaded) return
+    void loadModel(model.path).then((ok) => {
+      if (ok) onClose()
+    })
+  }
+
   return (
     <Modal open={open} title="Load a local model" onClose={onClose} width={520}>
-      <div className="mb-2 flex items-center gap-2">
+      <div
+        className="mb-2 flex items-center gap-2"
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault()
+            if (filtered.length === 0) return
+            const delta = event.key === 'ArrowDown' ? 1 : -1
+            setActive((index) => (index + delta + filtered.length) % filtered.length)
+          } else if (event.key === 'Enter') {
+            event.preventDefault()
+            pick(active)
+          }
+        }}
+      >
         <Search size={13} strokeWidth={1.5} className="text-[var(--text-tertiary)]" />
         <TextInput
           autoFocus
+          aria-label="Filter local checkpoints"
           placeholder="Filter checkpoints under models-dir…"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
@@ -46,16 +75,23 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
         </p>
       ) : null}
 
-      <ul className="scroll-y -mx-1 max-h-[320px]">
-        {filtered.map((model) => {
-          const isCurrent = telemetry.data?.model === model.id && telemetry.data.state.loaded
+      <ul className="scroll-y -mx-1 max-h-[320px]" role="listbox" aria-label="Local checkpoints">
+        {filtered.map((model, index) => {
+          const isCurrent = current === model.id && loaded
           return (
             <li
               key={model.id}
-              className="flex items-center gap-2 rounded-[var(--radius-sm)] px-1 py-1.5 hover:bg-[var(--bg-hover)]"
+              role="option"
+              aria-selected={index === active}
+              className={`flex items-center gap-2 rounded-[var(--radius-sm)] px-1.5 py-1.5 ${
+                index === active ? 'bg-[var(--bg-hover)]' : ''
+              }`}
+              onMouseEnter={() => setActive(index)}
             >
               <div className="min-w-0 flex-1">
-                <p className="truncate text-[12px]">{model.id}</p>
+                <p className="truncate text-[12px]" title={model.path}>
+                  {model.id}
+                </p>
                 <p className="truncate text-[10px] text-[var(--text-tertiary)]">
                   {model.model_type || 'unknown'} · {model.quant} · {model.chat_template} ·{' '}
                   {fmtBytes(model.size_bytes)}
@@ -69,11 +105,9 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
                 <Button
                   variant="primary"
                   disabled={busyModel.length > 0}
-                  onClick={() => {
-                    void loadModel(model.path).then((ok) => {
-                      if (ok) onClose()
-                    })
-                  }}
+                  aria-label={`Load ${model.id}`}
+                  onKeyDown={(event) => event.stopPropagation()}
+                  onClick={() => pick(index)}
                 >
                   {busyModel === model.path ? 'Loading…' : 'Load'}
                 </Button>
@@ -82,6 +116,10 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
           )
         })}
       </ul>
+      <p className="mt-2 text-[10px] text-[var(--text-tertiary)]">
+        <span className="tnum">↑ ↓</span> to move · <span className="tnum">Enter</span> to load ·{' '}
+        <span className="tnum">Esc</span> to close
+      </p>
     </Modal>
   )
 }

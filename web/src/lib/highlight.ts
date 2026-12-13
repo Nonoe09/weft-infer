@@ -86,7 +86,12 @@ export function highlight(code: string, language: string): string {
       let j = i
       while (j < code.length && /[A-Za-z0-9_$]/.test(code[j]!)) j += 1
       const word = code.slice(i, j)
-      out += KEYWORDS.has(word) ? span('keyword', word) : esc(word)
+      const call = code[j] === '(' || code[j] === '<'
+      out += KEYWORDS.has(word)
+        ? span('keyword', word)
+        : call
+          ? span('function', word)
+          : esc(word)
       i = j
       continue
     }

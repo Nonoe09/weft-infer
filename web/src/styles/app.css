@@ -33,8 +33,13 @@
     background: color-mix(in srgb, var(--chart-1) 30%, transparent);
   }
   :focus-visible {
-    outline: 2px solid var(--chart-1);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
+    border-radius: 3px;
+  }
+  button:focus:not(:focus-visible),
+  a:focus:not(:focus-visible) {
+    outline: none;
   }
   button,
   input,
@@ -77,6 +82,29 @@
   .scroll-y::-webkit-scrollbar-track {
     background: transparent;
   }
+  /* Contained horizontal scrolling for wide tables and long machine strings. */
+  .scroll-x {
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+    overscroll-behavior-x: contain;
+  }
+  .scroll-x::-webkit-scrollbar {
+    height: 8px;
+  }
+  .scroll-x::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 999px;
+  }
+  .scroll-x::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .mono-wrap {
+    font-family: var(--font-mono);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
 }
 
 /* Markdown rendered inside an assistant bubble. Deliberately hand-written instead of
@@ -103,6 +131,14 @@
   font-size: var(--fs-lg);
   font-weight: 600;
   line-height: var(--lh-tight);
+  letter-spacing: -0.011em;
+}
+.md h1 {
+  font-size: 17px;
+}
+.md h2 {
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 .md h3,
 .md h4 {
@@ -128,7 +164,10 @@
   color: var(--text-secondary);
 }
 .md table {
+  display: block;
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   margin: 0 0 12px;
   font-size: var(--fs-sm);
@@ -140,6 +179,7 @@
   text-align: left;
 }
 .md th {
+  white-space: nowrap;
   background: var(--bg-elevated);
   font-weight: 600;
 }
@@ -160,6 +200,12 @@
   background: transparent;
   border: 0;
   padding: 0;
+  white-space: pre;
+}
+.md img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-sm);
 }
 .md hr {
   border: 0;
@@ -205,15 +251,19 @@
 
 /* Syntax highlighting for rendered code blocks (see lib/highlight.ts). */
 .hl-comment {
-  color: var(--text-tertiary);
+  color: var(--syntax-comment);
   font-style: italic;
 }
 .hl-string {
-  color: var(--exact);
+  color: var(--syntax-string);
 }
 .hl-number {
-  color: var(--chart-2);
+  color: var(--syntax-number);
 }
 .hl-keyword {
-  color: var(--chart-1);
+  color: var(--syntax-keyword);
+  font-weight: 550;
+}
+.hl-function {
+  color: var(--syntax-function);
 }

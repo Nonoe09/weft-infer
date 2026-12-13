@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react'
 
 import { ApiError, api } from '../../api/client'
 import type { Priority } from '../../api/types'
-import { CopyButton } from '../../components/CodeBlock'
+import { CodeBlock } from '../../components/CodeBlock'
 import { Badge, Button, Card, Field, SectionTitle, Select } from '../../components/controls'
 import { absoluteUrl } from '../../api/hostBridge'
 import { useStore } from '../../stores/createStore'
@@ -24,6 +24,7 @@ export function ConnectView() {
   const model = telemetry.data?.model || 'Qwen2.5-7B-Instruct-AWQ'
   const authRequired = telemetry.data?.auth_required === true
   const tool = TOOLS.find((entry) => entry.id === selected) ?? TOOLS[0]!
+  const setup = snippet(tool, origin, model, priority, authRequired)
 
   const probe = async (): Promise<void> => {
     setProbing(true)
@@ -51,34 +52,37 @@ export function ConnectView() {
   }
 
   return (
-    <div className="flex h-full min-h-0">
-      <div className="flex w-[220px] flex-none flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+    <div className="flex h-full min-h-0 flex-col md:flex-row">
+      <div className="flex w-full flex-none flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 md:w-[220px] md:border-r md:border-b-0">
         <SectionTitle>Tools</SectionTitle>
-        {TOOLS.map((entry) => (
-          <button
-            key={entry.id}
-            type="button"
-            onClick={() => {
-              setSelected(entry.id)
-              setResult(null)
-            }}
-            className={`flex flex-col rounded-[var(--radius-sm)] px-2 py-1.5 text-left ${
-              selected === entry.id
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-            }`}
-          >
-            <span className="text-[12px]">{entry.name}</span>
-            <span className="truncate font-mono text-[10px] text-[var(--text-tertiary)]">
-              {entry.endpoint}
-            </span>
-          </button>
-        ))}
+        <div className="scroll-x flex gap-1 md:flex-col md:overflow-visible">
+          {TOOLS.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              onClick={() => {
+                setSelected(entry.id)
+                setResult(null)
+              }}
+              aria-pressed={selected === entry.id}
+              className={`flex w-[168px] flex-none flex-col rounded-[var(--radius-sm)] px-2 py-1.5 text-left md:w-auto ${
+                selected === entry.id
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              <span className="text-[12px]">{entry.name}</span>
+              <span className="w-full truncate font-mono text-[10px] text-[var(--text-tertiary)]">
+                {entry.endpoint}
+              </span>
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="scroll-y min-w-0 flex-1 p-4">
-        <div className="mb-3 flex items-start justify-between gap-3">
-          <div>
+      <div className="scroll-y min-w-0 flex-1 p-3 sm:p-4">
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
             <h1 className="text-[15px] font-medium">{tool.name}</h1>
             <p className="text-[12px] text-[var(--text-tertiary)]">{tool.note}</p>
           </div>
@@ -124,16 +128,11 @@ export function ConnectView() {
         ) : null}
 
         <Card className="p-3">
-          <div className="mb-1 flex items-center justify-between">
-            <SectionTitle>Setup</SectionTitle>
-            <CopyButton text={snippet(tool, origin, model, priority, authRequired)} label="copy all" />
-          </div>
-          <pre className="scroll-y max-h-[320px] whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            {snippet(tool, origin, model, priority, authRequired)}
-          </pre>
+          <SectionTitle>Setup</SectionTitle>
+          <CodeBlock language="bash" code={setup} />
         </Card>
 
-        <div className="mt-3 flex items-center gap-2">
+        <div className="mt-3 flex flex-wrap items-center gap-2">
           <Button
             variant="primary"
             disabled={probing}
@@ -143,7 +142,7 @@ export function ConnectView() {
             {probing ? 'Testing…' : 'Test connection'}
           </Button>
           {result ? (
-            <span className="flex items-center gap-2 text-[11px]">
+            <span className="flex flex-wrap items-center gap-2 text-[11px]">
               {result.ok ? (
                 <CheckCircle2 size={13} strokeWidth={1.5} className="text-[var(--exact)]" />
               ) : (
@@ -157,7 +156,7 @@ export function ConnectView() {
         </div>
 
         {result ? (
-          <pre className="scroll-y mt-2 max-h-[200px] whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[10px] text-[var(--text-tertiary)]">
+          <pre className="scroll-y mt-2 max-h-[200px] rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[10px] whitespace-pre-wrap break-all text-[var(--text-tertiary)]">
             {result.detail || '(empty body)'}
           </pre>
         ) : null}

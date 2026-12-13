@@ -66,16 +66,18 @@ export function Topbar() {
     ) : null
 
   return (
-    <header className="flex h-[var(--topbar-h)] flex-none items-center gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3">
+    <header className="flex h-[var(--topbar-h)] flex-none items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 sm:gap-3 sm:px-3">
       <button
         type="button"
         onClick={() => ui.openSwitcher(true)}
-        className="flex h-7 min-w-0 max-w-[320px] items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] hover:border-[var(--border-strong)]"
+        className="flex h-7 min-w-0 max-w-[160px] flex-none items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] hover:border-[var(--border-strong)] sm:max-w-[240px] lg:max-w-[320px]"
         title="Switch model (Cmd/Ctrl+K)"
+        aria-label="Switch model"
+        aria-haspopup="dialog"
       >
         <span className={`h-1.5 w-1.5 flex-none rounded-full ${stateDot(data)}`} />
         <span className="truncate">{data?.model || 'No model loaded'}</span>
-        <span className="flex-none text-[10px] text-[var(--text-tertiary)]">⌘K</span>
+        <span className="hidden flex-none text-[10px] text-[var(--text-tertiary)] sm:inline">⌘K</span>
         <ChevronDown size={12} strokeWidth={1.5} className="flex-none text-[var(--text-tertiary)]" />
       </button>
 
@@ -85,11 +87,10 @@ export function Topbar() {
         </Badge>
       ) : null}
 
-      {meshBadge}
-
+      {meshBadge ? <div className="hidden flex-none sm:block">{meshBadge}</div> : null}
       <div className="flex-1" />
 
-      <div className="hidden items-center gap-2 md:flex" title="Unified VRAM arena">
+      <div className="hidden items-center gap-2 lg:flex" title="Unified VRAM arena">
         <span className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">VRAM</span>
         <span className="tnum text-[11px] text-[var(--text-secondary)]">
           {fmtMb(used)} / {fmtMb(budget)}
@@ -113,8 +114,8 @@ export function Topbar() {
         {approximate ? 'approx' : 'exact'}
       </Badge>
 
-      <div className="hidden items-center gap-1.5 lg:flex" title="decode speed">
-        <Zap size={13} strokeWidth={1.5} className="text-[var(--text-tertiary)]" />
+      <div className="hidden items-center gap-1.5 xl:flex" title="decode speed">
+        <Zap size={14} strokeWidth={1.5} className="text-[var(--text-tertiary)]" />
         <span className="tnum text-[11px] text-[var(--text-secondary)]">
           {data && data.perf.tok_s > 0 ? `${fmtNum(data.perf.tok_s)} tok/s` : '—'}
         </span>
@@ -128,7 +129,7 @@ export function Topbar() {
         aria-label="API key"
         className={keyTone === 'approx' ? 'text-[var(--approx)]' : keyTone === 'exact' ? 'text-[var(--exact)]' : ''}
       >
-        <KeyRound size={13} strokeWidth={1.5} />
+        <KeyRound size={14} strokeWidth={1.5} />
       </Button>
 
       <Button
@@ -136,9 +137,10 @@ export function Topbar() {
         onClick={() => setConfirmUnload(true)}
         disabled={!data?.state.loaded}
         title="Unload model"
-        icon={<Power size={13} strokeWidth={1.5} />}
+        aria-label="Unload model"
+        icon={<Power size={14} strokeWidth={1.5} />}
       >
-        Unload
+        <span className="hidden lg:inline">Unload</span>
       </Button>
 
       <Modal

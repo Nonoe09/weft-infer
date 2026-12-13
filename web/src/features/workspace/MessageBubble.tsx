@@ -24,6 +24,7 @@ function ReasoningCard({ text, streaming }: { text: string; streaming: boolean }
         type="button"
         onClick={() => setOpen((value) => !value)}
         className="flex h-7 w-full items-center gap-1.5 px-2 text-[11px] text-[var(--text-secondary)]"
+        aria-expanded={open}
       >
         <ChevronRight
           size={12}
@@ -35,7 +36,7 @@ function ReasoningCard({ text, streaming }: { text: string; streaming: boolean }
         {streaming ? <span className="pulse-dot ml-1 h-1 w-1 rounded-full bg-[var(--chart-1)]" /> : null}
       </button>
       {open ? (
-        <pre className="scroll-y max-h-[220px] whitespace-pre-wrap border-t border-[var(--border-subtle)] px-2 py-1.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+        <pre className="scroll-y max-h-[220px] whitespace-pre-wrap border-t border-[var(--border-subtle)] px-2 py-1.5 font-mono text-[11px] leading-relaxed break-words text-[var(--text-secondary)]">
           {text}
         </pre>
       ) : null}
@@ -57,7 +58,7 @@ export function MessageBubble({
   if (message.role === 'user') {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[86%] rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap">
+        <div className="max-w-[86%] rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] break-words">
           {message.content}
         </div>
       </div>
@@ -66,32 +67,32 @@ export function MessageBubble({
 
   const empty = !message.content && message.toolCalls.length === 0
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex min-w-0 flex-col gap-1">
       {message.reasoning ? <ReasoningCard text={message.reasoning} streaming={streaming} /> : null}
 
       {message.toolCalls.map((call) => (
         <div
           key={call.id}
-          className="rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
+          className="min-w-0 overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
         >
           <div className="flex items-center gap-1.5 border-b border-[var(--border-subtle)] px-2 py-1 text-[11px]">
             <Wrench size={12} strokeWidth={1.5} className="text-[var(--chart-2)]" />
             <span className="font-mono text-[var(--text-primary)]">{call.name || 'tool_call'}</span>
           </div>
-          <pre className="scroll-y max-h-[240px] whitespace-pre-wrap px-2 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
+          <pre className="scroll-y max-h-[240px] overflow-x-auto whitespace-pre-wrap px-2 py-1.5 font-mono text-[11px] break-words text-[var(--text-secondary)]">
             {prettyJson(call.arguments)}
           </pre>
         </div>
       ))}
 
       {message.content ? (
-        <div className={streaming ? 'caret' : ''}>
+        <div className={streaming ? 'caret min-w-0' : 'min-w-0'}>
           <Markdown text={message.content} />
         </div>
       ) : null}
 
       {message.error ? (
-        <p className="rounded-[var(--radius-sm)] border border-[var(--error)] px-2 py-1 text-[11px] text-[var(--error)]">
+        <p className="rounded-[var(--radius-sm)] border border-[var(--error)] px-2 py-1 text-[11px] text-[var(--error-text)]">
           {message.error}
         </p>
       ) : null}
@@ -101,7 +102,7 @@ export function MessageBubble({
       ) : null}
 
       {!streaming && (message.content || message.toolCalls.length > 0 || message.stopped) ? (
-        <div className="mt-1 flex items-center gap-3 text-[10px] text-[var(--text-tertiary)]">
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-[var(--text-tertiary)]">
           {message.receipt ? (
             <>
               <span className="tnum" title="server-measured time to first token">

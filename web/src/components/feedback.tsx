@@ -71,16 +71,21 @@ export function Toasts() {
   }, [toasts])
 
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[320px] flex-col gap-2">
+    <div
+      className="pointer-events-none fixed right-3 bottom-3 z-50 flex w-[min(320px,calc(100vw-24px))] flex-col gap-2"
+      role="status"
+      aria-live="polite"
+    >
       {toasts.map((toast) => (
         <div
           key={toast.id}
-          className={`pointer-events-auto flex items-start gap-2 rounded-[var(--radius-sm)] border bg-[var(--bg-elevated)] px-3 py-2 shadow-[0_1px_0_rgba(0,0,0,0.4)] ${TOAST_TONE[toast.kind] ?? ''}`}
+          className={`pointer-events-auto flex items-start gap-2 rounded-[var(--radius-sm)] border bg-[var(--bg-elevated)] px-3 py-2 shadow-[var(--shadow-overlay)] ${TOAST_TONE[toast.kind] ?? ''}`}
         >
           <p className="flex-1 text-[12px] leading-relaxed">{toast.message}</p>
           <button
             type="button"
-            aria-label="Dismiss"
+            aria-label="Dismiss notification"
+            title="Dismiss"
             onClick={() => ui.dismissToast(toast.id)}
             className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
           >

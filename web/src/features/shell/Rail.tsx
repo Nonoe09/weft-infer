@@ -23,24 +23,31 @@ const ITEMS: Array<{ id: ViewId; label: string; icon: typeof Cpu; domId?: string
 ]
 
 export function Rail() {
-  const { view, railCollapsed, theme } = useStore(uiStore)
-  const width = railCollapsed ? 'var(--rail-w-collapsed)' : 'var(--rail-w)'
+  const { view, railCollapsed, railNarrow, theme } = useStore(uiStore)
+  // Under 1024 px the rail is an icon strip; the explicit toggle only applies above it.
+  const collapsed = railCollapsed || railNarrow
+  const width = collapsed ? 'var(--rail-w-collapsed)' : 'var(--rail-w)'
 
   return (
     <aside
+      aria-label="Primary navigation"
       className="flex h-full flex-none flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]"
       style={{ width, transition: 'width var(--dur) var(--ease)' }}
     >
-      <div className="flex h-[var(--topbar-h)] flex-none items-center gap-2 border-b border-[var(--border-subtle)] px-3">
+      <div
+        className={`flex h-[var(--topbar-h)] flex-none items-center gap-2 border-b border-[var(--border-subtle)] ${
+          collapsed ? 'justify-center px-0' : 'px-3'
+        }`}
+      >
         <span className="grid h-5 w-5 place-items-center">
           <span className="block h-3.5 w-[3px] rounded-full bg-[var(--text-primary)]" />
         </span>
-        {!railCollapsed ? (
+        {!collapsed ? (
           <span className="text-[12px] font-medium tracking-[0.08em]">weft</span>
         ) : null}
       </div>
 
-      <nav className="flex flex-1 flex-col gap-0.5 p-2" aria-label="Primary">
+      <nav className="flex flex-1 flex-col gap-0.5 p-2" aria-label="Views">
         {ITEMS.map((item) => {
           const Icon = item.icon
           const active = view === item.id
@@ -49,26 +56,30 @@ export function Rail() {
               key={item.id}
               id={item.domId}
               type="button"
-              title={railCollapsed ? item.label : undefined}
+              title={collapsed ? item.label : undefined}
+              aria-label={item.label}
+              aria-current={active ? 'page' : undefined}
               onClick={() => ui.setView(item.id)}
-              className={`relative flex h-8 items-center gap-2 rounded-[var(--radius-sm)] px-2 text-[12px] transition-colors ${
+              className={`relative flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 text-[12px] transition-colors ${
+                collapsed ? 'justify-center' : ''
+              } ${
                 active
                   ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
               {active ? (
-                <span className="absolute left-0 top-1/2 h-4 w-[2px] -translate-y-1/2 rounded-full bg-[var(--text-primary)]" />
+                <span className="absolute top-1/2 left-0 h-4 w-[2px] -translate-y-1/2 rounded-full bg-[var(--text-primary)]" />
               ) : null}
-              <Icon size={15} strokeWidth={1.5} className="flex-none" />
-              {!railCollapsed ? <span className="truncate">{item.label}</span> : null}
+              <Icon size={16} strokeWidth={1.5} className="flex-none" />
+              {!collapsed ? <span className="truncate">{item.label}</span> : null}
             </button>
           )
         })}
       </nav>
 
       <div className="flex flex-col gap-1 border-t border-[var(--border-subtle)] p-2">
-        {!railCollapsed ? (
+        {!collapsed ? (
           <p
             className="truncate px-1 pb-1 text-[10px] text-[var(--text-tertiary)]"
             title={absoluteUrl('/')}
@@ -79,25 +90,34 @@ export function Rail() {
         <button
           type="button"
           onClick={() => ui.toggleTheme()}
-          title="Toggle theme"
-          className="flex h-8 items-center gap-2 rounded-[var(--radius-sm)] px-2 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+          aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+          className={`flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
+            collapsed ? 'justify-center' : ''
+          }`}
         >
-          {theme === 'dark' ? <Sun size={15} strokeWidth={1.5} /> : <Moon size={15} strokeWidth={1.5} />}
-          {!railCollapsed ? <span>{theme === 'dark' ? 'Light' : 'Dark'}</span> : null}
+          {theme === 'dark' ? <Sun size={16} strokeWidth={1.5} /> : <Moon size={16} strokeWidth={1.5} />}
+          {!collapsed ? <span>{theme === 'dark' ? 'Light' : 'Dark'}</span> : null}
         </button>
-        <button
-          type="button"
-          onClick={() => ui.toggleRail()}
-          title={railCollapsed ? 'Expand rail' : 'Collapse rail'}
-          className="flex h-8 items-center gap-2 rounded-[var(--radius-sm)] px-2 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          {railCollapsed ? (
-            <ChevronRight size={15} strokeWidth={1.5} />
-          ) : (
-            <ChevronLeft size={15} strokeWidth={1.5} />
-          )}
-          {!railCollapsed ? <span>Collapse</span> : null}
-        </button>
+        {!railNarrow ? (
+          <button
+            type="button"
+            onClick={() => ui.toggleRail()}
+            title={collapsed ? 'Expand rail' : 'Collapse rail'}
+            aria-label={collapsed ? 'Expand rail' : 'Collapse rail'}
+            aria-expanded={!collapsed}
+            className={`flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
+              collapsed ? 'justify-center' : ''
+            }`}
+          >
+            {collapsed ? (
+              <ChevronRight size={16} strokeWidth={1.5} />
+            ) : (
+              <ChevronLeft size={16} strokeWidth={1.5} />
+            )}
+            {!collapsed ? <span>Collapse</span> : null}
+          </button>
+        ) : null}
       </div>
     </aside>
   )

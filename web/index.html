@@ -4,6 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark light" />
+    <script>
+      // Apply the stored theme before first paint; main.tsx keeps it in sync afterwards.
+      try {
+        if (localStorage.getItem('weft.console.theme') === 'light') {
+          document.documentElement.dataset.theme = 'light'
+        }
+      } catch (error) {
+        /* storage can be unavailable; dark stays the default */
+      }
+    </script>
     <title>weft console</title>
   </head>
   <body>

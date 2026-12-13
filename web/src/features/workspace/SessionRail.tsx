@@ -1,79 +1,20 @@
-import { Download, FileJson, MessageSquarePlus, Search, Settings2, Trash2 } from 'lucide-react'
+import { Download, FileJson, MessageSquarePlus, Search, Settings2, Trash2, X } from 'lucide-react'
 import { useMemo, useState } from 'react'
 
-import { Badge, Button, Field, Select, TextInput } from '../../components/controls'
+import { Badge, Button, TextInput } from '../../components/controls'
 import { useStore } from '../../stores/createStore'
 import { chat, chatStore } from '../../stores/chat'
 import { downloadText, sessionJson, sessionMarkdown } from '../../lib/export'
 import { fmtRelative } from '../../lib/format'
-import type { Priority } from '../../api/types'
+import { SessionParams } from './SessionParams'
 
-function ParamsPanel() {
-  const { sessions, activeId } = useStore(chatStore)
-  const session = sessions.find((s) => s.id === activeId)
-  if (!session) return null
-  const { params } = session
-  return (
-    <div className="flex flex-col gap-2 border-t border-[var(--border-subtle)] px-2 py-2">
-      <Field label="System prompt">
-        <textarea
-          value={params.system}
-          rows={2}
-          onChange={(event) => chat.updateParams({ system: event.target.value })}
-          className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[12px] outline-none focus:border-[var(--border-strong)]"
-        />
-      </Field>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="temperature" hint={params.temperature.toFixed(2)}>
-          <input
-            type="range"
-            min={0}
-            max={1.5}
-            step={0.05}
-            value={params.temperature}
-            onChange={(event) => chat.updateParams({ temperature: Number(event.target.value) })}
-          />
-        </Field>
-        <Field label="top_p" hint={params.top_p.toFixed(2)}>
-          <input
-            type="range"
-            min={0.1}
-            max={1}
-            step={0.05}
-            value={params.top_p}
-            onChange={(event) => chat.updateParams({ top_p: Number(event.target.value) })}
-          />
-        </Field>
-      </div>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="max_tokens">
-          <TextInput
-            type="number"
-            min={1}
-            max={4096}
-            value={params.max_tokens}
-            onChange={(event) => chat.updateParams({ max_tokens: Number(event.target.value) || 1 })}
-          />
-        </Field>
-        <Field label="X-Weft-Priority">
-          <Select
-            value={params.priority}
-            onChange={(event) => chat.setPriority(event.target.value as Priority)}
-          >
-            <option value="interactive">interactive</option>
-            <option value="agent">agent</option>
-            <option value="background">background</option>
-          </Select>
-        </Field>
-      </div>
-      <p className="text-[10px] leading-relaxed text-[var(--text-tertiary)]">
-        Priority is sent as a request field and echoed in <span className="font-mono">X-Weft-Priority</span>.
-      </p>
-    </div>
-  )
-}
-
-export function SessionRail() {
+export function SessionRail({
+  drawer = false,
+  onClose,
+}: {
+  drawer?: boolean
+  onClose?: () => void
+}) {
   const { sessions, activeId, streamingId } = useStore(chatStore)
   const [query, setQuery] = useState('')
   const [showParams, setShowParams] = useState(false)
@@ -81,20 +22,35 @@ export function SessionRail() {
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    return needle.length === 0 ? sessions : sessions.filter((s) => s.title.toLowerCase().includes(needle))
+    return needle.length === 0
+      ? sessions
+      : sessions.filter((s) => s.title.toLowerCase().includes(needle))
   }, [sessions, query])
 
+  const exportActive = (kind: 'md' | 'json'): void => {
+    const session = sessions.find((entry) => entry.id === activeId)
+    if (!session) return
+    const name = `${session.title.slice(0, 40) || 'session'}.${kind}`
+    if (kind === 'md') downloadText(name, 'text/markdown', sessionMarkdown(session))
+    else downloadText(name, 'application/json', sessionJson(session))
+  }
+
   return (
-    <div className="flex h-full w-[240px] flex-none flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-      <div className="flex items-center gap-1.5 p-2">
-        <div className="relative flex-1">
+    <div
+      className={`flex h-full flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] ${
+        drawer ? 'w-full' : 'w-[240px] flex-none'
+      }`}
+    >
+      <div className="flex flex-none items-center gap-1.5 border-b border-[var(--border-subtle)] p-2">
+        <div className="relative min-w-0 flex-1">
           <Search
             size={12}
             strokeWidth={1.5}
-            className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)]"
+            className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-[var(--text-tertiary)]"
           />
           <TextInput
             className="pl-6"
+            aria-label="Search sessions"
             placeholder="Search sessions"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -104,11 +60,24 @@ export function SessionRail() {
           variant="secondary"
           onClick={() => chat.newSession()}
           title="New session"
+          aria-label="New session"
           icon={<MessageSquarePlus size={13} strokeWidth={1.5} />}
         />
+        {drawer ? (
+          <Button
+            variant="ghost"
+            onClick={onClose}
+            title="Close sessions (Esc)"
+            aria-label="Close sessions"
+            icon={<X size={14} strokeWidth={1.5} />}
+          />
+        ) : null}
       </div>
 
-      <ul className="scroll-y min-h-0 flex-1 px-1">
+      <ul className="scroll-y min-h-0 flex-1 px-1 py-1" aria-label="Sessions">
+        {filtered.length === 0 ? (
+          <li className="px-2 py-3 text-[11px] text-[var(--text-tertiary)]">No matching sessions.</li>
+        ) : null}
         {filtered.map((session) => {
           const active = session.id === activeId
           const streaming = session.messages.some((m) => m.id === streamingId)
@@ -123,11 +92,13 @@ export function SessionRail() {
                   type="button"
                   onClick={() => chat.select(session.id)}
                   onDoubleClick={() => setRenaming(session.id)}
+                  title={session.title}
                   className="min-w-0 flex-1 text-left"
                 >
                   {renaming === session.id ? (
                     <TextInput
                       autoFocus
+                      aria-label="Rename session"
                       defaultValue={session.title}
                       onBlur={(event) => {
                         chat.rename(session.id, event.target.value)
@@ -137,12 +108,17 @@ export function SessionRail() {
                         if (event.key === 'Enter') {
                           chat.rename(session.id, event.currentTarget.value)
                           setRenaming(null)
+                        } else if (event.key === 'Escape') {
+                          event.preventDefault()
+                          setRenaming(null)
                         }
                       }}
                     />
                   ) : (
                     <>
-                      <p className="truncate text-[12px] text-[var(--text-primary)]">{session.title}</p>
+                      <p className="truncate text-[12px] text-[var(--text-primary)]">
+                        {session.title}
+                      </p>
                       <p className="truncate text-[10px] text-[var(--text-tertiary)]">
                         {session.messages.filter((m) => m.role === 'user').length} turns ·{' '}
                         {fmtRelative(session.updatedAt)}
@@ -154,8 +130,9 @@ export function SessionRail() {
                 <button
                   type="button"
                   aria-label="Delete session"
+                  title="Delete session"
                   onClick={() => chat.remove(session.id)}
-                  className="opacity-0 transition-opacity hover:text-[var(--error)] group-hover:opacity-100"
+                  className="p-0.5 text-[var(--text-tertiary)] opacity-40 transition-opacity hover:text-[var(--error)] focus-visible:opacity-100 group-hover:opacity-100"
                 >
                   <Trash2 size={12} strokeWidth={1.5} />
                 </button>
@@ -165,18 +142,15 @@ export function SessionRail() {
         })}
       </ul>
 
-      <div className="flex items-center gap-1 border-t border-[var(--border-subtle)] px-2 py-1.5">
-        <span className="mr-auto text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
+      <div className="flex flex-none items-center gap-1 border-t border-[var(--border-subtle)] px-2 py-1.5">
+        <span className="mr-auto text-[10px] tracking-[0.06em] uppercase text-[var(--text-tertiary)]">
           export
         </span>
         <button
           type="button"
           title="Export as Markdown"
-          onClick={() => {
-            const session = sessions.find((entry) => entry.id === activeId)
-            if (!session) return
-            downloadText(`${session.title.slice(0, 40) || 'session'}.md`, 'text/markdown', sessionMarkdown(session))
-          }}
+          aria-label="Export as Markdown"
+          onClick={() => exportActive('md')}
           className="rounded-[4px] p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <Download size={12} strokeWidth={1.5} />
@@ -184,27 +158,25 @@ export function SessionRail() {
         <button
           type="button"
           title="Export as JSON"
-          onClick={() => {
-            const session = sessions.find((entry) => entry.id === activeId)
-            if (!session) return
-            downloadText(`${session.title.slice(0, 40) || 'session'}.json`, 'application/json', sessionJson(session))
-          }}
+          aria-label="Export as JSON"
+          onClick={() => exportActive('json')}
           className="rounded-[4px] p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <FileJson size={12} strokeWidth={1.5} />
         </button>
       </div>
 
-      <div className="border-t border-[var(--border-subtle)]">
+      <div className="flex-none border-t border-[var(--border-subtle)]">
         <button
           type="button"
           onClick={() => setShowParams((value) => !value)}
-          className="flex h-8 w-full items-center gap-2 px-3 text-[11px] uppercase tracking-wide text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+          aria-expanded={showParams}
+          className="flex h-8 w-full items-center gap-2 px-3 text-[11px] tracking-[0.06em] uppercase text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
         >
           <Settings2 size={13} strokeWidth={1.5} />
           Parameters
         </button>
-        {showParams ? <ParamsPanel /> : null}
+        {showParams ? <SessionParams /> : null}
       </div>
     </div>
   )

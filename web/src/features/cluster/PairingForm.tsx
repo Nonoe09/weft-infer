@@ -155,7 +155,7 @@ export function PairingForm({ cluster }: { cluster: ClusterInfo }) {
             {connecting ? `Connecting · ${stageLabel(cluster.loading_stage)}` : 'Connect Cluster'}
           </Button>
           {lastError && cluster.loading_stage === 'failed' ? (
-            <span className="text-[11px] text-[var(--error)]">{lastError}</span>
+            <span className="text-[11px] break-words text-[var(--error-text)]">{lastError}</span>
           ) : null}
         </div>
 
