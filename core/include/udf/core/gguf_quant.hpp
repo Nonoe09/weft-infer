@@ -16,6 +16,8 @@ namespace udf::core {
 
 inline constexpr std::uint32_t kGgufQ4_0BlockElems = 32;
 inline constexpr std::uint32_t kGgufQ4_0BlockBytes = 18;
+inline constexpr std::uint32_t kGgufQ5_0BlockElems = 32;
+inline constexpr std::uint32_t kGgufQ5_0BlockBytes = 22;
 inline constexpr std::uint32_t kGgufQ8_0BlockElems = 32;
 inline constexpr std::uint32_t kGgufQ8_0BlockBytes = 34;
 inline constexpr std::uint32_t kGgufQ4_KBlockElems = 256;
@@ -26,6 +28,11 @@ inline constexpr std::uint32_t kGgufQ6_KBlockBytes = 210;
 struct BlockQ4_0 {
     std::uint16_t d;      // fp16 scale
     std::uint8_t qs[16];  // 32 nibbles: low = elements 0..15, high = 16..31
+};
+struct BlockQ5_0 {
+    std::uint16_t d;      // fp16 scale
+    std::uint8_t qh[4];   // one high bit per element (bit j and bit j+16)
+    std::uint8_t qs[16];  // 32 low nibbles: low = elements 0..15, high = 16..31
 };
 struct BlockQ8_0 {
     std::uint16_t d;      // fp16 scale
@@ -45,6 +52,7 @@ struct BlockQ6_K {
 };
 
 static_assert(sizeof(BlockQ4_0) == kGgufQ4_0BlockBytes, "Q4_0 block layout drifted");
+static_assert(sizeof(BlockQ5_0) == kGgufQ5_0BlockBytes, "Q5_0 block layout drifted");
 static_assert(sizeof(BlockQ8_0) == kGgufQ8_0BlockBytes, "Q8_0 block layout drifted");
 static_assert(sizeof(BlockQ4_K) == kGgufQ4_KBlockBytes, "Q4_K block layout drifted");
 static_assert(sizeof(BlockQ6_K) == kGgufQ6_KBlockBytes, "Q6_K block layout drifted");
@@ -60,6 +68,7 @@ static_assert(sizeof(BlockQ6_K) == kGgufQ6_KBlockBytes, "Q6_K block layout drift
 /// Scalar reference dequantisers. `elems` must be a multiple of the block size.
 /// Return false (leaving `out` unspecified) on a misaligned length.
 [[nodiscard]] bool dequantize_row_q4_0(const void* blocks, float* out, std::size_t elems) noexcept;
+[[nodiscard]] bool dequantize_row_q5_0(const void* blocks, float* out, std::size_t elems) noexcept;
 [[nodiscard]] bool dequantize_row_q8_0(const void* blocks, float* out, std::size_t elems) noexcept;
 [[nodiscard]] bool dequantize_row_q4_k(const void* blocks, float* out, std::size_t elems) noexcept;
 [[nodiscard]] bool dequantize_row_q6_k(const void* blocks, float* out, std::size_t elems) noexcept;
@@ -74,6 +83,9 @@ static_assert(sizeof(BlockQ6_K) == kGgufQ6_KBlockBytes, "Q6_K block layout drift
 /// Every block-format kernel keeps the dequantised weight in registers: no
 /// temporary matrix, no allocation.
 [[nodiscard]] bool gemv_q4_0(const void* blocks, const float* x, float* y, std::uint32_t rows,
+                             std::uint32_t cols, std::uint32_t row_begin,
+                             std::uint32_t row_end, const float* bias = nullptr) noexcept;
+[[nodiscard]] bool gemv_q5_0(const void* blocks, const float* x, float* y, std::uint32_t rows,
                              std::uint32_t cols, std::uint32_t row_begin,
                              std::uint32_t row_end, const float* bias = nullptr) noexcept;
 [[nodiscard]] bool gemv_q8_0(const void* blocks, const float* x, float* y, std::uint32_t rows,

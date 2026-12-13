@@ -152,7 +152,7 @@ std::vector<std::uint8_t> build_gguf(const RefModel& m, bool with_output = true)
         b.tensor(p + "ffn_norm.weight", static_cast<std::uint32_t>(GgmlType::F16),
                  {m.hidden}, gguf_test::f16_bytes(l.post_norm));
         add(p + "ffn_gate.weight", GgmlType::Q8_0, m.hidden, m.inter, l.gate);
-        add(p + "ffn_up.weight", GgmlType::Q8_0, m.hidden, m.inter, l.up);
+        add(p + "ffn_up.weight", GgmlType::Q5_0, m.hidden, m.inter, l.up);
         add(p + "ffn_down.weight", GgmlType::Q4_K, m.inter, m.hidden, l.down);
     }
     b.tensor("output_norm.weight", static_cast<std::uint32_t>(GgmlType::F16),
@@ -393,6 +393,8 @@ int main() {
                          "model.layers.0.self_attn.v_proj.weight");
         check_linear_gpu(*gpu, mapped.loader, layers[0].k_proj,
                          "model.layers.0.self_attn.k_proj.weight");
+        check_linear_gpu(*gpu, mapped.loader, layers[0].up_proj,
+                         "model.layers.0.mlp.up_proj.weight");
         check_linear_gpu(*gpu, mapped.loader, layers[0].down_proj,
                          "model.layers.0.mlp.down_proj.weight");
         // lm_head (Q6_K) against the CPU dequant reference.

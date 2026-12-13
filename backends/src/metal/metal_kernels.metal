@@ -1694,6 +1694,21 @@ inline float gguf_block_dot(uint type, device const uchar* b, device const half*
         }
         return d * acc;
     }
+    if (type == 6u) { // Q5_0
+        const float d = gguf_half_bits(b);
+        device const uchar* qh = b + 2;
+        device const uchar* qs = b + 6;
+        const uint qhb = uint(qh[0]) | (uint(qh[1]) << 8u) | (uint(qh[2]) << 16u) |
+                        (uint(qh[3]) << 24u);
+        float acc = 0.0f;
+        for (uint j = 0; j < 16u; ++j) {
+            const int lo = int((qs[j] & 0x0Fu) | (((qhb >> j) & 1u) << 4)) - 16;
+            const int hi = int((qs[j] >> 4) | (((qhb >> (j + 16u)) & 1u) << 4)) - 16;
+            acc += float(lo) * float(x[j]);
+            acc += float(hi) * float(x[j + 16u]);
+        }
+        return d * acc;
+    }
     if (type == 8u) { // Q8_0
         const float d = gguf_half_bits(b);
         device const uchar* qs = b + 2;
@@ -1736,16 +1751,17 @@ inline float gguf_block_dot(uint type, device const uchar* b, device const half*
         for (uint n = 0; n < 256u; n += 128u) {
             const uint ql_off = n / 2u;
             const uint qh_off = n / 4u;
+            const uint sc_off = (n / 128u) * 8u;
             for (uint l = 0; l < 32u; ++l) {
                 const int is = int(l / 16u);
                 const int q1 = int((ql[ql_off + l] & 0x0Fu) | (((qh[qh_off + l] >> 0u) & 3u) << 4)) - 32;
                 const int q2 = int((ql[ql_off + 32u + l] & 0x0Fu) | (((qh[qh_off + l] >> 2u) & 3u) << 4)) - 32;
                 const int q3 = int((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4u) & 3u) << 4)) - 32;
                 const int q4 = int((ql[ql_off + 32u + l] >> 4) | (((qh[qh_off + l] >> 6u) & 3u) << 4)) - 32;
-                acc += d * float(as_type<char>(sc[is + 0])) * float(q1) * float(x[n + l]);
-                acc += d * float(as_type<char>(sc[is + 2])) * float(q2) * float(x[n + 32u + l]);
-                acc += d * float(as_type<char>(sc[is + 4])) * float(q3) * float(x[n + 64u + l]);
-                acc += d * float(as_type<char>(sc[is + 6])) * float(q4) * float(x[n + 96u + l]);
+                acc += d * float(as_type<char>(sc[sc_off + is + 0])) * float(q1) * float(x[n + l]);
+                acc += d * float(as_type<char>(sc[sc_off + is + 2])) * float(q2) * float(x[n + 32u + l]);
+                acc += d * float(as_type<char>(sc[sc_off + is + 4])) * float(q3) * float(x[n + 64u + l]);
+                acc += d * float(as_type<char>(sc[sc_off + is + 6])) * float(q4) * float(x[n + 96u + l]);
             }
         }
         return acc;
@@ -1827,6 +1843,17 @@ inline float gguf_elem(uint type, device const uchar* b, uint idx) {
         const uchar byte = b[2u + (j & 15u)];
         const uint q = (j < 16u) ? (byte & 0x0Fu) : (byte >> 4);
         return d * float(int(q) - 8);
+    }
+    if (type == 6u) {
+        const float d = gguf_half_bits(b);
+        device const uchar* qh = b + 2;
+        const uint qhb = uint(qh[0]) | (uint(qh[1]) << 8u) | (uint(qh[2]) << 16u) |
+                        (uint(qh[3]) << 24u);
+        const uint j = idx & 31u;
+        const uchar byte = b[6u + (j & 15u)];
+        const uint low = (j < 16u) ? (byte & 0x0Fu) : (byte >> 4);
+        const uint q = low | (((qhb >> j) & 1u) << 4);
+        return d * float(int(q) - 16);
     }
     if (type == 8u) {
         const float d = gguf_half_bits(b);

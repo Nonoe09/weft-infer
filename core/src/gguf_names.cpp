@@ -58,6 +58,9 @@ Status map_layer_suffix(std::uint32_t layer, std::string_view suffix, std::strin
         {"attn_v.bias", ".self_attn.v_proj.bias"},
         {"attn_o.weight", ".self_attn.o_proj.weight"},
         {"attn_o.bias", ".self_attn.o_proj.bias"},
+        // Newer convert_hf_to_gguf.py spells the same tensor attn_output.
+        {"attn_output.weight", ".self_attn.o_proj.weight"},
+        {"attn_output.bias", ".self_attn.o_proj.bias"},
         {"attn_q_norm.weight", ".self_attn.q_norm.weight"},
         {"attn_k_norm.weight", ".self_attn.k_norm.weight"},
         {"ffn_gate.weight", ".mlp.gate_proj.weight"},

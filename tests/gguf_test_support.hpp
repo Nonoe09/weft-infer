@@ -303,6 +303,41 @@ inline std::vector<std::uint8_t> pack_q4_0(const std::vector<float>& m,
     return out;
 }
 
+inline std::vector<std::uint8_t> pack_q5_0(const std::vector<float>& m,
+                                          std::size_t rows, std::size_t cols) {
+    std::vector<std::uint8_t> out(rows * (cols / 32) * 22, 0);
+    std::size_t o = 0;
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < cols / 32; ++b) {
+            const float* x = m.data() + r * cols + b * 32;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[j]));
+            const float d = amax == 0.0f ? 0.0f : amax / 15.0f;
+            const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+            store_f16(out, o, d);
+            std::uint32_t qh = 0;
+            for (int j = 0; j < 32; ++j) {
+                const int q = std::clamp(static_cast<int>(std::lround(x[j] * inv)), -16, 15);
+                const auto v = static_cast<std::uint32_t>(q + 16);
+                qh |= ((v >> 4) & 1U) << j;
+                if (j < 16) {
+                    out[o + 6 + static_cast<std::size_t>(j)] =
+                        static_cast<std::uint8_t>(v & 0x0FU);
+                } else {
+                    out[o + 6 + static_cast<std::size_t>(j - 16)] |=
+                        static_cast<std::uint8_t>((v & 0x0FU) << 4);
+                }
+            }
+            for (int j = 0; j < 4; ++j) {
+                out[o + 2 + static_cast<std::size_t>(j)] =
+                    static_cast<std::uint8_t>((qh >> (8 * j)) & 0xFFU);
+            }
+            o += 22;
+        }
+    }
+    return out;
+}
+
 inline std::vector<std::uint8_t> pack_q8_0(const std::vector<float>& m,
                                            std::size_t rows, std::size_t cols) {
     std::vector<std::uint8_t> out(rows * (cols / 32) * 34, 0);
@@ -372,12 +407,16 @@ inline std::vector<std::uint8_t> pack_q6_k(const std::vector<float>& m,
             const float* x = m.data() + r * cols + s * 256;
             float amax = 0.0f;
             for (int j = 0; j < 256; ++j) amax = std::max(amax, std::fabs(x[j]));
-            constexpr int kScale = 63;
-            const float d = amax == 0.0f ? 0.0f : amax / (31.0f * static_cast<float>(kScale));
-            const float inv = d == 0.0f ? 0.0f : 1.0f / (d * static_cast<float>(kScale));
+            // Distinct per-16 scales: a kernel that ignores the second half's scale
+            // offset produces visibly wrong rows instead of matching by accident.
+            constexpr int kScaleBase = 32;
+            constexpr int kScaleMax = kScaleBase + 15; // 47
+            const float d = amax == 0.0f ? 0.0f : amax / (31.0f * static_cast<float>(kScaleMax));
+            const float inv = d == 0.0f ? 0.0f : 1.0f / d;
             std::uint8_t q6[256];
             for (int j = 0; j < 256; ++j) {
-                const int q = static_cast<int>(std::lround(x[j] * inv)) + 32;
+                const int sc = kScaleBase + j / 16;
+                const int q = std::lround(x[j] * inv / static_cast<float>(sc)) + 32;
                 q6[j] = static_cast<std::uint8_t>(std::clamp(q, 0, 63));
             }
             for (int n = 0; n < 256; n += 128) {
@@ -399,7 +438,7 @@ inline std::vector<std::uint8_t> pack_q6_k(const std::vector<float>& m,
             }
             for (int i = 0; i < 16; ++i) {
                 out[o + 192 + static_cast<std::size_t>(i)] =
-                    static_cast<std::uint8_t>(kScale);
+                    static_cast<std::uint8_t>(kScaleBase + i);
             }
             store_f16(out, o + 208, d);
             o += 210;
@@ -413,6 +452,7 @@ inline std::vector<std::uint8_t> pack_rows(udf::core::GgmlType type,
                                            std::size_t rows, std::size_t cols) {
     switch (type) {
         case udf::core::GgmlType::Q4_0: return pack_q4_0(m, rows, cols);
+        case udf::core::GgmlType::Q5_0: return pack_q5_0(m, rows, cols);
         case udf::core::GgmlType::Q8_0: return pack_q8_0(m, rows, cols);
         case udf::core::GgmlType::Q4_K: return pack_q4_k(m, rows, cols);
         case udf::core::GgmlType::Q6_K: return pack_q6_k(m, rows, cols);

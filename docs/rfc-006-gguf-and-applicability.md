@@ -91,6 +91,7 @@ ground truth and the test suite can assert bit-exactness. Sizes are `static_asse
 | GGML type | block | elements | block bytes | bits/weight | formula |
 |---|---|---|---|---|---|
 | `Q4_0` | `{u16 d; u8 qs[16];}` | 32 | 18 | 4.5 | `v = d * (nibble - 8)` |
+| `Q5_0` | `{u16 d; u8 qh[4]; u8 qs[16];}` | 32 | 22 | 5.5 | `v = d * ((nibble \| (highbit << 4)) - 16)` |
 | `Q8_0` | `{u16 d; i8 qs[32];}` | 32 | 34 | 8.5 | `v = d * q` |
 | `Q4_K` | `{u16 d, u16 dmin, u8 scales[12], u8 qs[128];}` | 256 | 144 | 4.5 | 6-bit sub-scale/min per 32-group |
 | `Q6_K` | `{u8 ql[128]; u8 qh[64]; i8 scales[16]; u16 d;}` | 256 | 210 | 6.5625 | 6-bit quant + 8-bit sub-scale |

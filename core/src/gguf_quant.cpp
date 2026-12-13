@@ -35,6 +35,28 @@ inline float dot_q4_0_row(const BlockQ4_0* blocks, const float* x, std::uint32_t
     return sum;
 }
 
+inline float dot_q5_0_row(const BlockQ5_0* blocks, const float* x, std::uint32_t nblocks) noexcept {
+    float sum = 0.0f;
+    for (std::uint32_t b = 0; b < nblocks; ++b) {
+        const BlockQ5_0& blk = blocks[b];
+        const float d = gguf_fp16_to_f32(blk.d);
+        std::uint32_t qh = 0;
+        std::memcpy(&qh, blk.qh, sizeof(qh));
+        float acc = 0.0f;
+        const float* xb = x + static_cast<std::size_t>(b) * kGgufQ5_0BlockElems;
+        for (std::uint32_t j = 0; j < 16; ++j) {
+            const int lo = static_cast<int>((blk.qs[j] & 0x0F) |
+                                            (((qh >> j) & 1U) << 4)) - 16;
+            const int hi = static_cast<int>((blk.qs[j] >> 4) |
+                                            (((qh >> (j + 16)) & 1U) << 4)) - 16;
+            acc += static_cast<float>(lo) * xb[j];
+            acc += static_cast<float>(hi) * xb[j + 16];
+        }
+        sum += d * acc;
+    }
+    return sum;
+}
+
 inline float dot_q8_0_row(const BlockQ8_0* blocks, const float* x, std::uint32_t nblocks) noexcept {
     float sum = 0.0f;
     for (std::uint32_t b = 0; b < nblocks; ++b) {
@@ -244,6 +266,25 @@ bool dequantize_row_q4_0(const void* blocks, float* out, std::size_t elems) noex
     return true;
 }
 
+bool dequantize_row_q5_0(const void* blocks, float* out, std::size_t elems) noexcept {
+    if (!blocks || !out || elems % kGgufQ5_0BlockElems != 0) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockQ5_0*>(blocks);
+    for (std::size_t b = 0; b < elems / kGgufQ5_0BlockElems; ++b) {
+        const float d = gguf_fp16_to_f32(src[b].d);
+        std::uint32_t qh = 0;
+        std::memcpy(&qh, src[b].qh, sizeof(qh));
+        for (std::size_t j = 0; j < 16; ++j) {
+            out[b * 32 + j] = d * (static_cast<float>(
+                (src[b].qs[j] & 0x0F) | (((qh >> j) & 1U) << 4)) - 16.0f);
+            out[b * 32 + j + 16] = d * (static_cast<float>(
+                (src[b].qs[j] >> 4) | (((qh >> (j + 16)) & 1U) << 4)) - 16.0f);
+        }
+    }
+    return true;
+}
+
 bool dequantize_row_q8_0(const void* blocks, float* out, std::size_t elems) noexcept {
     if (!blocks || !out || elems % kGgufQ8_0BlockElems != 0) {
         return false;
@@ -351,6 +392,7 @@ bool dequantize_row_dense(GgmlType type, const void* data, float* out, std::size
 bool dequantize_row(GgmlType type, const void* blocks, float* out, std::size_t elems) noexcept {
     switch (type) {
         case GgmlType::Q4_0: return dequantize_row_q4_0(blocks, out, elems);
+        case GgmlType::Q5_0: return dequantize_row_q5_0(blocks, out, elems);
         case GgmlType::Q8_0: return dequantize_row_q8_0(blocks, out, elems);
         case GgmlType::Q4_K: return dequantize_row_q4_k(blocks, out, elems);
         case GgmlType::Q6_K: return dequantize_row_q6_k(blocks, out, elems);
@@ -372,6 +414,25 @@ bool gemv_q4_0(const void* blocks, const float* x, float* y, std::uint32_t rows,
     const std::uint32_t nblocks = cols / kGgufQ4_0BlockElems;
     for (std::uint32_t r = row_begin; r < row_end; ++r) {
         float v = dot_q4_0_row(src + static_cast<std::size_t>(r) * nblocks, x, nblocks);
+        if (bias) {
+            v += bias[r];
+        }
+        y[r] = v;
+    }
+    return true;
+}
+
+bool gemv_q5_0(const void* blocks, const float* x, float* y, std::uint32_t rows,
+               std::uint32_t cols, std::uint32_t row_begin, std::uint32_t row_end,
+               const float* bias) noexcept {
+    if (cols % kGgufQ5_0BlockElems != 0 ||
+        !valid_gemv_args(blocks, x, y, rows, row_begin, row_end, kGgufQ5_0BlockElems)) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockQ5_0*>(blocks);
+    const std::uint32_t nblocks = cols / kGgufQ5_0BlockElems;
+    for (std::uint32_t r = row_begin; r < row_end; ++r) {
+        float v = dot_q5_0_row(src + static_cast<std::size_t>(r) * nblocks, x, nblocks);
         if (bias) {
             v += bias[r];
         }
@@ -442,6 +503,7 @@ bool gguf_gemv(GgmlType type, const void* blocks, const float* x, float* y,
                std::uint32_t row_end, const float* bias) noexcept {
     switch (type) {
         case GgmlType::Q4_0: return gemv_q4_0(blocks, x, y, rows, cols, row_begin, row_end, bias);
+        case GgmlType::Q5_0: return gemv_q5_0(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q8_0: return gemv_q8_0(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q4_K: return gemv_q4_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q6_K: return gemv_q6_k(blocks, x, y, rows, cols, row_begin, row_end, bias);

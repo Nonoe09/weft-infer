@@ -167,17 +167,19 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
             heads = cfg.num_attention_heads;
             kv_heads = cfg.num_key_value_heads;
             vocab = cfg.vocab_size;
-            bool q4k = false, q6k = false, q4_0 = false, q8_0 = false;
+            bool q4k = false, q6k = false, q5_0 = false, q4_0 = false, q8_0 = false;
             for (const auto& t : loader.reader().tensors()) {
                 if (t.name.find("weight") == std::string::npos) continue;
                 if (t.type == udf::core::GgmlType::Q4_K) q4k = true;
                 else if (t.type == udf::core::GgmlType::Q6_K) q6k = true;
+                else if (t.type == udf::core::GgmlType::Q5_0) q5_0 = true;
                 else if (t.type == udf::core::GgmlType::Q4_0) q4_0 = true;
                 else if (t.type == udf::core::GgmlType::Q8_0) q8_0 = true;
             }
             if (q4k && q6k) quant = "Q4_K_M";
             else if (q4k) quant = "Q4_K";
             else if (q6k) quant = "Q6_K";
+            else if (q5_0) quant = "Q5_0";
             else if (q4_0) quant = "Q4_0";
             else if (q8_0) quant = "Q8_0";
             ok = true;

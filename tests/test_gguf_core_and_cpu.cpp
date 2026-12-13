@@ -93,6 +93,8 @@ std::vector<std::uint8_t> make_all_kv_file(std::uint32_t version, std::uint64_t 
              std::vector<std::uint8_t>(8, 0x33));
     b.tensor("t.q4_0", static_cast<std::uint32_t>(GgmlType::Q4_0), {32},
              std::vector<std::uint8_t>(18, 0x44));
+    b.tensor("t.q5_0", static_cast<std::uint32_t>(GgmlType::Q5_0), {32},
+             std::vector<std::uint8_t>(22, 0x45));
     b.tensor("t.q8_0", static_cast<std::uint32_t>(GgmlType::Q8_0), {32},
              std::vector<std::uint8_t>(34, 0x55));
     b.tensor("t.q4_k", static_cast<std::uint32_t>(GgmlType::Q4_K), {256},
@@ -325,7 +327,8 @@ void test_names_and_tied_embedding() {
 
 void test_quant_kernels() {
     std::uint64_t seed = 1234567;
-    for (GgmlType type : {GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q6_K}) {
+    for (GgmlType type : {GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::Q4_K,
+                          GgmlType::Q6_K}) {
         const std::uint32_t cols =
             udf::core::ggml_type_block_elems(type) == 256 ? 1024U : 512U;
         const std::uint32_t rows = 4;
@@ -389,6 +392,18 @@ void test_quant_kernels() {
         expect(udf::core::dequantize_row_q4_0(block.data(), out, 32), "Q4_0 layout dequant");
         expect(std::fabs(out[0] - 14.0f) < 1e-6f, "Q4_0 low nibble first half");
         expect(std::fabs(out[16] + 14.0f) < 1e-6f, "Q4_0 high nibble second half");
+    }
+
+    {
+        // Q5_0 high-bit plane feeds bit 4: element 0 sets it, element 16 clears it.
+        std::vector<std::uint8_t> block(22, 0);
+        gguf_test::store_f16(block, 0, 2.0f);
+        block[2] = 0x01;  // qh bit 0 high for element 0; bit 16 clear for element 16
+        block[6] = 0x1F;  // low nibble 15, high nibble 1
+        float out[32];
+        expect(udf::core::dequantize_row_q5_0(block.data(), out, 32), "Q5_0 layout dequant");
+        expect(std::fabs(out[0] - 30.0f) < 1e-6f, "Q5_0 element 0 combines both planes");
+        expect(std::fabs(out[16] + 30.0f) < 1e-6f, "Q5_0 element 16 uses its own high bit");
     }
 
     {

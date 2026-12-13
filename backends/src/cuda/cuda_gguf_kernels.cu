@@ -46,6 +46,24 @@ __device__ float gguf_block_dot(unsigned int type, const unsigned char* b,
         }
         return d * acc;
     }
+    if (type == 6u) {
+        const float d = gguf_half_at(b);
+        const unsigned char* qh = b + 2;
+        const unsigned char* qs = b + 6;
+        const unsigned int qhb = static_cast<unsigned int>(qh[0]) |
+                                 (static_cast<unsigned int>(qh[1]) << 8u) |
+                                 (static_cast<unsigned int>(qh[2]) << 16u) |
+                                 (static_cast<unsigned int>(qh[3]) << 24u);
+        float acc = 0.0f;
+        for (unsigned int j = 0; j < 16u; ++j) {
+            const int lo = static_cast<int>((qs[j] & 0x0Fu) | (((qhb >> j) & 1u) << 4)) - 16;
+            const int hi = static_cast<int>((qs[j] >> 4) |
+                                            (((qhb >> (j + 16u)) & 1u) << 4)) - 16;
+            acc += static_cast<float>(lo) * __half2float(x[j]);
+            acc += static_cast<float>(hi) * __half2float(x[j + 16u]);
+        }
+        return d * acc;
+    }
     if (type == 8u) {
         const float d = gguf_half_at(b);
         const unsigned char* qs = b + 2;
@@ -90,6 +108,7 @@ __device__ float gguf_block_dot(unsigned int type, const unsigned char* b,
         for (unsigned int n = 0; n < 256u; n += 128u) {
             const unsigned int ql_off = n / 2u;
             const unsigned int qh_off = n / 4u;
+            const unsigned int sc_off = (n / 128u) * 8u;
             for (unsigned int l = 0; l < 32u; ++l) {
                 const int is = static_cast<int>(l / 16u);
                 const int q1 = static_cast<int>(
@@ -104,13 +123,13 @@ __device__ float gguf_block_dot(unsigned int type, const unsigned char* b,
                 const int q4 = static_cast<int>(
                                    (ql[ql_off + 32u + l] >> 4) |
                                    (((qh[qh_off + l] >> 6u) & 3u) << 4)) - 32;
-                acc += d * static_cast<float>(static_cast<signed char>(sc[is + 0])) *
+                acc += d * static_cast<float>(static_cast<signed char>(sc[sc_off + is + 0])) *
                        static_cast<float>(q1) * __half2float(x[n + l]);
-                acc += d * static_cast<float>(static_cast<signed char>(sc[is + 2])) *
+                acc += d * static_cast<float>(static_cast<signed char>(sc[sc_off + is + 2])) *
                        static_cast<float>(q2) * __half2float(x[n + 32u + l]);
-                acc += d * static_cast<float>(static_cast<signed char>(sc[is + 4])) *
+                acc += d * static_cast<float>(static_cast<signed char>(sc[sc_off + is + 4])) *
                        static_cast<float>(q3) * __half2float(x[n + 64u + l]);
-                acc += d * static_cast<float>(static_cast<signed char>(sc[is + 6])) *
+                acc += d * static_cast<float>(static_cast<signed char>(sc[sc_off + is + 6])) *
                        static_cast<float>(q4) * __half2float(x[n + 96u + l]);
             }
         }
@@ -190,6 +209,19 @@ __device__ float gguf_elem(unsigned int type, const unsigned char* b, unsigned i
         const unsigned char byte = b[2u + (j & 15u)];
         const unsigned int q = (j < 16u) ? (byte & 0x0Fu) : (byte >> 4);
         return d * static_cast<float>(static_cast<int>(q) - 8);
+    }
+    if (type == 6u) {
+        const float d = gguf_half_at(b);
+        const unsigned char* qh = b + 2;
+        const unsigned int qhb = static_cast<unsigned int>(qh[0]) |
+                                 (static_cast<unsigned int>(qh[1]) << 8u) |
+                                 (static_cast<unsigned int>(qh[2]) << 16u) |
+                                 (static_cast<unsigned int>(qh[3]) << 24u);
+        const unsigned int j = idx & 31u;
+        const unsigned char byte = b[6u + (j & 15u)];
+        const unsigned int low = (j < 16u) ? (byte & 0x0Fu) : (byte >> 4);
+        const unsigned int q = low | (((qhb >> j) & 1u) << 4);
+        return d * static_cast<float>(static_cast<int>(q) - 16);
     }
     if (type == 8u) {
         const float d = gguf_half_at(b);
