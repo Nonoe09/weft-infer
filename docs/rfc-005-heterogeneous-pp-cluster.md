@@ -341,3 +341,95 @@ IEEE 确定的），再叠加核解码器的余弦/误差界双重门禁。
   prefill，而不是继续加并发。
 - `capacity` 策略目前按时间最优而非"填满预算"，若目标是最大化单机利用率，需要新的内存填充目标函数。
 - 帧封包已改为 `seal_frame_into`（预分配缓冲，steady-state 0 分配）；接收侧复用 `std::vector` 容量，首次增长后同样不再分配。
+
+## Milestone 5D 实测：断线检测、epoch 递增重规划与已提交转录 KV 重放
+
+### 1. 恢复状态机（`core/pp_recovery`）
+
+严格区分两个量（RFC-005 §7.1）：
+
+- **`committed_tokens`**：已经发给调用方、不可撤回的 Token 数（转录）；
+- **`kv_written_len`**：本地 KV 中真实存在的行数（含 prompt），故障时可能落后于转录。
+
+每个请求维护 `PpCommitRecord{prompt_len, committed_tokens, kv_written_len, sampler_step, rng_state,
+request_id, session_epoch, last_microbatch}`。故障分类为 `Timeout / Closed / Truncated / Malformed`
+（`classify_signal` 映射 PAL 的 `IoStatus`，`classify_frame_reject` 映射帧层拒绝；`StaleEpoch/ReplayedFrame`
+不算传输故障）。故障处理顺序固定：
+
+1. `PpRecoveryState::trip()` **只递增一次** `session_epoch`，并进入"停止准入"状态；`
+   accepts_epoch()` 在新握手 `reattach()` 之前对**新旧 epoch 全部返回 false**，旧残留帧直接丢弃；
+2. `PpMicrobatchLedger::reset()` 把字节与槽位 credit 全部归还，在途标记清空；
+3. 规划器按 `required_full_model_bytes` 与 `usable_bytes` 决策：
+   - `DegradeLocal`（本机装得下 / 无显式上限）；
+   - `AwaitReconnect`（装不下但 `--pp-allow-reconnect` 且对端可重连）；
+   - `FailInsufficientCapacity`（其余情况，返回结构化错误）。
+
+### 2. 降级重放
+
+`DegradeLocal` 时 head 用同一份权重重新 `open` 完整模型（`StageMode::Full`），把
+**prompt + committed_tokens** 一次性 teacher-forcing 前向：这一步既重建全部 KV（包含最后一个已提交
+Token 自己的行），又直接产出"下一个未提交 Token"，因此 **0 重复、0 跳过**。采样器状态从 tail 回复帧
+携带的 `rng_state` 恢复（tail 每步回 `{int32 token, f32 tail_ms, u64 rng_state}`），贪心与
+温度采样都能无缝续接；`sampler_step` 记录已消费的抽样次数。
+
+`AwaitReconnect` 时 head 在 `--reconnect-wait-ms`（默认 60 s）内重试连接，成功后**必须**重新完成 PSK +
+契约握手与切点一致性校验，随后在新 epoch 上重放整条转录；切点若变化则拒绝复用已加载分片。tail 侧
+`--pp-allow-reconnect` 会重建监听、重新握手并重新加载分片，绝不复用旧 `seq_id` 的 KV。
+
+### 3. 第 15 项 CTest：`pp_fault_recovery`
+
+用真实 CPU head/tail/full 引擎（无假缓冲）覆盖四类边界：
+
+| 场景 | 断言 |
+|---|---|
+| prefill 中途断线（committed=0，tail 已写 KV） | 重放 prompt 后输出与无故障基准逐 Token 相同 |
+| tail 已采样但回复丢失（committed=0） | 同上 |
+| Token 已提交、KV 行未写（committed=1,3） | 重放 prompt+committed 后逐 Token 相同，`kv_behind()` 为真 |
+| 半帧截断 + 旧 epoch 迟到帧 | 截断被分类为 `Truncated`（帧层 `ShortFrame`）；`accepts_epoch(旧)` 为 false |
+
+另外断言：容量不足精确返回 `FailInsufficientCapacity`；credit 在 `reset()` 后全部归还且可重新从
+microbatch 0 准入；teacher-forced 重放步骤 `0` 次堆分配；`core/` 无 OS/Socket/GPU 头文件。
+
+### 4. 真机故障演练（M3 Metal head ↔ RTX 3090 CUDA tail）
+
+**演练一：0.5B，`kill -9` 远端 tail，降级本地重放**
+
+prompt `Explain in three sentences why the sky is blue.`（11 tok），`--max-tokens 200`，贪心，split=12。
+
+| 指标 | 无故障 | kill -9（第 61 个 Token 后） |
+|---|---|---|
+| 故障类型 / 新 epoch | — | `closed` / **2** |
+| 重放行数 | — | **72**（prompt 11 + committed 61） |
+| 生成 Token 数 | 200 | **200** |
+| 输出文本 | `The sky is blue because …` | **逐字节相同**（`diff` 为空） |
+| `recovery_ms`（检测→恢复首字） | — | **618.0 ms**（含 Metal 全量 0.5B 加载） |
+| 恢复后 tok/s | 53.67 | 62.82 |
+| TPOT p50 / p95 ms | 13.9 / 26.0 | 10.0 / 13.9 |
+
+**演练二：7B，`--vram-budget 3000MiB`，`kill -9` 远端 tail**
+
+split=13，chat prompt（27 tok），生成 5 个 Token 后 tail 被杀：
+
+```
+[pp] fault=closed epoch=2 committed=5
+[pp] insufficient capacity for local degradation:
+     5851242496 bytes required, 3145728000 usable; committed prefix kept (5 tokens)
+[pp] json={"role":"head","error":"insufficient_capacity","fault":"closed",
+     "action":"fail-insufficient-capacity","prompt_tokens":27,"committed_tokens":5,
+     "required_bytes":5851242496,"usable_bytes":3145728000,"split":13}
+```
+
+退出码 **3**，无崩溃、无挂死；已提交前缀（`The ocean covers approximately`）保留在转录中并随结构化
+错误一起报告。
+
+### 5. 结论与边界
+
+- 双端 `ctest 15/15` 全绿（新增 `pp_fault_recovery`），macOS 15 个测试二进制全部 exit 0，Linux
+  `grep -c warning:` = 0。
+- 恢复语义是"重建 KV"而不是"续用 KV"：最坏情况重放 `prompt + committed` 个 Token；0.5B 实测 72 行
+  重放 + 全量加载合计 618 ms，远快于重新生成。
+- **已知边界**：Metal 作为 **tail** 仍不可用（`host_scratch_base_` 只在 `embedding_lookup` 中绑定，
+  tail 不走 embedding，导入激活直接报 `Invalid Metal split import args`）。这是 5C 之前就存在的实现缺口，
+  不在 5D 范围内；支持的头/尾组合仍是 Metal/CUDA head ↔ CUDA/CPU tail。
+- `--pp-allow-reconnect` 的双侧逻辑已实现（head 重连 + tail 重建监听），但本轮没有在真实链路做
+  "tail 重启后重连"演练，仅由单测覆盖 epoch/握手/重放约束。
