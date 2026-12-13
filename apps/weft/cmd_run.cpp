@@ -1,3 +1,5 @@
+#include "udf/core/chat_template.hpp"
+#include "udf/core/roofline.hpp"
 #include "weft_commands.hpp"
 #include "speculative_support.hpp"
 
@@ -36,6 +38,7 @@ struct RunCliOptions {
     std::string profile_path;
     std::string backend = "auto";
     bool chat_template = false;
+    bool interactive = false;
     bool tokenize_only = false;
     bool enable_cuda_graphs = true;
     std::uint32_t max_tokens = 128;
@@ -63,7 +66,8 @@ void print_run_usage(const char* argv0) {
               << "  --model <dir>         HuggingFace model directory (config.json, tokenizer.json, safetensors)\n"
               << "  --prompt <text>       Input prompt string\n"
               << "  --prompt-file <path>  Read prompt text from file\n"
-              << "  --chat                Wrap prompt in Qwen <|im_start|> chat template\n"
+              << "  --chat                Use the model's chat template (ChatML/Llama3/Mistral auto)\n"
+              << "  -i, --interactive     Multi-turn REPL keeping the KV cache alive\n"
               << "  --system <text>       System prompt when --chat is active\n"
               << "  --max-tokens <N>      Maximum tokens to generate (default: 128)\n"
               << "  --max-seq-len <N>     Maximum context KV capacity (default: 2048)\n"
@@ -94,6 +98,7 @@ bool parse_run_cli(int argc, char** argv, RunCliOptions& opts) {
         if (spec_arg > 0) continue;
         if (arg == "--help" || arg == "-h") { opts.show_help = true; return true; }
         if (arg == "--chat") { opts.chat_template = true; continue; }
+        if (arg == "-i" || arg == "--interactive") { opts.interactive = true; continue; }
         if (arg == "--tokenize-only") { opts.tokenize_only = true; continue; }
         if (arg == "--no-cuda-graph") { opts.enable_cuda_graphs = false; continue; }
         if (arg == "--model" && i + 1 < argc) { opts.model_dir = argv[++i]; continue; }
@@ -186,6 +191,171 @@ bool parse_run_cli(int argc, char** argv, RunCliOptions& opts) {
     return true;
 }
 
+// Multi-turn REPL. The KV cache is never rebuilt: each turn only feeds the new
+// turn tokens (system preamble once), so the reused prefix is exactly the number
+// of tokens already materialised in slot 0.
+int run_interactive_repl(udf::core::MvpEngine& engine, const udf::core::BpeTokenizer& tokenizer,
+                         udf::core::SamplingParams sampling, const RunCliOptions& opts,
+                         const char* prog_label, udf::core::ChatTemplateKind chat_kind) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](const Clock::time_point& t0) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+    auto is_stop = [&](std::int32_t tid) {
+        return (tokenizer.eos_token_id() >= 0 && tid == tokenizer.eos_token_id()) ||
+               (tokenizer.im_end_token_id() >= 0 && tid == tokenizer.im_end_token_id()) ||
+               (tokenizer.eot_token_id() >= 0 && tid == tokenizer.eot_token_id());
+    };
+
+    std::printf("[%s] interactive mode (%s template). Commands: /reset /stats /exit\n",
+                prog_label, udf::core::chat_template_name(chat_kind));
+
+    std::vector<std::int32_t> history;
+    std::uint32_t next_pos = 0;
+    std::uint32_t turn = 0;
+    std::uint64_t total_generated = 0;
+    double total_ms = 0.0;
+    bool have_system = false;
+
+    // The engine batch is capped by its scratchpad; long turns are chunked, with
+    // sampling only on the final chunk.
+    const std::uint32_t batch_capacity = engine.scratchpad_plan().max_tokens;
+    auto feed = [&](const std::vector<std::int32_t>& toks, std::int32_t& out_token) -> bool {
+        if (toks.empty()) return false;
+        if (next_pos + toks.size() > opts.max_seq_len) {
+            std::printf("[%s] context full at %u tokens; use /reset\n", prog_label, next_pos);
+            return false;
+        }
+        std::size_t off = 0;
+        while (off < toks.size()) {
+            const std::uint32_t n = static_cast<std::uint32_t>(
+                std::min<std::size_t>(batch_capacity, toks.size() - off));
+            const bool last_chunk = (off + n == toks.size());
+            std::vector<std::int32_t> positions(n);
+            std::vector<std::int32_t> slots(n, 0);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                positions[i] = static_cast<std::int32_t>(next_pos + i);
+            }
+            // Index is relative to this chunk's row count.
+            std::int32_t last = static_cast<std::int32_t>(n - 1);
+            std::int32_t slot = 0;
+            udf::core::StepBatchInput in{};
+            in.token_ids = toks.data() + off;
+            in.positions = positions.data();
+            in.token_seq_slots = slots.data();
+            in.num_tokens = n;
+            in.last_token_indices = &last;
+            in.active_seq_slots = &slot;
+            in.num_seqs = 1;
+            // Non-final chunks only need their KV rows. Sampling a discarded token
+            // greedily keeps the user's RNG stream untouched.
+            std::int32_t discard = 0;
+            udf::core::StepBatchOutput out{};
+            out.sampled_token_ids = last_chunk ? &out_token : &discard;
+            out.num_seqs = 1;
+            udf::core::SamplingParams chunk_sampling = sampling;
+            if (!last_chunk) chunk_sampling.temperature = 0.0f;
+            if (auto st = engine.step(in, chunk_sampling, out); !st.ok()) {
+                std::printf("[%s] step failed: %s\n", prog_label, st.message().c_str());
+                return false;
+            }
+            next_pos += n;
+            history.insert(history.end(), toks.begin() + static_cast<std::ptrdiff_t>(off),
+                           toks.begin() + static_cast<std::ptrdiff_t>(off + n));
+            off += n;
+        }
+        return true;
+    };
+
+    auto decode_turn = [&](std::int32_t first_token) -> std::uint32_t {
+        udf::core::BpeTokenizer::StreamingDecoder decoder(&tokenizer, true);
+        std::printf("assistant> ");
+        std::fflush(stdout);
+        std::uint32_t produced = 0;
+        std::int32_t tok = first_token;
+        while (produced < opts.max_tokens) {
+            if (is_stop(tok)) break;
+            std::printf("%s", decoder.push_token(tok).c_str());
+            std::fflush(stdout);
+            ++produced;
+            ++total_generated;
+            if (produced >= opts.max_tokens) break;
+            history.push_back(tok);
+            std::int32_t next = 0;
+            if (!feed({tok}, next)) break;
+            tok = next;
+        }
+        std::printf("%s\n", decoder.flush().c_str());
+        return produced;
+    };
+
+    std::string line;
+    while (true) {
+        std::printf("\n> ");
+        std::fflush(stdout);
+        if (!std::getline(std::cin, line)) break;
+        if (line.empty()) continue;
+        if (line == "/exit" || line == "/quit") break;
+        if (line == "/reset") {
+            engine.release_sequence(0);
+            history.clear();
+            next_pos = 0;
+            have_system = false;
+            turn = 0;
+            std::printf("[%s] session reset\n", prog_label);
+            continue;
+        }
+        if (line == "/stats") {
+            const double tps = total_ms > 0.0 ? static_cast<double>(total_generated) * 1000.0 / total_ms
+                                              : 0.0;
+            std::printf("[%s] turns=%u tokens=%llu avg_tok_s=%.2f context=%u\n", prog_label, turn,
+                        static_cast<unsigned long long>(total_generated), tps, next_pos);
+            continue;
+        }
+
+        const auto t_turn0 = Clock::now();
+        const std::uint32_t reused = next_pos;
+        std::string turn_text;
+        if (opts.chat_template) {
+            const bool mistral = chat_kind == udf::core::ChatTemplateKind::Mistral;
+            if (!have_system) {
+                if (mistral) {
+                    turn_text = "<s>[INST] " + opts.system_prompt + "\n\n" + line + " [/INST]";
+                } else {
+                    turn_text +=
+                        udf::core::render_chat_system_prefix(chat_kind, opts.system_prompt);
+                    turn_text += udf::core::render_chat_turn_suffix(chat_kind, "user", line, true);
+                }
+                have_system = true;
+            } else {
+                turn_text += udf::core::render_chat_turn_suffix(chat_kind, "user", line, false);
+            }
+            if (!mistral) turn_text += udf::core::render_chat_assistant_prefix(chat_kind);
+        } else {
+            turn_text = line;
+        }
+        auto enc = tokenizer.encode(turn_text, true);
+        if (!enc.ok() || enc.value().empty()) {
+            std::printf("[%s] failed to encode the turn\n", prog_label);
+            continue;
+        }
+        std::int32_t first = 0;
+        if (!feed(enc.value(), first)) continue;
+        const double ttft_ms = ms_since(t_turn0);
+        const auto t_decode0 = Clock::now();
+        const std::uint32_t produced = decode_turn(first);
+        const double turn_ms = ms_since(t_turn0);
+        const double decode_ms = ms_since(t_decode0);
+        total_ms += turn_ms;
+        ++turn;
+        const double tps = decode_ms > 0.0 ? static_cast<double>(produced) * 1000.0 / decode_ms : 0.0;
+        std::printf("\n[stats] ttft=%.1fms tok_s=%.2f generated=%u prefix_reused_tokens=%u "
+                    "context=%u\n",
+                    ttft_ms, tps, produced, reused, next_pos);
+    }
+    return 0;
+}
+
 } // namespace
 
 int cmd_run(int argc, char** argv, const char* prog_label) {
@@ -205,8 +375,8 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
             return 1;
         }
     }
-    if (opts.prompt.empty()) {
-        std::cerr << "Prompt must not be empty (pass --prompt or --prompt-file)\n";
+    if (opts.prompt.empty() && !opts.interactive) {
+        std::cerr << "Prompt must not be empty (pass --prompt, --prompt-file or --interactive)\n";
         return 1;
     }
 
@@ -225,15 +395,25 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         return 1;
     }
 
+    std::string cfg_json;
+    read_text_file(model_dir / "config.json", cfg_json);
+    const std::string model_type =
+        udf::core::extract_json_string_field(cfg_json, "model_type");
+    const auto chat_kind = udf::core::detect_chat_template(model_type, tok_cfg_json);
+    // The REPL renders each turn itself, so the one-shot prompt is unused there.
     const std::string effective_prompt =
-        opts.chat_template ? tokenizer.format_qwen_chat_prompt(opts.prompt, opts.system_prompt)
-                           : opts.prompt;
-    auto enc_res = tokenizer.encode(effective_prompt, true);
-    if (!enc_res.ok() || enc_res.value().empty()) {
-        std::cerr << "Failed to encode prompt\n";
-        return 1;
+        (opts.chat_template && !opts.interactive)
+            ? udf::core::render_chat_prompt(chat_kind, opts.prompt, opts.system_prompt)
+            : opts.prompt;
+    std::vector<std::int32_t> prompt_tokens;
+    if (!effective_prompt.empty()) {
+        auto enc_res = tokenizer.encode(effective_prompt, true);
+        if (!enc_res.ok() || enc_res.value().empty()) {
+            std::cerr << "Failed to encode prompt\n";
+            return 1;
+        }
+        prompt_tokens = std::move(enc_res.value());
     }
-    const std::vector<std::int32_t> prompt_tokens = std::move(enc_res.value());
 
     if (opts.tokenize_only) {
         std::cout << "{\"ids\":[";
@@ -453,6 +633,10 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
     sampling.seed = opts.seed;
     sampling.vocab_limit = static_cast<std::uint32_t>(tokenizer.vocab_id_limit());
 
+    if (opts.interactive) {
+        return run_interactive_repl(engine, tokenizer, sampling, opts, prog_label, chat_kind);
+    }
+
     std::vector<std::int32_t> history = prompt_tokens;
     history.reserve(prompt_len + opts.max_tokens);
     std::vector<std::int32_t> positions(prompt_len);
@@ -497,7 +681,8 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
 
     auto is_stop_token = [&](std::int32_t tid) {
         return (tokenizer.eos_token_id() >= 0 && tid == tokenizer.eos_token_id()) ||
-               (tokenizer.im_end_token_id() >= 0 && tid == tokenizer.im_end_token_id());
+               (tokenizer.im_end_token_id() >= 0 && tid == tokenizer.im_end_token_id()) ||
+               (tokenizer.eot_token_id() >= 0 && tid == tokenizer.eot_token_id());
     };
 
     udf::core::BpeTokenizer::StreamingDecoder decoder(&tokenizer, true);

@@ -6,6 +6,7 @@ add_library(weft_cli STATIC
     cmd_bench.cpp
     net_probe.cpp
     cmd_pp.cpp
+    cmd_recommend.cpp
 )
 
 find_package(Threads REQUIRED)

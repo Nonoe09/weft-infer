@@ -1,3 +1,5 @@
+#include "udf/core/chat_template.hpp"
+#include "udf/core/model_advisor.hpp"
 #include "weft_commands.hpp"
 #include "speculative_support.hpp"
 
@@ -311,7 +313,8 @@ struct ParsedOpenAiRequest {
     std::string error_msg;
 };
 
-bool parse_openai_request(std::string_view body, bool is_chat, ParsedOpenAiRequest& out) {
+bool parse_openai_request(std::string_view body, bool is_chat,
+                          udf::core::ChatTemplateKind chat_kind, ParsedOpenAiRequest& out) {
     out.is_chat = is_chat;
     std::size_t p = skip_ws(body, 0);
     if (p >= body.size() || body[p] != '{') {
@@ -444,16 +447,13 @@ bool parse_openai_request(std::string_view body, bool is_chat, ParsedOpenAiReque
             out.error_msg = "Missing or empty 'messages' array";
             return false;
         }
-        bool has_system = (!messages.empty() && messages[0].role == "system");
-        std::string chatml;
-        if (!has_system) {
-            chatml += "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n";
-        }
+        std::vector<udf::core::ChatMessage> rendered;
+        rendered.reserve(messages.size());
         for (const auto& m : messages) {
-            chatml += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+            rendered.push_back(udf::core::ChatMessage{m.role, m.content});
         }
-        chatml += "<|im_start|>assistant\n";
-        out.prompt_text = std::move(chatml);
+        out.prompt_text = udf::core::render_chat_prompt(chat_kind, rendered,
+                                                        "You are a helpful assistant.");
     } else {
         if (completion_prompt.empty()) {
             out.error_msg = "Missing or empty 'prompt'";
@@ -565,6 +565,8 @@ public:
 
     WeftServeHandler(const std::string& model_id,
                      const udf::core::BpeTokenizer& tokenizer,
+                     udf::core::ChatTemplateKind chat_kind,
+                     std::string profile_json,
                      udf::pal::IHttpServer* server,
                      HealthSnapshot& health,
                      udf::core::SpscRingBuffer<ServeInboundCmd, 256>& req_ring,
@@ -573,6 +575,8 @@ public:
                      std::mutex& engine_wake_mu,
                      std::condition_variable& engine_wake_cv)
         : model_id_(model_id),
+          chat_kind_(chat_kind),
+          profile_json_(std::move(profile_json)),
           tokenizer_(tokenizer),
           server_(server),
           health_(health),
@@ -638,6 +642,18 @@ public:
             return;
         }
 
+        if (req.method == "GET" && path == "/v1/system/recommend") {
+            const auto hw = udf::core::advisor_hardware_from_profile_json(profile_json_);
+            const auto report = udf::core::advise(hw);
+            server_->send_response_bytes(
+                req.conn_id,
+                make_http_json_response(200, "OK",
+                                        udf::core::advisor_report_to_json(report, false),
+                                        req.keep_alive),
+                !req.keep_alive);
+            return;
+        }
+
         const bool is_chat = (req.method == "POST" && path == "/v1/chat/completions");
         const bool is_cmpl = (req.method == "POST" && path == "/v1/completions");
         if (!is_chat && !is_cmpl) {
@@ -649,7 +665,7 @@ public:
         }
 
         ParsedOpenAiRequest parsed;
-        if (!parse_openai_request(req.body, is_chat, parsed)) {
+        if (!parse_openai_request(req.body, is_chat, chat_kind_, parsed)) {
             const std::string err =
                 "{\"error\":{\"message\":\"" + json_escape(parsed.error_msg) +
                 "\",\"type\":\"invalid_request_error\"}}";
@@ -923,6 +939,8 @@ private:
     }
 
     std::string model_id_;
+    udf::core::ChatTemplateKind chat_kind_ = udf::core::ChatTemplateKind::ChatML;
+    std::string profile_json_;
     const udf::core::BpeTokenizer& tokenizer_;
     udf::pal::IHttpServer* server_ = nullptr;
     HealthSnapshot& health_;
@@ -1221,8 +1239,13 @@ int cmd_serve(int argc, char** argv) {
     std::signal(SIGINT, weft_serve_sig_handler);
     std::signal(SIGTERM, weft_serve_sig_handler);
 
-    WeftServeHandler handler(model_id, tokenizer, http_server.get(), health, req_ring, ev_ring,
-                             payload_pool, wake_mu, wake_cv);
+    const auto chat_kind =
+        udf::core::detect_chat_template(loader.config().model_name, tok_cfg_json);
+    std::string serve_profile_json;
+    read_text_file(opts.profile_path, serve_profile_json);
+    WeftServeHandler handler(model_id, tokenizer, chat_kind, std::move(serve_profile_json),
+                             http_server.get(), health, req_ring, ev_ring, payload_pool, wake_mu,
+                             wake_cv);
     (void)http_server->run_loop(&handler);
 
     g_active_http_server = nullptr;

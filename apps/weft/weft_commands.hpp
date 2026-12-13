@@ -42,4 +42,7 @@ int cmd_bench(int argc, char** argv);
 /// Heterogeneous pipeline parallelism: `weft pp --role head|tail ...`.
 int cmd_pp(int argc, char** argv);
 
+/// Hardware-aware model shortlist: `weft recommend [--json] [--profile <json>]`.
+int cmd_recommend(int argc, char** argv);
+
 } // namespace weft
