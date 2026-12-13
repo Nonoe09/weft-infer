@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "serve/context_window.hpp"
 #include "serve/serve_options.hpp"
 #include "serve/serve_types.hpp"
 #include "speculative_support.hpp"
@@ -78,6 +79,8 @@ public:
     [[nodiscard]] const udf::core::BpeTokenizer& tokenizer() const { return *tokenizer_; }
     [[nodiscard]] const udf::core::FidelityState& fidelity() const { return fidelity_; }
     [[nodiscard]] HealthSnapshot& health() { return health_; }
+    /// Context window actually in effect (auto-selected unless the caller pinned one).
+    [[nodiscard]] const ContextWindowPlan& context() const { return context_; }
 
 private:
     void start_engine(udf::pal::IHttpServer* server);
@@ -98,6 +101,7 @@ private:
     std::unique_ptr<DraftRuntime> draft_;
 
     HealthSnapshot health_;
+    ContextWindowPlan context_;
     udf::core::SpscRingBuffer<ServeInboundCmd, 256> req_ring_;
     udf::core::SpscRingBuffer<ServeOutboundEv, 1024> ev_ring_;
     std::vector<InboundPayloadSlot> payload_pool_;

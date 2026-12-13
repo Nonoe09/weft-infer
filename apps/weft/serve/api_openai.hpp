@@ -4,6 +4,7 @@
 // Request parsing lives in protocol_openai.cpp; framing lives in sse_codec.cpp.
 
 #include <string>
+#include <vector>
 #include <string_view>
 
 #include "serve/stream_types.hpp"
@@ -22,22 +23,31 @@ namespace weft {
                                                  const UsageTotals& usage);
 
 /// `{"object":"list","data":[...]}` for `GET /v1/models`.
-[[nodiscard]] std::string openai_models_json(std::string_view model_id);
+[[nodiscard]] std::string openai_models_json(std::string_view model_id,
+                                             std::uint32_t context_length,
+                                             std::uint32_t max_model_len);
 
 /// Usage-only streaming chunk (`stream_options.include_usage`).
 [[nodiscard]] std::string openai_usage_chunk(const StreamIds& ids, const UsageTotals& usage);
 
 /// One function call split out of the model's textual output.
 struct ToolCall {
+    std::string id;              // empty = the emitter synthesises one
     std::string name;
     std::string arguments_json;  // raw JSON text of the arguments value
 };
 
-/// Extracts `name` and `arguments` from a call JSON block. False when unusable.
+/// Extracts `name` and `arguments` from the first call in `json`. False when unusable.
 [[nodiscard]] bool extract_tool_call(std::string_view json, ToolCall& out);
 
-/// One chunk carrying a complete `tool_calls` entry.
-[[nodiscard]] std::string openai_tool_call_chunk(const StreamIds& ids, const ToolCall& call);
+/// Extracts every call in `json`: `<tool_call>` blocks arrive concatenated, Mistral
+/// emits a JSON array, and some checkpoints emit back-to-back objects. Each call keeps
+/// its own name/arguments so parallel calls never overwrite one another.
+[[nodiscard]] std::size_t extract_tool_calls(std::string_view json, std::vector<ToolCall>& out);
+
+/// One chunk carrying a complete `tool_calls` entry at `index` (0, 1, ...).
+[[nodiscard]] std::string openai_tool_call_chunk(const StreamIds& ids, const ToolCall& call,
+                                                 std::size_t index);
 
 /// One chunk carrying `delta.reasoning_content`.
 [[nodiscard]] std::string openai_reasoning_chunk(const StreamIds& ids, std::string_view text);
@@ -47,7 +57,7 @@ struct ToolCall {
                                                     const char* finish_reason,
                                                     const UsageTotals& usage,
                                                     std::string_view reasoning,
-                                                    const ToolCall* call,
+                                                    const std::vector<ToolCall>* calls,
                                                     const char* extra_json = nullptr);
 
 }  // namespace weft

@@ -29,7 +29,11 @@ struct ServeCliOptions {
     bool enable_cuda_graphs = true;
     bool enable_radix_cache = true;
     std::uint32_t max_concurrency = 8;
-    std::uint32_t max_seq_len = 2048;
+    /// Requested context window. 0 (or `max_seq_len_set == false`) means "auto":
+    /// `plan_context_window` derives the largest safe window from the model's native
+    /// limit and the device KV budget.
+    std::uint32_t max_seq_len = 0;
+    bool max_seq_len_set = false;
     std::uint32_t prefill_chunk = 512;
     std::uint32_t threads = 0;
     std::uint64_t vram_budget_bytes = 0;
@@ -40,6 +44,9 @@ struct ServeCliOptions {
     std::uint32_t kv_sparse_topk = 64;
     std::uint32_t kv_tier0_blocks = 0;
     bool kv_tier0_blocks_set = false; // explicit cap forces Mode A/B tiering
+    /// Tiered KV (VRAM pin + RAM/SSD spill). Automatically disables the Radix
+    /// prefix cache, which would otherwise pin whole prefixes in Tier-0.
+    bool kv_tiered = false;
     bool show_help = false;
 };
 

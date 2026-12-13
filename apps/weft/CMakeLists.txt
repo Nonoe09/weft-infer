@@ -20,6 +20,9 @@ add_library(weft_cli STATIC
     serve/serve_options.cpp
     serve/server_app.cpp
     serve/model_runtime.cpp
+    serve/session_factory.cpp
+    serve/context_window.cpp
+    serve/tool_choice.cpp
     serve/model_supervisor.cpp
     serve/cluster_runtime.cpp
     serve/api_cluster.cpp

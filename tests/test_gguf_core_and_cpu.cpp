@@ -22,6 +22,7 @@
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/gguf_quant.hpp"
+#include "udf/core/reasoning_stream.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/pal/mapped_file.hpp"
 
@@ -261,6 +262,51 @@ std::vector<std::uint8_t> make_min_model(bool with_output, bool with_experts) {
                  {256, 256, 4}, gguf_test::f16_bytes(exps));
     }
     return b.build();
+}
+
+void test_unsupported_type_is_precise() {
+    // Community GGUFs sometimes mix in formats we do not decode (e.g. Q5_K, id 13).
+    // The loader must name the tensor and the ggml type so the Models panel can point
+    // at the exact weight instead of a generic "load failed".
+    gguf_test::Builder b(3);
+    b.kv_string("general.architecture", "qwen2");
+    b.kv_u32("qwen2.block_count", 1);
+    b.kv_u32("qwen2.embedding_length", 256);
+    b.kv_u32("qwen2.attention.head_count", 4);
+    b.kv_u32("qwen2.attention.head_count_kv", 2);
+    b.kv_u32("qwen2.feed_forward_length", 256);
+    b.tensor("token_embd.weight", static_cast<std::uint32_t>(GgmlType::Q5_K), {256, 2},
+             std::vector<std::uint8_t>(176 * 2, 0));
+    const auto bytes = b.build();
+    udf::core::GgufReader reader;
+    const auto st = reader.open(bytes.data(), bytes.size());
+    expect(!st.ok(), "Q5_K tensor is rejected");
+    const std::string msg = st.message();
+    expect(msg.find("token_embd.weight") != std::string::npos,
+           "unsupported type error names the tensor");
+    expect(msg.find("Q5_K") != std::string::npos,
+           "unsupported type error names the ggml type");
+    expect(msg.find("13") != std::string::npos,
+           "unsupported type error carries the ggml type id");
+}
+
+void test_think_split_matches_serve() {
+    // The serve handler drives one ReasoningStream for every backend, so a GGUF model
+    // that emits <think> blocks splits exactly like an AWQ one. Assert the splitter the
+    // GGUF path uses produces the same content/reasoning pair.
+    using namespace udf::core;
+    const std::string text = "Sure.<think>internal 2+2=4</think> The answer is 4.";
+    ReasoningStream stream;
+    stream.reset(ReasoningMarkers::ThinkTag);
+    std::string content, reasoning;
+    for (std::size_t i = 0; i < text.size(); i += 5) {
+        stream.push(std::string_view(text).substr(i, 5), content, reasoning);
+    }
+    stream.finish(content, reasoning);
+    expect(stream.saw_reasoning(), "think: reasoning detected");
+    expect(reasoning.find("internal 2+2=4") != std::string::npos, "think: body routed");
+    expect(content.find("<think>") == std::string::npos, "think: markers stripped");
+    expect(content.find("The answer is 4.") != std::string::npos, "think: answer kept");
 }
 
 void test_names_and_tied_embedding() {
@@ -918,6 +964,8 @@ void test_end_to_end() {
 int main() {
     test_reader_roundtrip();
     test_reader_rejects();
+    test_unsupported_type_is_precise();
+    test_think_split_matches_serve();
     test_names_and_tied_embedding();
     test_quant_kernels();
     test_embedded_tokenizer();

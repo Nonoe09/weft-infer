@@ -54,26 +54,24 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
         ar.reasoning_text += ar.scratch_b;
         if (!ar.scratch_a.empty()) emit_fragment(ar, ar.scratch_a);
     }
-    ToolCall call;
-    const ToolCall* call_ptr = nullptr;
+    std::vector<ToolCall> calls;
+    const std::vector<ToolCall>* calls_ptr = nullptr;
     if (ar.tools_enabled) {
         ar.scratch_a.clear();
         ar.scratch_c.clear();
         ar.tool_splitter.finish(ar.scratch_a, ar.scratch_c);
         ar.tool_args += ar.scratch_c;
         if (!ar.scratch_a.empty()) emit_fragment(ar, ar.scratch_a);
-        if (ar.tool_splitter.saw_call() && extract_tool_call(ar.tool_args, call)) {
-            call_ptr = &call;
+        if (ar.tool_splitter.saw_call()) {
+            (void)extract_tool_calls(ar.tool_args, calls);
         }
         // Fallback for checkpoints that answer with the bare JSON object instead of the
         // documented marker: only for the non-streaming body, where nothing was flushed.
-        if (!call_ptr && !ar.stream) {
+        if (calls.empty() && !ar.stream) {
             std::size_t begin = ar.full_text.find_first_not_of(" \n\r\t");
             if (begin != std::string::npos &&
                 (ar.full_text[begin] == '{' || ar.full_text[begin] == '[')) {
-                if (extract_tool_call(std::string_view(ar.full_text).substr(begin), call)) {
-                    call_ptr = &call;
-                }
+                (void)extract_tool_calls(std::string_view(ar.full_text).substr(begin), calls);
             }
         }
     }
@@ -92,7 +90,8 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
     if (ar.rt) ids.model = ar.rt->model_id();
     else if (!ar.model_id_text.empty()) ids.model = ar.model_id_text;
 
-    const char* reason = call_ptr ? "tool_calls" : protocol_reason(ar.proto, finish_reason);
+    if (!calls.empty()) calls_ptr = &calls;
+    const char* reason = calls_ptr ? "tool_calls" : protocol_reason(ar.proto, finish_reason);
     const std::uint64_t conn = ar.conn_id;
     const bool keep_alive = ar.keep_alive;
 
@@ -102,8 +101,11 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
         switch (ar.proto) {
             case ServeProtocol::OpenAiChat:
             case ServeProtocol::OpenAiCompletion:
-                if (call_ptr) {
-                    tail = sse_event(openai_tool_call_chunk(ids, *call_ptr));
+                if (calls_ptr) {
+                    tail.clear();
+                    for (std::size_t i = 0; i < calls_ptr->size(); ++i) {
+                        tail += sse_event(openai_tool_call_chunk(ids, (*calls_ptr)[i], i));
+                    }
                     tail += sse_event(
                         openai_stream_chunk(ids, "", false, "tool_calls", receipt.c_str()));
                 } else {
@@ -116,8 +118,8 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
                 tail += sse_done();
                 break;
             case ServeProtocol::AnthropicMessages:
-                tail = call_ptr ? anthropic_tool_stop(ids, *call_ptr, usage)
-                                : anthropic_stream_stop(ids, reason, usage.completion_tokens);
+                tail = calls_ptr ? anthropic_tool_stop(ids, calls_ptr->front(), usage)
+                                 : anthropic_stream_stop(ids, reason, usage.completion_tokens);
                 break;
             case ServeProtocol::Responses:
                 tail = responses_stream_stop(ids, ar.full_text, usage);
@@ -133,12 +135,12 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
             case ServeProtocol::OpenAiChat:
             case ServeProtocol::OpenAiCompletion:
                 body = openai_completion_body_ex(
-                    ids, call_ptr ? std::string_view{} : std::string_view(ar.full_text), reason,
-                    usage, ar.reasoning_text, call_ptr, receipt.c_str());
+                    ids, calls_ptr ? std::string_view{} : std::string_view(ar.full_text), reason,
+                    usage, ar.reasoning_text, calls_ptr, receipt.c_str());
                 break;
             case ServeProtocol::AnthropicMessages:
-                body = call_ptr
-                           ? anthropic_tool_body(ids, std::string_view{}, *call_ptr, usage)
+                body = calls_ptr
+                           ? anthropic_tool_body(ids, std::string_view{}, calls_ptr->front(), usage)
                            : anthropic_message_body(ids, ar.full_text, reason, usage);
                 break;
             case ServeProtocol::Responses:

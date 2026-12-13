@@ -39,8 +39,12 @@ export function Rail() {
           collapsed ? 'justify-center px-0' : 'px-3'
         }`}
       >
-        <span className="grid h-5 w-5 place-items-center">
-          <span className="block h-3.5 w-[3px] rounded-full bg-[var(--text-primary)]" />
+        {/* Compact `W` wordmark: two strokes meeting at a baseline vertex so the
+            56 px rail still reads as "weft" instead of a lone bar. */}
+        <span className="grid h-5 w-5 place-items-center" aria-hidden="true">
+          <svg viewBox="0 0 16 16" className="h-4 w-4" fill="none" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" stroke="currentColor">
+            <path d="M2 3.5 5 12.5 8 6.5 11 12.5 14 3.5" className="text-[var(--text-primary)]" />
+          </svg>
         </span>
         {!collapsed ? (
           <span className="text-[12px] font-medium tracking-[0.08em]">weft</span>

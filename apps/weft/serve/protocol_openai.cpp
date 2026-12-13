@@ -2,8 +2,10 @@
 
 #include <cstdlib>
 #include <sstream>
+#include <utility>
 
 #include "serve/json_util.hpp"
+#include "serve/tool_choice.hpp"
 
 namespace weft {
 
@@ -311,13 +313,7 @@ bool parse_openai_request(std::string_view body, bool is_chat,
                                 slice.find("true") != std::string_view::npos;
             p = end_v;
         } else if (key == "tool_choice" && p < body.size()) {
-            if (body[p] == '"') {
-                std::string choice;
-                (void)parse_json_string(body, p, choice);
-                out.tool_choice_none = (choice == "none");
-            } else {
-                p = skip_json_value(body, p);
-            }
+            if (!parse_tool_choice(body, p, out)) return false;
         } else if (key == "tools" && p < body.size() && body[p] == '[') {
             ++p;
             while (p < body.size()) {
@@ -431,6 +427,10 @@ bool parse_openai_request(std::string_view body, bool is_chat,
         }
     }
 
+    if (std::string choice_err; !validate_tool_choice(out, choice_err)) {
+        out.error_msg = std::move(choice_err);
+        return false;
+    }
     out.tools_requested = !out.tools.empty() && !out.tool_choice_none;
 
     if (!is_chat) {
@@ -452,7 +452,13 @@ bool parse_openai_request(std::string_view body, bool is_chat,
     std::string system_text;
     if (have_system) system_text = messages.front().content;
     if (out.tools_requested) {
-        const std::string preamble = build_tools_preamble(chat_kind, out.tools);
+        std::string preamble = build_tools_preamble(chat_kind, out.tools);
+        if (out.tool_choice == ParsedOpenAiRequest::ToolChoice::Required) {
+            preamble += "\nYou must call at least one of the tools above in this turn.\n";
+        } else if (out.tool_choice == ParsedOpenAiRequest::ToolChoice::Named) {
+            preamble += "\nCall the function \"" + out.tool_choice_name +
+                        "\" in this turn, with its arguments only.\n";
+        }
         system_text = system_text.empty() ? preamble : system_text + "\n\n" + preamble;
         have_system = true;
     }

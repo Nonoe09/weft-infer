@@ -20,7 +20,8 @@ void print_serve_usage(const char* argv0) {
               << "  --api-key <key>       Require Bearer/x-api-key on /v1/* (env: WEFT_API_KEY)\n"
               << "  --port <N>            Listen port (default: 8080)\n"
               << "  --max-concurrency <N> Max concurrent sequences 1..16 (default: 8)\n"
-              << "  --max-seq-len <N>     Max KV tokens per sequence (default: 2048)\n"
+              << "  --max-seq-len <N>     Max KV tokens per sequence (default: auto from VRAM)\n"
+              << "  --kv-tiered           Tier-0 VRAM pin + RAM/SSD spill KV (disables Radix)\n"
               << "  --prefill-chunk <N>   Interleaved chunk size (default: 512)\n"
               << "  --backend <mode>      auto | cpu | metal | cuda (default: auto)\n"
               << "  --profile <json>      Optional profile.json (auto-probes & caches if omitted)\n"
@@ -66,6 +67,11 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
         if (arg == "--max-seq-len" && i + 1 < argc) {
             opts.max_seq_len = std::max<std::uint32_t>(
                 64U, static_cast<std::uint32_t>(std::stoul(argv[++i])));
+            opts.max_seq_len_set = true;
+            continue;
+        }
+        if (arg == "--kv-tiered") {
+            opts.kv_tiered = true;
             continue;
         }
         if (arg == "--prefill-chunk" && i + 1 < argc) {

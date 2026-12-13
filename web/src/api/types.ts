@@ -81,6 +81,14 @@ export interface PerfPoint {
   tok_s: number
 }
 
+export interface ContextInfo {
+  max_seq_len: number
+  model_max_context: number
+  kv_tiered: boolean
+  kv_tier0_blocks: number
+  radix_enabled: boolean
+}
+
 export interface Telemetry {
   status: string
   backend: string
@@ -93,6 +101,7 @@ export interface Telemetry {
   device: DeviceInfo
   memory: MemoryInfo
   kv: KvInfo
+  context: ContextInfo
   radix: RadixInfo
   scheduler: SchedulerInfo
   perf: PerfInfo
@@ -165,6 +174,7 @@ export interface AdvisorReport {
 
 export interface Health {
   status: string
+  max_seq_len: number
   backend: string
   model: string
   vram_used_mb: number
@@ -286,6 +296,12 @@ export interface LoadRequest {
   vram_budget_mib?: number
   max_concurrency?: number
   kv_sparse_offload?: string
+  /** 0/absent = auto (server derives from the model limit and the KV budget). */
+  max_seq_len?: number
+  kv_tiered?: boolean
+  kv_tier0_blocks?: number
+  ram_kv_budget_mb?: number
+  kv_cache_dir?: string
 }
 
 export interface LoadResponse {

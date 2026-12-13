@@ -39,6 +39,9 @@ void WeftServeHandler::submit_cluster(const udf::pal::HttpRequest& req,
                    "invalid_request_error", req.keep_alive);
         return;
     }
+    if (reject_context_overflow(req, enc.value().size(), cluster->options().max_seq_len)) {
+        return;
+    }
 
     const std::uint64_t rid = next_req_id_++;
     ClusterRuntime::Job job;

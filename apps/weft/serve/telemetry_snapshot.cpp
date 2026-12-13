@@ -33,6 +33,10 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.kv_blocks_total = h.kv_blocks_total;
         t.kv_tiering_active = h.kv_tiering_active;
         t.kv_sparse_active = h.kv_sparse_active;
+        t.max_seq_len = h.max_seq_len;
+        t.model_max_context = h.model_max_context;
+        t.kv_tier0_blocks = h.kv_tier0_blocks;
+        t.radix_enabled = h.radix_enabled;
         t.kv_disk_read_bytes = h.kv_disk_read_bytes;
         t.kv_swaps_out = h.kv_swaps_out;
         t.kv_swaps_in = h.kv_swaps_in;

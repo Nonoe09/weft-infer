@@ -373,6 +373,41 @@ int main() {
         expect(has(status_of(after), "503"), "inference after unload answers 503");
     }
 
+    // 3b. Context window: an explicit max_seq_len is reported verbatim, and an
+    // over-long prompt is refused with 400 context_length_exceeded (never truncated).
+    {
+        const auto load =
+            http_post(port, "/v1/models/load", R"({"model_dir":"m1","max_seq_len":128})");
+        expect(has(status_of(load), "202"), "load with max_seq_len override accepted");
+        expect(wait_ready(port), "override load reaches ready");
+
+        const auto models = http_get(port, "/v1/models");
+        expect(has(body_of(models), "\"context_length\":128"),
+               "models reports the effective context_length");
+        expect(has(body_of(models), "\"max_model_len\":"),
+               "models reports the native max_model_len");
+        const auto telemetry = http_get(port, "/v1/system/telemetry");
+        expect(has(body_of(telemetry), "\"context\":{"), "telemetry has a context block");
+        expect(has(body_of(telemetry), "\"max_seq_len\":128"),
+               "telemetry reports the effective max_seq_len");
+
+        std::string long_prompt;
+        long_prompt.reserve(1024);
+        for (int i = 0; i < 400; ++i) long_prompt += "hello ";
+        const std::string overflow =
+            std::string(R"({"model":"m","messages":[{"role":"user","content":")") +
+            long_prompt + R"("}],"max_tokens":8})";
+        const auto too_long = http_post(port, "/v1/chat/completions", overflow);
+        expect(has(status_of(too_long), "400"), "over-long prompt answers 400");
+        expect(has(body_of(too_long), "context_length_exceeded"),
+               "over-long prompt names context_length_exceeded");
+        expect(has(body_of(too_long), "invalid_request_error"),
+               "over-long prompt reports invalid_request_error");
+
+        (void)http_post(port, "/v1/models/unload", "{}");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+
     // 4. One round trip per protocol on a freshly loaded model.
     {
         const auto load = http_post(port, "/v1/models/load", R"({"model_dir":"m1"})");
@@ -421,9 +456,60 @@ int main() {
         ids.request_id = 7;
         ids.created_ts = 11;
         ids.model = "m";
-        const auto chunk = weft::openai_tool_call_chunk(ids, call);
+        const auto chunk = weft::openai_tool_call_chunk(ids, call, 0);
         expect(has(chunk, "\"tool_calls\""), "tool chunk carries tool_calls");
         expect(has(chunk, "get_weather"), "tool chunk carries the name");
+
+        // Parallel calls: a Mistral-style array and back-to-back objects must both
+        // parse into distinct entries, and each rendered chunk needs its own index/id.
+        std::vector<weft::ToolCall> parallel;
+        expect(weft::extract_tool_calls(
+                   R"([{"name":"a","arguments":{"x":1}},{"name":"b","arguments":{"y":2}}])",
+                   parallel) == 2,
+               "array of tool calls parses into two");
+        expect(weft::extract_tool_calls(
+                   R"({"name":"c","arguments":{}}{"name":"d","arguments":{}})", parallel) == 2,
+               "back-to-back tool calls parse into two");
+        expect(parallel.size() == 4 && parallel[0].name == "a" && parallel[1].name == "b" &&
+                   parallel[2].name == "c" && parallel[3].name == "d",
+               "parallel tool call order preserved");
+        std::string first_chunk =
+            weft::openai_tool_call_chunk(ids, parallel[0], 0);
+        std::string second_chunk =
+            weft::openai_tool_call_chunk(ids, parallel[1], 1);
+        expect(has(first_chunk, "\"index\":0") && has(second_chunk, "\"index\":1"),
+               "streamed tool calls carry incrementing index");
+        expect(first_chunk.find("\"id\":\"call_7_0\"") != std::string::npos &&
+                   second_chunk.find("\"id\":\"call_7_1\"") != std::string::npos,
+               "streamed tool calls carry unique ids");
+    }
+
+    // 5b. tool_choice accepts none/auto/required/named and rejects everything else.
+    {
+        auto parse = [](const std::string& choice) {
+            weft::ParsedOpenAiRequest req;
+            const std::string body =
+                std::string(R"({"model":"m","messages":[{"role":"user","content":"hi"}],)")
+                + R"("tools":[{"type":"function","function":{"name":"f","parameters":{}}}],)"
+                + R"("tool_choice":)" + choice + "}";
+            const bool ok = weft::parse_openai_request(body, true,
+                                                       udf::core::ChatTemplateKind::ChatML, req);
+            return std::pair<bool, weft::ParsedOpenAiRequest>{ok, req};
+        };
+        expect(parse(R"("none")").second.tool_choice_none, "tool_choice none disables tools");
+        expect(parse(R"("auto")").second.tools_requested, "tool_choice auto keeps tools");
+        expect(parse(R"("required")").second.tool_choice ==
+                   weft::ParsedOpenAiRequest::ToolChoice::Required,
+               "tool_choice required accepted");
+        const auto named =
+            parse(R"({"type":"function","function":{"name":"f"}})");
+        expect(named.first && named.second.tool_choice ==
+                                   weft::ParsedOpenAiRequest::ToolChoice::Named &&
+                   named.second.tool_choice_name == "f",
+               "tool_choice named function accepted");
+        expect(!parse(R"("sometimes")").first, "invalid tool_choice rejected");
+        expect(!parse(R"({"type":"function","function":{"name":"missing"}})").first,
+               "tool_choice naming an undeclared function rejected");
     }
 
     // 6. Priority classes order admission deterministically and age one class.

@@ -50,6 +50,10 @@ struct ParsedOpenAiRequest {
     bool include_usage = false;
     /// Tool definitions from the request, and whether tool parsing should be active.
     std::vector<ParsedToolDef> tools;
+    /// `tool_choice` semantics: auto (default), none, required, or one named function.
+    enum class ToolChoice { Auto, None, Required, Named };
+    ToolChoice tool_choice = ToolChoice::Auto;
+    std::string tool_choice_name;
     bool tool_choice_none = false;
     std::string error_msg;
 };

@@ -63,6 +63,10 @@ struct HealthSnapshot {
     std::uint32_t kv_blocks_total = 0;
     bool kv_tiering_active = false;
     bool kv_sparse_active = false;
+    std::uint32_t max_seq_len = 0;
+    std::uint32_t model_max_context = 0;
+    std::uint32_t kv_tier0_blocks = 0;
+    bool radix_enabled = false;
     std::uint64_t kv_disk_read_bytes = 0;
     std::uint64_t kv_swaps_out = 0;
     std::uint64_t kv_swaps_in = 0;

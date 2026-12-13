@@ -85,6 +85,8 @@ std::string build_health_json(const SystemTelemetry& t) {
     out += ',';
     append_bool(out, "kv_tiering_active", t.kv_tiering_active);
     out += ',';
+    append_u64(out, "max_seq_len", t.max_seq_len);
+    out += ',';
     append_bool(out, "auth_required", t.auth_required);
     out += ',';
     append_kv(out, "cluster_mode", t.cluster_mode);
@@ -175,6 +177,18 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_num(out, "vram_budget_mb", t.vram_budget_mb, 1);
     out += ',';
     append_num(out, "active_step_mb", t.active_step_mb, 1);
+    out += '}';
+
+    out += ",\"context\":{";
+    append_u64(out, "max_seq_len", t.max_seq_len);
+    out += ',';
+    append_u64(out, "model_max_context", t.model_max_context);
+    out += ',';
+    append_bool(out, "kv_tiered", t.kv_tiering_active);
+    out += ',';
+    append_u64(out, "kv_tier0_blocks", t.kv_tier0_blocks);
+    out += ',';
+    append_bool(out, "radix_enabled", t.radix_enabled);
     out += '}';
 
     out += ",\"kv\":{";

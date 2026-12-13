@@ -31,6 +31,25 @@ void WeftServeHandler::send_error(std::uint64_t conn_id, int code, std::string_v
     send_json(conn_id, code, status_text, error_json(message, type), keep_alive);
 }
 
+bool WeftServeHandler::reject_context_overflow(const udf::pal::HttpRequest& req,
+                                               std::size_t prompt_tokens,
+                                               std::uint32_t limit) {
+    if (limit == 0 || prompt_tokens + 1U <= limit) return false;
+    std::string body = "{\"error\":{\"message\":\"prompt has ";
+    body += std::to_string(prompt_tokens);
+    body += " tokens but the served context window is ";
+    body += std::to_string(limit);
+    body += " (prompt + 1 generated token must fit); raise max_seq_len or shorten the "
+            "prompt\",\"type\":\"invalid_request_error\",\"code\":"
+            "\"context_length_exceeded\",\"param\":\"messages\",\"prompt_tokens\":";
+    body += std::to_string(prompt_tokens);
+    body += ",\"context_length\":";
+    body += std::to_string(limit);
+    body += "}}";
+    send_json(req.conn_id, 400, "Bad Request", body, req.keep_alive);
+    return true;
+}
+
 namespace {
 
 bool constant_time_equal(std::string_view a, std::string_view b) {
@@ -103,8 +122,16 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
     }
 
     if (req.method == "GET" && path == "/v1/models") {
+        std::uint32_t context_length = 0;
+        std::uint32_t max_model_len = 0;
+        if (auto rt = supervisor_.current()) {
+            context_length = rt->context().max_seq_len;
+            max_model_len = rt->context().model_max_context;
+        }
         send_json(req.conn_id, 200, "OK",
-                  openai_models_json(supervisor_.current_model_id()), req.keep_alive);
+                  openai_models_json(supervisor_.current_model_id(), context_length,
+                                     max_model_len),
+                  req.keep_alive);
         return;
     }
 
@@ -197,6 +224,7 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
                    "invalid_request_error", req.keep_alive);
         return;
     }
+    if (reject_context_overflow(req, enc.value().size(), rt->context().max_seq_len)) return;
 
     const std::int32_t slot = rt->acquire_payload_slot();
     if (slot < 0) {

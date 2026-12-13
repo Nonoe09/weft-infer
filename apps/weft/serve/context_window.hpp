@@ -1,0 +1,47 @@
+#pragma once
+
+// Chooses the context window a model is actually served with.
+//
+// `max_seq_len` used to be a hard-coded 2048, which wasted every long-context model
+// and silently throttled agent workloads. The plan below keeps an explicit request
+// (CLI flag or `POST /v1/models/load`) verbatim, and otherwise derives the largest
+// safe window from the model's native limit and the KV bytes the device can hold.
+
+#include <cstdint>
+#include <string>
+
+#include "udf/core/model_config.hpp"
+
+namespace weft {
+
+struct ContextWindowPlan {
+    /// Window the engine, scheduler, KV pool and protocol layer all use.
+    std::uint32_t max_seq_len = 2048;
+    /// Native ceiling from `max_position_embeddings` (never exceeded).
+    std::uint32_t model_max_context = 2048;
+    /// True when the value came from the budget heuristic rather than the caller.
+    bool auto_selected = false;
+    /// Tier-0 KV block cap actually handed to the session (0 = full residency).
+    std::uint32_t kv_tier0_blocks = 0;
+};
+
+/// Bytes of KV state per cached token: two tensors (K and V), every layer, FP16.
+[[nodiscard]] std::uint64_t kv_bytes_per_token(const udf::core::ModelConfig& cfg) noexcept;
+
+/// `requested` of 0 means "auto". `device_budget_bytes` is the safe VRAM / unified
+/// wired limit (0 when unknown); `weight_bytes` is the resident weight footprint.
+/// With `tiered` the overflow spills to RAM/SSD, so the RAM budget may extend the
+/// window as well.
+/// Default Tier-2 directory used when tiered KV is enabled without an explicit
+/// `kv_cache_dir`: `$XDG_CACHE_HOME/weft/kv` or `~/.cache/weft/kv`.
+[[nodiscard]] std::string default_kv_cache_dir();
+
+[[nodiscard]] ContextWindowPlan plan_context_window(const udf::core::ModelConfig& cfg,
+                                                    std::uint32_t requested,
+                                                    std::uint64_t device_budget_bytes,
+                                                    std::uint64_t weight_bytes,
+                                                    bool tiered,
+                                                    std::uint64_t ram_kv_budget_bytes,
+                                                    std::uint32_t max_seqs);
+
+}  // namespace weft

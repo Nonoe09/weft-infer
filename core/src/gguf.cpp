@@ -394,9 +394,12 @@ Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
         }
         info.type = static_cast<GgmlType>(type_raw);
         if (!ggml_type_supported(info.type)) {
-            return Status::NotSupported(std::string("GGUF tensor '") + info.name + "' uses " +
-                                        ggml_type_name(info.type) +
-                                        ", which this build does not support");
+            // Name both the tensor and the ggml type id so the Models panel can point
+            // at exactly which weight needs re-converting instead of a generic failure.
+            return Status::NotSupported(
+                "GGUF tensor '" + info.name + "' uses " + ggml_type_name(info.type) +
+                " (ggml type " + std::to_string(type_raw) + "), which this build does not " +
+                "support; supported types are F32/F16/BF16/Q4_0/Q5_0/Q8_0/Q4_K/Q6_K");
         }
         const std::uint64_t block_elems = ggml_type_block_elems(info.type);
         const std::uint64_t block_bytes = ggml_type_block_bytes(info.type);

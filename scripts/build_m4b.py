@@ -103,6 +103,9 @@ WEFT_CLI_SOURCES = [
     "serve/serve_options.cpp",
     "serve/server_app.cpp",
     "serve/model_runtime.cpp",
+    "serve/session_factory.cpp",
+    "serve/context_window.cpp",
+    "serve/tool_choice.cpp",
     "serve/model_supervisor.cpp",
     "serve/cluster_runtime.cpp",
     "serve/api_cluster.cpp",
@@ -168,11 +171,60 @@ def obj_name(source: pathlib.Path) -> str:
     return rel.replace("/", "_").replace(".", "_") + ".o"
 
 
+def dep_file(target: pathlib.Path) -> pathlib.Path:
+    return target.with_suffix(target.suffix + ".d")
+
+
+def newest_dependency(target: pathlib.Path) -> float:
+    """Newest mtime among every header/source the object actually included.
+
+    `-MMD` emits one makefile rule per object listing the transitive include set, so
+    editing any public header invalidates exactly the objects that consumed it. Without
+    this, a layout change in a shared `.hpp` left stale objects behind and the linked
+    binary disagreed about struct sizes (SIGBUS or `mutex lock failed` at runtime).
+    """
+    path = dep_file(target)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return 0.0
+    newest = 0.0
+    # `-MMD` writes the object rule plus one empty phony rule per header, so walk
+    # every rule and ignore the left-hand targets (they end with ':') instead of
+    # treating the whole file as a single dependency list.
+    for line in text.replace("\\\n", " ").splitlines():
+        if ":" not in line:
+            continue
+        _left, right = line.split(":", 1)
+        for token in right.split():
+            if not token or token.endswith(":"):
+                continue
+            try:
+                newest = max(newest, pathlib.Path(token).stat().st_mtime)
+            except FileNotFoundError:
+                # A removed header must force a rebuild, not a silent skip.
+                return float("inf")
+    return newest
+
+
+def is_current(source: pathlib.Path, target: pathlib.Path) -> bool:
+    if not target.exists():
+        return False
+    built = target.stat().st_mtime
+    if built < source.stat().st_mtime:
+        return False
+    deps = newest_dependency(target)
+    if deps == float("inf"):
+        return False
+    return built >= deps
+
+
 def compile_one(source: pathlib.Path, extra: list[str]) -> pathlib.Path:
     target = OUT / obj_name(source)
-    if target.exists() and target.stat().st_mtime >= source.stat().st_mtime:
+    if is_current(source, target):
         return target
-    cmd = [CXX, *CXXFLAGS, *extra, "-c", str(source), "-o", str(target)]
+    cmd = [CXX, *CXXFLAGS, *extra, "-MMD", "-MF", str(dep_file(target)),
+           "-c", str(source), "-o", str(target)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise SystemExit(f"compile failed: {source}\n{result.stderr}")

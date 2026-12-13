@@ -5,12 +5,17 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <optional>
 
 namespace weft {
+
+std::string resolve_or_auto_profile_uncached(bool verbose);
 
 bool read_text_file(const std::filesystem::path& path, std::string& out) {
     std::ifstream ifs(path, std::ios::binary);
@@ -73,6 +78,10 @@ std::string default_cache_profile_path() {
     }
     return "weft_profile.json";
 #else
+    if (const char* weft_cache = std::getenv("WEFT_PROFILE_CACHE_DIR");
+        weft_cache && weft_cache[0] != '\0') {
+        return (std::filesystem::path(weft_cache) / "profile.json").string();
+    }
     if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
         return (std::filesystem::path(xdg) / "weft" / "profile.json").string();
     }
@@ -120,6 +129,36 @@ std::string resolve_or_auto_profile(const std::string& explicit_path, bool verbo
     if (!explicit_path.empty()) {
         return explicit_path;
     }
+    // Cold-start cost is dominated by a full hardware probe, and a single serve
+    // process asks several times (tail stage, head stage, supervisor). Cache the
+    // answer for the life of the process so the probe runs at most once — and make
+    // concurrent callers *wait* for the first probe instead of each benchmarking the
+    // GPU/CPU at the same time, which used to starve the tail handshake on a busy
+    // 102 and left two writers racing the same cache file.
+    static std::mutex memo_mu;
+    static std::condition_variable memo_cv;
+    static std::optional<std::string> memo;
+    static bool probing = false;
+    std::unique_lock<std::mutex> lk(memo_mu);
+    if (memo) {
+        return *memo;
+    }
+    if (probing) {
+        memo_cv.wait(lk, [] { return !probing; });
+        return memo.value_or(std::string());
+    }
+    probing = true;
+    lk.unlock();
+    std::string resolved = resolve_or_auto_profile_uncached(verbose);
+    lk.lock();
+    memo = resolved;
+    probing = false;
+    lk.unlock();
+    memo_cv.notify_all();
+    return resolved;
+}
+
+std::string resolve_or_auto_profile_uncached(bool verbose) {
     if (const char* we = std::getenv("WEFT_PROFILE_PATH"); we && we[0] != '\0') {
         std::string txt;
         if (read_text_file(we, txt)) {

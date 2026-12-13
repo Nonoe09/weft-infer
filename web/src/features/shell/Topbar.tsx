@@ -49,6 +49,28 @@ export function Topbar() {
     : auth.hasKey && !auth.rejected
       ? 'API key stored and accepted — click to change or clear it'
       : 'This server requires an API key on /v1/* — click to enter it'
+  const ctx = data?.context
+  const ctxBadge =
+    ctx && ctx.max_seq_len > 0 ? (
+      <span className="flex flex-none items-center gap-1">
+        <Badge
+          tone="neutral"
+          className="normal-case"
+          title={`Model native limit ${ctx.model_max_context} tokens`}
+        >
+          {`${Math.max(1, Math.round(ctx.max_seq_len / 1024))}K ctx`}
+        </Badge>
+        {ctx.kv_tiered ? (
+          <Badge
+            tone="approx"
+            className="normal-case"
+            title="Tier-0 VRAM pin with RAM/SSD spill; Radix prefix cache off"
+          >
+            tiered KV
+          </Badge>
+        ) : null}
+      </span>
+    ) : null
   const meshBadge =
     cluster && cluster.mode !== 'single_node' ? (
       <button
@@ -88,7 +110,33 @@ export function Topbar() {
       ) : null}
 
       {meshBadge ? <div className="hidden flex-none sm:block">{meshBadge}</div> : null}
+      {ctxBadge ? <div className="hidden flex-none sm:block">{ctxBadge}</div> : null}
       <div className="flex-1" />
+
+      {/* Narrow/medium widths keep a compact VRAM + tok/s capsule instead of a
+          large empty gap; the full block takes over at lg. */}
+      <div
+        className="flex flex-none items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 sm:hidden"
+        title="VRAM used / budget and current decode speed"
+      >
+        <span className="tnum text-[10px] text-[var(--text-secondary)]">{fmtMb(used)}</span>
+        <span className="text-[9px] text-[var(--text-tertiary)]">·</span>
+        <span className="tnum text-[10px] text-[var(--text-secondary)]">
+          {data && data.perf.tok_s > 0 ? `${fmtNum(data.perf.tok_s)} tok/s` : '—'}
+        </span>
+      </div>
+      <div
+        className="hidden flex-none items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 sm:flex lg:hidden"
+        title="VRAM used / budget and current decode speed"
+      >
+        <span className="tnum text-[10px] text-[var(--text-secondary)]">
+          {fmtMb(used)} / {fmtMb(budget)}
+        </span>
+        <span className="text-[9px] text-[var(--text-tertiary)]">·</span>
+        <span className="tnum text-[10px] text-[var(--text-secondary)]">
+          {data && data.perf.tok_s > 0 ? `${fmtNum(data.perf.tok_s)} tok/s` : '—'}
+        </span>
+      </div>
 
       <div className="hidden items-center gap-2 lg:flex" title="Unified VRAM arena">
         <span className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">VRAM</span>

@@ -90,6 +90,50 @@ NumberField extract_number_field(std::string_view body, std::string_view wanted)
     return out;
 }
 
+struct BoolField {
+    bool present = false;
+    bool value = false;
+};
+
+/// Reads one boolean field (`true` / `false` / `"true"` / `"false"`).
+BoolField extract_bool_field(std::string_view body, std::string_view wanted) {
+    BoolField out;
+    std::size_t p = skip_ws(body, 0);
+    if (p >= body.size() || body[p] != '{') return out;
+    ++p;
+    while (p < body.size()) {
+        p = skip_ws(body, p);
+        if (p >= body.size() || body[p] == '}') break;
+        if (body[p] == ',') {
+            ++p;
+            continue;
+        }
+        std::string key;
+        if (!parse_json_string(body, p, key)) break;
+        p = skip_ws(body, p);
+        if (p >= body.size() || body[p] != ':') break;
+        p = skip_ws(body, p + 1);
+        const std::size_t end = skip_json_value(body, p);
+        if (key == wanted) {
+            std::string text(body.substr(p, end - p));
+            text.erase(std::remove_if(text.begin(), text.end(), [](char c) {
+                           return c == '"' || std::isspace(static_cast<unsigned char>(c)) != 0;
+                       }),
+                       text.end());
+            if (text == "true" || text == "1") {
+                out.present = true;
+                out.value = true;
+            } else if (text == "false" || text == "0") {
+                out.present = true;
+                out.value = false;
+            }
+            return out;
+        }
+        p = end;
+    }
+    return out;
+}
+
 ControlResult bad_request(std::string message) {
     ControlResult r;
     r.handled = true;
@@ -349,6 +393,32 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         if (const auto conc = extract_number_field(req.body, "max_concurrency"); conc.present) {
             overrides.max_concurrency = static_cast<std::uint32_t>(
                 std::clamp<std::uint64_t>(conc.value, 1U, 16U));
+            overridden = true;
+        }
+        if (const auto seq = extract_number_field(req.body, "max_seq_len"); seq.present) {
+            if (seq.value < 64 || seq.value > (1ULL << 20)) {
+                return bad_request("max_seq_len must be between 64 and 1048576");
+            }
+            overrides.max_seq_len = static_cast<std::uint32_t>(seq.value);
+            overrides.max_seq_len_set = true;
+            overridden = true;
+        }
+        if (const auto tiered = extract_bool_field(req.body, "kv_tiered"); tiered.present) {
+            overrides.kv_tiered = tiered.value;
+            overridden = true;
+        }
+        if (const auto blocks = extract_number_field(req.body, "kv_tier0_blocks"); blocks.present) {
+            overrides.kv_tier0_blocks = static_cast<std::uint32_t>(blocks.value);
+            overrides.kv_tier0_blocks_set = true;
+            overridden = true;
+        }
+        if (const auto ram = extract_number_field(req.body, "ram_kv_budget_mb"); ram.present) {
+            overrides.ram_kv_budget_bytes = ram.value * 1024ULL * 1024ULL;
+            overridden = true;
+        }
+        const std::string kv_dir = extract_string_field(req.body, {"kv_cache_dir"});
+        if (!kv_dir.empty()) {
+            overrides.kv_cache_dir = kv_dir;
             overridden = true;
         }
         const std::string sparse = extract_string_field(req.body, {"kv_sparse_offload"});

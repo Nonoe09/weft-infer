@@ -33,13 +33,22 @@
     background: color-mix(in srgb, var(--chart-1) 30%, transparent);
   }
   :focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 2px;
+    outline: 1.5px solid var(--focus-ring);
+    outline-offset: 1px;
     border-radius: 3px;
   }
-  button:focus:not(:focus-visible),
-  a:focus:not(:focus-visible) {
+  /* Mouse clicks must never leave a focus ring behind: only keyboard focus
+     (:focus-visible) paints, and any UA ring is cleared otherwise. */
+  :focus:not(:focus-visible) {
     outline: none;
+    box-shadow: none;
+  }
+  button:focus:not(:focus-visible),
+  a:focus:not(:focus-visible),
+  select:focus:not(:focus-visible),
+  [role='button']:focus:not(:focus-visible) {
+    outline: none;
+    box-shadow: none;
   }
   button,
   input,

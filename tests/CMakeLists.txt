@@ -14,20 +14,38 @@ function(udf_configure_test target_name)
     udf_apply_strict_warnings(${target_name})
 endfunction()
 
+# Every test that resolves a hardware profile must not share the user's profile
+# cache: the CPU-only and CUDA builds probe different device sets, so they would
+# alternately invalidate each other's file and pay a full hardware re-probe on
+# each cold start (the flake behind `serve_cluster_pp` timeouts). Giving each
+# build directory its own cache makes the probe run once and stay warm.
+function(udf_isolation_env out_var)
+    set(cache_dir "${CMAKE_BINARY_DIR}/test-profile-cache")
+    set(${out_var}
+        "XDG_CACHE_HOME=${cache_dir};WEFT_PROFILE_CACHE_DIR=${cache_dir}/weft"
+        PARENT_SCOPE)
+endfunction()
+
+function(udf_add_test test_name target_name)
+    add_test(NAME ${test_name} COMMAND ${target_name})
+    udf_isolation_env(isolation_env)
+    set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "${isolation_env}")
+endfunction()
+
 add_executable(test_core_schema_roofline
     test_core_schema_roofline.cpp
 )
 target_link_libraries(test_core_schema_roofline PRIVATE udf::core)
 target_compile_definitions(test_core_schema_roofline PRIVATE UDF_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 udf_configure_test(test_core_schema_roofline)
-add_test(NAME core_schema_roofline COMMAND test_core_schema_roofline)
+udf_add_test(core_schema_roofline test_core_schema_roofline)
 
 add_executable(test_pal_and_cpu_probe
     test_pal_and_cpu_probe.cpp
 )
 target_link_libraries(test_pal_and_cpu_probe PRIVATE udf::core udf::pal udf::backends)
 udf_configure_test(test_pal_and_cpu_probe)
-add_test(NAME pal_and_cpu_probe COMMAND test_pal_and_cpu_probe)
+udf_add_test(pal_and_cpu_probe test_pal_and_cpu_probe)
 
 add_executable(test_mvp_engine
     test_mvp_engine.cpp
@@ -35,14 +53,14 @@ add_executable(test_mvp_engine
 target_link_libraries(test_mvp_engine PRIVATE udf::core udf::pal udf::backends)
 udf_configure_test(test_mvp_engine)
 udf_allow_malloc_new_delete_hooks(test_mvp_engine)
-add_test(NAME mvp_engine COMMAND test_mvp_engine)
+udf_add_test(mvp_engine test_mvp_engine)
 
 add_executable(test_hf_loader_and_tokenizer
     test_hf_loader_and_tokenizer.cpp
 )
 target_link_libraries(test_hf_loader_and_tokenizer PRIVATE udf::core udf::pal udf::backends)
 udf_configure_test(test_hf_loader_and_tokenizer)
-add_test(NAME hf_loader_and_tokenizer COMMAND test_hf_loader_and_tokenizer)
+udf_add_test(hf_loader_and_tokenizer test_hf_loader_and_tokenizer)
 
 add_executable(test_metal_execution
     test_metal_execution.cpp
@@ -50,7 +68,7 @@ add_executable(test_metal_execution
 target_link_libraries(test_metal_execution PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_metal_execution)
 udf_allow_malloc_new_delete_hooks(test_metal_execution)
-add_test(NAME metal_execution COMMAND test_metal_execution)
+udf_add_test(metal_execution test_metal_execution)
 
 add_executable(test_cuda_execution
     test_cuda_execution.cpp
@@ -58,14 +76,14 @@ add_executable(test_cuda_execution
 target_link_libraries(test_cuda_execution PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_cuda_execution)
 udf_allow_malloc_new_delete_hooks(test_cuda_execution)
-add_test(NAME cuda_execution COMMAND test_cuda_execution)
+udf_add_test(cuda_execution test_cuda_execution)
 
 add_executable(test_vram_arena
     test_vram_arena.cpp
 )
 target_link_libraries(test_vram_arena PRIVATE udf::core ${CMAKE_DL_LIBS})
 udf_configure_test(test_vram_arena)
-add_test(NAME vram_arena COMMAND test_vram_arena)
+udf_add_test(vram_arena test_vram_arena)
 
 add_executable(test_hetero_dual_track
     test_hetero_dual_track.cpp
@@ -73,7 +91,7 @@ add_executable(test_hetero_dual_track
 target_link_libraries(test_hetero_dual_track PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_hetero_dual_track)
 udf_allow_malloc_new_delete_hooks(test_hetero_dual_track)
-add_test(NAME hetero_dual_track COMMAND test_hetero_dual_track)
+udf_add_test(hetero_dual_track test_hetero_dual_track)
 
 add_executable(test_kv_tiering
     test_kv_tiering.cpp
@@ -81,7 +99,7 @@ add_executable(test_kv_tiering
 target_link_libraries(test_kv_tiering PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_kv_tiering)
 udf_allow_malloc_new_delete_hooks(test_kv_tiering)
-add_test(NAME kv_tiering COMMAND test_kv_tiering)
+udf_add_test(kv_tiering test_kv_tiering)
 
 add_executable(test_serve_and_radix
     test_serve_and_radix.cpp
@@ -89,7 +107,7 @@ add_executable(test_serve_and_radix
 target_link_libraries(test_serve_and_radix PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_serve_and_radix)
 udf_allow_malloc_new_delete_hooks(test_serve_and_radix)
-add_test(NAME serve_and_radix COMMAND test_serve_and_radix)
+udf_add_test(serve_and_radix test_serve_and_radix)
 
 add_executable(test_speculative_decoding
     test_speculative_decoding.cpp
@@ -97,7 +115,7 @@ add_executable(test_speculative_decoding
 target_link_libraries(test_speculative_decoding PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_speculative_decoding)
 udf_allow_malloc_new_delete_hooks(test_speculative_decoding)
-add_test(NAME speculative_decoding COMMAND test_speculative_decoding)
+udf_add_test(speculative_decoding test_speculative_decoding)
 
 # v0.1 Phase A: Llama/Mistral/Mixtral parsing, chat templates and the advisor.
 # RFC-007 platform contract: streaming parsers, fidelity and priority policy.
@@ -106,7 +124,7 @@ add_executable(test_platform_contract
 )
 target_link_libraries(test_platform_contract PRIVATE udf::core)
 udf_configure_test(test_platform_contract)
-add_test(NAME platform_contract COMMAND test_platform_contract)
+udf_add_test(platform_contract test_platform_contract)
 
 # Phase B: the embedded dashboard and the system JSON APIs it consumes.
 add_executable(test_serve_ui_and_system_api
@@ -115,14 +133,14 @@ add_executable(test_serve_ui_and_system_api
 target_link_libraries(test_serve_ui_and_system_api PRIVATE weft_cli udf::core udf::pal ${CMAKE_DL_LIBS})
 target_compile_definitions(test_serve_ui_and_system_api PRIVATE UDF_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 udf_configure_test(test_serve_ui_and_system_api)
-add_test(NAME serve_ui_and_system_api COMMAND test_serve_ui_and_system_api)
+udf_add_test(serve_ui_and_system_api test_serve_ui_and_system_api)
 
 add_executable(test_model_advisor_and_templates
     test_model_advisor_and_templates.cpp
 )
 target_link_libraries(test_model_advisor_and_templates PRIVATE udf::core udf::pal udf::backends)
 udf_configure_test(test_model_advisor_and_templates)
-add_test(NAME model_advisor_and_templates COMMAND test_model_advisor_and_templates)
+udf_add_test(model_advisor_and_templates test_model_advisor_and_templates)
 
 add_executable(test_pp_fault_recovery
     test_pp_fault_recovery.cpp
@@ -130,14 +148,14 @@ add_executable(test_pp_fault_recovery
 target_link_libraries(test_pp_fault_recovery PRIVATE udf::core udf::pal udf::backends)
 udf_configure_test(test_pp_fault_recovery)
 udf_allow_malloc_new_delete_hooks(test_pp_fault_recovery)
-add_test(NAME pp_fault_recovery COMMAND test_pp_fault_recovery)
+udf_add_test(pp_fault_recovery test_pp_fault_recovery)
 
 add_executable(test_cluster_transport
     test_cluster_transport.cpp
 )
 target_link_libraries(test_cluster_transport PRIVATE udf::core udf::pal ${CMAKE_DL_LIBS})
 udf_configure_test(test_cluster_transport)
-add_test(NAME cluster_transport COMMAND test_cluster_transport)
+udf_add_test(cluster_transport test_cluster_transport)
 
 # 5B-1 step 4: layer slicing, 2-node planner oracle and a sealed-frame Head/Tail
 # loopback that must match the single-node model with zero step allocations.
@@ -147,12 +165,14 @@ add_executable(test_pp_stage_execution
 target_link_libraries(test_pp_stage_execution PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_pp_stage_execution)
 udf_allow_malloc_new_delete_hooks(test_pp_stage_execution)
-add_test(NAME pp_stage_execution COMMAND test_pp_stage_execution)
+udf_add_test(pp_stage_execution test_pp_stage_execution)
 
 # Loopback integration check for the authenticated calibration CLI: one process
 # plays both endpoints and must complete the PSK handshake plus both directions.
 add_test(NAME cluster_net_selftest
          COMMAND $<TARGET_FILE:weft> profile --net-selftest --psk ctest-psk)
+udf_isolation_env(net_selftest_env)
+set_tests_properties(cluster_net_selftest PROPERTIES ENVIRONMENT "${net_selftest_env}")
 
 # A4/A5: serve control plane (empty start, traversal guard, hot swap) and the three
 # wire protocols, exercised over a real loopback server with a synthetic checkpoint.
@@ -161,7 +181,7 @@ add_executable(test_serve_control_and_protocols
 )
 target_link_libraries(test_serve_control_and_protocols PRIVATE weft_cli udf::core udf::pal udf::backends)
 udf_configure_test(test_serve_control_and_protocols)
-add_test(NAME serve_control_and_protocols COMMAND test_serve_control_and_protocols)
+udf_add_test(serve_control_and_protocols test_serve_control_and_protocols)
 
 # Sprint 2A: elastic pipeline parallel through `weft serve` -- async connect, live
 # topology, real socket generation, a tail that dies mid-stream and the degraded
@@ -171,7 +191,7 @@ add_executable(test_serve_cluster_pp
 )
 target_link_libraries(test_serve_cluster_pp PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_serve_cluster_pp)
-add_test(NAME serve_cluster_pp COMMAND test_serve_cluster_pp)
+udf_add_test(serve_cluster_pp test_serve_cluster_pp)
 
 # Checkpoint 3A: GGUF v2/v3 reader, Q4_0/Q8_0/Q4_K/Q6_K reference kernels,
 # embedded tokenizer and a CPU end-to-end single-file GGUF run.
@@ -181,7 +201,7 @@ add_executable(test_gguf_core_and_cpu
 target_link_libraries(test_gguf_core_and_cpu PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_gguf_core_and_cpu)
 udf_allow_malloc_new_delete_hooks(test_gguf_core_and_cpu)
-add_test(NAME gguf_core_and_cpu COMMAND test_gguf_core_and_cpu)
+udf_add_test(gguf_core_and_cpu test_gguf_core_and_cpu)
 
 # Checkpoint 3B: Metal/CUDA GGUF kernels vs the CPU reference, plus a real
 # loopback weft serve .gguf scan/load/unload integration run.
@@ -190,4 +210,4 @@ add_executable(test_gguf_gpu_and_serve
 )
 target_link_libraries(test_gguf_gpu_and_serve PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_gguf_gpu_and_serve)
-add_test(NAME gguf_gpu_and_serve COMMAND test_gguf_gpu_and_serve)
+udf_add_test(gguf_gpu_and_serve test_gguf_gpu_and_serve)

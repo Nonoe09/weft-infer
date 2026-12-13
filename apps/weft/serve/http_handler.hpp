@@ -111,6 +111,10 @@ private:
                    const std::string& body, bool keep_alive);
     void send_error(std::uint64_t conn_id, int code, std::string_view status_text,
                     std::string_view message, const char* type, bool keep_alive);
+    /// Rejects a prompt that cannot fit the served window with `400
+    /// context_length_exceeded`. Returns true when the request was answered.
+    bool reject_context_overflow(const udf::pal::HttpRequest& req, std::size_t prompt_tokens,
+                                 std::uint32_t limit);
     [[nodiscard]] std::string stream_headers(const LoadedModelRuntime& rt,
                                              std::uint8_t priority) const;
     [[nodiscard]] std::string stream_headers_cluster(const std::string& mode, std::uint32_t epoch,
