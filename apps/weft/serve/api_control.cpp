@@ -1,12 +1,18 @@
 #include "serve/api_control.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <sstream>
 #include <system_error>
 #include <vector>
 
 #include "serve/json_util.hpp"
+#include "udf/core/chat_template.hpp"
 #include "serve/model_supervisor.hpp"
 #include "serve/sse_codec.hpp"
 
@@ -43,6 +49,45 @@ std::string extract_string_field(std::string_view body, std::initializer_list<co
     return found;
 }
 
+struct NumberField {
+    bool present = false;
+    std::uint64_t value = 0;
+};
+
+/// Reads one numeric field out of a flat JSON object (absent or non-numeric => not set).
+NumberField extract_number_field(std::string_view body, std::string_view wanted) {
+    NumberField out;
+    std::size_t p = skip_ws(body, 0);
+    if (p >= body.size() || body[p] != '{') return out;
+    ++p;
+    while (p < body.size()) {
+        p = skip_ws(body, p);
+        if (p >= body.size() || body[p] == '}') break;
+        if (body[p] == ',') {
+            ++p;
+            continue;
+        }
+        std::string key;
+        if (!parse_json_string(body, p, key)) break;
+        p = skip_ws(body, p);
+        if (p >= body.size() || body[p] != ':') break;
+        p = skip_ws(body, p + 1);
+        const std::size_t end = skip_json_value(body, p);
+        if (key == wanted) {
+            const std::string text(body.substr(p, end - p));
+            char* stop = nullptr;
+            const unsigned long long parsed = std::strtoull(text.c_str(), &stop, 10);
+            if (stop != text.c_str()) {
+                out.present = true;
+                out.value = parsed;
+            }
+            return out;
+        }
+        p = end;
+    }
+    return out;
+}
+
 ControlResult bad_request(std::string message) {
     ControlResult r;
     r.handled = true;
@@ -59,6 +104,86 @@ ControlResult internal_error(std::string message) {
     r.status_text = "Internal Server Error";
     r.body = error_json(message, "server_error");
     return r;
+}
+
+std::string read_whole_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::ostringstream oss;
+    oss << in.rdbuf();
+    return oss.str();
+}
+
+/// Finds `"key"` at any depth and reads the following JSON value as text.
+std::string_view value_after(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const std::size_t at = json.find(needle);
+    if (at == std::string_view::npos) return {};
+    std::size_t p = skip_ws(json, at + needle.size());
+    if (p >= json.size() || json[p] != ':') return {};
+    p = skip_ws(json, p + 1);
+    const std::size_t end = skip_json_value(json, p);
+    if (end <= p) return {};
+    return json.substr(p, end - p);
+}
+
+std::string string_field(std::string_view json, std::string_view key) {
+    const std::string_view v = value_after(json, key);
+    if (v.empty() || v.front() != '"') return {};
+    std::size_t p = 0;
+    std::string out;
+    return parse_json_string(v, p, out) ? out : std::string();
+}
+
+std::uint64_t number_field(std::string_view json, std::string_view key) {
+    const std::string_view v = value_after(json, key);
+    if (v.empty()) return 0;
+    return std::strtoull(std::string(v).c_str(), nullptr, 10);
+}
+
+std::uint64_t directory_size_bytes(const std::filesystem::path& dir) {
+    std::uint64_t total = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const auto sz = entry.file_size(ec);
+        if (!ec) total += static_cast<std::uint64_t>(sz);
+    }
+    return total;
+}
+
+/// Real metadata for one checkpoint, read from the directory itself (never invented).
+std::string model_entry_json(const std::filesystem::path& dir, const std::string& name,
+                             const std::string& loaded) {
+    const std::string cfg = read_whole_file(dir / "config.json");
+    const std::string model_type = string_field(cfg, "model_type");
+    const std::string quant_method = string_field(cfg, "quant_method");
+    const std::uint64_t quant_bits = number_field(cfg, "bits");
+    const std::string quant =
+        quant_method.empty() ? std::string("none")
+                             : quant_method + (quant_bits ? " " + std::to_string(quant_bits) + "bit" : "");
+    const std::string chat_template =
+        model_type.empty()
+            ? std::string("raw")
+            : std::string(udf::core::chat_template_name(
+                  udf::core::detect_chat_template(model_type, {})));
+
+    std::string out = "{\"id\":\"" + json_escape(name) + "\",\"path\":\"" +
+                      json_escape(dir.string()) + "\",\"loaded\":" +
+                      (name == loaded ? "true" : "false") + ",\"model_type\":\"" +
+                      json_escape(model_type) + "\",\"chat_template\":\"" +
+                      json_escape(chat_template) + "\",\"quant\":\"" + json_escape(quant) +
+                      "\",\"size_bytes\":" + std::to_string(directory_size_bytes(dir)) +
+                      ",\"hidden_size\":" + std::to_string(number_field(cfg, "hidden_size")) +
+                      ",\"num_layers\":" + std::to_string(number_field(cfg, "num_hidden_layers")) +
+                      ",\"num_attention_heads\":" +
+                      std::to_string(number_field(cfg, "num_attention_heads")) +
+                      ",\"num_key_value_heads\":" +
+                      std::to_string(number_field(cfg, "num_key_value_heads")) +
+                      ",\"vocab_size\":" + std::to_string(number_field(cfg, "vocab_size")) +
+                      ",\"config_ok\":" + (cfg.empty() ? "false" : "true") + "}";
+    return out;
 }
 
 std::string list_local_models(const ModelSupervisor& sup) {
@@ -79,9 +204,7 @@ std::string list_local_models(const ModelSupervisor& sup) {
         for (const auto& name : names) {
             if (!first) out += ',';
             first = false;
-            out += "{\"id\":\"" + json_escape(name) + "\",\"path\":\"" +
-                   json_escape((std::filesystem::path(root) / name).string()) +
-                   "\",\"loaded\":" + (name == loaded ? "true" : "false") + "}";
+            out += model_entry_json(std::filesystem::path(root) / name, name, loaded);
         }
     }
     out += "]}";
@@ -166,8 +289,30 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
             return bad_request("Not a HuggingFace model directory (no config.json)");
         }
 
+        // Optional per-load knobs: applied to this load only, never persisted.
+        ServeCliOptions overrides = supervisor.options();
+        bool overridden = false;
+        if (const auto budget = extract_number_field(req.body, "vram_budget_mib"); budget.present) {
+            overrides.vram_budget_bytes = budget.value * 1024ULL * 1024ULL;
+            overridden = true;
+        }
+        if (const auto conc = extract_number_field(req.body, "max_concurrency"); conc.present) {
+            overrides.max_concurrency = static_cast<std::uint32_t>(
+                std::clamp<std::uint64_t>(conc.value, 1U, 16U));
+            overridden = true;
+        }
+        const std::string sparse = extract_string_field(req.body, {"kv_sparse_offload"});
+        if (!sparse.empty()) {
+            auto parsed = udf::core::parse_kv_sparse_offload_string(sparse);
+            if (!parsed.ok()) return bad_request(parsed.status().message());
+            overrides.kv_sparse_offload = parsed.value();
+            overridden = true;
+        }
+
         std::string err;
-        if (!supervisor.load(canon_str, err)) return internal_error(err);
+        if (!supervisor.load(canon_str, err, overridden ? &overrides : nullptr)) {
+            return internal_error(err);
+        }
 
         ControlResult r;
         r.handled = true;

@@ -79,8 +79,8 @@ struct SystemTelemetry {
 [[nodiscard]] std::string build_telemetry_json(const SystemTelemetry& t);
 
 /// The embedded single-file dashboard.
-[[nodiscard]] const char* ui_index_html() noexcept;
-[[nodiscard]] std::size_t ui_index_html_size() noexcept;
+[[nodiscard]] const char* ui_index_html();
+[[nodiscard]] std::size_t ui_index_html_size();
 
 /// Structural sanity check used by the integration test: doctype, both tabs, the
 /// endpoints the page calls, and no external network references.

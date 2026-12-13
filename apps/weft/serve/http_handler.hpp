@@ -86,6 +86,8 @@ private:
     void route_piece(ActiveRequest& ar, std::string_view piece);
     void finish_stream(ActiveRequest& ar, const char* finish_reason, const ServeOutboundEv& ev);
     void record_perf(const ActiveRequest& ar);
+    [[nodiscard]] std::string receipt_json(const ActiveRequest& ar,
+                                          std::uint32_t radix_reused) const;
     void erase_active(std::unordered_map<std::uint64_t, ActiveRequest>::iterator it);
 
     void send_json(std::uint64_t conn_id, int code, std::string_view status_text,

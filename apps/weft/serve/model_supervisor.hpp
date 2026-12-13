@@ -42,9 +42,11 @@ class ModelSupervisor {
 public:
     ModelSupervisor(ServeCliOptions opts, udf::pal::IHttpServer* server);
 
-    /// Drains the previous runtime, then loads `model_dir`. On failure there is no
-    /// ready model: the server answers 503 with `err` until a later load succeeds.
-    bool load(const std::string& model_dir, std::string& err);
+    /// Drains the previous runtime, then loads `model_dir`. `override_opts` (optional)
+    /// applies per-request backend knobs such as a VRAM budget for this load only.
+    /// On failure there is no ready model: the server answers 503 with `err`.
+    bool load(const std::string& model_dir, std::string& err,
+              const ServeCliOptions* override_opts = nullptr);
     /// Drains and drops the current runtime; the server keeps answering with 503.
     bool unload(std::string& err);
 

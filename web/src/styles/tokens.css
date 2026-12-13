@@ -1,0 +1,69 @@
+/* Design tokens: single source of visual truth (docs/ui-design-system.md). Dark is the
+   default; [data-theme="light"] flips the semantic layer. No neon, no gradients. */
+
+:root {
+  --bg-canvas: #09090b;
+  --bg-surface: #111113;
+  --bg-elevated: #18181b;
+  --bg-hover: #1f1f23;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-tertiary: #71717a;
+  --text-inverse: #09090b;
+
+  --accent: #fafafa;
+  --exact: #10b981;
+  --approx: #f59e0b;
+  --error: #ef4444;
+  --chart-1: #3b82f6;
+  --chart-2: #06b6d4;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --rail-w: 216px;
+  --rail-w-collapsed: 56px;
+  --topbar-h: 44px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --font-sans: ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+  --fs-xl: 20px;
+  --lh-tight: 1.25;
+  --lh-normal: 1.5;
+
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur-fast: 120ms;
+  --dur: 180ms;
+}
+
+[data-theme="light"] {
+  --bg-canvas: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f4f4f5;
+  --bg-hover: #ededef;
+  --border-subtle: rgba(9, 9, 11, 0.08);
+  --border-strong: rgba(9, 9, 11, 0.16);
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-tertiary: #7c7c86;
+  --text-inverse: #fafafa;
+  --accent: #18181b;
+  --exact: #059669;
+  --approx: #b45309;
+  --error: #dc2626;
+  --chart-1: #2563eb;
+  --chart-2: #0891b2;
+}

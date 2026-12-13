@@ -421,6 +421,36 @@ AdvisorHardware advisor_hardware_from_profile_json(std::string_view json) {
     return hw;
 }
 
+
+namespace {
+
+/// Minimal JSON string escaping for report fields (device names and launch commands can
+/// contain quotes, e.g. `--prompt "Hello"`).
+std::string escape_json_field(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 8U);
+    for (const char ch : text) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(ch) < 0x20U) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                    out += buf;
+                } else {
+                    out += ch;
+                }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
 std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
     std::string out;
     const char* nl = pretty ? "\n" : "";
@@ -434,7 +464,8 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
                   "\"backend\":\"%s\",\"device\":\"%s\",\"budget_bytes\":%llu,"
                   "\"device_bw_gbps\":%.1f,\"cpu_bw_gbps\":%.1f,\"pcie_gbps\":%.1f,"
                   "\"unified_memory\":%s,\"nvme_hot_kv\":%s",
-                  report.hardware.backend.c_str(), report.hardware.device_name.c_str(),
+                  escape_json_field(report.hardware.backend).c_str(),
+                  escape_json_field(report.hardware.device_name).c_str(),
                   static_cast<unsigned long long>(report.hardware.device_budget_bytes),
                   report.hardware.device_bw_gbps, report.hardware.cpu_bw_gbps,
                   report.hardware.pcie_gbps, report.hardware.unified_memory ? "true" : "false",
@@ -454,7 +485,8 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
                       "{\"id\":\"%s\",\"repo\":\"%s\",\"mode\":\"%s\",\"safe_context\":%u,"
                       "\"resident_bytes\":%llu,\"offloaded_bytes\":%llu,"
                       "\"decode_tok_s\":%.2f,\"prefill_tok_s\":%.2f}",
-                      c.model_id.c_str(), c.hf_repo.c_str(), advisor_mode_name(c.mode),
+                      escape_json_field(c.model_id).c_str(), escape_json_field(c.hf_repo).c_str(),
+                      advisor_mode_name(c.mode),
                       c.safe_context, static_cast<unsigned long long>(c.resident_bytes),
                       static_cast<unsigned long long>(c.offloaded_bytes), c.decode_tok_s,
                       c.prefill_tok_s);
@@ -471,10 +503,12 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
         const std::string args = join_args(c.launch_args);
         std::snprintf(buf, sizeof(buf),
                       "\"%s\":{\"id\":\"%s\",\"mode\":\"%s\",\"safe_context\":%u,"
-                      "\"decode_tok_s\":%.2f,\"launch\":\"%s\"}%s",
-                      key, c.model_id.c_str(), advisor_mode_name(c.mode), c.safe_context,
-                      c.decode_tok_s, args.c_str(), last ? "" : ",");
+                      "\"decode_tok_s\":%.2f,\"launch\":\"",
+                      key, escape_json_field(c.model_id).c_str(), advisor_mode_name(c.mode),
+                      c.safe_context, c.decode_tok_s);
         out += buf;
+        out += escape_json_field(args);
+        out += last ? "\"}" : "\"},";
     };
     pick("fastest", report.fastest, false);
     pick("most_capable", report.most_capable, false);

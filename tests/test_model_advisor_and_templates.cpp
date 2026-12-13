@@ -558,6 +558,17 @@ void test_advisor() {
     expect(json.find("\"picks\"") != std::string::npos, "advisor: json has picks");
     expect(json.find("\"mode\":\"FullResident\"") != std::string::npos,
            "advisor: json carries deployment tiers");
+    {
+        // Launch commands contain quoted arguments; they must be escaped or the document
+        // is unparseable (regression: `--prompt "Hello"` broke /v1/system/recommend).
+        std::size_t quotes = 0;
+        for (std::size_t i = 0; i < json.size(); ++i) {
+            if (json[i] == '"' && (i == 0 || json[i - 1] != '\\')) ++quotes;
+        }
+        expect(quotes % 2U == 0U, "advisor: json quotes are balanced");
+        expect(json.find("\\\"Hello\\\"") != std::string::npos,
+               "advisor: quoted launch arguments are escaped");
+    }
 
     // Parsing the serialized profile must recover the same budget/bandwidth.
     const HardwareProfile profile = [] {

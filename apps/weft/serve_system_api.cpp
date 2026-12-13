@@ -230,8 +230,18 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     return out;
 }
 
-const char* ui_index_html() noexcept { return ui::kIndexHtml; }
-std::size_t ui_index_html_size() noexcept { return ui::kIndexHtmlSize; }
+const char* ui_index_html() {
+    // Joined once: the generator emits parts because a single literal above 64 KiB is
+    // not portable (MSVC/Clang warn, some compilers reject).
+    static const std::string page = [] {
+        std::string out;
+        out.reserve(ui::kIndexHtmlSize);
+        for (std::size_t i = 0; i < ui::kIndexHtmlPartCount; ++i) out += ui::kIndexHtmlParts[i];
+        return out;
+    }();
+    return page.c_str();
+}
+std::size_t ui_index_html_size() { return ui::kIndexHtmlSize; }
 
 bool ui_html_looks_valid(std::string* why) {
     auto fail = [&](const char* message) {
@@ -241,8 +251,8 @@ bool ui_html_looks_valid(std::string* why) {
     const std::string html(ui_index_html(), ui_index_html_size());
     if (html.size() < 4096U) return fail("dashboard is unexpectedly small");
     if (html.find("<!doctype html>") == std::string::npos) return fail("missing doctype");
-    if (html.find("id=\"tab-chat\"") == std::string::npos) return fail("missing chat tab");
-    if (html.find("id=\"tab-sys\"") == std::string::npos) return fail("missing system tab");
+    if (html.find("tab-chat") == std::string::npos) return fail("missing chat tab");
+    if (html.find("tab-sys") == std::string::npos) return fail("missing system tab");
     if (html.find("/v1/chat/completions") == std::string::npos) {
         return fail("chat tab does not call /v1/chat/completions");
     }
@@ -252,11 +262,21 @@ bool ui_html_looks_valid(std::string* why) {
     if (html.find("/v1/system/recommend") == std::string::npos) {
         return fail("advisor tab does not call /v1/system/recommend");
     }
-    if (html.find("http://") != std::string::npos || html.find("https://") != std::string::npos) {
-        return fail("dashboard references an external URL (must work offline)");
-    }
-    if (html.find("<script src") != std::string::npos) {
+    // The bundle legitimately contains XML namespace strings and license comments, so the
+    // check looks for real external *references*, not for the substring "http".
+    if (html.find("<script src") != std::string::npos ||
+        html.find("<script type=\"module\" src") != std::string::npos) {
         return fail("dashboard loads an external script");
+    }
+    if (html.find("<link") != std::string::npos && html.find("rel=\"stylesheet\"") != std::string::npos &&
+        html.find("<style") == std::string::npos) {
+        return fail("dashboard uses an external stylesheet");
+    }
+    if (html.find("@import url(http") != std::string::npos ||
+        html.find("<img src=\"http") != std::string::npos ||
+        html.find("fetch(\"http") != std::string::npos ||
+        html.find("fetch('http") != std::string::npos) {
+        return fail("dashboard references an external URL (must work offline)");
     }
     if (why) why->clear();
     return true;

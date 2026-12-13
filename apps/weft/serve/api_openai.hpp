@@ -13,7 +13,8 @@ namespace weft {
 /// One streaming chunk (`chat.completion.chunk` / `text_completion`). An empty `text`
 /// with a null `finish_reason` is the assistant-role preamble.
 [[nodiscard]] std::string openai_stream_chunk(const StreamIds& ids, std::string_view text,
-                                              bool include_role, const char* finish_reason);
+                                              bool include_role, const char* finish_reason,
+                                              const char* extra_json = nullptr);
 
 /// Non-streaming completion body with usage accounting.
 [[nodiscard]] std::string openai_completion_body(const StreamIds& ids, std::string_view text,
@@ -43,6 +44,7 @@ struct ToolCall {
                                                     const char* finish_reason,
                                                     const UsageTotals& usage,
                                                     std::string_view reasoning,
-                                                    const ToolCall* call);
+                                                    const ToolCall* call,
+                                                    const char* extra_json = nullptr);
 
 }  // namespace weft

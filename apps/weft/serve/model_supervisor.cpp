@@ -45,7 +45,8 @@ void ModelSupervisor::retire_current() {
     }
 }
 
-bool ModelSupervisor::load(const std::string& model_dir, std::string& err) {
+bool ModelSupervisor::load(const std::string& model_dir, std::string& err,
+                           const ServeCliOptions* override_opts) {
     std::lock_guard<std::mutex> switch_lk(switch_mu_);
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -56,7 +57,8 @@ bool ModelSupervisor::load(const std::string& model_dir, std::string& err) {
     retire_current();
 
     std::string local_err;
-    auto rt = LoadedModelRuntime::create(opts_, model_dir, server_, local_err);
+    const ServeCliOptions load_opts = override_opts ? *override_opts : opts_;
+    auto rt = LoadedModelRuntime::create(load_opts, model_dir, server_, local_err);
     if (!rt) {
         std::lock_guard<std::mutex> lk(mu_);
         state_ = ModelState::Failed;

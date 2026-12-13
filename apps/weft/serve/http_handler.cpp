@@ -361,6 +361,24 @@ void WeftServeHandler::handle_text_piece(ActiveRequest& ar, const std::string& p
     }
 }
 
+std::string WeftServeHandler::receipt_json(const ActiveRequest& ar,
+                                          std::uint32_t radix_reused) const {
+    const double ttft = (ar.first_token_ms > 0.0 && ar.started_ms > 0.0)
+                            ? ar.first_token_ms - ar.started_ms
+                            : 0.0;
+    const double decode_ms =
+        (ar.first_token_ms > 0.0) ? (now_ms() - ar.first_token_ms) : 0.0;
+    const double tps = (ar.emitted > 0U && decode_ms > 1.0)
+                           ? static_cast<double>(ar.emitted) * 1000.0 / decode_ms
+                           : 0.0;
+    const char* fidelity = ar.rt ? udf::core::fidelity_mode_name(ar.rt->fidelity().mode) : "exact";
+    char buf[192];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"ttft_ms\":%.2f,\"tok_s\":%.2f,\"radix_reused\":%u,\"fidelity\":\"%s\"}",
+                  ttft, tps, radix_reused, fidelity);
+    return std::string(buf);
+}
+
 void WeftServeHandler::record_perf(const ActiveRequest& ar) {
     if (ar.started_ms <= 0.0) return;
     const double now = now_ms();
@@ -417,6 +435,7 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
     const std::uint64_t conn = ar.conn_id;
     const bool keep_alive = ar.keep_alive;
 
+    const std::string receipt = receipt_json(ar, ev.prefix_cached_tokens);
     if (ar.stream) {
         std::string tail;
         switch (ar.proto) {
@@ -424,9 +443,11 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
             case ServeProtocol::OpenAiCompletion:
                 if (call_ptr) {
                     tail = sse_event(openai_tool_call_chunk(ids, *call_ptr));
-                    tail += sse_event(openai_stream_chunk(ids, "", false, "tool_calls"));
+                    tail += sse_event(
+                        openai_stream_chunk(ids, "", false, "tool_calls", receipt.c_str()));
                 } else {
-                    tail = sse_event(openai_stream_chunk(ids, "", false, finish_reason));
+                    tail = sse_event(
+                        openai_stream_chunk(ids, "", false, finish_reason, receipt.c_str()));
                 }
                 tail += sse_done();
                 break;
@@ -437,15 +458,17 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
                 tail = responses_stream_stop(ids, ar.full_text, usage);
                 break;
         }
-        tail.append("0\r\n\r\n");
-        server_->send_response_bytes(conn, wrap_http_chunk(tail), !keep_alive);
+        // The chunked terminator must stay outside the chunk payload, otherwise the
+        // browser sees ERR_INCOMPLETE_CHUNKED_ENCODING instead of a clean end of body.
+        (void)keep_alive;
+        server_->send_response_bytes(conn, wrap_http_chunk(tail) + "0\r\n\r\n", true);
     } else {
         std::string body;
         switch (ar.proto) {
             case ServeProtocol::OpenAiChat:
             case ServeProtocol::OpenAiCompletion:
                 body = openai_completion_body_ex(ids, ar.full_text, reason, usage,
-                                                 ar.reasoning_text, call_ptr);
+                                                 ar.reasoning_text, call_ptr, receipt.c_str());
                 break;
             case ServeProtocol::AnthropicMessages:
                 body = anthropic_message_body(ids, ar.full_text, reason, usage);

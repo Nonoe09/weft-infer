@@ -7,7 +7,7 @@
 namespace weft {
 
 std::string openai_stream_chunk(const StreamIds& ids, std::string_view text, bool include_role,
-                                const char* finish_reason) {
+                                const char* finish_reason, const char* extra_json) {
     std::ostringstream oss;
     oss << "{\"id\":\"weft-" << ids.request_id << "\",\"object\":\""
         << (ids.is_chat ? "chat.completion.chunk" : "text_completion") << "\",\"created\":"
@@ -34,7 +34,9 @@ std::string openai_stream_chunk(const StreamIds& ids, std::string_view text, boo
     } else {
         oss << "null";
     }
-    oss << "}]}";
+    oss << "}]";
+    if (extra_json) oss << ",\"weft\":" << extra_json;
+    oss << "}";
     return oss.str();
 }
 
@@ -45,7 +47,8 @@ std::string openai_completion_body(const StreamIds& ids, std::string_view text,
 
 std::string openai_completion_body_ex(const StreamIds& ids, std::string_view text,
                                       const char* finish_reason, const UsageTotals& usage,
-                                      std::string_view reasoning, const ToolCall* call) {
+                                      std::string_view reasoning, const ToolCall* call,
+                                      const char* extra_json) {
     std::ostringstream oss;
     oss << "{\"id\":\"weft-" << ids.request_id << "\",\"object\":\""
         << (ids.is_chat ? "chat.completion" : "text_completion") << "\",\"created\":"
@@ -70,7 +73,9 @@ std::string openai_completion_body_ex(const StreamIds& ids, std::string_view tex
         << "\"usage\":{\"prompt_tokens\":" << usage.prompt_tokens
         << ",\"completion_tokens\":" << usage.completion_tokens
         << ",\"cached_tokens\":" << usage.cached_tokens
-        << ",\"total_tokens\":" << (usage.prompt_tokens + usage.completion_tokens) << "}}";
+        << ",\"total_tokens\":" << (usage.prompt_tokens + usage.completion_tokens) << "}";
+    if (extra_json) oss << ",\"weft\":" << extra_json;
+    oss << "}";
     return oss.str();
 }
 
