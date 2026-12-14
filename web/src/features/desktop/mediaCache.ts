@@ -10,6 +10,7 @@ import { desktop } from '../../api/desktop'
 
 const cache = new Map<string, string>()
 const inflight = new Map<string, Promise<string>>()
+const streamCache = new Map<string, string>()
 
 function key(path: string, root: string): string {
   return `${root}|${path}`
@@ -54,6 +55,35 @@ export function useMediaUrl(path: string, root: string): string {
     void resolveMedia(path, root).then((resolved) => {
       if (live) setUrl(resolved)
     })
+    return () => {
+      live = false
+    }
+  }, [path, root])
+  return url
+}
+
+/** Loopback Range-URL for a video; cached per path so re-renders do not re-fetch IPC. */
+export function useStreamUrl(path: string, root: string): string {
+  const [url, setUrl] = useState(() => streamCache.get(key(path, root)) ?? '')
+  useEffect(() => {
+    if (!path) {
+      setUrl('')
+      return
+    }
+    const id = key(path, root)
+    const cached = streamCache.get(id)
+    if (cached) {
+      setUrl(cached)
+      return
+    }
+    let live = true
+    desktop.attachments
+      .streamUrl(path, root || undefined)
+      .then((resolved) => {
+        streamCache.set(id, resolved)
+        if (live) setUrl(resolved)
+      })
+      .catch(() => undefined)
     return () => {
       live = false
     }

@@ -13,6 +13,9 @@
 
 #include "udf/backends/compute_backend.hpp"
 #include "udf/backends/execution_context.hpp"
+#include "udf/backends/vision_runtime.hpp"
+#include "udf/core/gguf.hpp"
+#include "udf/core/vision.hpp"
 #include "udf/core/chat_template.hpp"
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/gguf_model.hpp"
@@ -29,6 +32,48 @@ namespace weft {
 
 namespace {
 
+std::string lower_ascii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+bool is_qwen25_vl_arch(const std::string& arch) {
+    return arch == "qwen2vl" || arch == "qwen2.5vl" || arch == "qwen2_5vl" ||
+           arch.find("qwen2vl") != std::string::npos;
+}
+
+// Finds a companion vision projector next to a GGUF model file. Prefers an F16
+// mmproj when several are present.
+std::string find_companion_mmproj(const std::filesystem::path& model_file) {
+    std::error_code ec;
+    const std::filesystem::path dir = model_file.parent_path();
+    std::vector<std::filesystem::path> candidates;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        if (entry.path().extension() != ".gguf") continue;
+        const std::string name = lower_ascii(entry.path().filename().string());
+        if (name.find("mmproj") == std::string::npos) continue;
+        candidates.push_back(entry.path());
+    }
+    if (candidates.empty()) return {};
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto& a, const auto& b) {
+                  const std::string an = lower_ascii(a.filename().string());
+                  const std::string bn = lower_ascii(b.filename().string());
+                  auto rank = [](const std::string& s) {
+                      if (s.find("f16") != std::string::npos) return 0;
+                      if (s.find("bf16") != std::string::npos) return 1;
+                      return 2;
+                  };
+                  const int ra = rank(an), rb = rank(bn);
+                  return ra != rb ? ra < rb : an < bn;
+              });
+    return candidates.front().string();
+}
+
 }  // namespace
 
 LoadedModelRuntime::LoadedModelRuntime()
@@ -40,6 +85,51 @@ LoadedModelRuntime::~LoadedModelRuntime() {
     if (engine_thread_.joinable()) {
         engine_thread_.join();
     }
+    if (vision_runtime_) {
+        vision_runtime_->release();
+        vision_runtime_.reset();
+    }
+    vision_model_.reset();
+    mmproj_region_.reset();
+}
+
+std::uint32_t LoadedModelRuntime::vision_out_hidden() const noexcept {
+    return vision_model_ ? vision_model_->cfg.out_hidden_size : 0U;
+}
+
+std::uint32_t LoadedModelRuntime::vision_spatial_merge() const noexcept {
+    return vision_model_ ? vision_model_->cfg.spatial_merge_size : 2U;
+}
+
+udf::core::Status LoadedModelRuntime::encode_image_data_url(const std::string& data_url,
+                                                            std::vector<float>& features,
+                                                            udf::core::ImageGrid& grid,
+                                                            std::uint64_t& hash,
+                                                            double& encode_ms) {
+    if (!has_vision()) {
+        return udf::core::Status::InvalidArgument("Loaded model has no vision encoder");
+    }
+    std::lock_guard<std::mutex> lk(vision_mu_);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto input = udf::core::preprocess_image_data_url(data_url, vision_model_->cfg);
+    if (!input.ok()) return input.status();
+    auto st = vision_runtime_->encode(*vision_model_, input.value(), features);
+    const auto t1 = std::chrono::steady_clock::now();
+    encode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (!st.ok()) return st;
+    grid = input.value().grid;
+    hash = input.value().hash;
+    {
+        std::lock_guard<std::mutex> hlk(health_.mu);
+        health_.vision_encode_ms = encode_ms;
+        health_.vision_peak_mb =
+            static_cast<double>(vision_runtime_->peak_device_bytes()) / (1024.0 * 1024.0);
+        health_.vram_used_mb =
+            static_cast<double>(session_->allocated_device_bytes() +
+                                vision_runtime_->device_bytes()) /
+            (1024.0 * 1024.0);
+    }
+    return udf::core::Status::Ok();
 }
 
 std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOptions& opts_in,
@@ -110,6 +200,17 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         const auto& cfg = loader.config();
         std::uint64_t gguf_weight_bytes = 0;
         for (const auto& t : loader.reader().tensors()) gguf_weight_bytes += t.byte_size;
+        std::string companion_mmproj;
+        if (!opts.mmproj_path.empty()) {
+            companion_mmproj = opts.mmproj_path;
+        } else if (is_qwen25_vl_arch(cfg.model_name)) {
+            companion_mmproj = find_companion_mmproj(dir);
+        }
+        if (!companion_mmproj.empty()) {
+            std::error_code v_ec;
+            const auto v_sz = std::filesystem::file_size(companion_mmproj, v_ec);
+            if (!v_ec) gguf_weight_bytes += static_cast<std::uint64_t>(v_sz);
+        }
         apply_context_window(cfg, gguf_weight_bytes);
         const std::uint32_t engine_max_seqs = (opts.max_concurrency < 8U)
                                                   ? (opts.max_concurrency + 1U)
@@ -139,6 +240,50 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             err = "MvpEngine init failed: " + st.message();
             return nullptr;
         }
+        {
+            std::string mmproj_path = companion_mmproj;
+            if (!mmproj_path.empty()) {
+                report("loading_vision");
+                auto mmreg = udf::pal::open_mapped_file_ro(mmproj_path);
+                if (!mmreg.ok()) {
+                    err = "Failed to mmap mmproj: " + mmreg.status().message();
+                    return nullptr;
+                }
+                udf::core::GgufReader mmreader;
+                if (auto st = mmreader.open(mmreg.value()->data(), mmreg.value()->size());
+                    !st.ok()) {
+                    err = "Failed to parse mmproj GGUF: " + st.message();
+                    return nullptr;
+                }
+                auto vmodel = std::make_unique<udf::core::VisionModel>();
+                if (auto st = vmodel->load_from_mmproj(mmreader); !st.ok()) {
+                    err = "Failed to load vision tower: " + st.message();
+                    return nullptr;
+                }
+                std::unique_ptr<udf::core::IVisionRuntime> vr;
+                const std::string backend = rt->session_->backend_name();
+                if (backend == "cuda" && udf::backends::is_cuda_vision_available()) {
+                    vr = udf::backends::create_cuda_vision_runtime();
+                } else if (backend == "metal" && udf::backends::is_metal_vision_available()) {
+                    vr = udf::backends::create_metal_vision_runtime();
+                }
+                if (vr && !vr->load(*vmodel).ok()) {
+                    vr.reset();
+                }
+                if (!vr) {
+                    vr = udf::backends::create_cpu_vision_runtime();
+                    if (!vr || !vr->load(*vmodel).ok()) {
+                        err = "Failed to initialize vision runtime";
+                        return nullptr;
+                    }
+                }
+                rt->mmproj_region_ = std::move(mmreg.value());
+                rt->vision_model_ = std::move(vmodel);
+                rt->vision_runtime_ = std::move(vr);
+                rt->mmproj_path_ = mmproj_path;
+                rt->vision_backend_ = rt->vision_runtime_->name();
+            }
+        }
         const bool kv_tiered = rt->session_->arena_telemetry().kv_tiering_active;
         udf::core::SchedulerConfig scfg;
         scfg.max_active_seqs = opts.max_concurrency;
@@ -163,8 +308,12 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         auto& h = rt->health_;
         h.backend = rt->session_->backend_name();
         h.model = rt->model_id_;
-        h.vram_used_mb = static_cast<double>(rt->session_->allocated_device_bytes()) /
+        h.vram_used_mb = static_cast<double>(rt->session_->allocated_device_bytes() +
+                                             (rt->vision_runtime_ ? rt->vision_runtime_->device_bytes() : 0ULL)) /
                          (1024.0 * 1024.0);
+        h.vision = rt->has_vision();
+        h.vision_model = rt->has_vision() ? rt->mmproj_path_ : std::string();
+        h.vision_backend = rt->vision_backend_;
         h.vram_budget_mb = static_cast<double>(rt->session_->wired_budget_bytes()) /
                            (1024.0 * 1024.0);
         h.kv_blocks_free = rt->engine_->free_kv_block_count();

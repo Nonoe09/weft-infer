@@ -64,6 +64,9 @@ Status ContinuousScheduler::initialize(const SchedulerConfig& cfg, MvpEngine* en
     active_decode_slots_tmp_.reserve(cfg.max_active_seqs);
     batch_tokens_tmp_.assign(max_tok, 0);
     batch_pos_tmp_.assign(max_tok, 0);
+    batch_pos_t_tmp_.assign(max_tok, 0);
+    batch_pos_h_tmp_.assign(max_tok, 0);
+    batch_pos_w_tmp_.assign(max_tok, 0);
     batch_seq_slots_tmp_.assign(max_tok, 0);
     batch_last_idx_tmp_.assign(cfg.engine_max_seqs, 0);
     batch_active_slots_tmp_.assign(cfg.engine_max_seqs, 0);
@@ -124,6 +127,15 @@ Status ContinuousScheduler::enqueue_request(const ScheduledRequestSpec& spec) {
     target->sampling = spec.sampling;
     target->prompt_tokens.assign(spec.prompt_tokens.begin(), spec.prompt_tokens.end());
     target->stop_tokens.assign(spec.stop_token_ids.begin(), spec.stop_token_ids.end());
+    target->radix_tokens.assign(spec.radix_tokens.begin(), spec.radix_tokens.end());
+    target->vision_features = spec.vision_features;
+    target->vision_feature_dim = spec.vision_feature_dim;
+    target->vision_token_positions.assign(spec.vision_token_positions.begin(),
+                                          spec.vision_token_positions.end());
+    target->mrope_t.assign(spec.mrope_t.begin(), spec.mrope_t.end());
+    target->mrope_h.assign(spec.mrope_h.begin(), spec.mrope_h.end());
+    target->mrope_w.assign(spec.mrope_w.begin(), spec.mrope_w.end());
+    target->mrope_delta = spec.mrope_delta;
     ++wait_count_;
     return Status::Ok();
 }
@@ -256,9 +268,11 @@ void ContinuousScheduler::promote_completed_blocks(std::uint32_t seq_slot) noexc
         std::int32_t shared_phys = cand_phys;
         bool need_retain_cache = false;
         bool dedup_dup = false;
+        const std::int32_t* rtok =
+            sl.radix_tokens.empty() ? sl.all_tokens.data() : sl.radix_tokens.data();
         const Status st = radix_.promote_full_block(
             sl.radix_tail_node,
-            sl.all_tokens.data() + static_cast<std::size_t>(lb) * kKvBlockTokens, cand_phys,
+            rtok + static_cast<std::size_t>(lb) * kKvBlockTokens, cand_phys,
             new_node, shared_phys, need_retain_cache, dedup_dup);
         if (!st.ok()) {
             break;
@@ -309,6 +323,14 @@ void ContinuousScheduler::release_slot_and_emit(std::uint32_t seq_slot,
     sl.pending_token = -1;
     sl.all_tokens.clear();
     sl.stop_tokens.clear();
+    sl.radix_tokens.clear();
+    sl.vision_features.clear();
+    sl.vision_feature_dim = 0;
+    sl.vision_token_positions.clear();
+    sl.mrope_t.clear();
+    sl.mrope_h.clear();
+    sl.mrope_w.clear();
+    sl.mrope_delta = 0;
 }
 
 std::uint32_t admission_rank(RequestPriority priority, std::uint64_t waited_ticks) noexcept {
@@ -393,11 +415,22 @@ void ContinuousScheduler::admit_waiting_requests(StepEvent* out_events,
         sl.sampling = w.sampling;
         sl.stop_tokens.assign(w.stop_tokens.begin(), w.stop_tokens.end());
         sl.all_tokens.assign(w.prompt_tokens.begin(), w.prompt_tokens.end());
+        sl.radix_tokens.assign(w.radix_tokens.begin(), w.radix_tokens.end());
+        sl.vision_features = w.vision_features;
+        sl.vision_feature_dim = w.vision_feature_dim;
+        sl.vision_token_positions.assign(w.vision_token_positions.begin(),
+                                         w.vision_token_positions.end());
+        sl.mrope_t.assign(w.mrope_t.begin(), w.mrope_t.end());
+        sl.mrope_h.assign(w.mrope_h.begin(), w.mrope_h.end());
+        sl.mrope_w.assign(w.mrope_w.begin(), w.mrope_w.end());
+        sl.mrope_delta = w.mrope_delta;
 
         if (radix_enabled_) {
             std::int32_t tail_node = 0;
+            const std::int32_t* rtok =
+                w.radix_tokens.empty() ? w.prompt_tokens.data() : w.radix_tokens.data();
             const std::uint32_t matched_blks = radix_.match_prefix(
-                w.prompt_tokens.data(), prompt_len, matched_phys_tmp_.data(),
+                rtok, prompt_len, matched_phys_tmp_.data(),
                 static_cast<std::uint32_t>(matched_phys_tmp_.size()), tail_node);
             if (matched_blks > 0U) {
                 const std::uint32_t cached_len = matched_blks * kKvBlockTokens;
@@ -461,6 +494,31 @@ Status ContinuousScheduler::run_prefill_chunk(std::uint32_t seq_slot,
     in.num_seqs = 1;
     in.history_ptrs = batch_hist_ptrs_tmp_.data();
     in.history_lens = batch_hist_lens_tmp_.data();
+    if (sl.mrope_t.size() >= static_cast<std::size_t>(new_end)) {
+        in.positions_t = sl.mrope_t.data() + sl.prefill_cursor;
+        in.positions_h = sl.mrope_h.data() + sl.prefill_cursor;
+        in.positions_w = sl.mrope_w.data() + sl.prefill_cursor;
+    }
+    std::vector<std::int32_t> vision_rows;
+    std::vector<float> vision_slice;
+    if (sl.vision_feature_dim > 0U && !sl.vision_token_positions.empty()) {
+        auto it = std::lower_bound(sl.vision_token_positions.begin(),
+                                   sl.vision_token_positions.end(),
+                                   static_cast<std::int32_t>(sl.prefill_cursor));
+        for (; it != sl.vision_token_positions.end() && *it < static_cast<std::int32_t>(new_end);
+             ++it) {
+            const std::size_t row =
+                static_cast<std::size_t>(it - sl.vision_token_positions.begin());
+            vision_rows.push_back(*it - static_cast<std::int32_t>(sl.prefill_cursor));
+            const float* src = sl.vision_features.data() + row * sl.vision_feature_dim;
+            vision_slice.insert(vision_slice.end(), src, src + sl.vision_feature_dim);
+        }
+    }
+    if (!vision_rows.empty()) {
+        in.vision_features = vision_slice.data();
+        in.vision_token_rows = vision_rows.data();
+        in.num_vision_rows = static_cast<std::uint32_t>(vision_rows.size());
+    }
 
     StepBatchOutput out{batch_sampled_tmp_.data(), 1U};
     if (auto st = engine_->step(in, sl.sampling, out); !st.ok()) {
@@ -559,6 +617,7 @@ Status ContinuousScheduler::run_speculative_batch(StepEvent* events, std::uint32
         // Reserve target blocks before any tentative writes; only verified blocks are promoted.
         (void)ensure_kv_headroom(2U);
         sl.all_tokens.push_back(sl.pending_token);
+        if (!sl.radix_tokens.empty()) sl.radix_tokens.push_back(sl.pending_token);
         SpeculativeRoundInput input;
         input.pending_token = sl.pending_token;
         input.seq_slot = seq_slot;
@@ -594,7 +653,10 @@ Status ContinuousScheduler::run_speculative_batch(StepEvent* events, std::uint32
                 release_slot_and_emit(seq_slot, StepEventKind::Finished, false, Status::Ok(), events, capacity, count);
                 break;
             }
-            if (j + 1U < output.num_tokens) sl.all_tokens.push_back(tok);
+            if (j + 1U < output.num_tokens) {
+                sl.all_tokens.push_back(tok);
+                if (!sl.radix_tokens.empty()) sl.radix_tokens.push_back(tok);
+            }
         }
         // The final output token remains pending, so all_tokens matches the committed KV.
         if (sl.phase != SlotPhase::Idle) promote_completed_blocks(seq_slot);
@@ -609,7 +671,12 @@ Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
                                              std::uint32_t max_events,
                                              std::uint32_t& out_count) {
     const std::uint32_t real_n = static_cast<std::uint32_t>(active_decode_slots_tmp_.size());
-    if (draft_engine_ && real_n <= 2U)
+    bool any_mrope = false;
+    for (std::uint32_t i = 0; i < real_n; ++i) {
+        const auto& sl = slots_[active_decode_slots_tmp_[i]];
+        if (!sl.mrope_t.empty()) any_mrope = true;
+    }
+    if (draft_engine_ && real_n <= 2U && !any_mrope)
         return run_speculative_batch(out_events, max_events, out_count);
     if (draft_engine_) ++spec_bypassed_steps_; // B=3 and above use ordinary batching.
     std::uint32_t new_blk_needed = 0;
@@ -630,9 +697,16 @@ Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
         const std::int32_t tok = sl.pending_token;
         const std::int32_t pos = static_cast<std::int32_t>(sl.all_tokens.size());
         sl.all_tokens.push_back(tok);
+        if (!sl.radix_tokens.empty()) sl.radix_tokens.push_back(tok);
 
         batch_tokens_tmp_[i] = tok;
         batch_pos_tmp_[i] = pos;
+        if (any_mrope) {
+            const std::int32_t mpos = sl.mrope_t.empty() ? pos : (pos + sl.mrope_delta);
+            batch_pos_t_tmp_[i] = mpos;
+            batch_pos_h_tmp_[i] = mpos;
+            batch_pos_w_tmp_[i] = mpos;
+        }
         batch_seq_slots_tmp_[i] = static_cast<std::int32_t>(s);
         batch_last_idx_tmp_[i] = static_cast<std::int32_t>(i);
         batch_active_slots_tmp_[i] = static_cast<std::int32_t>(s);
@@ -643,7 +717,7 @@ Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
     // Pad pure Decode batch up to {1, 2, 4, 8} CUDA Graph bucket if an idle/pad slot exists.
     std::uint32_t batch_tokens = real_n;
     std::int32_t pad_slot = -1;
-    if (cfg_.align_decode_buckets && real_n <= 8U) {
+    if (cfg_.align_decode_buckets && real_n <= 8U && !any_mrope) {
         const std::uint32_t target_b = round_up_cuda_decode_bucket(real_n);
         if (target_b > real_n) {
             for (std::uint32_t s = 0; s < cfg_.max_active_seqs; ++s) {
@@ -677,6 +751,11 @@ Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
     in.num_seqs = real_n;
     in.history_ptrs = batch_hist_ptrs_tmp_.data();
     in.history_lens = batch_hist_lens_tmp_.data();
+    if (any_mrope) {
+        in.positions_t = batch_pos_t_tmp_.data();
+        in.positions_h = batch_pos_h_tmp_.data();
+        in.positions_w = batch_pos_w_tmp_.data();
+    }
 
     StepBatchOutput out{batch_sampled_tmp_.data(), real_n};
     const SamplingParams& step_sp = slots_[active_decode_slots_tmp_[0]].sampling;

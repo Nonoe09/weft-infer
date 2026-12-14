@@ -29,6 +29,10 @@ pub struct CatalogEntry {
     pub filename: String,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub mmproj_filename: String,
     pub default_sampling: Sampling,
 }
 

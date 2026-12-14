@@ -59,6 +59,11 @@ CORE_SOURCES = [
     "src/gguf_names.cpp",
     "src/gguf_quant.cpp",
     "src/gguf_model.cpp",
+    "src/vision_stb.cpp",
+    "src/vision_preprocess.cpp",
+    "src/vision_gguf.cpp",
+    "src/vision_layout.cpp",
+    "src/vision_encoder.cpp",
 ]
 
 PAL_SOURCES = [
@@ -76,9 +81,12 @@ BACKEND_SOURCES = [
     "src/cpu/cpu_backend.cpp",
     "src/cpu/cpu_execution_session.cpp",
     "src/cpu/cpu_gguf_weights.cpp",
+    "src/cpu/cpu_vision_runtime.cpp",
+    "src/common/vision_runtime_stub.cpp",
     "src/vulkan/vulkan_backend.cpp",
     "src/metal/metal_backend.mm",
     "src/metal/metal_execution_session.mm",
+    "src/metal/metal_vision.mm",
 ]
 
 WEFT_CLI_SOURCES = [
@@ -144,6 +152,7 @@ TESTS = [
     "test_serve_cluster_pp",
     "test_gguf_core_and_cpu",
     "test_gguf_gpu_and_serve",
+    "test_vision_vl",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).
@@ -152,10 +161,12 @@ CLI_TESTS = {
     "test_serve_control_and_protocols",
     "test_serve_cluster_pp",
     "test_gguf_gpu_and_serve",
+    "test_vision_vl",
 }
 
 INCLUDES = [
     "-I" + str(ROOT / "core" / "include"),
+    "-isystem", str(ROOT / "core" / "third_party"),
     "-I" + str(ROOT / "pal" / "include"),
     "-I" + str(ROOT / "backends" / "include"),
     "-I" + str(ROOT / "apps" / "weft"),

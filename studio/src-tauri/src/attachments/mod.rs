@@ -44,7 +44,20 @@ impl Attachment {
     }
 
     /// The `image_url.url` value for the OpenAI multimodal content array.
+    /// WebP/AVIF payloads are normalised to PNG because the engine's stb decoder
+    /// handles PNG/JPEG/GIF/BMP only.
     pub fn data_url(&self, store: &Store, workspace_root: &str) -> Result<String, String> {
+        let path = store.resolve(&self.rel_path, workspace_root)?;
+        let bytes = fs::read(&path).map_err(|e| format!("read: {e}"))?;
+        if let Some((mime, _)) = sniff(&bytes) {
+            if mime == "image/webp" || mime == "image/avif" {
+                let png = convert_to_png(&bytes)?;
+                return Ok(format!("data:image/png;base64,{}", crate::media::b64::encode(&png)));
+            }
+            if matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/bmp") {
+                return Ok(format!("data:{mime};base64,{}", crate::media::b64::encode(&bytes)));
+            }
+        }
         store.data_url(&self.rel_path, workspace_root)
     }
 }
@@ -323,6 +336,38 @@ fn ensure_inside(path: &Path, root: &Path) -> Result<PathBuf, String> {
     } else {
         Err("attachment path is outside the store".into())
     }
+}
+
+/// Converts WebP/AVIF to PNG for the engine. macOS ships `sips`; other hosts rely on
+/// the composer's canvas conversion and report a clear error here.
+#[cfg(target_os = "macos")]
+fn convert_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(crate::util::new_id("weft_img"));
+    fs::create_dir_all(&dir).map_err(|e| format!("tmp dir: {e}"))?;
+    let input = dir.join("in.img");
+    let output = dir.join("out.png");
+    fs::write(&input, bytes).map_err(|e| format!("tmp write: {e}"))?;
+    let status = Command::new("/usr/bin/sips")
+        .args(["-s", "format", "png"])
+        .arg(&input)
+        .arg("--out")
+        .arg(&output)
+        .output();
+    let result = match status {
+        Ok(out) if out.status.success() => {
+            fs::read(&output).map_err(|e| format!("converted image read: {e}"))
+        }
+        Ok(_) => Err("could not convert WebP image to PNG".into()),
+        Err(e) => Err(format!("image converter unavailable: {e}")),
+    };
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+fn convert_to_png(_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err("WebP images must be converted to PNG/JPEG before sending to this engine".into())
 }
 
 #[cfg(unix)]

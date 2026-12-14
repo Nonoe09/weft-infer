@@ -74,6 +74,8 @@ public:
         return static_cast<std::uint32_t>(id_to_token_.size());
     }
     [[nodiscard]] bool is_special_token(std::int32_t id) const noexcept;
+    /// Exact lookup of a special/added token (or vocab entry) by its literal content.
+    [[nodiscard]] std::int32_t token_id(std::string_view content) const noexcept;
     /// Compares the parsed token-ID mapping and tokenization semantics, ignoring JSON formatting.
     [[nodiscard]] bool compatible_with(const BpeTokenizer& other) const;
 

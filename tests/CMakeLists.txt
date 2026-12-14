@@ -211,3 +211,11 @@ add_executable(test_gguf_gpu_and_serve
 target_link_libraries(test_gguf_gpu_and_serve PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_gguf_gpu_and_serve)
 udf_add_test(gguf_gpu_and_serve test_gguf_gpu_and_serve)
+
+# Sprint 5B: Qwen2.5-VL preprocessing, vision layout/RoPE, 3-D M-RoPE and runtime parity.
+add_executable(test_vision_vl
+    test_vision_vl.cpp
+)
+target_link_libraries(test_vision_vl PRIVATE weft_cli udf::core udf::pal udf::backends)
+udf_configure_test(test_vision_vl)
+udf_add_test(vision_vl test_vision_vl)

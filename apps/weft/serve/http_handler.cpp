@@ -3,12 +3,26 @@
 #include <algorithm>
 #include <cstring>
 #include <ctime>
+#include <vector>
+
+#include "udf/core/vision.hpp"
 
 namespace weft {
 
 namespace {
 
 /// Names the request declared; the salvage stage promotes nothing outside this list.
+std::int32_t synthetic_image_token(std::uint64_t hash, std::size_t image_idx, std::size_t k) {
+    std::uint64_t x = hash ^ (static_cast<std::uint64_t>(image_idx) << 32U) ^
+                      (static_cast<std::uint64_t>(k + 1U) * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 33U;
+    x *= 0xFF51AFD7ED558CCDULL;
+    x ^= x >> 33U;
+    x *= 0xC4CEB9FE1A85EC53ULL;
+    x ^= x >> 33U;
+    return static_cast<std::int32_t>(1000000ULL + (x % 1500000000ULL));
+}
+
 std::vector<std::string> tool_whitelist(const ParsedOpenAiRequest& parsed) {
     std::vector<std::string> names;
     names.reserve(parsed.tools.size());
@@ -138,13 +152,15 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
     if (req.method == "GET" && path == "/v1/models") {
         std::uint32_t context_length = 0;
         std::uint32_t max_model_len = 0;
+        bool vision = false;
         if (auto rt = supervisor_.current()) {
             context_length = rt->context().max_seq_len;
             max_model_len = rt->context().model_max_context;
+            vision = rt->has_vision();
         }
         send_json(req.conn_id, 200, "OK",
                   openai_models_json(supervisor_.current_model_id(), context_length,
-                                     max_model_len),
+                                     max_model_len, vision),
                   req.keep_alive);
         return;
     }
@@ -222,6 +238,22 @@ void WeftServeHandler::handle_inference(const udf::pal::HttpRequest& req,
                    req.keep_alive);
         return;
     }
+    if (parsed.has_images) {
+        if (cluster) {
+            send_error(req.conn_id, 400, "Bad Request",
+                       "Vision input is not supported in cluster mode",
+                       "invalid_request_error", req.keep_alive);
+            return;
+        }
+        if (!rt || !rt->has_vision()) {
+            send_error(req.conn_id, 400, "Bad Request",
+                       "Current model is a text-only model and does not support vision input. "
+                       "Load a multimodal VLM model with a companion mmproj vision encoder "
+                       "(for example Qwen2.5-VL) or wait for engine VLM support.",
+                       "invalid_request_error", req.keep_alive);
+            return;
+        }
+    }
     if (cluster) {
         submit_cluster(req, cluster, proto, parsed);
         return;
@@ -238,7 +270,98 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
                    "invalid_request_error", req.keep_alive);
         return;
     }
-    if (reject_context_overflow(req, enc.value().size(), rt->context().max_seq_len)) return;
+    std::vector<std::int32_t> prompt_tokens = std::move(enc.value());
+    std::vector<std::int32_t> radix_tokens;
+    std::vector<float> vision_features;
+    std::uint32_t vision_dim = 0;
+    std::vector<std::int32_t> vision_positions;
+    std::vector<std::int32_t> mrope_t, mrope_h, mrope_w;
+    std::int32_t mrope_delta = 0;
+
+    if (parsed.has_images) {
+        if (!rt->has_vision()) {
+            send_error(req.conn_id, 400, "Bad Request",
+                       "Current model is a text-only model and does not support vision input",
+                       "invalid_request_error", req.keep_alive);
+            return;
+        }
+        const std::int32_t image_pad = rt->tokenizer().token_id("<|image_pad|>");
+        const std::int32_t vision_start = rt->tokenizer().token_id("<|vision_start|>");
+        const std::int32_t vision_end = rt->tokenizer().token_id("<|vision_end|>");
+        if (image_pad < 0 || vision_start < 0 || vision_end < 0) {
+            send_error(req.conn_id, 400, "Bad Request",
+                       "Tokenizer does not define Qwen2.5-VL vision special tokens",
+                       "invalid_request_error", req.keep_alive);
+            return;
+        }
+        std::size_t placeholders = 0;
+        for (const auto tok : prompt_tokens) {
+            if (tok == image_pad) ++placeholders;
+        }
+        if (placeholders != parsed.image_urls.size()) {
+            send_error(req.conn_id, 400, "Bad Request",
+                       "Image markers in the prompt do not match the number of images",
+                       "invalid_request_error", req.keep_alive);
+            return;
+        }
+        vision_dim = rt->vision_out_hidden();
+        const std::uint32_t merge = rt->vision_spatial_merge();
+        std::vector<udf::core::ImageGrid> grids;
+        std::vector<std::int32_t> expanded;
+        expanded.reserve(prompt_tokens.size() + 1024U);
+        radix_tokens.reserve(prompt_tokens.size() + 1024U);
+        std::size_t image_idx = 0;
+        for (const auto tok : prompt_tokens) {
+            if (tok != image_pad) {
+                expanded.push_back(tok);
+                radix_tokens.push_back(tok);
+                continue;
+            }
+            if (image_idx >= parsed.image_urls.size()) {
+                send_error(req.conn_id, 400, "Bad Request", "Too many image markers",
+                           "invalid_request_error", req.keep_alive);
+                return;
+            }
+            std::vector<float> feats;
+            udf::core::ImageGrid grid{};
+            std::uint64_t hash = 0;
+            double encode_ms = 0.0;
+            const auto st = rt->encode_image_data_url(parsed.image_urls[image_idx], feats, grid,
+                                                      hash, encode_ms);
+            if (!st.ok()) {
+                send_error(req.conn_id, 400, "Bad Request",
+                           "Failed to process image: " + st.message(),
+                           "invalid_request_error", req.keep_alive);
+                return;
+            }
+            const std::uint64_t n_llm =
+                static_cast<std::uint64_t>(grid.t) * (grid.h / merge) * (grid.w / merge);
+            if (n_llm == 0 || feats.size() != n_llm * vision_dim) {
+                send_error(req.conn_id, 400, "Bad Request",
+                           "Vision features do not match the image grid",
+                           "invalid_request_error", req.keep_alive);
+                return;
+            }
+            grids.push_back(grid);
+            for (std::uint64_t k = 0; k < n_llm; ++k) {
+                expanded.push_back(image_pad);
+                vision_positions.push_back(static_cast<std::int32_t>(expanded.size() - 1U));
+                const float* src = feats.data() + k * vision_dim;
+                vision_features.insert(vision_features.end(), src, src + vision_dim);
+                radix_tokens.push_back(synthetic_image_token(hash, image_idx,
+                                                             static_cast<std::size_t>(k)));
+            }
+            ++image_idx;
+        }
+        prompt_tokens = std::move(expanded);
+        auto mrope = udf::core::build_mrope_positions(prompt_tokens, image_pad, vision_start,
+                                                      grids, merge);
+        mrope_t = std::move(mrope.t);
+        mrope_h = std::move(mrope.h);
+        mrope_w = std::move(mrope.w);
+        mrope_delta = mrope.delta;
+    }
+    if (reject_context_overflow(req, prompt_tokens.size(), rt->context().max_seq_len)) return;
 
     const std::int32_t slot = rt->acquire_payload_slot();
     if (slot < 0) {
@@ -250,7 +373,15 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
     const std::uint64_t rid = next_req_id_++;
     auto& payload = rt->payload(static_cast<std::size_t>(slot));
     payload.spec.request_id = rid;
-    payload.spec.prompt_tokens = std::move(enc.value());
+    payload.spec.prompt_tokens = std::move(prompt_tokens);
+    payload.spec.radix_tokens = std::move(radix_tokens);
+    payload.spec.vision_features = std::move(vision_features);
+    payload.spec.vision_feature_dim = vision_dim;
+    payload.spec.vision_token_positions = std::move(vision_positions);
+    payload.spec.mrope_t = std::move(mrope_t);
+    payload.spec.mrope_h = std::move(mrope_h);
+    payload.spec.mrope_w = std::move(mrope_w);
+    payload.spec.mrope_delta = mrope_delta;
     payload.spec.max_new_tokens = parsed.max_tokens;
     payload.spec.sampling.temperature = parsed.temperature;
     payload.spec.sampling.top_k = parsed.top_k;

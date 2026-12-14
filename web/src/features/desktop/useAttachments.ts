@@ -25,6 +25,29 @@ function readAsDataUrl(file: File): Promise<string> {
   })
 }
 
+async function toPngIfNeeded(file: File): Promise<{ data: string; name: string }> {
+  const isWebp = file.type === 'image/webp' || /\.webp$/i.test(file.name)
+  if (!isWebp) return { data: await readAsDataUrl(file), name: file.name }
+  const objectUrl = URL.createObjectURL(file)
+  try {
+    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image()
+      img.onload = () => resolve(img)
+      img.onerror = () => reject(new Error(`could not decode ${file.name}`))
+      img.src = objectUrl
+    })
+    const canvas = document.createElement('canvas')
+    canvas.width = image.naturalWidth
+    canvas.height = image.naturalHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('canvas is unavailable')
+    ctx.drawImage(image, 0, 0)
+    return { data: canvas.toDataURL('image/png'), name: file.name.replace(/\.webp$/i, '.png') }
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}
+
 export interface AttachmentIntake {
   items: Attachment[]
   error: string
@@ -63,8 +86,10 @@ export function useAttachments(sessionId: string | undefined): AttachmentIntake 
           continue
         }
         try {
-          const data = await readAsDataUrl(file)
-          accepted.push(await desktop.attachments.save(sessionId, data, undefined, file.name))
+          const converted = await toPngIfNeeded(file)
+          accepted.push(
+            await desktop.attachments.save(sessionId, converted.data, undefined, converted.name),
+          )
         } catch (err) {
           setError(describe(err))
         }

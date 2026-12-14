@@ -32,6 +32,9 @@ class IExecutionSession;
 namespace udf::core {
 class MvpEngine;
 class IByteRegion;
+struct VisionModel;
+class IVisionRuntime;
+struct ImageGrid;
 }
 namespace udf::pal {
 class IHttpServer;
@@ -81,6 +84,16 @@ public:
     [[nodiscard]] HealthSnapshot& health() { return health_; }
     /// Context window actually in effect (auto-selected unless the caller pinned one).
     [[nodiscard]] const ContextWindowPlan& context() const { return context_; }
+    [[nodiscard]] bool has_vision() const noexcept {
+        return vision_model_ != nullptr && vision_runtime_ != nullptr;
+    }
+    [[nodiscard]] std::uint32_t vision_out_hidden() const noexcept;
+    [[nodiscard]] std::uint32_t vision_spatial_merge() const noexcept;
+    /// Decodes a data:image/... URL, runs the vision tower and returns merged
+    /// features [merged_tokens, vision_out_hidden()] plus grid and pixel hash.
+    [[nodiscard]] udf::core::Status encode_image_data_url(
+        const std::string& data_url, std::vector<float>& features, udf::core::ImageGrid& grid,
+        std::uint64_t& hash, double& encode_ms);
 
 private:
     void start_engine(udf::pal::IHttpServer* server);
@@ -99,6 +112,12 @@ private:
     std::unique_ptr<udf::core::MvpEngine> engine_;
     std::unique_ptr<udf::core::ContinuousScheduler> scheduler_;
     std::unique_ptr<DraftRuntime> draft_;
+    std::unique_ptr<udf::core::IByteRegion> mmproj_region_;
+    std::unique_ptr<udf::core::VisionModel> vision_model_;
+    std::unique_ptr<udf::core::IVisionRuntime> vision_runtime_;
+    std::string mmproj_path_;
+    std::string vision_backend_;
+    std::mutex vision_mu_;
 
     HealthSnapshot health_;
     ContextWindowPlan context_;

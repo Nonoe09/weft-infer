@@ -37,6 +37,11 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.model_max_context = h.model_max_context;
         t.kv_tier0_blocks = h.kv_tier0_blocks;
         t.radix_enabled = h.radix_enabled;
+        t.vision = h.vision;
+        t.vision_model = h.vision_model;
+        t.vision_backend = h.vision_backend;
+        t.vision_encode_ms = h.vision_encode_ms;
+        t.vision_peak_mb = h.vision_peak_mb;
         t.kv_disk_read_bytes = h.kv_disk_read_bytes;
         t.kv_swaps_out = h.kv_swaps_out;
         t.kv_swaps_in = h.kv_swaps_in;

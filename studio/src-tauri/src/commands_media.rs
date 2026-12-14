@@ -4,6 +4,7 @@
 // can never read an arbitrary path, and it never receives a provider API key: the view
 // type reduces the secret to `has_key`.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use tauri::State;
@@ -56,6 +57,17 @@ pub fn media_read_data_url(
     workspace_root: Option<String>,
 ) -> Result<String, String> {
     state.store.data_url(&path, workspace_root.as_deref().unwrap_or(""))
+}
+
+/// Loopback HTTP URL with Range support for <video> playback. The server enforces the
+/// same two sandbox roots and requires its one-time token.
+#[tauri::command]
+pub fn media_stream_url(
+    server: State<'_, Arc<crate::media_server::MediaServer>>,
+    path: String,
+    workspace_root: Option<String>,
+) -> Result<String, String> {
+    server.url_for(&path, workspace_root.as_deref().unwrap_or(""))
 }
 
 // ---------------------------------------------------------------- providers

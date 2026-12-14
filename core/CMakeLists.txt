@@ -33,6 +33,11 @@ add_library(udf_core STATIC
     src/gguf_names.cpp
     src/gguf_quant.cpp
     src/gguf_model.cpp
+    src/vision_stb.cpp
+    src/vision_preprocess.cpp
+    src/vision_gguf.cpp
+    src/vision_layout.cpp
+    src/vision_encoder.cpp
 )
 
 add_library(udf::core ALIAS udf_core)
@@ -41,6 +46,7 @@ target_include_directories(udf_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
+target_include_directories(udf_core SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
 target_compile_features(udf_core PUBLIC cxx_std_20)
 udf_apply_strict_warnings(udf_core)

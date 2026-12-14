@@ -89,6 +89,12 @@ std::string build_health_json(const SystemTelemetry& t) {
     out += ',';
     append_bool(out, "auth_required", t.auth_required);
     out += ',';
+    append_bool(out, "vision", t.vision);
+    out += ',';
+    append_kv(out, "vision_backend", t.vision_backend);
+    out += ',';
+    append_num(out, "vision_encode_ms", t.vision_encode_ms, 1);
+    out += ',';
     append_kv(out, "cluster_mode", t.cluster_mode);
     out += ',';
     append_bool(out, "kv_sparse_active", t.kv_sparse_active);
@@ -129,6 +135,14 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_kv(out, "template", t.chat_template);
     out += ',';
     append_bool(out, "auth_required", t.auth_required);
+    out += ',';
+    append_bool(out, "vision", t.vision);
+    out += ',';
+    append_kv(out, "vision_backend", t.vision_backend);
+    out += ',';
+    append_num(out, "vision_encode_ms", t.vision_encode_ms, 1);
+    out += ',';
+    append_num(out, "vision_peak_mb", t.vision_peak_mb, 1);
 
     out += ",\"state\":{";
     append_bool(out, "loaded", t.loaded);

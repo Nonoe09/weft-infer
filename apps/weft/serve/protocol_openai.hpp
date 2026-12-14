@@ -55,6 +55,9 @@ struct ParsedOpenAiRequest {
     ToolChoice tool_choice = ToolChoice::Auto;
     std::string tool_choice_name;
     bool tool_choice_none = false;
+    /// Ordered image URLs (`data:image/...;base64,...`) and inline image markers.
+    std::vector<std::string> image_urls;
+    bool has_images = false;
     std::string error_msg;
 };
 

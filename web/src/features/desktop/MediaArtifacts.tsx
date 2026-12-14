@@ -9,7 +9,7 @@ import type { Attachment, MediaArtifact } from '../../api/desktop'
 import { MediaLightbox, type LightboxImage } from '../../components/MediaLightbox'
 import { useStore } from '../../stores/createStore'
 import { desktopStore } from '../../stores/desktop'
-import { dimensions, fileName, isVideo, shortBytes, useMediaUrl } from './mediaCache'
+import { dimensions, fileName, isVideo, shortBytes, useMediaUrl, useStreamUrl } from './mediaCache'
 
 /** The bound folder lets a generated `weft_media/x.png` resolve; '' for uploads. */
 export function useMediaRoot(): string {
@@ -37,8 +37,9 @@ function Thumb({
   onOpen: (image: LightboxImage) => void
 }) {
   const root = useMediaRoot()
-  const src = useMediaUrl(path, root)
   const video = isVideo(mime, path)
+  const src = useMediaUrl(video ? '' : path, root)
+  const videoSrc = useStreamUrl(video ? path : '', root)
   return (
     <button
       type="button"
@@ -46,18 +47,22 @@ function Thumb({
       title={video ? `${label} · ${caption}` : `${label} · ${caption} · click to enlarge`}
       className="block overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] transition-colors hover:border-[var(--border-strong)]"
     >
-      {src ? (
-        video ? (
+      {video ? (
+        videoSrc ? (
           <video
-            src={src}
+            src={videoSrc}
             controls
             playsInline
             preload="metadata"
             className="max-h-[260px] w-full max-w-[380px] bg-black"
           />
         ) : (
-          <img src={src} alt={label} className="max-h-[160px] max-w-[220px] object-cover" />
+          <span className="flex h-14 w-20 items-center justify-center text-[10px] text-[var(--text-tertiary)]">
+            loading…
+          </span>
         )
+      ) : src ? (
+        <img src={src} alt={label} className="max-h-[160px] max-w-[220px] object-cover" />
       ) : (
         <span className="flex h-14 w-20 items-center justify-center text-[10px] text-[var(--text-tertiary)]">
           loading…
@@ -99,15 +104,17 @@ export function MediaArtifactCard({ artifact }: { artifact: MediaArtifact }) {
   const [open, setOpen] = useState<LightboxImage | null>(null)
   const [copied, setCopied] = useState(false)
   const root = useMediaRoot()
-  const src = useMediaUrl(artifact.rel_path, root)
+  const video = artifact.kind === 'video'
+  const src = useMediaUrl(video ? '' : artifact.rel_path, root)
+  const videoSrc = useStreamUrl(video ? artifact.rel_path : '', root)
   const caption = `${dimensions(artifact.width, artifact.height)} · ${Math.round(artifact.duration_ms / 1000)}s`
   return (
     <div className="mt-1.5 min-w-0 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2">
       <div className="flex items-start gap-2">
-        {artifact.kind === 'video' ? (
-          src ? (
+        {video ? (
+          videoSrc ? (
             <video
-              src={src}
+              src={videoSrc}
               controls
               playsInline
               preload="metadata"

@@ -80,6 +80,8 @@ fn entry(filename: &str, sha: &str) -> CatalogEntry {
         hf_repo: "test/model".into(),
         filename: filename.into(),
         sha256: sha.into(),
+                vision: false,
+        mmproj_filename: String::new(),
         default_sampling: crate::catalog::Sampling { temperature: 0.7, top_p: 0.9 },
     }
 }

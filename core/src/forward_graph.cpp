@@ -123,9 +123,12 @@ Status MvpEngine::step(const StepBatchInput& input,
     // Decode-shaped steps (one query row per active sequence) and speculative
     // verification windows (num_tokens == m + 1) are eligible for bucketed fast
     // paths; chunked prefill is not, even when it happens to be short.
+    const bool mrope_active = input.positions_t != nullptr && input.positions_h != nullptr &&
+                              input.positions_w != nullptr;
     const bool decode_shaped =
-        input.return_all_logits ? (input.num_seqs == 1U && input.num_tokens <= 8U)
-                                : (input.num_tokens == input.num_seqs);
+        !mrope_active && input.num_vision_rows == 0 &&
+        (input.return_all_logits ? (input.num_seqs == 1U && input.num_tokens <= 8U)
+                                 : (input.num_tokens == input.num_seqs));
     if (decode_shaped) {
         executor_->hint_decode_step(input.num_tokens);
     }
@@ -158,6 +161,14 @@ Status MvpEngine::step(const StepBatchInput& input,
                 weights_.embed_tokens, input.token_ids, hidden, input.num_tokens, cfg_.hidden_size);
             !st.ok()) {
             return st;
+        }
+        if (input.num_vision_rows > 0U && input.vision_features && input.vision_token_rows) {
+            if (auto st = executor_->inject_token_embeddings(
+                    input.vision_features, input.vision_token_rows, input.num_vision_rows, hidden,
+                    cfg_.hidden_size);
+                !st.ok()) {
+                return st;
+            }
         }
 
         const std::size_t elem_b = scratch_plan_.elem_bytes;
@@ -202,15 +213,26 @@ Status MvpEngine::step(const StepBatchInput& input,
         std::uint8_t* layer_v_cache = kv_cache_v_.data() + layer * kv_layer_stride;
 
         // 3. Fused QK-Norm (if enabled) + RoPE + Paged KV Append.
-        if (auto st = executor_->qk_norm_rope_and_append_kv(
+        const float* rope_freq_ptr = rope_inv_freq_.empty() ? nullptr : rope_inv_freq_.data();
+        Status rope_st;
+        if (mrope_active) {
+            rope_st = executor_->qk_norm_rope_and_append_kv_mrope(
                 q_buf, k_buf, v_buf, lw.q_norm_w, lw.k_norm_w, layer_k_cache, layer_v_cache,
                 kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
                 input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
                 cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq(),
-                cfg_.rope_theta, cfg_.rms_norm_eps,
-                rope_inv_freq_.empty() ? nullptr : rope_inv_freq_.data());
-            !st.ok()) {
-            return st;
+                cfg_.rope_theta, cfg_.rms_norm_eps, rope_freq_ptr, input.positions_t,
+                input.positions_h, input.positions_w, cfg_.mrope_s0, cfg_.mrope_s1);
+        } else {
+            rope_st = executor_->qk_norm_rope_and_append_kv(
+                q_buf, k_buf, v_buf, lw.q_norm_w, lw.k_norm_w, layer_k_cache, layer_v_cache,
+                kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
+                input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq(),
+                cfg_.rope_theta, cfg_.rms_norm_eps, rope_freq_ptr);
+        }
+        if (!rope_st.ok()) {
+            return rope_st;
         }
 
         // 4. Paged causal Attention + O_proj.

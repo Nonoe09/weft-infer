@@ -48,6 +48,7 @@ pub fn maybe_start(app: AppHandle) {
     let config = json!({
         "workspace": env("WEFT_QA_WORKSPACE").unwrap_or_default(),
         "png_b64": env("WEFT_QA_PNG_B64").unwrap_or_default(),
+        "png2_b64": env("WEFT_QA_PNG2_B64").unwrap_or_default(),
         "text_profile_id": text_profile,
         "mock_base": env("WEFT_QA_BASE").unwrap_or_default(),
     });

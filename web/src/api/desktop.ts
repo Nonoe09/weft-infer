@@ -475,6 +475,11 @@ export const desktop = {
         path,
         workspaceRoot: workspaceRoot ?? null,
       }),
+    streamUrl: (path: string, workspaceRoot?: string) =>
+      invokeHost<string>('media_stream_url', {
+        path,
+        workspaceRoot: workspaceRoot ?? null,
+      }),
   },
 
   media: {

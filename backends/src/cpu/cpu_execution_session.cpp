@@ -1397,6 +1397,25 @@ public:
         return core::Status::Ok();
     }
 
+    core::Status inject_token_embeddings(const float* features,
+                                         const std::int32_t* rows,
+                                         std::uint32_t num_rows,
+                                         void* hidden,
+                                         std::uint32_t hidden_size) override {
+        if (!features || !rows || !hidden || hidden_size == 0) {
+            return core::Status::InvalidArgument("Invalid CPU embedding injection args");
+        }
+        auto* dst = static_cast<float*>(hidden);
+        for (std::uint32_t r = 0; r < num_rows; ++r) {
+            const std::int32_t row = rows[r];
+            if (row < 0) return core::Status::InvalidArgument("Negative vision token row");
+            std::memcpy(dst + static_cast<std::size_t>(row) * hidden_size,
+                        features + static_cast<std::size_t>(r) * hidden_size,
+                        static_cast<std::size_t>(hidden_size) * sizeof(float));
+        }
+        return core::Status::Ok();
+    }
+
     core::Status qk_norm_rope_and_append_kv(void* q_buf_ptr,
                                             void* k_buf_ptr,
                                             const void* v_buf_ptr,
@@ -1416,6 +1435,55 @@ public:
                                             float rope_theta,
                                             float rms_eps,
                                             const float* rope_inv_freq = nullptr) override {
+        return qk_norm_rope_impl(q_buf_ptr, k_buf_ptr, v_buf_ptr, q_norm_w, k_norm_w,
+                                 kv_cache_k_ptr, kv_cache_v_ptr, block_table, positions,
+                                 token_seq_slots, num_tokens, num_q_heads, num_kv_heads, head_dim,
+                                 block_size, max_blocks_per_seq, rope_theta, rms_eps,
+                                 rope_inv_freq, nullptr, nullptr, nullptr, 16U, 24U);
+    }
+
+    core::Status qk_norm_rope_and_append_kv_mrope(
+        void* q_buf_ptr, void* k_buf_ptr, const void* v_buf_ptr, const core::DeviceSlice& q_norm_w,
+        const core::DeviceSlice& k_norm_w, void* kv_cache_k_ptr, void* kv_cache_v_ptr,
+        const std::int32_t* block_table, const std::int32_t* positions,
+        const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+        std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+        std::uint32_t block_size, std::uint32_t max_blocks_per_seq, float rope_theta,
+        float rms_eps, const float* rope_inv_freq, const std::int32_t* positions_t,
+        const std::int32_t* positions_h, const std::int32_t* positions_w,
+        std::uint32_t mrope_s0, std::uint32_t mrope_s1) override {
+        return qk_norm_rope_impl(q_buf_ptr, k_buf_ptr, v_buf_ptr, q_norm_w, k_norm_w,
+                                 kv_cache_k_ptr, kv_cache_v_ptr, block_table, positions,
+                                 token_seq_slots, num_tokens, num_q_heads, num_kv_heads, head_dim,
+                                 block_size, max_blocks_per_seq, rope_theta, rms_eps,
+                                 rope_inv_freq, positions_t, positions_h, positions_w, mrope_s0,
+                                 mrope_s1);
+    }
+
+    core::Status qk_norm_rope_impl(void* q_buf_ptr,
+                                   void* k_buf_ptr,
+                                   const void* v_buf_ptr,
+                                   const core::DeviceSlice& q_norm_w,
+                                   const core::DeviceSlice& k_norm_w,
+                                   void* kv_cache_k_ptr,
+                                   void* kv_cache_v_ptr,
+                                   const std::int32_t* block_table,
+                                   const std::int32_t* positions,
+                                   const std::int32_t* token_seq_slots,
+                                   std::uint32_t num_tokens,
+                                   std::uint32_t num_q_heads,
+                                   std::uint32_t num_kv_heads,
+                                   std::uint32_t head_dim,
+                                   std::uint32_t block_size,
+                                   std::uint32_t max_blocks_per_seq,
+                                   float rope_theta,
+                                   float rms_eps,
+                                   const float* rope_inv_freq,
+                                   const std::int32_t* mrope_t,
+                                   const std::int32_t* mrope_h,
+                                   const std::int32_t* mrope_w,
+                                   std::uint32_t mrope_s0,
+                                   std::uint32_t mrope_s1) {
         auto* q_buf = static_cast<float*>(q_buf_ptr);
         auto* k_buf = static_cast<float*>(k_buf_ptr);
         const auto* v_buf = static_cast<const float*>(v_buf_ptr);
@@ -1583,7 +1651,13 @@ public:
                         freq_table
                             ? freq_table[d]
                             : (1.0f / std::pow(rope_theta, static_cast<float>(2U * d) / head_dim));
-                    const float angle = static_cast<float>(pos) * freq;
+                    std::int32_t rope_pos = pos;
+                    if (mrope_t && mrope_h && mrope_w) {
+                        rope_pos = d < mrope_s0
+                                       ? mrope_t[t]
+                                       : (d < mrope_s0 + mrope_s1 ? mrope_h[t] : mrope_w[t]);
+                    }
+                    const float angle = static_cast<float>(rope_pos) * freq;
                     cos_stack[d] = std::cos(angle);
                     sin_stack[d] = std::sin(angle);
                 }

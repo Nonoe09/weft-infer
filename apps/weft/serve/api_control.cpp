@@ -190,6 +190,37 @@ std::uint64_t directory_size_bytes(const std::filesystem::path& dir) {
     return total;
 }
 
+std::string lower_ascii_copy(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+/// Scans `dir` for a companion vision projector (filename containing "mmproj").
+std::string find_mmproj_name(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::vector<std::string> names;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string fn = entry.path().filename().string();
+        const std::string low = lower_ascii_copy(fn);
+        if (low.find("mmproj") == std::string::npos) continue;
+        if (entry.path().extension() != ".gguf" && entry.path().extension() != ".bin") continue;
+        names.push_back(fn);
+    }
+    if (names.empty()) return {};
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+        const std::string al = lower_ascii_copy(a), bl = lower_ascii_copy(b);
+        const bool af = al.find("f16") != std::string::npos;
+        const bool bf = bl.find("f16") != std::string::npos;
+        if (af != bf) return af;
+        return al < bl;
+    });
+    return names.front();
+}
+
 std::string gguf_entry_json(const std::filesystem::path& path, const std::string& name,
                             const std::string& loaded) {
     std::error_code ec;
@@ -229,6 +260,8 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
             ok = true;
         }
     }
+    const std::string mmproj = find_mmproj_name(path.parent_path());
+    const bool has_mmproj = !mmproj.empty();
     return "{\"id\":\"" + json_escape(name) + "\",\"path\":\"" +
            json_escape(path.string()) + "\",\"loaded\":" +
            (name == loaded ? "true" : "false") + ",\"model_type\":\"" +
@@ -240,6 +273,9 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
            ",\"num_attention_heads\":" + std::to_string(heads) +
            ",\"num_key_value_heads\":" + std::to_string(kv_heads) +
            ",\"vocab_size\":" + std::to_string(vocab) +
+           ",\"vision\":" + (has_mmproj ? "true" : "false") +
+           ",\"has_mmproj\":" + (has_mmproj ? "true" : "false") +
+           ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
            ",\"config_ok\":" + (ok ? "true" : "false") + "}";
 }
 
@@ -259,6 +295,8 @@ std::string model_entry_json(const std::filesystem::path& dir, const std::string
             : std::string(udf::core::chat_template_name(
                   udf::core::detect_chat_template(model_type, {})));
 
+    const std::string mmproj = find_mmproj_name(dir);
+    const bool has_mmproj = !mmproj.empty();
     std::string out = "{\"id\":\"" + json_escape(name) + "\",\"path\":\"" +
                       json_escape(dir.string()) + "\",\"loaded\":" +
                       (name == loaded ? "true" : "false") + ",\"model_type\":\"" +
@@ -272,6 +310,9 @@ std::string model_entry_json(const std::filesystem::path& dir, const std::string
                       ",\"num_key_value_heads\":" +
                       std::to_string(number_field(cfg, "num_key_value_heads")) +
                       ",\"vocab_size\":" + std::to_string(number_field(cfg, "vocab_size")) +
+                      ",\"vision\":" + (has_mmproj ? "true" : "false") +
+                      ",\"has_mmproj\":" + (has_mmproj ? "true" : "false") +
+                      ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
                       ",\"config_ok\":" + (cfg.empty() ? "false" : "true") + "}";
     return out;
 }
@@ -294,6 +335,9 @@ std::string list_local_models(const ModelSupervisor& sup) {
                         if (sub_ec) break;
                         if (!sub.is_regular_file()) continue;
                         if (sub.path().extension() != ".gguf") continue;
+                        if (lower_ascii_copy(sub.path().filename().string()).find("mmproj") !=
+                            std::string::npos)
+                            continue;
                         entries.push_back({entry.path().filename().string() + "/" +
                                                sub.path().filename().string(),
                                            sub.path()});
@@ -302,6 +346,9 @@ std::string list_local_models(const ModelSupervisor& sup) {
                 continue;
             }
             if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
+                if (lower_ascii_copy(entry.path().filename().string()).find("mmproj") !=
+                    std::string::npos)
+                    continue;
                 entries.push_back({entry.path().filename().string(), entry.path()});
             }
         }
@@ -385,6 +432,7 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
 
         // Optional per-load knobs: applied to this load only, never persisted.
         ServeCliOptions overrides = supervisor.options();
+        overrides.mmproj_path.clear();
         bool overridden = false;
         if (const auto budget = extract_number_field(req.body, "vram_budget_mib"); budget.present) {
             overrides.vram_budget_bytes = budget.value * 1024ULL * 1024ULL;
@@ -414,6 +462,35 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         }
         if (const auto ram = extract_number_field(req.body, "ram_kv_budget_mb"); ram.present) {
             overrides.ram_kv_budget_bytes = ram.value * 1024ULL * 1024ULL;
+            overridden = true;
+        }
+        const std::string mmproj_req = extract_string_field(req.body, {"mmproj_path", "mmproj"});
+        if (!mmproj_req.empty()) {
+            std::error_code m_ec;
+            std::filesystem::path mp = std::filesystem::path(mmproj_req);
+            if (mp.is_relative()) {
+                std::filesystem::path cand = std::filesystem::current_path(m_ec) / mp;
+                if (!std::filesystem::exists(cand, m_ec)) {
+                    cand = root.empty() ? mp : std::filesystem::path(root) / mp;
+                }
+                if (!std::filesystem::exists(cand, m_ec)) {
+                    cand = canon.parent_path() / mp;
+                }
+                mp = cand;
+            }
+            const auto mcanon = std::filesystem::weakly_canonical(mp, m_ec);
+            if (m_ec) return bad_request("Cannot resolve mmproj_path");
+            const std::string ms = mcanon.string();
+            if (!root.empty()) {
+                const std::string root_prefix = root.back() == '/' ? root : root + "/";
+                if (ms != root && ms.rfind(root_prefix, 0) != 0) {
+                    return bad_request("mmproj_path escapes --models-dir");
+                }
+            }
+            if (!std::filesystem::is_regular_file(mcanon, m_ec) || mcanon.extension() != ".gguf") {
+                return bad_request("mmproj_path must be an existing .gguf file");
+            }
+            overrides.mmproj_path = ms;
             overridden = true;
         }
         const std::string kv_dir = extract_string_field(req.body, {"kv_cache_dir"});

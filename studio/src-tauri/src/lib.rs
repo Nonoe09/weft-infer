@@ -16,7 +16,8 @@ pub mod commands_mcp;
 pub mod commands_host;
 pub mod commands_media;
 pub mod commands_models;
-pub mod commands_sidecar;pub mod context;
+pub mod commands_sidecar;
+pub mod context;
 #[cfg(test)]
 mod contract_tests;
 pub mod advisor;
@@ -25,6 +26,9 @@ pub mod downloader;
 pub mod llm;
 pub mod mcp;
 pub mod media;
+pub mod media_server;
+#[cfg(test)]
+mod media_server_tests;
 pub mod models;
 pub mod pdf;
 pub mod proxy;
@@ -76,6 +80,9 @@ macro_rules! build_app {
                 ));
                 // A generation cannot survive a restart: close those rows truthfully.
                 jobs.recover();
+                let media_server = crate::media_server::MediaServer::start(store.clone())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                app.manage(media_server);
                 app.manage(AppState {
                     db,
                     runtime: Arc::new(runtime::SessionRuntime::default()),
@@ -125,6 +132,7 @@ macro_rules! build_app {
                 commands_media::attachment_save_image,
                 commands_media::attachment_read_data_url,
                 commands_media::media_read_data_url,
+                commands_media::media_stream_url,
                 commands_media::media_provider_list,
                 commands_media::media_provider_save,
                 commands_media::media_provider_delete,

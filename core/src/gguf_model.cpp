@@ -150,6 +150,18 @@ Status GgufModelLoader::open(const std::uint8_t* data, std::size_t size) {
         }
     }
 
+    if (const auto* sections = reader_.find_meta(architecture_ + ".rope.dimension_sections");
+        sections && sections->type == GgufValueType::Array && sections->array.size() >= 3) {
+        const std::uint32_t s0 = static_cast<std::uint32_t>(sections->array[0].as_u64());
+        const std::uint32_t s1 = static_cast<std::uint32_t>(sections->array[1].as_u64());
+        const std::uint32_t s2 = static_cast<std::uint32_t>(sections->array[2].as_u64());
+        if (s0 + s1 + s2 == cfg_.head_dim / 2U && s0 > 0 && s1 > 0) {
+            cfg_.use_mrope = true;
+            cfg_.mrope_s0 = s0;
+            cfg_.mrope_s1 = s1;
+        }
+    }
+
     cfg_.use_qkv_bias = find_raw("model.layers.0.self_attn.q_proj.bias") != nullptr;
     cfg_.use_qk_norm = find_raw("model.layers.0.self_attn.q_norm.weight") != nullptr &&
                        find_raw("model.layers.0.self_attn.k_norm.weight") != nullptr;

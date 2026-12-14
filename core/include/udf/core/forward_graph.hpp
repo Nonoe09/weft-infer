@@ -89,6 +89,20 @@ struct StepBatchInput {
     // Tail reads its input activations from the same field.
     void* stage_activation = nullptr;
     std::size_t stage_activation_bytes = 0;
+
+    // Optional vision injection (prefill): replace the embedding rows listed in
+    // `vision_token_rows` (indices within this batch) with `vision_features`
+    // (row-major FP32 [num_vision_rows, hidden_size]).
+    const float* vision_features = nullptr;
+    const std::int32_t* vision_token_rows = nullptr;
+    std::uint32_t num_vision_rows = 0;
+
+    // Optional 3-D M-RoPE positions (one per token); `positions` stays the
+    // sequential KV/attention position. When null the scalar path is used.
+    const std::int32_t* positions_t = nullptr;
+    const std::int32_t* positions_h = nullptr;
+    const std::int32_t* positions_w = nullptr;
+
 };
 
 struct StepBatchOutput {
@@ -203,6 +217,40 @@ public:
         float rope_theta,
         float rms_eps,
         const float* rope_inv_freq = nullptr) = 0;
+
+    /// Replaces hidden rows with FP32 feature rows (used for image_pad tokens).
+    virtual Status inject_token_embeddings(const float* /*features*/,
+                                           const std::int32_t* /*rows*/,
+                                           std::uint32_t /*num_rows*/,
+                                           void* /*hidden*/,
+                                           std::uint32_t /*hidden_size*/) {
+        return Status::NotSupported("Embedding injection not supported on this backend");
+    }
+
+    /// 3-D M-RoPE variant of qk_norm_rope_and_append_kv. `positions` remains the
+    /// sequential slot position used for the KV append; `positions_t/h/w` drive the
+    /// rotary angles. Sections s0/s1 split pairs [t|h|w].
+    virtual Status qk_norm_rope_and_append_kv_mrope(
+        void* q_buf, void* k_buf, const void* v_buf,
+        const DeviceSlice& q_norm_w, const DeviceSlice& k_norm_w,
+        void* kv_cache_k, void* kv_cache_v,
+        const std::int32_t* block_table, const std::int32_t* positions,
+        const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+        std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+        std::uint32_t block_size, std::uint32_t max_blocks_per_seq,
+        float rope_theta, float rms_eps, const float* rope_inv_freq,
+        const std::int32_t* positions_t, const std::int32_t* positions_h,
+        const std::int32_t* positions_w, std::uint32_t mrope_s0, std::uint32_t mrope_s1) {
+        if (!positions_t || !positions_h || !positions_w) {
+            return qk_norm_rope_and_append_kv(
+                q_buf, k_buf, v_buf, q_norm_w, k_norm_w, kv_cache_k, kv_cache_v, block_table,
+                positions, token_seq_slots, num_tokens, num_q_heads, num_kv_heads, head_dim,
+                block_size, max_blocks_per_seq, rope_theta, rms_eps, rope_inv_freq);
+        }
+        (void)mrope_s0;
+        (void)mrope_s1;
+        return Status::NotSupported("M-RoPE is not supported on this backend");
+    }
 
     virtual Status paged_attention(const void* q_buf,
                                    const void* kv_cache_k,

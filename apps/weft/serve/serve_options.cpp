@@ -14,6 +14,7 @@ void print_serve_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [--model <hf_model_dir>] [options]\n"
               << speculative_usage
               << "  --model <dir>         HuggingFace model directory (optional: start empty, load later)\n"
+              << "  --mmproj <path>       Vision projector GGUF for VL models (auto-detected if omitted)\n"
               << "  --models-dir <dir>    Root allowed for /v1/models/load (default: --model's parent)\n"
               << "  --served-model-name <n> Model ID reported in /v1/models (default: dir name)\n"
               << "  --host <ip>           Listen address (default: 127.0.0.1)\n"
@@ -49,6 +50,7 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
         if (arg == "--no-radix-cache") { opts.enable_radix_cache = false; continue; }
         if (arg == "--models-dir" && i + 1 < argc) { opts.models_dir = argv[++i]; continue; }
         if (arg == "--model" && i + 1 < argc) { opts.model_dir = argv[++i]; continue; }
+        if (arg == "--mmproj" && i + 1 < argc) { opts.mmproj_path = argv[++i]; continue; }
         if (arg == "--served-model-name" && i + 1 < argc) {
             opts.served_model_name = argv[++i];
             continue;

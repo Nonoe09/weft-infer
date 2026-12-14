@@ -67,6 +67,11 @@ struct HealthSnapshot {
     std::uint32_t model_max_context = 0;
     std::uint32_t kv_tier0_blocks = 0;
     bool radix_enabled = false;
+    bool vision = false;
+    std::string vision_model;
+    std::string vision_backend;
+    double vision_encode_ms = 0.0;
+    double vision_peak_mb = 0.0;
     std::uint64_t kv_disk_read_bytes = 0;
     std::uint64_t kv_swaps_out = 0;
     std::uint64_t kv_swaps_in = 0;

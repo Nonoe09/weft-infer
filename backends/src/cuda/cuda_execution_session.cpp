@@ -1,4 +1,5 @@
 #include "cuda_kernels.cuh"
+#include "cuda_vision_kernels.cuh"
 #include "cuda_gguf_kernels.cuh"
 #include "udf/backends/compute_backend.hpp"
 #include "udf/backends/cpu_kernels.hpp"
@@ -426,6 +427,9 @@ struct ColdSlotItem {
 struct CudaMetaLayout {
     std::size_t token_ids_off = 0;
     std::size_t positions_off = 0;
+    std::size_t positions_t_off = 0;
+    std::size_t positions_h_off = 0;
+    std::size_t positions_w_off = 0;
     std::size_t token_seq_slots_off = 0;
     std::size_t last_token_indices_off = 0;
     std::size_t block_table_off = 0;
@@ -689,6 +693,9 @@ public:
         };
         meta_layout_.token_ids_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
         meta_layout_.positions_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+        meta_layout_.positions_t_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+        meta_layout_.positions_h_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
+        meta_layout_.positions_w_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
         meta_layout_.token_seq_slots_off = alloc_meta(max_batch_tokens * sizeof(std::int32_t));
         meta_layout_.last_token_indices_off = alloc_meta(head_capacity * sizeof(std::int32_t));
         meta_layout_.block_table_off =
@@ -1989,6 +1996,158 @@ public:
             num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
             q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps, stream_,
             layer_kv_off256, v_half_elems, upload_rope_inv_freq(rope_inv_freq, head_dim));
+        return core::Status::Ok();
+    }
+
+    core::Status inject_token_embeddings(const float* features,
+                                         const std::int32_t* rows,
+                                         std::uint32_t num_rows,
+                                         void* hidden,
+                                         std::uint32_t hidden_size) override {
+        if (!step_active_ || !d_scratch_ || !features || !rows || num_rows == 0 ||
+            hidden_size == 0) {
+            return abort_with(core::Status::InvalidArgument("Invalid CUDA embedding injection args"));
+        }
+        if (capturing_body_ || replaying_body_ || capturing_head_ || replaying_head_) {
+            return abort_with(core::Status::NotSupported("Vision injection inside captured graph"));
+        }
+        std::size_t hidden_off = 0;
+        if (!resolve_scratch_offset(hidden, hidden_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds CUDA hidden ptr"));
+        }
+        const std::size_t fbytes = static_cast<std::size_t>(num_rows) * hidden_size * sizeof(float);
+        const std::size_t rbytes = static_cast<std::size_t>(num_rows) * sizeof(std::int32_t);
+        float* d_feat = nullptr;
+        std::int32_t* d_rows = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&d_feat), fbytes) != cudaSuccess) {
+            return abort_with(core::Status::InternalError("CUDA vision feature malloc failed"));
+        }
+        if (cudaMalloc(reinterpret_cast<void**>(&d_rows), rbytes) != cudaSuccess) {
+            cudaFree(d_feat);
+            return abort_with(core::Status::InternalError("CUDA vision row malloc failed"));
+        }
+        cudaMemcpyAsync(d_feat, features, fbytes, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_rows, rows, rbytes, cudaMemcpyHostToDevice, stream_);
+        cuda_kernels::launch_inject_token_embeddings_f32_to_f16(
+            d_feat, d_rows, num_rows, d_scratch_ + hidden_off, hidden_size, stream_);
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            cudaFree(d_feat);
+            cudaFree(d_rows);
+            return abort_with(core::Status::InternalError("CUDA vision injection failed"));
+        }
+        cudaFree(d_feat);
+        cudaFree(d_rows);
+        return core::Status::Ok();
+    }
+
+    core::Status qk_norm_rope_and_append_kv_mrope(
+        void* q_buf_ptr, void* k_buf_ptr, const void* v_buf_ptr, const core::DeviceSlice& q_norm_w,
+        const core::DeviceSlice& k_norm_w, void* kv_cache_k_ptr, void* kv_cache_v_ptr,
+        const std::int32_t* block_table, const std::int32_t* positions,
+        const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+        std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+        std::uint32_t block_size, std::uint32_t max_blocks_per_seq, float rope_theta,
+        float rms_eps, const float* rope_inv_freq, const std::int32_t* positions_t,
+        const std::int32_t* positions_h, const std::int32_t* positions_w,
+        std::uint32_t mrope_s0, std::uint32_t mrope_s1) override {
+        if (!positions_t || !positions_h || !positions_w) {
+            return qk_norm_rope_and_append_kv(
+                q_buf_ptr, k_buf_ptr, v_buf_ptr, q_norm_w, k_norm_w, kv_cache_k_ptr, kv_cache_v_ptr,
+                block_table, positions, token_seq_slots, num_tokens, num_q_heads, num_kv_heads,
+                head_dim, block_size, max_blocks_per_seq, rope_theta, rms_eps, rope_inv_freq);
+        }
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone qk_norm_rope outside step");
+        }
+        if (!kv_meta_copied_this_step_) {
+            if (max_blocks_per_seq > kv_plan_.max_blocks_per_seq) {
+                return abort_with(core::Status::InvalidArgument(
+                    "MvpEngine max_blocks_per_seq exceeds CudaSessionOptions::max_seq_len"));
+            }
+            std::uint32_t max_slot = 0;
+            for (std::uint32_t t = 0; t < num_tokens; ++t) {
+                if (token_seq_slots[t] < 0 ||
+                    static_cast<std::uint32_t>(token_seq_slots[t]) >= kv_plan_.max_seqs) {
+                    return abort_with(core::Status::InvalidArgument("seq_slot out of CUDA bounds"));
+                }
+                max_slot = std::max(max_slot, static_cast<std::uint32_t>(token_seq_slots[t]));
+            }
+            const std::size_t pos_b = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
+            const std::size_t bt_rows = capturing_body_ ? kv_plan_.max_seqs : (max_slot + 1U);
+            const std::size_t bt_b =
+                bt_rows * static_cast<std::size_t>(max_blocks_per_seq) * sizeof(std::int32_t);
+            std::memcpy(meta_host_ptr(meta_layout_.positions_off), positions, pos_b);
+            std::memcpy(meta_host_ptr(meta_layout_.token_seq_slots_off), token_seq_slots, pos_b);
+            bool arena_kv_dirty = false;
+            if (auto st = ensure_arena_kv_for_step(kv_cache_k_ptr, kv_cache_v_ptr, positions,
+                                                   token_seq_slots, block_table, num_tokens,
+                                                   block_size, max_blocks_per_seq, arena_kv_dirty);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            if (tiered_kv_.active) {
+                std::memcpy(meta_host_ptr(meta_layout_.block_table_off),
+                            tiered_kv_.append_block_table.data(), bt_b);
+            } else {
+                std::memcpy(meta_host_ptr(meta_layout_.block_table_off), block_table, bt_b);
+            }
+            if (!replaying_body_) {
+                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_off,
+                                meta_host_ptr(meta_layout_.positions_off), pos_b,
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_t_off, positions_t, pos_b,
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_h_off, positions_h, pos_b,
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_w_off, positions_w, pos_b,
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.token_seq_slots_off,
+                                meta_host_ptr(meta_layout_.token_seq_slots_off), pos_b,
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_meta_ + meta_layout_.block_table_off,
+                                meta_host_ptr(meta_layout_.block_table_off), bt_b,
+                                cudaMemcpyHostToDevice, stream_);
+                if (arena_kv_dirty || capturing_body_) {
+                    cudaMemcpyAsync(d_meta_ + meta_layout_.arena_kv_off256_off,
+                                    meta_host_ptr(meta_layout_.arena_kv_off256_off),
+                                    arena_kv_handles_.size() * sizeof(std::uint32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                }
+            }
+            kv_max_seq_slots_this_step_ = max_slot + 1U;
+            kv_meta_copied_this_step_ = true;
+        }
+        if (replaying_body_) return core::Status::Ok();
+        flush_pending_fuse();
+        std::size_t q_off = 0, k_off = 0, v_off = 0;
+        if (!resolve_scratch_offset(q_buf_ptr, q_off) ||
+            !resolve_scratch_offset(k_buf_ptr, k_off) ||
+            !resolve_scratch_offset(v_buf_ptr, v_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds q/k/v scratch ptr"));
+        }
+        std::size_t kv_k_off = 0, kv_v_off = 0;
+        if (!resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
+            return abort_with(core::Status::InvalidArgument("KV cache offset exceeds CUDA pool"));
+        }
+        const auto* layer_kv_off256 =
+            reinterpret_cast<const std::uint32_t*>(d_meta_ + meta_layout_.arena_kv_off256_off) +
+            static_cast<std::size_t>(cur_layer_idx_) * arena_kv_slots_per_layer_;
+        const std::uint32_t v_half_elems =
+            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
+        cuda_kernels::launch_qk_norm_rope_and_append_kv_mrope_f16(
+            d_scratch_ + q_off, d_scratch_ + k_off, d_scratch_ + v_off,
+            static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+            d_arena_, d_arena_,
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.block_table_off),
+            num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+            q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps, stream_,
+            layer_kv_off256, v_half_elems, upload_rope_inv_freq(rope_inv_freq, head_dim),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_t_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_h_off),
+            reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_w_off),
+            mrope_s0, mrope_s1);
         return core::Status::Ok();
     }
 

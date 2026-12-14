@@ -11,21 +11,64 @@ namespace weft {
 
 namespace {
 
+struct ContentPart {
+    bool image = false;
+    std::string value; // text or image URL
+};
+
 struct ChatMsgIn {
     std::string role;
     std::string content;
+    std::vector<ContentPart> parts;
     std::vector<ParsedToolCall> tool_calls;
     std::string tool_call_id;
     std::string name;
 };
 
-/// Reads `content`, which may be a string or an array of `{"type","text"}` blocks.
-/// Non-text blocks (images, audio) are ignored rather than silently breaking the prompt.
-void parse_content(std::string_view body, std::size_t& p, std::string& out) {
-    out.clear();
+/// Extracts an `image_url` value: either a bare string or {"url": "..."}.
+void parse_image_url_value(std::string_view body, std::size_t& p, std::string& out) {
     if (p >= body.size()) return;
     if (body[p] == '"') {
         (void)parse_json_string(body, p, out);
+        return;
+    }
+    if (body[p] != '{') {
+        p = skip_json_value(body, p);
+        return;
+    }
+    ++p;
+    while (p < body.size()) {
+        p = skip_ws(body, p);
+        if (p >= body.size() || body[p] == '}') {
+            if (p < body.size()) ++p;
+            return;
+        }
+        if (body[p] == ',') {
+            ++p;
+            continue;
+        }
+        std::string key;
+        if (!parse_json_string(body, p, key)) return;
+        p = skip_ws(body, p);
+        if (p < body.size() && body[p] == ':') p = skip_ws(body, p + 1);
+        if (key == "url" && p < body.size() && body[p] == '"') {
+            (void)parse_json_string(body, p, out);
+        } else {
+            p = skip_json_value(body, p);
+        }
+    }
+}
+
+/// Reads `content`, which may be a string or an array of text/image blocks.
+/// Image blocks (`image_url` / `input_image`) are preserved in order.
+void parse_content(std::string_view body, std::size_t& p, std::string& out,
+                   std::vector<ContentPart>& parts) {
+    out.clear();
+    parts.clear();
+    if (p >= body.size()) return;
+    if (body[p] == '"') {
+        (void)parse_json_string(body, p, out);
+        parts.push_back(ContentPart{false, out});
         return;
     }
     if (body[p] != '[') {
@@ -35,6 +78,7 @@ void parse_content(std::string_view body, std::size_t& p, std::string& out) {
     ++p;
     while (p < body.size()) {
         p = skip_ws(body, p);
+        if (p >= body.size()) return;
         if (body[p] == ']') {
             ++p;
             return;
@@ -50,8 +94,10 @@ void parse_content(std::string_view body, std::size_t& p, std::string& out) {
         ++p;
         std::string type;
         std::string text;
+        std::string image_url;
         while (p < body.size()) {
             p = skip_ws(body, p);
+            if (p >= body.size()) break;
             if (body[p] == '}') {
                 ++p;
                 break;
@@ -68,11 +114,20 @@ void parse_content(std::string_view body, std::size_t& p, std::string& out) {
                 (void)parse_json_string(body, p, type);
             } else if (mk == "text" && p < body.size() && body[p] == '"') {
                 (void)parse_json_string(body, p, text);
+            } else if (mk == "image_url") {
+                parse_image_url_value(body, p, image_url);
             } else {
                 p = skip_json_value(body, p);
             }
         }
-        if (type.empty() || type == "text") out += text;
+        if (type == "image_url" || type == "input_image" || type == "image") {
+            if (!image_url.empty()) {
+                parts.push_back(ContentPart{true, image_url});
+            }
+        } else if (type.empty() || type == "text") {
+            out += text;
+            parts.push_back(ContentPart{false, text});
+        }
     }
 }
 
@@ -423,7 +478,7 @@ bool parse_openai_request(std::string_view body, bool is_chat,
                     if (mk == "role" && p < body.size() && body[p] == '"') {
                         (void)parse_json_string(body, p, cm.role);
                     } else if (mk == "content") {
-                        parse_content(body, p, cm.content);
+                        parse_content(body, p, cm.content, cm.parts);
                     } else if (mk == "tool_call_id" && p < body.size() && body[p] == '"') {
                         (void)parse_json_string(body, p, cm.tool_call_id);
                     } else if (mk == "name" && p < body.size() && body[p] == '"') {
@@ -474,6 +529,13 @@ bool parse_openai_request(std::string_view body, bool is_chat,
         return false;
     }
 
+    for (const auto& m : messages) {
+        for (const auto& part : m.parts) {
+            if (part.image) out.image_urls.push_back(part.value);
+        }
+    }
+    out.has_images = !out.image_urls.empty();
+
     std::vector<udf::core::ChatMessage> rendered;
     rendered.reserve(messages.size() + 1);
     bool have_system = !messages.empty() && messages.front().role == "system";
@@ -497,7 +559,27 @@ bool parse_openai_request(std::string_view body, bool is_chat,
         const auto& m = messages[i];
         udf::core::ChatMessage converted;
         converted.role = m.role;
-        converted.content = m.content;
+        if (!m.parts.empty()) {
+            bool has_img = false;
+            for (const auto& part : m.parts) {
+                if (part.image) has_img = true;
+            }
+            if (has_img) {
+                std::string rebuilt;
+                for (const auto& part : m.parts) {
+                    if (part.image) {
+                        rebuilt += "<|vision_start|><|image_pad|><|vision_end|>";
+                    } else {
+                        rebuilt += part.value;
+                    }
+                }
+                converted.content = std::move(rebuilt);
+            } else {
+                converted.content = m.content;
+            }
+        } else {
+            converted.content = m.content;
+        }
         converted.tool_call_id = m.tool_call_id;
         for (const auto& call : m.tool_calls) {
             converted.tool_calls.push_back(udf::core::ChatToolCall{call.id, call.name, call.arguments});

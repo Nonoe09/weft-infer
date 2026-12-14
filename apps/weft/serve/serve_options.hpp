@@ -17,6 +17,8 @@ namespace weft {
 struct ServeCliOptions {
     SpeculativeOptions speculative;
     std::string model_dir;
+    /// Optional companion vision encoder (mmproj GGUF); auto-detected when empty.
+    std::string mmproj_path;
     /// Root directory that `/v1/models/load` may resolve model directories under.
     std::string models_dir;
     std::string served_model_name;

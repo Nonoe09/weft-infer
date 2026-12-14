@@ -47,6 +47,18 @@ struct ScheduledRequestSpec {
     std::vector<std::int32_t> stop_token_ids;
     // Appended last so existing positional aggregate initialisers stay valid.
     RequestPriority priority = RequestPriority::Agent;
+    /// Optional salted token sequence used for Radix prefix matching/promotion
+    /// (keeps different images with identical text markers from sharing KV).
+    std::vector<std::int32_t> radix_tokens{};
+    /// Vision embeddings to inject: row-major [vision_token_positions.size(), vision_feature_dim].
+    std::vector<float> vision_features{};
+    std::uint32_t vision_feature_dim = 0;
+    std::vector<std::int32_t> vision_token_positions{};
+    /// 3-D M-RoPE positions for every prompt token (size == prompt_tokens when enabled).
+    std::vector<std::int32_t> mrope_t{};
+    std::vector<std::int32_t> mrope_h{};
+    std::vector<std::int32_t> mrope_w{};
+    std::int32_t mrope_delta = 0;
 };
 
 enum class StepEventKind {
@@ -133,6 +145,14 @@ private:
         SamplingParams sampling;
         std::vector<std::int32_t> stop_tokens;
         std::vector<std::int32_t> all_tokens;
+        std::vector<std::int32_t> radix_tokens;
+        std::vector<float> vision_features;
+        std::uint32_t vision_feature_dim = 0;
+        std::vector<std::int32_t> vision_token_positions;
+        std::vector<std::int32_t> mrope_t;
+        std::vector<std::int32_t> mrope_h;
+        std::vector<std::int32_t> mrope_w;
+        std::int32_t mrope_delta = 0;
     };
 
     struct WaitingEntry {
@@ -145,6 +165,14 @@ private:
         SamplingParams sampling;
         std::vector<std::int32_t> prompt_tokens;
         std::vector<std::int32_t> stop_tokens;
+        std::vector<std::int32_t> radix_tokens;
+        std::vector<float> vision_features;
+        std::uint32_t vision_feature_dim = 0;
+        std::vector<std::int32_t> vision_token_positions;
+        std::vector<std::int32_t> mrope_t;
+        std::vector<std::int32_t> mrope_h;
+        std::vector<std::int32_t> mrope_w;
+        std::int32_t mrope_delta = 0;
     };
 
     bool is_stop_token(const SeqSlotState& slot, std::int32_t tok) const noexcept;
@@ -200,6 +228,9 @@ private:
     std::vector<std::uint32_t> active_decode_slots_tmp_;
     std::vector<std::int32_t> batch_tokens_tmp_;
     std::vector<std::int32_t> batch_pos_tmp_;
+    std::vector<std::int32_t> batch_pos_t_tmp_;
+    std::vector<std::int32_t> batch_pos_h_tmp_;
+    std::vector<std::int32_t> batch_pos_w_tmp_;
     std::vector<std::int32_t> batch_seq_slots_tmp_;
     std::vector<std::int32_t> batch_last_idx_tmp_;
     std::vector<std::int32_t> batch_active_slots_tmp_;

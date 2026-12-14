@@ -58,6 +58,11 @@ struct ModelConfig {
     bool norm_topk_prob = true;
     std::uint32_t max_position_embeddings = 32768;
 
+    // Qwen2.5-VL 3-D M-RoPE: pairs [0,s0) use t, [s0,s0+s1) use h, the rest w.
+    bool use_mrope = false;
+    std::uint32_t mrope_s0 = 16;
+    std::uint32_t mrope_s1 = 24;
+
     // Weight quantization settings.
     std::uint32_t group_size = 128;
     QuantZeroMode quant_zero_mode = QuantZeroMode::Symmetric8;

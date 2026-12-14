@@ -10,7 +10,7 @@ import type { MediaJob } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { cancelJob } from '../../stores/media'
 import { useMediaRoot } from './MediaArtifacts'
-import { fileName, isVideo, useMediaUrl } from './mediaCache'
+import { fileName, isVideo, useMediaUrl, useStreamUrl } from './mediaCache'
 
 const TONE: Record<MediaJob['status'], 'neutral' | 'accent' | 'exact' | 'error' | 'approx'> = {
   queued: 'neutral',
@@ -22,11 +22,13 @@ const TONE: Record<MediaJob['status'], 'neutral' | 'accent' | 'exact' | 'error' 
 
 function Result({ job }: { job: MediaJob }) {
   const root = useMediaRoot()
-  const src = useMediaUrl(job.output_rel_path, root)
-  if (!src) return null
-  return isVideo(job.output_mime, job.output_rel_path) ? (
+  const video = isVideo(job.output_mime, job.output_rel_path)
+  const src = useMediaUrl(video ? '' : job.output_rel_path, root)
+  const videoSrc = useStreamUrl(video ? job.output_rel_path : '', root)
+  if (video ? !videoSrc : !src) return null
+  return video ? (
     <video
-      src={src}
+      src={videoSrc}
       controls
       playsInline
       preload="metadata"

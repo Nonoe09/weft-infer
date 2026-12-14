@@ -3,6 +3,8 @@ set(BACKEND_SOURCES
     src/cpu/cpu_backend.cpp
     src/cpu/cpu_execution_session.cpp
     src/cpu/cpu_gguf_weights.cpp
+    src/cpu/cpu_vision_runtime.cpp
+    src/common/vision_runtime_stub.cpp
     src/vulkan/vulkan_backend.cpp
 )
 
@@ -12,6 +14,8 @@ if(UDF_USE_CUDA)
         src/cuda/cuda_probes.cu
         src/cuda/cuda_kernels.cu
         src/cuda/cuda_gguf_kernels.cu
+        src/cuda/cuda_vision_kernels.cu
+        src/cuda/cuda_vision.cu
         src/cuda/cuda_execution_session.cpp
     )
 endif()
@@ -20,6 +24,7 @@ if(UDF_USE_METAL)
     list(APPEND BACKEND_SOURCES
         src/metal/metal_backend.mm
         src/metal/metal_execution_session.mm
+        src/metal/metal_vision.mm
     )
 endif()
 
@@ -57,6 +62,7 @@ if(UDF_USE_METAL)
     set_source_files_properties(
         src/metal/metal_backend.mm
         src/metal/metal_execution_session.mm
+        src/metal/metal_vision.mm
         PROPERTIES COMPILE_FLAGS "-fobjc-arc"
     )
 endif()

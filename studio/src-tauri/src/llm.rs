@@ -326,10 +326,9 @@ pub fn vision_error(status: u16, has_images: bool, model: &str) -> Option<String
         return None;
     }
     Some(format!(
-        "The model `{model}` rejected the image input (HTTP {status}). This endpoint is \
-         serving a text-only model: switch to a multimodal model (for example Qwen2.5-VL or \
-         a vision-capable gateway) or send the message without attachments. Native vision \
-         inside the Weft engine arrives in the next checkpoint."
+        "当前模型不支持视觉输入 (image input rejected by `{model}`, HTTP {status}). This \
+         endpoint is serving a text-only model; switch to a multimodal VLM model such as \
+         Qwen2.5-VL with its mmproj vision encoder, or send the message without attachments."
     ))
 }
 

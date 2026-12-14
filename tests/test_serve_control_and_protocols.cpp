@@ -366,6 +366,19 @@ int main() {
 
         const auto telemetry = http_get(port, "/v1/system/telemetry");
         expect(has(body_of(telemetry), "\"loaded\":true"), "telemetry reports loaded");
+        if (cycle == 1) {
+            const std::string image_body =
+                R"({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"what color?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}],"max_tokens":8})";
+            const auto img_resp = http_post(port, "/v1/chat/completions", image_body);
+            expect(has(status_of(img_resp), "400"), "text-only model rejects image_url with 400");
+            expect(has(body_of(img_resp), "text-only") &&
+                       has(body_of(img_resp), "vision"),
+                   "400 explains the model has no vision capability");
+            const auto health = http_get(port, "/health");
+            expect(has(body_of(health), "\"vision\":false"), "health reports vision=false");
+            const auto models = http_get(port, "/v1/models");
+            expect(has(body_of(models), "\"vision\":false"), "models reports vision=false");
+        }
 
         const auto unload = http_post(port, "/v1/models/unload", "{}");
         expect(has(status_of(unload), "202"), "unload answers 202");

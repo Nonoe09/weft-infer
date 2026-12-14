@@ -25,7 +25,8 @@ namespace weft {
 /// `{"object":"list","data":[...]}` for `GET /v1/models`.
 [[nodiscard]] std::string openai_models_json(std::string_view model_id,
                                              std::uint32_t context_length,
-                                             std::uint32_t max_model_len);
+                                             std::uint32_t max_model_len,
+                                             bool vision = false);
 
 /// Usage-only streaming chunk (`stream_options.include_usage`).
 [[nodiscard]] std::string openai_usage_chunk(const StreamIds& ids, const UsageTotals& usage);

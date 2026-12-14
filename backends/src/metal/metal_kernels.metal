@@ -1914,3 +1914,415 @@ kernel void udf_embed_gguf(device const uchar* table [[buffer(0)]],
     }
     hidden_out[ulong(t) * p.hidden_size + c] = v;
 }
+
+// =============================================================================
+// Qwen2.5-VL vision tower (ViT + patch merger) and M-RoPE kernels
+// =============================================================================
+struct VisionGemmParams {
+    uint m;
+    uint n;
+    uint k;
+    uint has_bias;
+};
+
+kernel void udf_vision_gemm_f32_f16(device const float* a [[buffer(0)]],
+                                    device const half* w [[buffer(1)]],
+                                    device const float* bias [[buffer(2)]],
+                                    device float* c [[buffer(3)]],
+                                    constant VisionGemmParams& p [[buffer(4)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint2 ltid [[thread_position_in_threadgroup]],
+                                    uint lin [[thread_index_in_threadgroup]]) {
+    threadgroup float as[64][16];
+    threadgroup float ws[64][16];
+    const uint m0 = tg.y * 64u;
+    const uint n0 = tg.x * 64u;
+    float acc[4][4];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    }
+    for (uint k0 = 0u; k0 < p.k; k0 += 16u) {
+        for (uint step = 0u; step < 4u; ++step) {
+            const uint idx = lin + step * 256u;
+            const uint r = idx >> 4u;
+            const uint kk = idx & 15u;
+            const uint gm = m0 + r;
+            const uint gk = k0 + kk;
+            as[r][kk] = (gm < p.m && gk < p.k) ? a[ulong(gm) * p.k + gk] : 0.0f;
+        }
+        for (uint step = 0u; step < 4u; ++step) {
+            const uint idx = lin + step * 256u;
+            const uint col = idx >> 4u;
+            const uint kk = idx & 15u;
+            const uint gn = n0 + col;
+            const uint gk = k0 + kk;
+            ws[col][kk] = (gn < p.n && gk < p.k) ? float(w[ulong(gn) * p.k + gk]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            float av[4];
+            float bv[4];
+            for (int i = 0; i < 4; ++i) av[i] = as[ltid.x * 4u + uint(i)][kk];
+            for (int j = 0; j < 4; ++j) bv[j] = ws[ltid.y * 4u + uint(j)][kk];
+            for (int i = 0; i < 4; ++i) {
+                for (int j = 0; j < 4; ++j) acc[i][j] += av[i] * bv[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint gm = m0 + ltid.x * 4u + i;
+        if (gm >= p.m) continue;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint gn = n0 + ltid.y * 4u + j;
+            if (gn >= p.n) continue;
+            float v = acc[i][j];
+            if (p.has_bias != 0u) v += bias[gn];
+            c[ulong(gm) * p.n + gn] = v;
+        }
+    }
+}
+
+struct VisionNormParams {
+    uint rows;
+    uint hidden;
+    float eps;
+    uint pad0;
+};
+
+kernel void udf_vision_rmsnorm(device const float* x [[buffer(0)]],
+                               device const float* w [[buffer(1)]],
+                               device float* out [[buffer(2)]],
+                               constant VisionNormParams& p [[buffer(3)]],
+                               uint row [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float red[128];
+    if (row >= p.rows) return;
+    device const float* src = x + ulong(row) * p.hidden;
+    float ss = 0.0f;
+    for (uint d = tid; d < p.hidden; d += 128u) ss += src[d] * src[d];
+    red[tid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv = rsqrt(red[0] / float(p.hidden) + p.eps);
+    device float* dst = out + ulong(row) * p.hidden;
+    for (uint d = tid; d < p.hidden; d += 128u) dst[d] = src[d] * inv * w[d];
+}
+
+kernel void udf_vision_swiglu(device const float* gate [[buffer(0)]],
+                              device const float* up [[buffer(1)]],
+                              device float* out [[buffer(2)]],
+                              constant uint& n [[buffer(3)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) return;
+    const float g = gate[gid];
+    out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+}
+
+inline float vision_erf(float x) {
+    const float sign = x < 0.0f ? -1.0f : 1.0f;
+    const float ax = fabs(x);
+    const float t = 1.0f / (1.0f + 0.3275911f * ax);
+    const float poly = (((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t -
+                          0.284496736f) * t + 0.254829592f) * t);
+    return sign * (1.0f - poly * exp(-ax * ax));
+}
+
+kernel void udf_vision_gelu(device float* x [[buffer(0)]],
+                            constant uint& n [[buffer(1)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) return;
+    const float v = x[gid];
+    x[gid] = 0.5f * v * (1.0f + vision_erf(v * 0.7071067811865475f));
+}
+
+kernel void udf_vision_add(device float* a [[buffer(0)]],
+                           device const float* b [[buffer(1)]],
+                           constant uint& n [[buffer(2)]],
+                           uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) return;
+    a[gid] += b[gid];
+}
+
+struct VisionRopeParams {
+    uint n_tokens;
+    uint heads;
+    uint head_dim;
+    uint pad0;
+};
+
+kernel void udf_vision_rope2d(device float* q [[buffer(0)]],
+                              device float* k [[buffer(1)]],
+                              device const float* freqs [[buffer(2)]],
+                              constant VisionRopeParams& p [[buffer(3)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint h = tg.x;
+    const uint t = tg.y;
+    if (t >= p.n_tokens || h >= p.heads) return;
+    const uint half_dim = p.head_dim / 2u;
+    device float* qh = q + (ulong(t) * p.heads + h) * p.head_dim;
+    device float* kh = k + (ulong(t) * p.heads + h) * p.head_dim;
+    for (uint d = tid; d < half_dim; d += 64u) {
+        const float angle = freqs[ulong(t) * half_dim + d];
+        const float c = cos(angle);
+        const float s = sin(angle);
+        const float q0 = qh[d];
+        const float q1 = qh[d + half_dim];
+        qh[d] = q0 * c - q1 * s;
+        qh[d + half_dim] = q1 * c + q0 * s;
+        const float k0 = kh[d];
+        const float k1 = kh[d + half_dim];
+        kh[d] = k0 * c - k1 * s;
+        kh[d + half_dim] = k1 * c + k0 * s;
+    }
+}
+
+struct VisionReorderParams {
+    uint rows;
+    uint elems;
+    uint unit;
+    uint pad0;
+};
+
+kernel void udf_vision_reorder_fwd(device const float* src [[buffer(0)]],
+                                   device const uint* window_index [[buffer(1)]],
+                                   device float* dst [[buffer(2)]],
+                                   constant VisionReorderParams& p [[buffer(3)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    const ulong total = ulong(p.rows) * p.elems;
+    if (ulong(gid) >= total) return;
+    const uint row = gid / p.elems;
+    const uint c = gid % p.elems;
+    const uint wp = row / p.unit;
+    const uint sub = row % p.unit;
+    const uint src_row = window_index[wp] * p.unit + sub;
+    dst[gid] = src[ulong(src_row) * p.elems + c];
+}
+
+kernel void udf_vision_reorder_rev(device const float* src [[buffer(0)]],
+                                   device const uint* reverse_index [[buffer(1)]],
+                                   device float* dst [[buffer(2)]],
+                                   constant VisionReorderParams& p [[buffer(3)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    const ulong total = ulong(p.rows) * p.elems;
+    if (ulong(gid) >= total) return;
+    const uint row = gid / p.elems;
+    const uint c = gid % p.elems;
+    const uint src_row = reverse_index[row];
+    dst[gid] = src[ulong(src_row) * p.elems + c];
+}
+
+struct VisionAttnParams {
+    uint n_tokens;
+    uint heads;
+    uint head_dim;
+    uint cu_len;
+};
+
+kernel void udf_vision_attention(device const float* q [[buffer(0)]],
+                                 device const float* k [[buffer(1)]],
+                                 device const float* v [[buffer(2)]],
+                                 device const uint* cu_seqlens [[buffer(3)]],
+                                 device float* out [[buffer(4)]],
+                                 constant VisionAttnParams& p [[buffer(5)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float qsh[128];
+    threadgroup float sc[128];
+    threadgroup float red[128];
+    const uint h = tg.x;
+    const uint t = tg.y;
+    if (h >= p.heads || t >= p.n_tokens) return;
+    if (tid < p.head_dim) {
+        qsh[tid] = q[(ulong(t) * p.heads + h) * p.head_dim + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint begin = 0u;
+    uint end = p.n_tokens;
+    for (uint i = 0u; i + 1u < p.cu_len; ++i) {
+        const uint a = cu_seqlens[i];
+        const uint b = cu_seqlens[i + 1u];
+        if (t >= a && t < b) {
+            begin = a;
+            end = b;
+            break;
+        }
+    }
+    const float scale = rsqrt(float(p.head_dim));
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float acc = 0.0f;
+    for (uint c0 = begin; c0 < end; c0 += 128u) {
+        const uint chunk = (end - c0 < 128u) ? (end - c0) : 128u;
+        float dot = 0.0f;
+        if (tid < chunk) {
+            device const float* kh = k + (ulong(c0 + tid) * p.heads + h) * p.head_dim;
+            for (uint d = 0u; d < p.head_dim; ++d) dot += qsh[d] * kh[d];
+            dot *= scale;
+        }
+        sc[tid] = (tid < chunk) ? dot : -1e30f;
+        red[tid] = sc[tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] = fmax(red[tid], red[tid + s]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float cmax = red[0];
+        const float new_m = fmax(m_run, cmax);
+        const float alpha = exp(m_run - new_m);
+        const float w = (tid < chunk) ? exp(sc[tid] - new_m) : 0.0f;
+        sc[tid] = w;
+        red[tid] = w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float csum = red[0];
+        l_run = l_run * alpha + csum;
+        if (tid < p.head_dim) acc *= alpha;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < p.head_dim) {
+            for (uint i = 0u; i < chunk; ++i) {
+                const float pv = v[(ulong(c0 + i) * p.heads + h) * p.head_dim + tid];
+                acc += sc[i] * pv;
+            }
+        }
+        m_run = new_m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < p.head_dim) {
+        out[(ulong(t) * p.heads + h) * p.head_dim + tid] = l_run > 0.0f ? acc / l_run : 0.0f;
+    }
+}
+
+struct QkMropeParams {
+    uint num_tokens;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint block_size;
+    uint max_blocks_per_seq;
+    uint has_q_norm;
+    uint has_k_norm;
+    float rope_theta;
+    float rms_eps;
+    uint arena_v_half_elems;
+    uint use_arena_kv;
+    uint has_inv_freq;
+    uint mrope_s0;
+    uint mrope_s1;
+    uint pad0;
+};
+
+kernel void udf_qk_norm_rope_append_kv_mrope_f16(
+    device half* q_buf [[buffer(0)]],
+    device half* k_buf [[buffer(1)]],
+    device const half* v_buf [[buffer(2)]],
+    device const float* q_norm_w [[buffer(3)]],
+    device const float* k_norm_w [[buffer(4)]],
+    device half* kv_cache_k [[buffer(5)]],
+    device half* kv_cache_v [[buffer(6)]],
+    device const int* positions [[buffer(7)]],
+    device const int* token_seq_slots [[buffer(8)]],
+    device const int* block_table [[buffer(9)]],
+    constant QkMropeParams& p [[buffer(10)]],
+    device const uint* arena_kv_off256 [[buffer(11)]],
+    device const float* rope_inv_freq [[buffer(12)]],
+    device const int* positions_t [[buffer(13)]],
+    device const int* positions_h [[buffer(14)]],
+    device const int* positions_w [[buffer(15)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    const uint h_global = tgid.x;
+    const uint t = tgid.y;
+    const uint total_heads = p.num_q_heads + p.num_kv_heads;
+    if (h_global >= total_heads || t >= p.num_tokens) {
+        return;
+    }
+    const uint half_dim = p.head_dim / 2u;
+    const bool is_q = h_global < p.num_q_heads;
+    const uint head_idx = is_q ? h_global : (h_global - p.num_q_heads);
+    const uint q_dim = p.num_q_heads * p.head_dim;
+    const uint kv_dim = p.num_kv_heads * p.head_dim;
+    device half* head = is_q ? (q_buf + ulong(t) * q_dim + ulong(head_idx) * p.head_dim)
+                             : (k_buf + ulong(t) * kv_dim + ulong(head_idx) * p.head_dim);
+    const bool use_norm = is_q ? (p.has_q_norm != 0u) : (p.has_k_norm != 0u);
+    device const float* norm_w = is_q ? q_norm_w : k_norm_w;
+    threadgroup float sg_sums[4];
+    float inv_rms = 1.0f;
+    if (use_norm) {
+        float local_ss = 0.0f;
+        for (uint d = tid; d < half_dim; d += 128u) {
+            const float x0 = float(head[d]);
+            const float x1 = float(head[d + half_dim]);
+            local_ss += x0 * x0 + x1 * x1;
+        }
+        const float sg_s = simd_sum(local_ss);
+        if (lane == 0u) sg_sums[sg_id] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u) {
+            const float v = (lane < 4u) ? sg_sums[lane] : 0.0f;
+            const float tot = simd_sum(v);
+            if (lane == 0u) sg_sums[0] = rsqrt(tot / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_rms = sg_sums[0];
+    }
+    const int pos = positions[t];
+    ulong kv_dst_base_k = 0;
+    ulong kv_dst_base_v = 0;
+    device const half* v_src = nullptr;
+    if (!is_q) {
+        const uint seq_slot = uint(token_seq_slots[t]);
+        const uint logical_blk = uint(pos) / p.block_size;
+        const uint slot_in_blk = uint(pos) % p.block_size;
+        const int phys_blk = block_table[ulong(seq_slot) * p.max_blocks_per_seq + logical_blk];
+        const ulong in_blk_off = (ulong(slot_in_blk) * kv_dim) + ulong(head_idx) * p.head_dim;
+        if (p.use_arena_kv != 0u) {
+            const ulong blk_half_base = ulong(arena_kv_off256[phys_blk]) << 7;
+            kv_dst_base_k = blk_half_base + in_blk_off;
+            kv_dst_base_v = blk_half_base + ulong(p.arena_v_half_elems) + in_blk_off;
+        } else {
+            const ulong base = (ulong(uint(phys_blk)) * p.block_size + slot_in_blk) * kv_dim +
+                               ulong(head_idx) * p.head_dim;
+            kv_dst_base_k = base;
+            kv_dst_base_v = base;
+        }
+        v_src = v_buf + ulong(t) * kv_dim + ulong(head_idx) * p.head_dim;
+    }
+    const int pt = positions_t[t];
+    const int ph = positions_h[t];
+    const int pw = positions_w[t];
+    for (uint d = tid; d < half_dim; d += 128u) {
+        float x0 = float(head[d]);
+        float x1 = float(head[d + half_dim]);
+        if (use_norm) {
+            x0 = x0 * inv_rms * norm_w[d];
+            x1 = x1 * inv_rms * norm_w[d + half_dim];
+        }
+        const float freq = p.has_inv_freq != 0u
+                               ? rope_inv_freq[d]
+                               : 1.0f / pow(p.rope_theta, float(2u * d) / float(p.head_dim));
+        const int use_pos = d < p.mrope_s0 ? pt : (d < p.mrope_s0 + p.mrope_s1 ? ph : pw);
+        const float angle = float(use_pos) * freq;
+        const float c = cos(angle);
+        const float s = sin(angle);
+        const half out0 = half(x0 * c - x1 * s);
+        const half out1 = half(x1 * c + x0 * s);
+        head[d] = out0;
+        head[d + half_dim] = out1;
+        if (!is_q) {
+            kv_cache_k[kv_dst_base_k + d] = out0;
+            kv_cache_k[kv_dst_base_k + d + half_dim] = out1;
+            kv_cache_v[kv_dst_base_v + d] = v_src[d];
+            kv_cache_v[kv_dst_base_v + d + half_dim] = v_src[d + half_dim];
+        }
+    }
+}

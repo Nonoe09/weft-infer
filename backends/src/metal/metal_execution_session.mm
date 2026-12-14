@@ -100,6 +100,25 @@ struct QkNormRopeParams {
     std::uint32_t has_inv_freq;
 };
 
+struct QkMropeParams {
+    std::uint32_t num_tokens;
+    std::uint32_t num_q_heads;
+    std::uint32_t num_kv_heads;
+    std::uint32_t head_dim;
+    std::uint32_t block_size;
+    std::uint32_t max_blocks_per_seq;
+    std::uint32_t has_q_norm;
+    std::uint32_t has_k_norm;
+    float rope_theta;
+    float rms_eps;
+    std::uint32_t arena_v_half_elems;
+    std::uint32_t use_arena_kv;
+    std::uint32_t has_inv_freq;
+    std::uint32_t mrope_s0;
+    std::uint32_t mrope_s1;
+    std::uint32_t pad0;
+};
+
 struct PagedAttnParams {
     std::uint32_t num_tokens;
     std::uint32_t num_q_heads;
@@ -406,6 +425,9 @@ struct MetalBufferRef {
 struct StepMetaLayout {
     NSUInteger token_ids_off = 0;
     NSUInteger positions_off = 0;
+    NSUInteger positions_t_off = 0;
+    NSUInteger positions_h_off = 0;
+    NSUInteger positions_w_off = 0;
     NSUInteger token_seq_slots_off = 0;
     NSUInteger last_token_indices_off = 0;
     NSUInteger block_table_off = 0;
@@ -480,6 +502,7 @@ public:
                 make_pso(@"udf_linear_w4a16_decode_mb", pso_linear_w4a16_mb_) &&
                 make_pso(@"udf_linear_w4a16_prefill", pso_linear_w4a16_prefill_) &&
                 make_pso(@"udf_qk_norm_rope_append_kv_f16", pso_qk_norm_rope_append_kv_) &&
+                make_pso(@"udf_qk_norm_rope_append_kv_mrope_f16", pso_qk_norm_rope_mrope_) &&
                 make_pso(@"udf_paged_attention_f16", pso_paged_attention_) &&
                 make_pso(@"udf_swiglu_f16", pso_swiglu_) &&
                 make_pso(@"udf_add_residual_f16", pso_add_residual_) &&
@@ -614,6 +637,9 @@ public:
             };
             meta_layout_.token_ids_off = alloc_meta(token_capacity * sizeof(std::int32_t));
             meta_layout_.positions_off = alloc_meta(token_capacity * sizeof(std::int32_t));
+            meta_layout_.positions_t_off = alloc_meta(token_capacity * sizeof(std::int32_t));
+            meta_layout_.positions_h_off = alloc_meta(token_capacity * sizeof(std::int32_t));
+            meta_layout_.positions_w_off = alloc_meta(token_capacity * sizeof(std::int32_t));
             meta_layout_.token_seq_slots_off = alloc_meta(token_capacity * sizeof(std::int32_t));
             meta_layout_.last_token_indices_off = alloc_meta(row_capacity * sizeof(std::int32_t));
             meta_layout_.block_table_off =
@@ -1795,6 +1821,184 @@ public:
         }
         return core::Status::Ok();
     }
+
+    core::Status inject_token_embeddings(const float* features,
+                                         const std::int32_t* rows,
+                                         std::uint32_t num_rows,
+                                         void* hidden,
+                                         std::uint32_t hidden_size) override {
+        if (!step_active_ || !scratch_buf_ || !features || !rows || num_rows == 0 ||
+            hidden_size == 0) {
+            return abort_with(core::Status::InvalidArgument("Invalid Metal embedding injection args"));
+        }
+        NSUInteger hidden_off = 0;
+        if (!resolve_scratch_offset(hidden, hidden_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds Metal hidden ptr"));
+        }
+        if (active_enc_ || active_cmd_) flush_active_encoding();
+        auto* base = reinterpret_cast<std::uint16_t*>(
+            static_cast<std::uint8_t*>(scratch_buf_.contents) + hidden_off);
+        const std::size_t cap = (scratch_buf_.length - hidden_off) / sizeof(std::uint16_t);
+        for (std::uint32_t r = 0; r < num_rows; ++r) {
+            const std::int32_t row = rows[r];
+            if (row < 0) {
+                reopen_active_encoding();
+                return core::Status::InvalidArgument("Negative vision token row");
+            }
+            const std::size_t off = static_cast<std::size_t>(row) * hidden_size;
+            if (off + hidden_size > cap) {
+                reopen_active_encoding();
+                return core::Status::InvalidArgument("Metal vision injection out of bounds");
+            }
+            const float* src = features + static_cast<std::size_t>(r) * hidden_size;
+            for (std::uint32_t c = 0; c < hidden_size; ++c) {
+                base[off + c] = core::gguf_f32_to_fp16(src[c]);
+            }
+        }
+        reopen_active_encoding();
+        if (!active_enc_) return core::Status::InternalError("Metal encoder reopen failed");
+        return core::Status::Ok();
+    }
+
+    core::Status qk_norm_rope_and_append_kv_mrope(
+        void* q_buf_ptr, void* k_buf_ptr, const void* v_buf_ptr, const core::DeviceSlice& q_norm_w,
+        const core::DeviceSlice& k_norm_w, void* kv_cache_k_ptr, void* kv_cache_v_ptr,
+        const std::int32_t* block_table, const std::int32_t* positions,
+        const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+        std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+        std::uint32_t block_size, std::uint32_t max_blocks_per_seq, float rope_theta,
+        float rms_eps, const float* rope_inv_freq, const std::int32_t* positions_t,
+        const std::int32_t* positions_h, const std::int32_t* positions_w,
+        std::uint32_t mrope_s0, std::uint32_t mrope_s1) override {
+        if (!positions_t || !positions_h || !positions_w) {
+            return qk_norm_rope_and_append_kv(
+                q_buf_ptr, k_buf_ptr, v_buf_ptr, q_norm_w, k_norm_w, kv_cache_k_ptr,
+                kv_cache_v_ptr, block_table, positions, token_seq_slots, num_tokens, num_q_heads,
+                num_kv_heads, head_dim, block_size, max_blocks_per_seq, rope_theta, rms_eps,
+                rope_inv_freq);
+        }
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone qk_norm_rope outside step");
+        }
+        NSUInteger q_off = 0, k_off = 0, v_off = 0;
+        if (!resolve_scratch_offset(q_buf_ptr, q_off) ||
+            !resolve_scratch_offset(k_buf_ptr, k_off) ||
+            !resolve_scratch_offset(v_buf_ptr, v_off)) {
+            return abort_with(core::Status::InvalidArgument("Out-of-bounds q/k/v scratch ptr"));
+        }
+
+        if (!kv_meta_copied_this_step_) {
+            if (max_blocks_per_seq > kv_plan_.max_blocks_per_seq) {
+                return abort_with(core::Status::InvalidArgument(
+                    "MvpEngine max_blocks_per_seq exceeds MetalSessionOptions::max_seq_len"));
+            }
+            std::uint32_t max_slot = 0;
+            for (std::uint32_t t = 0; t < num_tokens; ++t) {
+                if (token_seq_slots[t] < 0 ||
+                    static_cast<std::uint32_t>(token_seq_slots[t]) >= kv_plan_.max_seqs) {
+                    return abort_with(core::Status::InvalidArgument("seq_slot out of Metal bounds"));
+                }
+                max_slot = std::max(max_slot, static_cast<std::uint32_t>(token_seq_slots[t]));
+            }
+            if (auto st = ensure_arena_kv_for_step(kv_cache_k_ptr, kv_cache_v_ptr, positions,
+                                                   token_seq_slots, block_table, num_tokens,
+                                                   block_size, max_blocks_per_seq);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            auto* meta_base = reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents);
+            std::memcpy(meta_base + meta_layout_.positions_off, positions,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            std::memcpy(meta_base + meta_layout_.positions_t_off, positions_t,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            std::memcpy(meta_base + meta_layout_.positions_h_off, positions_h,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            std::memcpy(meta_base + meta_layout_.positions_w_off, positions_w,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            std::memcpy(meta_base + meta_layout_.token_seq_slots_off, token_seq_slots,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            const std::int32_t* bt_src =
+                tiered_kv_.active ? tiered_kv_.append_block_table.data() : block_table;
+            std::memcpy(meta_base + meta_layout_.block_table_off, bt_src,
+                        static_cast<std::size_t>(max_slot + 1U) * max_blocks_per_seq *
+                            sizeof(std::int32_t));
+            kv_max_seq_slots_this_step_ = max_slot + 1U;
+            kv_meta_copied_this_step_ = true;
+        }
+        NSUInteger kv_k_off = 0, kv_v_off = 0;
+        if (!resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
+            return abort_with(core::Status::InvalidArgument("KV cache offset exceeds Metal pool"));
+        }
+
+        const auto qn_ref = q_norm_w.ptr ? lookup_device_slice(q_norm_w) : MetalBufferRef{};
+        const auto kn_ref = k_norm_w.ptr ? lookup_device_slice(k_norm_w) : MetalBufferRef{};
+        const std::uint32_t v_half_elems =
+            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
+        QkMropeParams p{
+            num_tokens,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            max_blocks_per_seq,
+            (qn_ref.buf != nil) ? 1U : 0U,
+            (kn_ref.buf != nil) ? 1U : 0U,
+            rope_theta,
+            rms_eps,
+            v_half_elems,
+            1U,
+            rope_inv_freq != nullptr ? 1U : 0U,
+            mrope_s0,
+            mrope_s1,
+            0U,
+        };
+
+        const NSUInteger q_bytes =
+            static_cast<NSUInteger>(num_tokens) * num_q_heads * head_dim * sizeof(std::uint16_t);
+        const NSUInteger kv_token_bytes =
+            static_cast<NSUInteger>(num_tokens) * num_kv_heads * head_dim * sizeof(std::uint16_t);
+        const BufferSpan reads[3] = {
+            {kBufScratch, q_off, q_bytes},
+            {kBufScratch, k_off, kv_token_bytes},
+            {kBufScratch, v_off, kv_token_bytes},
+        };
+        const BufferSpan writes[3] = {
+            {kBufScratch, q_off, q_bytes},
+            {kBufScratch, k_off, kv_token_bytes},
+            {kBufArena, 0, arena_buf_.length},
+        };
+        sync_and_record(active_enc_, reads, 3, writes, 3);
+
+        const NSUInteger layer_off256_off =
+            meta_layout_.arena_kv_off256_off +
+            static_cast<NSUInteger>(cur_layer_idx_) * arena_kv_slots_per_layer_ *
+                sizeof(std::uint32_t);
+        [active_enc_ setComputePipelineState:pso_qk_norm_rope_mrope_];
+        [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:0];
+        [active_enc_ setBuffer:scratch_buf_ offset:k_off atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:v_off atIndex:2];
+        [active_enc_ setBuffer:(qn_ref.buf ? qn_ref.buf : dummy_buf_) offset:qn_ref.offset atIndex:3];
+        [active_enc_ setBuffer:(kn_ref.buf ? kn_ref.buf : dummy_buf_) offset:kn_ref.offset atIndex:4];
+        [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:5];
+        [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:6];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_off atIndex:7];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_seq_slots_off atIndex:8];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.block_table_off atIndex:9];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:10];
+        [active_enc_ setBuffer:step_meta_buf_ offset:layer_off256_off atIndex:11];
+        if (rope_inv_freq != nullptr) {
+            [active_enc_ setBytes:rope_inv_freq
+                           length:static_cast<NSUInteger>(head_dim / 2U) * sizeof(float)
+                          atIndex:12];
+        }
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_t_off atIndex:13];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_h_off atIndex:14];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_w_off atIndex:15];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(num_q_heads + num_kv_heads, num_tokens, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return core::Status::Ok();
+    }
+
 
     core::Status qk_norm_rope_and_append_kv(void* q_buf_ptr,
                                             void* k_buf_ptr,
@@ -3875,6 +4079,7 @@ private:
     id<MTLComputePipelineState> pso_linear_w4a16_mb_ = nil;
     id<MTLComputePipelineState> pso_linear_w4a16_prefill_ = nil;
     id<MTLComputePipelineState> pso_qk_norm_rope_append_kv_ = nil;
+    id<MTLComputePipelineState> pso_qk_norm_rope_mrope_ = nil;
     id<MTLComputePipelineState> pso_paged_attention_ = nil;
     id<MTLComputePipelineState> pso_swiglu_ = nil;
     id<MTLComputePipelineState> pso_add_residual_ = nil;

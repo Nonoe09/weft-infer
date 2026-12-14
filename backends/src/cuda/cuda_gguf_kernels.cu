@@ -287,8 +287,47 @@ __global__ void embed_gguf_kernel(const unsigned char* __restrict__ table,
 
 } // namespace
 
+
+// Batched prefill path: one warp per token in an 8-token tile for a single output
+// row. Warps share the weight row through L1/L2 instead of re-reading it per token,
+// and every warp keeps its 32 lanes busy over the quantized blocks.
+__global__ void linear_gguf_batch_kernel(const unsigned char* __restrict__ w,
+                                         const float* __restrict__ bias,
+                                         const __half* __restrict__ x,
+                                         __half* __restrict__ y,
+                                         CudaGgufLinearParams p) {
+    const unsigned int row = blockIdx.x;
+    const unsigned int warp = threadIdx.x >> 5u;
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int b = blockIdx.y * 8u + warp;
+    if (row >= p.out_features || b >= p.batch_rows) return;
+    const unsigned int nblocks = p.in_features / p.block_elems;
+    const unsigned char* row_ptr =
+        w + static_cast<unsigned long long>(row) * p.row_stride_bytes;
+    const __half* xb = x + static_cast<unsigned long long>(b) * p.in_features;
+    float acc = 0.0f;
+    for (unsigned int blk = lane; blk < nblocks; blk += 32u) {
+        acc += gguf_block_dot(p.type, row_ptr + static_cast<unsigned long long>(blk) * p.block_bytes,
+                              xb + static_cast<unsigned long long>(blk) * p.block_elems);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFU, acc, offset);
+    }
+    if (lane == 0u) {
+        y[static_cast<unsigned long long>(b) * p.out_features + row] =
+            __float2half(acc + (p.has_bias ? bias[row] : 0.0f));
+    }
+}
+
 void launch_linear_gguf(const void* w, const float* bias, const void* x_f16, void* y_f16,
                         const CudaGgufLinearParams& p, cudaStream_t stream) {
+    if (p.batch_rows > 1u) {
+        const dim3 grid(p.out_features, (p.batch_rows + 7u) / 8u, 1);
+        linear_gguf_batch_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const unsigned char*>(w), bias, static_cast<const __half*>(x_f16),
+            static_cast<__half*>(y_f16), p);
+        return;
+    }
     const dim3 grid(p.out_features, p.batch_rows, 1);
     linear_gguf_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const unsigned char*>(w), bias, static_cast<const __half*>(x_f16),

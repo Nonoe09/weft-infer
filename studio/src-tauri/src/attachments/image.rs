@@ -15,6 +15,9 @@ pub fn sniff(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
         return Some(("image/gif", "gif"));
     }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return Some(("image/bmp", "bmp"));
+    }
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some(("image/webp", "webp"));
     }
@@ -35,6 +38,7 @@ pub fn mime_for_ext(path: &Path) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
         "gif" => "image/gif",
         "avif" => "image/avif",
         "mp4" => "video/mp4",

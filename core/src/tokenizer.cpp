@@ -1021,6 +1021,14 @@ bool BpeTokenizer::is_special_token(std::int32_t id) const noexcept {
     return special_ids_.find(id) != special_ids_.end();
 }
 
+std::int32_t BpeTokenizer::token_id(std::string_view content) const noexcept {
+    for (const auto& at : added_tokens_) {
+        if (at.content == content) return at.id;
+    }
+    const auto it = vocab_to_id_.find(std::string(content));
+    return it == vocab_to_id_.end() ? -1 : it->second;
+}
+
 std::string BpeTokenizer::token_bytes_for_id(std::int32_t id, bool skip_special) const {
     if (id < 0 || static_cast<std::size_t>(id) >= id_to_token_.size()) {
         return {};
