@@ -5,8 +5,13 @@ use serde_json::{json, Value};
 
 use crate::attachments::Attachment;
 use crate::context::estimate_tokens;
+use crate::doc_budget::{doc_tokens, trim_document, DocInclusion};
 use crate::models::Message;
-use crate::util::truncate_middle;
+
+pub struct BuiltChat {
+    pub wire: Vec<Value>,
+    pub docs: Vec<DocInclusion>,
+}
 
 fn latest_user_index(messages: &[Message]) -> Option<usize> {
     messages
@@ -25,17 +30,14 @@ fn content_tokens(m: &Message) -> usize {
         + 6
 }
 
-fn wire_tokens(messages: &[Message], latest: Option<usize>, doc_chars: usize) -> usize {
+fn wire_tokens(messages: &[Message], doc_chars: usize) -> usize {
     let mut total = if doc_chars > 0 { (doc_chars / 3).max(1) } else { 0 };
-    for (i, m) in messages.iter().enumerate() {
+    for m in messages {
         total += if m.role == "summary" {
             estimate_tokens(&m.content)
         } else {
             content_tokens(m)
         };
-        if Some(i) == latest {
-            total += 0;
-        }
     }
     total
 }
@@ -64,7 +66,7 @@ fn fit_history(
         return;
     }
     let budget = context_len.saturating_mul(3) / 4;
-    let fixed = estimate_tokens(system) + wire_tokens(messages, latest, doc_chars);
+    let fixed = estimate_tokens(system) + wire_tokens(messages, doc_chars);
     if fixed <= budget {
         return;
     }
@@ -83,7 +85,7 @@ fn fit_history(
                 call.arguments = shorten(&call.arguments, 160);
             }
         }
-        let now = estimate_tokens(system) + wire_tokens(messages, latest, doc_chars);
+        let now = estimate_tokens(system) + wire_tokens(messages, doc_chars);
         if now <= budget {
             return;
         }
@@ -98,11 +100,44 @@ pub fn build_chat_with_docs(
     doc_budget_chars: usize,
     context_len: usize,
 ) -> Vec<Value> {
+    build_chat_with_docs_stats(
+        messages,
+        system,
+        image_url,
+        doc_text,
+        doc_budget_chars,
+        context_len,
+    )
+    .wire
+}
+
+/// Full builder: returns the OpenAI wire plus per-document inclusion stats (how many
+/// chars were kept from each PDF/text attachment and whether it was truncated). A
+/// `doc_budget_chars` of 0 means unlimited; otherwise the budget is shared across every
+/// document attachment in the active history.
+pub fn build_chat_with_docs_stats(
+    messages: &[Message],
+    system: &str,
+    image_url: &dyn Fn(&Attachment) -> Option<String>,
+    doc_text: &dyn Fn(&Attachment) -> Option<String>,
+    doc_budget_chars: usize,
+    context_len: usize,
+) -> BuiltChat {
     let latest = latest_user_index(messages);
     let mut fitted = messages.to_vec();
     fit_history(&mut fitted, system, latest, context_len, doc_budget_chars);
+    let total_docs: usize = fitted
+        .iter()
+        .map(|m| m.attachments.iter().filter(|a| a.is_document()).count())
+        .sum();
+    let per_doc = if doc_budget_chars == 0 || total_docs == 0 {
+        usize::MAX
+    } else {
+        (doc_budget_chars / total_docs).max(256)
+    };
 
     let mut out: Vec<Value> = Vec::new();
+    let mut docs: Vec<DocInclusion> = Vec::new();
     if !system.trim().is_empty() {
         out.push(json!({ "role": "system", "content": system }));
     }
@@ -136,48 +171,39 @@ pub fn build_chat_with_docs(
                 "content": m.content,
             })),
             _ => {
-                // Document text is part of the message that originally carried the upload,
-                // so every later turn reproduces the exact same prefix for KV reuse without
-                // copying the whole document onto the tail of each follow-up.
-                let docs: Vec<Attachment> = m
-                    .attachments
-                    .iter()
-                    .filter(|a| a.is_document())
-                    .cloned()
-                    .collect();
-                out.push(user_message(
-                    m,
-                    image_url,
-                    doc_text,
-                    &docs,
-                    doc_budget_chars,
-                ));
+                let (value, mut found) = user_message(m, image_url, doc_text, per_doc);
+                docs.append(&mut found);
+                out.push(value);
             }
         }
     }
-    out
+    BuiltChat { wire: out, docs }
 }
 
 fn user_message(
     m: &Message,
     image_url: &dyn Fn(&Attachment) -> Option<String>,
     doc_text: &dyn Fn(&Attachment) -> Option<String>,
-    docs: &[Attachment],
-    doc_budget_chars: usize,
-) -> Value {
-    let images: Vec<String> = m
-        .attachments
-        .iter()
-        .filter(|a| a.is_image())
-        .filter_map(image_url)
-        .collect();
-    let per_doc = if doc_budget_chars > 0 && !docs.is_empty() {
-        (doc_budget_chars / docs.len()).max(512)
-    } else {
-        0
-    };
+    per_doc: usize,
+) -> (Value, Vec<DocInclusion>) {
+    let mut stats: Vec<DocInclusion> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
+    for attachment in m.attachments.iter().filter(|a| a.is_image()) {
+        if let Some(url) = image_url(attachment) {
+            images.push(url);
+            stats.push(DocInclusion {
+                name: attachment.name.clone(),
+                kind: "image".into(),
+                mime: attachment.mime.clone(),
+                tokens: 1_100,
+                total_chars: 0,
+                included_chars: 0,
+                truncated: false,
+            });
+        }
+    }
     let mut body = m.content.clone();
-    for attachment in docs {
+    for attachment in m.attachments.iter().filter(|a| a.is_document()) {
         let text = doc_text(attachment)
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "[Document text could not be extracted.]".to_string());
@@ -188,12 +214,7 @@ fn user_message(
             (None, None) => attachment.mime.clone(),
         };
         let total = text.chars().count();
-        let (shown, cut) = if per_doc > 0 && total > per_doc {
-            let (trimmed, _) = truncate_middle(&text, per_doc);
-            (trimmed, true)
-        } else {
-            (text, false)
-        };
+        let (shown, included, cut) = trim_document(&text, per_doc);
         if !body.is_empty() {
             body.push_str("\n\n");
         }
@@ -207,12 +228,21 @@ fn user_message(
         if cut {
             body.push_str(&format!(
                 "\n[document truncated to fit the context budget: showing ~{} of {total} chars]",
-                shown.chars().count()
+                included
             ));
         }
+        stats.push(DocInclusion {
+            name: attachment.name.clone(),
+            kind: attachment.kind.clone(),
+            mime: attachment.mime.clone(),
+            tokens: doc_tokens(&shown),
+            total_chars: total,
+            included_chars: included,
+            truncated: cut,
+        });
     }
     if images.is_empty() {
-        return json!({ "role": "user", "content": body });
+        return (json!({ "role": "user", "content": body }), stats);
     }
     let mut parts: Vec<Value> = Vec::new();
     if !body.trim().is_empty() {
@@ -221,7 +251,7 @@ fn user_message(
     for url in images {
         parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
     }
-    json!({ "role": "user", "content": parts })
+    (json!({ "role": "user", "content": parts }), stats)
 }
 
 fn normalise_args(raw: &str) -> String {
@@ -295,5 +325,24 @@ mod tests {
         let tail = serde_json::to_string(wire2.last().unwrap()).unwrap();
         assert!(tail.contains("follow up"), "{tail}");
         assert!(!tail.contains("DOC_BODY_UNIQUE"), "{tail}");
+    }
+
+    #[test]
+    fn stats_report_truncated_documents() {
+        let attachment = doc_attachment();
+        let first = vec![msg("u1", "user", "read", vec![attachment])];
+        let image_url = |_: &Attachment| None;
+        let body = format!("ABSTRACT {}CONCLUSION done", "detail ".repeat(400));
+        let doc_text = move |_: &Attachment| Some(body.clone());
+        let built = build_chat_with_docs_stats(&first, "SYSTEM", &image_url, &doc_text, 500, 8192);
+        assert_eq!(built.docs.len(), 1);
+        let doc = &built.docs[0];
+        assert!(doc.truncated);
+        assert!(doc.included_chars < doc.total_chars);
+        assert!(doc.included_chars > 100);
+        assert!(doc.tokens > 0);
+        let content = built.wire[1]["content"].as_str().unwrap();
+        assert!(content.contains("ABSTRACT"));
+        assert!(content.contains("CONCLUSION"));
     }
 }

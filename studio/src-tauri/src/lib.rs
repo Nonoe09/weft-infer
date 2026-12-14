@@ -22,12 +22,16 @@ pub mod commands_sidecar;
 pub mod commands_skills;
 pub mod context;
 pub mod context_docs;
+pub mod context_inspect;
+pub mod context_wire;
+pub mod doc_budget;
 #[cfg(test)]
 mod contract_tests;
 pub mod advisor;
 pub mod db;
 pub mod downloader;
 pub mod llm;
+pub mod llm_stream;
 pub mod llm_think;
 pub mod mcp;
 pub mod media;
@@ -48,7 +52,9 @@ pub mod sidecar;
 pub mod skills;
 pub mod tools;
 pub mod tray;
+pub mod turn_prep;
 pub mod util;
+pub mod workspace_view;
 
 use std::sync::Arc;
 
@@ -127,6 +133,9 @@ macro_rules! build_app {
                 commands::audit_list,
                 commands::workspace_pick,
                 commands::workspace_summary,
+                context_inspect::session_context_inspect,
+                context_inspect::session_compact_now,
+                workspace_view::session_workspace_details,
                 commands_agent::agent_send,
                 commands_agent::agent_abort,
                 commands_agent::agent_approve,
@@ -176,7 +185,12 @@ macro_rules! build_app {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(feature = "qa-harness")]
-    let app = build_app!(qa::qa_log, qa::qa_read_file, qa::qa_seed_history);
+    let app = build_app!(
+        qa::qa_log,
+        qa::qa_read_file,
+        qa::qa_seed_history,
+        qa::qa_seed_snapshot
+    );
     #[cfg(not(feature = "qa-harness"))]
     let app = build_app!();
 

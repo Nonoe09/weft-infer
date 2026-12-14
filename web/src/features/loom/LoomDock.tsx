@@ -10,14 +10,11 @@ import { useSessionJobs } from '../../stores/media'
 import { ATTACH_ACCEPT, clipboardImages, MAX_ATTACHMENTS, useAttachments } from '../desktop/useAttachments'
 import { LoomDockContext } from './LoomDockContext'
 import { LoomToolsMenu } from './LoomToolsMenu'
+import { ContextRing } from './ContextRing'
+import { PermissionModeSeg } from './PermissionModeSeg'
 import { SkillSlashMenu } from './SkillSlashMenu'
 import { ThinkingControl } from './ThinkingControl'
 import { useSlashSkills } from './useSlashSkills'
-const MODES: Array<{ id: PermissionMode; key: 'Plan' | 'Ask' | 'Auto' }> = [
-  { id: 'plan', key: 'Plan' },
-  { id: 'ask', key: 'Ask' },
-  { id: 'auto_edit', key: 'Auto' },
-]
 export function LoomDock() {
   const { session, workspace, activeSessionId } = useStore(desktopStore)
   const { running } = useAgent()
@@ -146,21 +143,7 @@ export function LoomDock() {
           />
         </div>
         <div className="loom-dock-tools">
-          <div className="loom-seg" role="group" aria-label={t('Permission mode')}>
-            {MODES.map((entry) => (
-              <button
-                key={entry.id}
-                type="button"
-                aria-pressed={bound && mode === entry.id}
-                aria-disabled={!bound}
-                title={bound ? undefined : t('Bind a folder first: tools stay off in pure chat.')}
-                onClick={() => choose(entry.id)}
-                className={bound ? '' : 'opacity-60'}
-              >
-                {t(entry.key)}
-              </button>
-            ))}
-          </div>
+          <PermissionModeSeg mode={mode} bound={bound} onChoose={choose} />
           <ThinkingControl />
           {!bound ? (
             <button
@@ -197,7 +180,8 @@ export function LoomDock() {
               if (files.length > 0) void attachments.add(files)
             }}
           />
-          <LoomToolsMenu mode={mode} bound={bound} />
+          <LoomToolsMenu mode={mode} />
+          <ContextRing sessionId={session?.id ?? ''} />
           <span className="flex-1" />
           {running ? (
             <button type="button" className="loom-send stop" onClick={() => void abortTurn()} aria-label={t('Stop')}>

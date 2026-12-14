@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::agent_policy::{build_system, max_steps, tuning};
+use crate::agent_policy::{max_steps, tuning};
 use crate::agent_sink::TurnReport;
 use crate::approval::Approvals;
 use crate::attachments::{Attachment, Store};
@@ -18,7 +18,7 @@ use crate::media::jobs::MediaJobs;
 use crate::models::TodoItem;
 use crate::runtime::SessionRuntime;
 use crate::sandbox::Workspace;
-use crate::tools::{self, ToolCtx};
+use crate::tools::ToolCtx;
 
 pub use crate::agent_sink::{AgentSink, TauriSink};
 
@@ -170,7 +170,6 @@ impl Agent {
         .map_err(|e| e.to_string())?;
 
         let context_len = self.context_window(&profile, &session.model).await;
-        let mut system = build_system(&session, &profile, context_len);
         let todos = Arc::new(Mutex::new(self.runtime.todos(session_id)));
         let ctx = workspace.map(|workspace| ToolCtx {
             workspace,
@@ -181,43 +180,19 @@ impl Agent {
             db: self.db.clone(),
             abort: abort.clone(),
         });
-
-        let user_turns: i64 = self
-            .db
-            .with(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND role = 'user'",
-                    [session_id],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap_or(1);
-        // Volatile per-turn context lives at the end of the latest user message, never in
-        // the system prompt, so the stable prefix stays byte-identical across turns.
-        let mut tail_context = String::new();
-        if let Some(ctx) = ctx.as_ref() {
-            let listing = tools::fs_tools::snapshot(ctx.workspace.root(), 40);
-            if !listing.is_empty() {
-                tail_context.push_str(&format!("\n\n{listing}"));
-            }
+        let prep = crate::turn_prep::build_turn_prep(
+            self,
+            &session,
+            &profile,
+            context_len,
+            ctx.as_ref(),
+            slash_skill.as_deref(),
+            skill_names,
+        )
+        .await?;
+        for notice in &prep.notices {
+            self.emit(json!({ "type": "notice", "session_id": session_id, "text": notice }));
         }
-        if user_turns <= 1 {
-            if let Some(ctx) = ctx.as_ref() {
-                if let Ok(outcome) = tools::project::project_context(ctx).await {
-                    tail_context.push_str(&format!(
-                        "\n\n--- auto-injected project context ---\n{}",
-                        outcome.output
-                    ));
-                }
-            }
-        }
-        // The skill index and conventions stay in the system prompt: both are sorted
-        // deterministically and only change when the user edits skills or WEFT.md.
-        system.push_str(&crate::skills::prompt_sections(
-            &self.db,
-            self.store.app_data(),
-            &session.workspace_root,
-        ));
 
         let steps_limit = max_steps(&session.params_json);
         let settings = tuning(&session.params_json);
@@ -225,100 +200,49 @@ impl Agent {
         let configured_max = settings.max_tokens.unwrap_or(4096).clamp(64, 32_768);
         let mut compressed = false;
         let mut steps = 0usize;
-        // A bound folder offers the local tools; MCP tools are independent of it, so a
-        // pure-chat session can still call an enabled server.
-        let mut tool_schemas = if ctx.is_some() {
-            tools::specs(session.permission_mode)
-        } else {
-            Vec::new()
-        };
-        let mut tool_names: Vec<String> = if ctx.is_some() {
-            tools::names(session.permission_mode)
-        } else {
-            Vec::new()
-        };
-        // Skills work without a folder, so pure chat still gets the read-only skill tool.
-        if ctx.is_none() {
-            tool_schemas.push(crate::skills::tool_spec());
-            tool_names.push(tools::LOAD_SKILL.to_string());
-        }
-        // Media tools are injected only when a capable default provider is configured; a
-        // plan-mode turn never sees them, so the model cannot even try.
-        let (media_schemas, media_names) =
-            crate::agent_media::specs(&self.db, session.permission_mode);
-        if !media_names.is_empty() {
-            tool_schemas.extend(media_schemas);
-            tool_names.extend(media_names);
-            system.push_str(crate::agent_media::PROMPT_NOTE);
-        }
-        let mcp_catalog = self.mcp.catalog(&self.db, session.permission_mode).await;
-        if !mcp_catalog.errors.is_empty() {
-            for error in &mcp_catalog.errors {
-                self.emit(json!({ "type": "notice", "session_id": session_id, "text": error }));
-            }
-        }
-        if !mcp_catalog.specs.is_empty() {
-            tool_schemas.extend(mcp_catalog.specs);
-            tool_names.extend(mcp_catalog.names);
-            // The pure-chat prompt says no tools exist; correct it when MCP is in play.
-            if ctx.is_none() {
-                system.push_str(
-                    "\n- MCP tools listed in this request are available even though no folder is \
-                     bound: call them normally.\n",
-                );
-            }
-        }
+        let loaders = crate::turn_prep::loaders(self, &session.workspace_root);
 
         while steps < steps_limit {
             if abort.load(Ordering::SeqCst) {
                 return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
             }
-            match self.compact(session_id, &system, context_len) {
-                Ok(true) => {
+            let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
+            let raw = crate::context_wire::raw_wire(
+                &live,
+                &prep.system,
+                &prep.explicit_skills,
+                &prep.tail_context,
+                &prep.tool_schemas,
+                &*loaders.load_image,
+                &*loaders.load_doc,
+                context_len,
+            );
+            if context::needs_compaction(raw.buckets.total_tokens, context_len) {
+                let changed = self
+                    .compact(session_id, &profile, &session.model, context_len, &abort)
+                    .await?;
+                if abort.load(Ordering::SeqCst) {
+                    return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
+                }
+                if changed {
                     compressed = true;
                     self.emit(json!({ "type": "compacted", "session_id": session_id }));
                 }
-                Ok(false) => {}
-                Err(e) => return Err(e),
             }
-
             let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
-            // Images are resolved lazily: a text-only thread pays nothing, and a broken
-            // attachment file degrades to a text-only request instead of failing the turn.
-            let workspace_root = session.workspace_root.clone();
-            let store = self.store.clone();
-            let load_image = move |attachment: &Attachment| {
-                attachment.data_url(&store, &workspace_root).ok()
-            };
-            let docs_store = self.store.clone();
-            let docs_root = session.workspace_root.clone();
-            let load_doc = move |attachment: &Attachment| {
-                let text = docs_store.text_for(attachment, &docs_root).ok()?;
-                if text.is_empty() { None } else { Some(text) }
-            };
-            let doc_budget = (context_len / 4).saturating_mul(3).clamp(4_000, 32_000);
-            let mut wire = context::build_chat_turn(
+            let fitted = crate::context_wire::fit_wire(
                 &live,
-                &system,
-                &load_image,
-                &load_doc,
-                doc_budget,
+                &prep.system,
+                &prep.explicit_skills,
+                &prep.tail_context,
+                &prep.tool_schemas,
+                &*loaders.load_image,
+                &*loaders.load_doc,
                 context_len,
             );
-            let explicit_skills = crate::skills::explicit_skill_text(
-                &self.db,
-                self.store.app_data(),
-                &session.workspace_root,
-                slash_skill.as_deref(),
-                skill_names,
-            );
-            context::append_to_last_user(&mut wire, &explicit_skills);
-            context::append_to_last_user(&mut wire, &tail_context);
+            let remaining = context_len.saturating_sub(fitted.buckets.total_tokens);
+            let max_tokens = configured_max.min(remaining.max(64) as u32);
             let has_images = context::has_images(&live);
-            // Leave room for the reply: a 75% history plus 4K output cannot fit an 8K model.
-            let used = context::estimate_messages(&live) + context::estimate_tokens(&system);
-            let budget = context_len.saturating_sub(used).saturating_sub(512);
-            let max_tokens = configured_max.min(budget.max(64) as u32);
             let mut on_delta = |kind: &str, text: &str| {
                 self.emit(json!({
                     "type": "delta", "session_id": session_id, "turn_id": turn_id,
@@ -329,8 +253,8 @@ impl Agent {
                 base_url: &profile.base_url,
                 api_key: &profile.api_key,
                 model: &session.model,
-                messages: &wire,
-                tools: &tool_schemas,
+                messages: &fitted.wire,
+                tools: &prep.tool_schemas,
                 temperature,
                 max_tokens,
                 abort: abort.clone(),
@@ -347,17 +271,29 @@ impl Agent {
                     return Ok(TurnReport { status: "error", steps, compressed, error: e });
                 }
             };
-
             steps += 1;
             // Templates that leak the textual tool protocol still get their calls executed.
             if outcome.tool_calls.is_empty() {
-                let (clean, salvaged) = crate::salvage::salvage(&outcome.content, &tool_names);
+                let (clean, salvaged) = crate::salvage::salvage(&outcome.content, &prep.tool_names);
                 if !salvaged.is_empty() {
                     outcome.content = clean;
                     outcome.tool_calls = salvaged;
                 }
             }
-            let stats = json!({ "finish_reason": outcome.finish_reason, "step": steps });
+            // Never persist a reasoning-only empty bubble as a successful turn.
+            if outcome.tool_calls.is_empty() && outcome.content.trim().is_empty() {
+                let reason = empty_answer_reason(&outcome.finish_reason, &outcome.reasoning);
+                self.persist_stop_notice(session_id, turn_id, &reason);
+                return Ok(TurnReport { status: "error", steps, compressed, error: reason });
+            }
+            let stats = json!({
+                "finish_reason": outcome.finish_reason,
+                "step": steps,
+                "prompt_tokens": outcome.prompt_tokens,
+                "completion_tokens": outcome.completion_tokens,
+                "cached_tokens": outcome.cached_tokens,
+                "estimated_tokens": fitted.buckets.total_tokens,
+            });
             messages::insert(
                 &self.db,
                 session_id,
@@ -393,5 +329,18 @@ impl Agent {
         }
         Ok(TurnReport { status: "max_steps", steps, compressed, error: String::new() })
     }
+}
 
+fn empty_answer_reason(finish: &str, reasoning: &str) -> String {
+    if finish == "length" {
+        if !reasoning.trim().is_empty() {
+            "The model exhausted its output budget while thinking and produced no final answer. Increase max tokens, turn thinking off, or compact the context, then retry.".into()
+        } else {
+            "The model hit the output limit before producing an answer. Increase max tokens or compact the context, then retry.".into()
+        }
+    } else if !reasoning.trim().is_empty() {
+        "The model stopped after thinking without producing a final answer. Retry the turn.".into()
+    } else {
+        "The model returned an empty response. Retry the turn.".into()
+    }
 }

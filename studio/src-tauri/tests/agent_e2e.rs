@@ -145,11 +145,23 @@ async fn context_is_compacted_before_it_overflows() {
         h.insert_message("user", &format!("constraint {index}: {}", "must ".repeat(80)));
         h.insert_message("assistant", &"y".repeat(400));
     }
+    h.engine.push(text_script("Compacted history of this session.\n- constraint 0 kept"));
     h.engine.push(text_script("compacted and answered"));
 
     let events = h.run("continue the task", Auto::Approve).await;
     assert_eq!(Harness::status(&events), "done");
     assert_eq!(Harness::count_type(&events, "compacted", "agent:event"), 1);
+    // The internal summary request must be a non-thinking call and must not leak its
+    // stream content into the user-visible turn deltas.
+    let requests = h.engine.requests.lock().unwrap().clone();
+    assert!(requests.len() >= 2, "expected compaction request + answer request");
+    assert_eq!(requests[0]["enable_thinking"], json!(false));
+    assert_eq!(requests[0]["chat_template_kwargs"]["enable_thinking"], json!(false));
+    let leaked = events.iter().any(|(_, payload)| {
+        payload["type"] == "delta"
+            && payload["text"].as_str().unwrap_or("").contains("Compacted history")
+    });
+    assert!(!leaked, "internal summary delta leaked into the live turn");
 
     let live = messages::live(&h.db, &h.session_id).unwrap();
     assert_eq!(live[0].role, "summary");

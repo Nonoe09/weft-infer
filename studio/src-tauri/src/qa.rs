@@ -196,3 +196,32 @@ pub fn qa_read_file(path: String) -> Result<String, String> {
     }
     std::fs::read_to_string(&target).map_err(|e| format!("{path}: {e}"))
 }
+
+/// Creates a fresh file in the QA workspace and records a real turn snapshot so the
+/// workspace popover's modified list and one-click revert can be exercised end to end.
+#[tauri::command]
+pub fn qa_seed_snapshot(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    let root = env("WEFT_QA_WORKSPACE").ok_or_else(|| "QA workspace is disabled".to_string())?;
+    let workspace = crate::sandbox::Workspace::open(&root).map_err(|e| format!("workspace: {e}"))?;
+    let rel = "qa_modified.md";
+    let target = workspace.root().join(rel);
+    let content = "# QA modification\n\nSeeded for the workspace popover revert check.\n";
+    std::fs::write(&target, content).map_err(|e| e.to_string())?;
+    let hash = crate::util::sha256_hex(content.as_bytes());
+    let root_text = workspace.root().to_string_lossy().to_string();
+    crate::db::snapshots::record(
+        &state.db,
+        &session_id,
+        "qa_snap_turn",
+        rel,
+        &root_text,
+        false,
+        None,
+        &hash,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(rel.to_string())
+}

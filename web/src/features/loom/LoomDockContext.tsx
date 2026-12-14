@@ -1,15 +1,9 @@
-// Context shelf inside the dock: bound folder, pending images and their errors.
-import { FolderOpen, X } from 'lucide-react'
-
-import type { DesktopSession } from '../../api/desktop'
+// Context shelf inside the dock: clickable bound-folder chip and pending attachments.
 import { useI18n } from '../../i18n'
+import type { DesktopSession } from '../../api/desktop'
 import type { AttachmentIntake } from '../desktop/useAttachments'
 import { AttachmentStrip } from '../desktop/AttachmentStrip'
-
-function folderName(root: string): string {
-  const parts = root.split(/[\\/]/).filter(Boolean)
-  return parts[parts.length - 1] ?? root
-}
+import { WorkspaceChip } from './WorkspaceChip'
 
 export function LoomDockContext({
   session,
@@ -30,20 +24,12 @@ export function LoomDockContext({
     <div className="loom-dock-context">
       <div className="flex flex-wrap items-center gap-1.5">
         {bound ? (
-          <span className="loom-chip py-1">
-            <FolderOpen size={10} />
-            <span className="max-w-[180px] truncate">{folderName(session?.workspace_root ?? '')}</span>
-            {entries > 0 ? <span className="tnum text-[var(--text-tertiary)]">{entries}</span> : null}
-            <button
-              type="button"
-              onClick={onUnbind}
-              aria-label={t('Unbind workspace')}
-              title={t('Unbind the folder and continue in pure chat')}
-              className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
-            >
-              <X size={9} />
-            </button>
-          </span>
+          <WorkspaceChip
+            root={session?.workspace_root ?? ''}
+            entries={entries}
+            sessionId={session?.id ?? ''}
+            onUnbind={onUnbind}
+          />
         ) : null}
         {attachments.items.length > 0 ? (
           <AttachmentStrip items={attachments.items} onRemove={attachments.remove} />

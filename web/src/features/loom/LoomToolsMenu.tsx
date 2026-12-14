@@ -1,6 +1,6 @@
 // A single "Tools & extensions" shelf for the dock: active tools plus every panel that
 // used to live in the old workspace toolbar.
-import { BookOpen, FileStack, ImagePlus, Layers, SlidersHorizontal, Wrench } from 'lucide-react'
+import { BookOpen, FileStack, ImagePlus, SlidersHorizontal, Wrench } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import { desktop, type PermissionMode } from '../../api/desktop'
@@ -14,13 +14,12 @@ import { MediaDialog } from '../desktop/MediaDialog'
 import { SessionParamsDialog } from '../desktop/SessionParamsDialog'
 import { SkillsDialog } from './SkillsDialog'
 
-export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: boolean }) {
-  const { session, workspace } = useStore(desktopStore)
+export function LoomToolsMenu({ mode }: { mode: PermissionMode }) {
+  const { session } = useStore(desktopStore)
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const [toolsOpen, setToolsOpen] = useState(false)
-  const [stackOpen, setStackOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
   const [mediaOpen, setMediaOpen] = useState(false)
   const [paramsOpen, setParamsOpen] = useState(false)
@@ -102,10 +101,6 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
             <SlidersHorizontal size={13} />
             <span className="flex-1">{t('Session parameters')}</span>
           </button>
-          <button type="button" disabled={!bound} onClick={() => choose(() => setStackOpen(true))}>
-            <Layers size={13} />
-            <span className="flex-1">{t('Stack summary')}</span>
-          </button>
       </FixedPopover>
 
       <Modal open={toolsOpen} title={t('Tools')} onClose={() => setToolsOpen(false)} width={420}>
@@ -120,35 +115,6 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
             ))}
           </ul>
         )}
-      </Modal>
-
-      <Modal open={stackOpen} title={t('Stack summary')} onClose={() => setStackOpen(false)} width={560}>
-        <div className="space-y-3 text-[11px]">
-          <p className="break-all font-mono text-[var(--text-secondary)]">{workspace?.root ?? session?.workspace_root}</p>
-          <div>
-            <p className="mb-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-tertiary)]">{t('Stack')}</p>
-            <ul className="space-y-0.5">
-              {(workspace?.stack ?? []).map((entry) => (
-                <li key={entry}>· {entry}</li>
-              ))}
-              {(workspace?.stack ?? []).length === 0 ? (
-                <li className="text-[var(--text-tertiary)]">—</li>
-              ) : null}
-            </ul>
-          </div>
-          <div>
-            <p className="mb-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-tertiary)]">
-              Git {workspace?.git_branch ? `· ${workspace.git_branch}` : ''}
-            </p>
-            <pre className="scroll-y max-h-[180px] overflow-x-auto font-mono text-[10px] text-[var(--text-secondary)]">
-              {(workspace?.git_status ?? []).join('\n') || '—'}
-            </pre>
-          </div>
-          <div>
-            <p className="mb-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-tertiary)]">{t('Docs')}</p>
-            <p className="text-[var(--text-secondary)]">{(workspace?.docs ?? []).join(' · ') || '—'}</p>
-          </div>
-        </div>
       </Modal>
 
       <SessionParamsDialog open={paramsOpen} onClose={() => setParamsOpen(false)} />

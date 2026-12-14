@@ -14,7 +14,7 @@ use crate::util::new_id;
 
 use super::commands::{err, AppState};
 
-fn build_agent(app: &AppHandle, state: &AppState) -> Agent {
+pub(crate) fn build_agent(app: &AppHandle, state: &AppState) -> Agent {
     Agent {
         db: state.db.clone(),
         runtime: state.runtime.clone(),

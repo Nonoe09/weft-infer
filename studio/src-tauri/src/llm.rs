@@ -3,7 +3,6 @@
 // The engine is reached from Rust, not the webview, so no CORS handshake and no key ever
 // enters JavaScript. Only the deltas cross the IPC boundary.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,105 +11,9 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::context::DEFAULT_CONTEXT;
+pub use crate::llm_stream::{Accumulator, ChatOutcome};
 use crate::llm_think::ThinkSplitter;
-use crate::models::{ProfileProbe, ToolCall};
-
-#[derive(Default)]
-pub struct Accumulator {
-    content: String,
-    reasoning: String,
-    calls: BTreeMap<u64, ToolCall>,
-    finish: String,
-}
-
-impl Accumulator {
-    pub fn push_content(&mut self, text: &str) {
-        self.content.push_str(text);
-    }
-
-    pub fn push_reasoning(&mut self, text: &str) {
-        self.reasoning.push_str(text);
-    }
-
-    pub fn apply(&mut self, delta: &Value) {
-        if let Some(text) = delta.get("content").and_then(Value::as_str) {
-            self.push_content(text);
-        }
-        // Weft emits `reasoning_content`; some gateways use `reasoning`.
-        for key in ["reasoning_content", "reasoning"] {
-            if let Some(text) = delta.get(key).and_then(Value::as_str) {
-                self.push_reasoning(text);
-            }
-        }
-        self.apply_tools(delta);
-    }
-
-    pub fn apply_tools(&mut self, delta: &Value) {
-        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for (fallback, call) in calls.iter().enumerate() {
-                let index = call
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(fallback as u64);
-                let entry = self
-                    .calls
-                    .entry(index)
-                    .or_insert_with(|| ToolCall { id: String::new(), name: String::new(), arguments: String::new() });
-                if let Some(id) = call.get("id").and_then(Value::as_str) {
-                    if !id.is_empty() {
-                        entry.id = id.to_string();
-                    }
-                }
-                if let Some(function) = call.get("function") {
-                    if let Some(name) = function.get("name").and_then(Value::as_str) {
-                        entry.name.push_str(name);
-                    }
-                    if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-                        entry.arguments.push_str(args);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn finish_reason(&mut self, value: &Value) {
-        if let Some(reason) = value.get("finish_reason").and_then(Value::as_str) {
-            if !reason.is_empty() {
-                self.finish = reason.to_string();
-            }
-        }
-    }
-
-    pub fn into_outcome(self) -> ChatOutcome {
-        let mut calls: Vec<ToolCall> = self
-            .calls
-            .into_values()
-            .filter(|c| !c.name.is_empty())
-            .collect();
-        for (idx, call) in calls.iter_mut().enumerate() {
-            if call.id.is_empty() {
-                call.id = format!("call_{}", idx + 1);
-            }
-            if call.arguments.trim().is_empty() {
-                call.arguments = "{}".to_string();
-            }
-        }
-        ChatOutcome {
-            content: self.content,
-            reasoning: self.reasoning,
-            tool_calls: calls,
-            finish_reason: self.finish,
-        }
-    }
-}
-
-#[derive(Default, Debug)]
-pub struct ChatOutcome {
-    pub content: String,
-    pub reasoning: String,
-    pub tool_calls: Vec<ToolCall>,
-    pub finish_reason: String,
-}
+use crate::models::ProfileProbe;
 
 pub struct ChatRequest<'a> {
     pub base_url: &'a str,
@@ -155,6 +58,7 @@ pub(crate) fn build_body(
         "model": model,
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
         "temperature": temperature,
         "max_tokens": max_tokens,
     });
@@ -239,6 +143,12 @@ where
             let Ok(value) = serde_json::from_str::<Value>(payload) else { continue };
             if let Some(error) = value.get("error") {
                 return Err(format!("engine error: {error}"));
+            }
+            if let Some(usage) = value.get("usage") {
+                acc.apply_usage(usage);
+            }
+            if let Some(weft) = value.get("weft") {
+                acc.apply_weft(weft);
             }
             let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else { continue };
             if let Some(delta) = choice.get("delta") {

@@ -56,6 +56,73 @@ pub fn needs_compaction(used: usize, context_length: usize) -> bool {
     used > context_length.saturating_mul(3) / 4
 }
 
+pub const AUTO_COMPACT_THRESHOLD_PCT: f64 = 75.0;
+
+/// Output room kept free for the reply. Bounded so very large windows do not reserve an
+/// unbounded tail and very small windows keep at least a quarter of their budget.
+pub fn reserve_output_tokens(context_length: usize) -> usize {
+    (context_length / 4).min(2_048)
+}
+
+pub fn input_budget(context_length: usize) -> usize {
+    context_length.saturating_sub(reserve_output_tokens(context_length))
+}
+
+pub fn auto_compact_threshold_tokens(context_length: usize) -> usize {
+    context_length.saturating_mul(75) / 100
+}
+
+/// Budget-aware compaction split: keep the newest messages that fit a bounded tail so a
+/// single huge assistant/tool turn cannot leave the live context above the window after
+/// summarising older turns. The very latest message is always kept; the cut never lands
+/// on a `tool` row so tool-call pairing stays valid.
+pub fn compaction_split_budgeted(messages: &[Message], context_length: usize) -> usize {
+    if messages.len() <= 1 {
+        return 0;
+    }
+    let keep_budget = auto_compact_threshold_tokens(context_length) / 2;
+    let start = usize::from(messages.first().map(|m| m.role == "summary").unwrap_or(false));
+    if start >= messages.len() {
+        return 0;
+    }
+    let mut used = 0usize;
+    let mut keep_from = messages.len() - 1;
+    for i in (start..messages.len()).rev() {
+        let cost = estimate_messages(&messages[i..=i]);
+        if i == messages.len() - 1 {
+            used = cost;
+            keep_from = i;
+            continue;
+        }
+        if used + cost <= keep_budget.max(128) {
+            used += cost;
+            keep_from = i;
+        } else {
+            break;
+        }
+    }
+    let mut split = keep_from;
+    // Never summarise only an existing summary row with no new messages, and never leave
+    // a tool result orphaned at the front of the kept tail.
+    if split <= start || split >= messages.len() {
+        return 0;
+    }
+    while split < messages.len() && messages[split].role == "tool" {
+        split += 1;
+    }
+    if split >= messages.len() {
+        0
+    } else {
+        split
+    }
+}
+
+/// Cap a model-generated compaction summary to the same budget as the deterministic one.
+pub fn cap_summary(text: &str) -> String {
+    let (trimmed, _) = truncate_middle(text.trim(), SUMMARY_BUDGET);
+    trimmed
+}
+
 /// OpenAI wire format, including assistant tool_calls and paired tool results.
 pub fn build_chat(messages: &[Message], system: &str) -> Vec<Value> {
     build_chat_with(messages, system, &|_| None)

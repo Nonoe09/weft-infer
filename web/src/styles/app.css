@@ -1611,3 +1611,57 @@ select {
     gap: 5px;
   }
 }
+
+/* Context inspector (-ring trigger + billing popover) */
+.loom-ctx-ring {
+  display: inline-flex;
+  height: 26px;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--radius-pill);
+  padding: 0 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.loom-ctx-ring:hover,
+.loom-ctx-ring[aria-expanded='true'] {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.loom-ctx-ring.warm { color: var(--amber); }
+.loom-ctx-ring.high { color: var(--error-text); }
+.loom-ctx-cache {
+  flex: none;
+  border-radius: var(--radius-pill);
+  background: var(--indigo-wash);
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--indigo);
+  white-space: nowrap;
+}
+.loom-ctx-bar {
+  display: flex;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--bg-wash);
+  margin-top: 10px;
+}
+.loom-ctx-seg { height: 100%; flex: none; min-width: 0; }
+.loom-ctx-dot {
+  display: inline-block;
+  height: 6px;
+  width: 6px;
+  flex: none;
+  border-radius: 999px;
+}
+.loom-ctx-seg.sys, .loom-ctx-dot.sys { background: var(--text-tertiary); }
+.loom-ctx-seg.tools, .loom-ctx-dot.tools { background: var(--chart-2); }
+.loom-ctx-seg.att, .loom-ctx-dot.att { background: var(--indigo); }
+.loom-ctx-seg.hist, .loom-ctx-dot.hist { background: var(--accent); }
+.loom-ctx-seg.free, .loom-ctx-dot.free { background: var(--border-strong); }
+.loom-ws-pop, .loom-ctx-pop { max-width: calc(100vw - 16px); }

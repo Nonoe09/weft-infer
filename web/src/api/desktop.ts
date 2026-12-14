@@ -248,6 +248,72 @@ export interface WorkspaceSummary {
   entries: number
 }
 
+export interface ContextAttachment {
+  name: string
+  kind: string
+  mime: string
+  tokens: number
+  total_chars: number
+  included_chars: number
+  truncated: boolean
+}
+
+export interface ContextInspect {
+  context_limit: number
+  reserve_output_tokens: number
+  auto_compact_threshold_pct: number
+  threshold_tokens: number
+  total_tokens: number
+  remaining_tokens: number
+  used_pct: number
+  cached_tokens: number
+  compacted_count: number
+  system_tokens: number
+  tools_tokens: number
+  attachments_tokens: number
+  history_tokens: number
+  attachments: ContextAttachment[]
+  calibrated: boolean
+  last_prompt_tokens: number
+  model: string
+}
+
+export interface ContextCompactResult {
+  compacted: boolean
+  before_tokens: number
+  after_tokens: number
+  released_tokens: number
+  compacted_count: number
+  summary_chars: number
+}
+
+export interface WorkspaceEntry {
+  name: string
+  is_dir: boolean
+  size: number
+}
+
+export interface WorkspaceSkillView {
+  name: string
+  description: string
+  enabled: boolean
+}
+
+export interface ModifiedFileView {
+  path: string
+  turn_id: string
+  reverted: boolean
+}
+
+export interface WorkspaceDetails {
+  root: string
+  entries: WorkspaceEntry[]
+  total_entries: number
+  conventions: string
+  workspace_skills: WorkspaceSkillView[]
+  modified: ModifiedFileView[]
+}
+
 export interface SearchHit {
   session_id: string
   session_title: string
@@ -454,6 +520,15 @@ export const desktop = {
   workspace: {
     pick: () => invokeHost<string | null>('workspace_pick'),
     summary: (path: string) => invokeHost<WorkspaceSummary>('workspace_summary', { path }),
+    details: (sessionId: string) =>
+      invokeHost<WorkspaceDetails>('session_workspace_details', { sessionId }),
+  },
+
+  context: {
+    inspect: (sessionId: string) =>
+      invokeHost<ContextInspect>('session_context_inspect', { sessionId }),
+    compact: (sessionId: string) =>
+      invokeHost<ContextCompactResult>('session_compact_now', { sessionId }),
   },
 
   agent: {

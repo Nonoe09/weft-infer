@@ -76,6 +76,29 @@ pub fn for_turn(db: &Db, session_id: &str, turn_id: &str) -> rusqlite::Result<Ve
     })
 }
 
+pub fn for_session(db: &Db, session_id: &str) -> rusqlite::Result<Vec<Snapshot>> {
+    db.with(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id,session_id,turn_id,rel_path,workspace_root,existed,prev_content,post_hash,reverted_at
+             FROM file_snapshots WHERE session_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(Snapshot {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                turn_id: row.get(2)?,
+                rel_path: row.get(3)?,
+                workspace_root: row.get(4)?,
+                existed: bool_of(row.get::<_, i64>(5)?),
+                prev_content: row.get(6)?,
+                post_hash: row.get(7)?,
+                reverted_at: row.get(8)?,
+            })
+        })?;
+        rows.collect()
+    })
+}
+
 pub fn mark_reverted(db: &Db, session_id: &str, turn_id: &str) -> rusqlite::Result<()> {
     db.with(|conn| {
         conn.execute(
