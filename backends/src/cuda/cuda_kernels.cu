@@ -2126,14 +2126,8 @@ __global__ void linear_w4a16_tc_kernel(const std::uint32_t* __restrict__ w_u32,
         }
         __syncthreads();
 
-        const std::uint32_t* wr0 = ok0 ? (w_u32 + static_cast<std::size_t>(r0) * p.k_packs)
-                                       : nullptr;
-        const std::uint32_t* wr1 = ok1 ? (w_u32 + static_cast<std::size_t>(r1) * p.k_packs)
-                                       : nullptr;
-
         for (int i = 0; i < kSteps; ++i) {
             const int kb = k0 + i * 16;
-            const int w_idx = kb >> 3;          // packed word covering the first 8 k
             const int g = kb / static_cast<int>(p.group_size);
 
             const int lw = i * 2;
