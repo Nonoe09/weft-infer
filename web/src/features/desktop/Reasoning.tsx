@@ -4,30 +4,34 @@
 import { ChevronRight } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
+import { useI18n } from '../../i18n'
+
 export function Reasoning({ text, live }: { text: string; live: boolean }) {
+  const { t } = useI18n()
   const [open, setOpen] = useState(live)
   useEffect(() => {
     if (!live) setOpen(false)
   }, [live])
   return (
-    <div className="mb-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
+    <div className="min-w-0">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        className="flex h-7 w-full items-center gap-1.5 px-2 text-[11px] text-[var(--text-secondary)]"
+        className="loom-node-head"
       >
         <ChevronRight
-          size={12}
-          strokeWidth={1.5}
-          className="transition-transform"
+          size={10}
+          strokeWidth={1.8}
+          className="text-[var(--text-tertiary)] transition-transform"
           style={{ transform: open ? 'rotate(90deg)' : 'none' }}
         />
-        reasoning
-        {live ? <span className="pulse-dot ml-1 h-1 w-1 rounded-full bg-[var(--chart-1)]" /> : null}
+        <span className="loom-node-title">{t('thread.reasoning')}</span>
+        <span className="loom-node-target">{live ? t('thread.thinking') : ''}</span>
+        {live ? <span className="pulse-dot h-1 w-1 rounded-full bg-[var(--amber)]" /> : null}
       </button>
       {open ? (
-        <pre className="scroll-y max-h-[220px] whitespace-pre-wrap border-t border-[var(--border-subtle)] px-2 py-1.5 font-mono text-[11px] leading-relaxed break-words text-[var(--text-secondary)]">
+        <pre className="loom-node-body scroll-y max-h-[220px] whitespace-pre-wrap font-mono text-[10.5px] leading-relaxed break-words text-[var(--text-secondary)]">
           {text}
         </pre>
       ) : null}

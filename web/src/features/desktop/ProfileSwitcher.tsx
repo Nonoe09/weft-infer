@@ -77,7 +77,7 @@ export function ProfileSwitcher() {
       </button>
 
       {open ? (
-        <div className="absolute top-full right-0 z-30 mt-1 w-[260px] rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-overlay)]">
+        <div className="absolute right-0 bottom-full z-30 mb-1 w-[260px] rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 shadow-[var(--shadow-overlay)]">
           <p className="px-2 py-1 text-[10px] uppercase tracking-[0.06em] text-[var(--text-tertiary)]">
             Service profiles
           </p>

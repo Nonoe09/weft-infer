@@ -1,79 +1,81 @@
-// The agent's tool calls as a compact, expandable stream. edit_file/write_file show the
-// unified diff inline; everything else shows its truncated output.
-
+// Tool calls as woven nodes: a status dot, a readable action, its target and duration.
 import { ChevronRight, FilePen, FolderTree, ImageIcon, Search, Terminal, Video, Wrench } from 'lucide-react'
 import { useState } from 'react'
 
 import type { ToolView } from '../../api/desktop'
-import { Badge, type BadgeProps } from '../../components/controls'
+import { useI18n, type MessageKey } from '../../i18n'
 import { MediaArtifactCard } from '../desktop/MediaArtifacts'
 import { DiffView } from './DiffView'
 
+const NAMES: Record<string, MessageKey> = {
+  run_shell: 'tool.run_shell',
+  write_file: 'tool.write_file',
+  edit_file: 'tool.edit_file',
+  list_dir: 'tool.list_dir',
+  search_files: 'tool.search_files',
+  project_context: 'tool.project_context',
+  generate_image: 'tool.generate_image',
+  generate_video: 'tool.generate_video',
+}
+
 function icon(name: string) {
-  if (name === 'run_shell') return <Terminal size={12} strokeWidth={1.5} />
-  if (name === 'edit_file' || name === 'write_file') return <FilePen size={12} strokeWidth={1.5} />
-  if (name === 'search_files') return <Search size={12} strokeWidth={1.5} />
-  if (name === 'list_dir' || name === 'project_context') return <FolderTree size={12} strokeWidth={1.5} />
-  if (name === 'generate_image') return <ImageIcon size={12} strokeWidth={1.5} />
-  if (name === 'generate_video') return <Video size={12} strokeWidth={1.5} />
-  return <Wrench size={12} strokeWidth={1.5} />
+  if (name === 'run_shell') return <Terminal size={11} strokeWidth={1.7} />
+  if (name === 'edit_file' || name === 'write_file') return <FilePen size={11} strokeWidth={1.7} />
+  if (name === 'search_files') return <Search size={11} strokeWidth={1.7} />
+  if (name === 'list_dir' || name === 'project_context') return <FolderTree size={11} strokeWidth={1.7} />
+  if (name === 'generate_image') return <ImageIcon size={11} strokeWidth={1.7} />
+  if (name === 'generate_video') return <Video size={11} strokeWidth={1.7} />
+  return <Wrench size={11} strokeWidth={1.7} />
 }
 
-function statusTone(status: string): BadgeProps['tone'] {
-  if (status === 'ok') return 'exact'
-  if (status === 'rejected') return 'approx'
-  if (status === 'error') return 'error'
-  return 'neutral'
+function Tone({ status }: { status: string }) {
+  if (status === 'ok') return <span className="loom-dot ok" />
+  if (status === 'error') return <span className="loom-dot bad" />
+  if (status === 'rejected') return <span className="loom-dot warn" />
+  return <span className="loom-dot warn pulse-dot" />
 }
 
-function decisionLabel(decision: string): string {
-  if (decision === 'approved') return 'approved'
-  if (decision === 'rejected') return 'rejected'
-  if (decision === 'trusted') return 'trusted'
-  if (decision === 'plan') return 'plan'
-  return 'auto'
+function duration(ms: number): string {
+  if (!ms) return ''
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`
 }
 
-function ToolCard({ tool }: { tool: ToolView }) {
+function ToolNode({ tool }: { tool: ToolView }) {
+  const { t } = useI18n()
   const [open, setOpen] = useState(Boolean(tool.diff) || tool.status !== 'ok')
   const hasBody = Boolean(tool.diff) || tool.output.trim().length > 0
   const media = tool.media ?? null
+  const key = NAMES[tool.name]
+
   return (
-    <div className="min-w-0 overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex w-full items-center gap-1.5 px-2 py-1 text-left hover:bg-[var(--bg-hover)]"
-      >
+    <div className="loom-node" data-live={tool.status !== 'ok'}>
+      <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="loom-node-head">
         <ChevronRight
-          size={11}
-          strokeWidth={1.5}
+          size={10}
+          strokeWidth={1.8}
           className="flex-none text-[var(--text-tertiary)] transition-transform"
           style={{ transform: open ? 'rotate(90deg)' : 'none' }}
         />
-        <span className="flex-none text-[var(--chart-2)]">{icon(tool.name)}</span>
-        <span className="flex-none font-mono text-[11px] text-[var(--text-primary)]">{tool.name}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--text-tertiary)]">
-          {tool.args_summary}
+        <span className="flex-none text-[var(--accent)]">{icon(tool.name)}</span>
+        <span className="loom-node-title">{key ? t(key) : tool.name}</span>
+        <span className="loom-node-target">{tool.args_summary}</span>
+        <Tone status={tool.status} />
+        <span className="tnum flex-none text-[9px] text-[var(--text-tertiary)]" data-no-i18n>
+          {duration(tool.duration_ms)}
         </span>
-        <Badge tone={statusTone(tool.status)}>{decisionLabel(tool.decision)}</Badge>
-        <span className="tnum flex-none text-[10px] text-[var(--text-tertiary)]">{tool.duration_ms}ms</span>
       </button>
       {open && hasBody ? (
-        <div className="scroll-y max-h-[340px] space-y-1.5 border-t border-[var(--border-subtle)] px-2 py-1.5">
-          {tool.diff ? (
-            <DiffView diff={tool.diff.diff} added={tool.diff.added} removed={tool.diff.removed} />
-          ) : null}
+        <div className="loom-node-body scroll-y max-h-[340px]">
+          {tool.diff ? <DiffView diff={tool.diff.diff} added={tool.diff.added} removed={tool.diff.removed} /> : null}
           {tool.output.trim().length > 0 ? (
-            <pre className="max-h-[220px] overflow-x-auto whitespace-pre-wrap font-mono text-[11px] leading-[1.5] break-words text-[var(--text-secondary)]">
+            <pre className="max-h-[220px] overflow-x-auto whitespace-pre-wrap font-mono text-[10.5px] leading-[1.55] break-words text-[var(--text-secondary)]">
               {tool.output}
             </pre>
           ) : null}
         </div>
       ) : null}
       {media ? (
-        <div className="border-t border-[var(--border-subtle)] px-2 py-1.5">
+        <div className="loom-node-body">
           <MediaArtifactCard artifact={media} />
         </div>
       ) : null}
@@ -84,9 +86,9 @@ function ToolCard({ tool }: { tool: ToolView }) {
 export function ToolTimeline({ tools }: { tools: ToolView[] }) {
   if (tools.length === 0) return null
   return (
-    <div className="mb-2 flex flex-col gap-1">
+    <div className="flex flex-col">
       {tools.map((tool) => (
-        <ToolCard key={tool.id} tool={tool} />
+        <ToolNode key={tool.id} tool={tool} />
       ))}
     </div>
   )

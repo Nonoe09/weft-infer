@@ -1,6 +1,8 @@
 // Formatting helpers. Every physical value in the console goes through these so units
 // and precision stay consistent, and `.tnum` keeps the columns from jittering.
 
+import { currentLocale } from '../i18n'
+
 export function fmtBytes(bytes: number, digits = 1): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
@@ -47,8 +49,9 @@ export function fmtPercent(ratio: number, digits = 0): string {
 
 export function fmtRelative(ts: number): string {
   const delta = Date.now() - ts
-  if (delta < 60_000) return 'just now'
-  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m ago`
-  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h ago`
-  return `${Math.floor(delta / 86_400_000)}d ago`
+  const zh = currentLocale() === 'zh-CN'
+  if (delta < 60_000) return zh ? '刚刚' : 'just now'
+  if (delta < 3_600_000) return zh ? `${Math.floor(delta / 60_000)} 分钟前` : `${Math.floor(delta / 60_000)}m ago`
+  if (delta < 86_400_000) return zh ? `${Math.floor(delta / 3_600_000)} 小时前` : `${Math.floor(delta / 3_600_000)}h ago`
+  return zh ? `${Math.floor(delta / 86_400_000)} 天前` : `${Math.floor(delta / 86_400_000)}d ago`
 }

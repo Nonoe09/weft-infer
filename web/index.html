@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -14,16 +14,20 @@
       window.addEventListener('unhandledrejection', function (event) {
         window.__weftBootErrors.push('rejection: ' + String((event && event.reason) || 'unknown'))
       })
-      // Apply the stored theme before first paint; main.tsx keeps it in sync afterwards.
+      // Resolve Light / Dark / System before the first paint; main.tsx keeps it in sync.
       try {
-        if (localStorage.getItem('weft.console.theme') === 'light') {
-          document.documentElement.dataset.theme = 'light'
+        var stored = localStorage.getItem('weft.console.theme')
+        var forced = new URLSearchParams(location.search).get('theme')
+        var theme = forced || stored
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
         }
+        document.documentElement.dataset.theme = theme
       } catch (error) {
-        /* storage can be unavailable; dark stays the default */
+        /* storage can be unavailable; the media query below still resolves the theme */
       }
     </script>
-    <title>weft console</title>
+    <title>Weft Loom · 精工织纬</title>
   </head>
   <body>
     <div id="root"></div>

@@ -1,15 +1,16 @@
-// Conversation surface for the desktop agent: persisted transcript plus the live turn.
-// Tool cards are rebuilt from the transcript, and revert is conflict-aware and idempotent.
-
+// The Loom conversation: a centred thread, woven tool nodes, and conflict-safe revert.
 import { useEffect, useRef, useState } from 'react'
 
 import type { ToolView } from '../../api/desktop'
 import { Button } from '../../components/controls'
 import { Markdown } from '../../components/Markdown'
 import { Modal } from '../../components/Modal'
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { regenerate, revertTurn, useAgent } from '../../stores/agent'
 import { desktopStore } from '../../stores/desktop'
+import { refreshJobs, useSessionJobs } from '../../stores/media'
+import { TodoStrip } from '../agent/TodoStrip'
 import { ToolTimeline } from '../agent/ToolTimeline'
 import { RegenerateAction, RevertAction } from './ChatActions'
 import { FirstRunCard } from './FirstRunCard'
@@ -17,11 +18,12 @@ import { MediaJobCard } from './MediaJobCard'
 import { MessageAttachments } from './MediaArtifacts'
 import { Reasoning } from './Reasoning'
 import { toolsForMessage } from './toolHistory'
-import { refreshJobs, useSessionJobs } from '../../stores/media'
+import { LoomZeroState } from '../loom/LoomZeroState'
 
 export function DesktopChat() {
-  const { messages, session, activeSessionId, turnStates } = useStore(desktopStore)
+  const { messages, activeSessionId, turnStates } = useStore(desktopStore)
   const agent = useAgent()
+  const { t } = useI18n()
   const jobs = useSessionJobs(activeSessionId)
   const liveJobs = jobs.filter((job) => job.status === 'queued' || job.status === 'running')
   const scroller = useRef<HTMLDivElement>(null)
@@ -44,13 +46,11 @@ export function DesktopChat() {
   useEffect(() => {
     stick.current = true
     anchor.current?.scrollIntoView({ block: 'end' })
-    // The queue is persisted, so a session switch (or a restart) still shows its jobs.
     void refreshJobs(activeSessionId)
   }, [activeSessionId])
 
   useEffect(() => {
-    if (!stick.current) return
-    anchor.current?.scrollIntoView({ block: 'end' })
+    if (stick.current) anchor.current?.scrollIntoView({ block: 'end' })
   }, [messages.length, agent.content.length, agent.tools.length, jobs.length])
 
   const toolMap = new Map<string, ToolView[]>()
@@ -68,54 +68,55 @@ export function DesktopChat() {
     const report = await revertTurn(turnId, force)
     setReverting('')
     if (!report) return
-    if (report.already_reverted) {
-      setNote('that turn is already reverted')
-      return
-    }
+    if (report.already_reverted) return setNote(t('thread.alreadyReverted'))
     if (report.restored.length === 0 && report.deleted.length === 0 && report.conflicts.length > 0) {
       setConflict({ turnId, files: report.conflicts })
       return
     }
-    const parts = [`restored ${report.restored.length}`, `deleted ${report.deleted.length}`]
-    if (report.failed.length > 0) parts.push(`failed ${report.failed.length}`)
-    if (report.conflicts.length > 0) parts.push(`forced ${report.conflicts.length}`)
-    setNote(`turn ${turnId.slice(-6)}: ${parts.join(' · ')}`)
+    const parts = [
+      t('thread.restored', { n: report.restored.length }),
+      t('thread.deleted', { n: report.deleted.length }),
+    ]
+    if (report.failed.length > 0) parts.push(t('thread.failed', { n: report.failed.length }))
+    if (report.conflicts.length > 0) parts.push(t('thread.forced', { n: report.conflicts.length }))
+    setNote(`${t('thread.turn')} ${turnId.slice(-6)} · ${parts.join(' · ')}`)
   }
 
   if (visible.length === 0 && !liveVisible && !agent.error) {
     const { reachable } = desktopStore.get()
     return (
-      <div className="scroll-y min-h-0 flex-1 p-6">
-        {!reachable ? <FirstRunCard /> : null}
-        <div className="mx-auto mt-10 max-w-[560px] text-center">
-          <p className="text-[13px] text-[var(--text-secondary)]">Weft Agent</p>
-          <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-tertiary)]">
-            {session?.workspace_root
-              ? 'The agent starts by reading the project context, then edits surgically and verifies with real commands. Every write is snapshotted per turn.'
-              : 'Ask anything: this session is pure chat. Bind a folder in the bar above when you want the agent to read, edit and run code.'}
-          </p>
+      <div className="loom-thread-scroll">
+        <div className="loom-thread-wrap">
+          {!reachable ? <FirstRunCard /> : null}
+          <LoomZeroState />
         </div>
       </div>
     )
   }
 
   return (
-    <div ref={scroller} className="scroll-y min-h-0 flex-1 px-3 py-3 sm:px-5">
-      <div className="mx-auto flex w-full max-w-[820px] flex-col gap-3">
+    <div ref={scroller} className="loom-thread-scroll">
+      <div className="loom-thread-wrap flex flex-col gap-5">
+        <TodoStrip todos={agent.todos} />
+
         {visible.map((message) =>
           message.role === 'user' ? (
-            <div key={message.id} className="flex flex-col items-end gap-1">
-              <div className="max-w-[86%] rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] break-words">
-                {message.content}
-              </div>
+            <div key={message.id} className="flex flex-col items-end gap-1.5">
+              <div className="loom-user">{message.content}</div>
               <MessageAttachments items={message.attachments ?? []} />
             </div>
           ) : (
-            <div key={message.id} className="flex min-w-0 flex-col gap-1">
-              {message.reasoning_content ? (
-                <Reasoning text={message.reasoning_content} live={false} />
+            <div key={message.id} className="loom-assistant">
+              {message.reasoning_content || (toolMap.get(message.id) ?? []).length > 0 ? (
+                <div className="loom-thread">
+                  {message.reasoning_content ? (
+                    <div className="loom-node">
+                      <Reasoning text={message.reasoning_content} live={false} />
+                    </div>
+                  ) : null}
+                  <ToolTimeline tools={toolMap.get(message.id) ?? []} />
+                </div>
               ) : null}
-              <ToolTimeline tools={toolMap.get(message.id) ?? []} />
               {message.content ? <Markdown text={message.content} /> : null}
               <MessageAttachments items={message.attachments ?? []} />
               {message.turn_id && turnStates[message.turn_id] && !agent.running ? (
@@ -131,16 +132,26 @@ export function DesktopChat() {
         )}
 
         {liveVisible ? (
-          <div className="flex min-w-0 flex-col gap-1">
-            {agent.reasoning ? <Reasoning text={agent.reasoning} live={agent.running} /> : null}
-            <ToolTimeline tools={agent.tools} />
-            {liveJobs.map((job) => (
-              <MediaJobCard key={job.id} job={job} />
-            ))}
+          <div className="loom-assistant">
+            {agent.reasoning || agent.tools.length > 0 || liveJobs.length > 0 ? (
+              <div className="loom-thread">
+                {agent.reasoning ? (
+                  <div className="loom-node" data-live={agent.running}>
+                    <Reasoning text={agent.reasoning} live={agent.running} />
+                  </div>
+                ) : null}
+                <ToolTimeline tools={agent.tools} />
+                {liveJobs.map((job) => (
+                  <div key={job.id} className="loom-node" data-live="true">
+                    <MediaJobCard job={job} />
+                  </div>
+                ))}
+              </div>
+            ) : null}
             {agent.content ? <Markdown text={agent.content} /> : null}
             {agent.running && !agent.content ? (
               <p className="text-[12px] text-[var(--text-tertiary)]">
-                {agent.tools.length > 0 ? 'working…' : 'thinking…'}
+                {agent.tools.length > 0 ? t('thread.working') : t('thread.thinking')}
               </p>
             ) : null}
           </div>
@@ -149,58 +160,51 @@ export function DesktopChat() {
         {!agent.running && visible.length > 0 ? (
           <RegenerateAction busy={false} onClick={() => void regenerate()} />
         ) : null}
-
         {agent.error ? (
-          <p className="rounded-[var(--radius-sm)] border border-[var(--error)] px-2 py-1 text-[11px] text-[var(--error-text)]">
+          <p className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--badge-error-bg)] px-3 py-2 text-[11px] text-[var(--error-text)]">
             {agent.error}
           </p>
         ) : null}
         {note ? <p className="text-[10px] text-[var(--text-tertiary)]">{note}</p> : null}
-        {agent.compressed ? (
-          <p className="text-[10px] text-[var(--text-tertiary)]">context compacted to stay inside the window</p>
-        ) : null}
+        {agent.compressed ? <p className="text-[10px] text-[var(--text-tertiary)]">{t('thread.compacted')}</p> : null}
         <div ref={anchor} />
-
-        <Modal
-          open={conflict !== null}
-          title="Revert blocked by newer changes"
-          onClose={() => setConflict(null)}
-          width={520}
-          footer={
-            <>
-              <Button variant="ghost" onClick={() => setConflict(null)}>
-                Cancel
-              </Button>
-              <Button
-                variant="danger"
-                disabled={!forceable}
-                onClick={() => {
-                  const pending = conflict
-                  setConflict(null)
-                  if (pending) void revert(pending.turnId, true)
-                }}
-              >
-                Force revert
-              </Button>
-            </>
-          }
-        >
-          <div className="space-y-2 text-[12px] text-[var(--text-secondary)]">
-            <p>
-              {forceable
-                ? 'These files changed after this turn. Force-reverting will overwrite those newer edits with the snapshot.'
-                : 'This turn was recorded in a different workspace. Bind the original folder (or start a new turn) instead; a force revert is not allowed across workspaces.'}
-            </p>
-            <ul className="scroll-y max-h-[200px] space-y-0.5 font-mono text-[11px]">
-              {(conflict?.files ?? []).map((file) => (
-                <li key={file} className="break-all">
-                  {file}
-                </li>
-              ))}
-            </ul>
-          </div>
-        </Modal>
       </div>
+
+      <Modal
+        open={conflict !== null}
+        title={t('thread.revertBlocked')}
+        onClose={() => setConflict(null)}
+        width={520}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setConflict(null)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!forceable}
+              onClick={() => {
+                const pending = conflict
+                setConflict(null)
+                if (pending) void revert(pending.turnId, true)
+              }}
+            >
+              {t('thread.forceRevert')}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-[12px] text-[var(--text-secondary)]">
+          <p>{forceable ? t('thread.revertConflict') : t('thread.revertOtherWorkspace')}</p>
+          <ul className="scroll-y max-h-[200px] space-y-0.5 font-mono text-[11px]">
+            {(conflict?.files ?? []).map((file) => (
+              <li key={file} className="break-all">
+                {file}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </Modal>
     </div>
   )
 }

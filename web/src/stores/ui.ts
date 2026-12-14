@@ -1,7 +1,7 @@
 import { createStore } from './createStore'
 
 export type ViewId = 'workspace' | 'models' | 'cluster' | 'connect' | 'monitor'
-export type Theme = 'dark' | 'light'
+export type Theme = 'light' | 'dark' | 'system'
 export type ToastKind = 'info' | 'success' | 'error'
 
 export interface Toast {
@@ -30,16 +30,23 @@ export interface UiState {
 const THEME_KEY = 'weft.console.theme'
 
 function initialTheme(): Theme {
+  const forced = new URLSearchParams(window.location.search).get('theme')
+  if (forced === 'light' || forced === 'dark' || forced === 'system') return forced
   const stored = localStorage.getItem(THEME_KEY)
-  return stored === 'light' ? 'light' : 'dark'
+  return stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'system'
 }
 
 function initialNarrow(): boolean {
   return window.matchMedia('(max-width: 1023px)').matches
 }
 
+function initialView(): ViewId {
+  const view = new URLSearchParams(window.location.search).get('view')
+  return view === 'models' || view === 'cluster' || view === 'connect' || view === 'monitor' ? view : 'workspace'
+}
+
 export const uiStore = createStore<UiState>({
-  view: 'workspace',
+  view: initialView(),
   theme: initialTheme(),
   railCollapsed: false,
   railNarrow: initialNarrow(),
@@ -52,16 +59,35 @@ export const uiStore = createStore<UiState>({
 
 let toastSeq = 0
 
+function resolved(theme: Theme): 'light' | 'dark' {
+  if (theme !== 'system') return theme
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
+
+let systemBound = false
+
 export function applyTheme(theme: Theme): void {
-  document.documentElement.dataset.theme = theme
+  document.documentElement.dataset.theme = resolved(theme)
   localStorage.setItem(THEME_KEY, theme)
+  if (!systemBound) {
+    systemBound = true
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (uiStore.get().theme === 'system') applyTheme('system')
+    })
+  }
 }
 
 export const ui = {
   setView: (view: ViewId): void => uiStore.set((s) => ({ ...s, view })),
   toggleTheme: (): void =>
     uiStore.set((s) => {
-      const theme: Theme = s.theme === 'dark' ? 'light' : 'dark'
+      const order: Theme[] = ['light', 'dark', 'system']
+      const theme = order[(order.indexOf(s.theme) + 1) % order.length]!
+      applyTheme(theme)
+      return { ...s, theme }
+    }),
+  setTheme: (theme: Theme): void =>
+    uiStore.set((s) => {
       applyTheme(theme)
       return { ...s, theme }
     }),

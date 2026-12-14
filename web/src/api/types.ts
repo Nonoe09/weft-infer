@@ -95,6 +95,9 @@ export interface Telemetry {
   model: string
   template: string
   auth_required: boolean
+  vision?: boolean
+  vision_backend?: string
+  vision_encode_ms?: number
   state: TelemetryState
   fidelity: FidelityInfo
   priority_queue: PriorityQueue
