@@ -6,15 +6,22 @@ pub mod agent_mcp;
 pub mod agent_policy;
 pub mod agent_tools;
 pub mod approval;
+pub mod catalog;
 pub mod commands;
 pub mod commands_mcp;
+pub mod commands_host;
+pub mod commands_models;
+pub mod commands_sidecar;
 pub mod context;
 #[cfg(test)]
 mod contract_tests;
+pub mod advisor;
 pub mod db;
+pub mod downloader;
 pub mod llm;
 pub mod mcp;
 pub mod models;
+pub mod pdf;
 pub mod proxy;
 // The injector only exists in a test build: a shipped binary must have no code path that
 // evaluates a script into the webview.
@@ -23,7 +30,9 @@ pub mod qa;
 pub mod runtime;
 pub mod salvage;
 pub mod sandbox;
+pub mod sidecar;
 pub mod tools;
+pub mod tray;
 pub mod util;
 
 use std::sync::Arc;
@@ -57,13 +66,18 @@ macro_rules! build_app {
                     approvals: Arc::new(approval::Approvals::new()),
                     http: llm::http(),
                     mcp: Arc::new(mcp),
+                    sidecar: Arc::new(sidecar::Sidecar::new()),
+                    downloads: Arc::new(downloader::Downloader::new()),
                 });
+                if let Err(error) = tray::install(app.handle()) {
+                    eprintln!("[tray] install failed: {error}");
+                }
                 #[cfg(feature = "qa-harness")]
                 qa::maybe_start(app.handle().clone());
                 Ok(())
             })
             .invoke_handler(tauri::generate_handler![
-                commands::host_info,
+                commands_host::host_info,
                 commands_mcp::tool_catalog,
                 commands::profile_http_request,
                 commands::profile_list,
@@ -94,6 +108,17 @@ macro_rules! build_app {
                 commands_mcp::mcp_save,
                 commands_mcp::mcp_delete,
                 commands_mcp::mcp_test,
+                commands_models::catalog_recommend,
+                commands_models::downloads_list,
+                commands_models::download_start,
+                commands_models::download_pause,
+                commands_models::download_cancel,
+                commands_models::model_settings,
+                commands_models::model_settings_set,
+                commands_models::models_dir_pick,
+                commands_sidecar::sidecar_status,
+                commands_sidecar::sidecar_start,
+                commands_sidecar::sidecar_stop,
                 $($extra),*
             ])
     };
@@ -106,6 +131,15 @@ pub fn run() {
     #[cfg(not(feature = "qa-harness"))]
     let app = build_app!();
 
-    app.run(tauri::generate_context!())
-        .expect("failed to start Weft Studio");
+    app.build(tauri::generate_context!())
+        .expect("failed to start Weft Studio")
+        .run(|app, event| {
+            // Quitting must not leave an engine, a tool server or a download behind.
+            if let tauri::RunEvent::Exit = event {
+                let state = app.state::<AppState>();
+                state.downloads.shutdown();
+                commands_mcp::shutdown(&state);
+                state.sidecar.stop_now();
+            }
+        });
 }

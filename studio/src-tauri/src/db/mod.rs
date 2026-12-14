@@ -10,11 +10,12 @@ pub mod audit;
 pub mod mcp;
 pub mod messages;
 pub mod profiles;
+pub mod settings;
 pub mod sessions;
 pub mod snapshots;
 pub mod todos;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS profiles (
@@ -102,6 +103,12 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     enabled      INTEGER NOT NULL DEFAULT 1,
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL
+);
+
+-- Preferences that must survive a restart (models dir, mirror, sidecar port).
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 -- The plan board survives a restart and a session switch.
@@ -243,7 +250,7 @@ mod tests {
                     )
                 })
                 .unwrap();
-            assert_eq!(tables, 7, "profiles, sessions, messages, snapshots, audit, mcp_servers, session_todos");
+            assert_eq!(tables, 8, "profiles, sessions, messages, snapshots, audit, mcp_servers, session_todos, settings");
             assert_eq!(profiles::list(&db).unwrap().len(), 1);
             assert!(profiles::active(&db).unwrap().is_some());
         }

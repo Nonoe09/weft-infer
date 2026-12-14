@@ -6,14 +6,33 @@ import { useEffect, useRef, useState } from 'react'
 
 import { useStore } from '../../stores/createStore'
 import { activateProfile, caps, desktopStore } from '../../stores/desktop'
+import { desktop, type SidecarStatus } from '../../api/desktop'
 import { ProfileDialog } from './ProfileDialog'
 
 export function ProfileSwitcher() {
   const { profiles, activeProfileId } = useStore(desktopStore)
   const [open, setOpen] = useState(false)
   const [manage, setManage] = useState(false)
+  const [sidecar, setSidecar] = useState<SidecarStatus | null>(null)
+  const [sideBusy, setSideBusy] = useState(false)
   const anchor = useRef<HTMLDivElement>(null)
   const active = profiles.find((p) => p.id === activeProfileId) ?? null
+
+  useEffect(() => {
+    if (!caps.isDesktop) return
+    void desktop.sidecar.status().then(setSidecar).catch(() => setSidecar(null))
+  }, [])
+
+  const toggleEngine = async (): Promise<void> => {
+    setSideBusy(true)
+    try {
+      setSidecar(sidecar?.running ? await desktop.sidecar.stop() : await desktop.sidecar.start())
+    } catch {
+      setSidecar(await desktop.sidecar.status().catch(() => null))
+    } finally {
+      setSideBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (!open) return
@@ -86,6 +105,20 @@ export function ProfileSwitcher() {
               ) : null}
             </button>
           ))}
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          <div className="flex items-center gap-1.5 px-2 py-1">
+            <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--text-tertiary)]">
+              Local engine {sidecar?.running ? `· :${sidecar.port}` : '· stopped'}
+            </span>
+            <button
+              type="button"
+              disabled={sideBusy}
+              onClick={() => void toggleEngine()}
+              className="rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              {sideBusy ? '…' : sidecar?.running ? 'Stop' : 'Start'}
+            </button>
+          </div>
           <div className="my-1 border-t border-[var(--border-subtle)]" />
           <button
             type="button"

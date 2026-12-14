@@ -124,7 +124,10 @@ export function DesktopSessionRail({
                       <span>{fmtRelative(session.updated_at)}</span>
                       <span>·</span>
                       <span className="tnum">{session.message_count} msg</span>
-                      <Badge tone={session.permission_mode === 'plan' ? 'neutral' : 'accent'}>
+                      <Badge
+                        tone={session.permission_mode === 'plan' ? 'neutral' : 'accent'}
+                        className="shrink-0 whitespace-nowrap"
+                      >
                         {session.permission_mode.replace('_', '-')}
                       </Badge>
                     </span>

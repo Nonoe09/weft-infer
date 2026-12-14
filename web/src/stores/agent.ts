@@ -16,6 +16,7 @@ import {
   caps,
   desktopStore,
   reloadActive,
+  scheduleWorkspaceRefresh,
   setActiveMessages,
   setDesktopError,
   updateActiveSession,
@@ -84,6 +85,16 @@ function onEvent(event: AgentEvent): void {
         ...state,
         tools: [...state.tools.filter((tool) => tool.id !== event.tool.id), event.tool],
       }))
+      // The workspace badge counts real files: a write changes it before the turn ends.
+      if (
+        event.tool.status === 'ok' &&
+        (event.tool.name === 'write_file' ||
+          event.tool.name === 'edit_file' ||
+          event.tool.name === 'run_shell' ||
+          event.tool.name.startsWith('mcp__'))
+      ) {
+        scheduleWorkspaceRefresh()
+      }
       break
     case 'todos':
       setFor(sessionId, (state) => ({ ...state, todos: event.todos }))
@@ -100,6 +111,7 @@ function onEvent(event: AgentEvent): void {
       break
     case 'reverted':
       if (sessionId === active) void reloadActive()
+      scheduleWorkspaceRefresh()
       break
     case 'turn_end':
       setFor(sessionId, (state) => ({
@@ -116,6 +128,7 @@ function onEvent(event: AgentEvent): void {
         compressed: state.compressed || event.compressed,
       }))
       if (sessionId === active) void reloadActive()
+      scheduleWorkspaceRefresh()
       break
   }
 }

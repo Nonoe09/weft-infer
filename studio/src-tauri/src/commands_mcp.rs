@@ -11,6 +11,12 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Exit hook: stop every MCP child process before the process disappears.
+pub fn shutdown(state: &AppState) {
+    let mcp = state.mcp.clone();
+    let _ = tauri::async_runtime::block_on(async move { mcp.shutdown().await });
+}
+
 // ------------------------------------------------------------------ mcp
 
 #[tauri::command]

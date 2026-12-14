@@ -184,6 +184,14 @@ impl Agent {
                 )
             })
             .unwrap_or(1);
+        // A folder can gain files between turns (the user drops a paper in while the app is
+        // open), so the listing is refreshed on every turn, not just the first.
+        if let Some(ctx) = ctx.as_ref() {
+            let listing = tools::fs_tools::snapshot(ctx.workspace.root(), 40);
+            if !listing.is_empty() {
+                system.push_str(&format!("\n{listing}"));
+            }
+        }
         if user_turns <= 1 {
             if let Some(ctx) = ctx.as_ref() {
                 if let Ok(outcome) = tools::project::project_context(ctx).await {

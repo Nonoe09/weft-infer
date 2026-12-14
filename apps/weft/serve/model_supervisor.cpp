@@ -65,6 +65,25 @@ void ModelSupervisor::retire_current() {
         std::lock_guard<std::mutex> lk(mu_);
         draining_.push_back(std::move(old));
     }
+    reap_drained();
+}
+
+// A drained runtime is kept until every in-flight request drops it; `use_count() == 1`
+// means only this vector owns it, so destroying it now runs ~LoadedModelRuntime (join the
+// engine thread) and then frees every device buffer. The destructor runs outside the lock:
+// the join is bounded but must not stall telemetry.
+void ModelSupervisor::reap_drained() {
+    std::vector<std::shared_ptr<LoadedModelRuntime>> dead;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto tail = std::remove_if(draining_.begin(), draining_.end(),
+                                   [](const std::shared_ptr<LoadedModelRuntime>& r) {
+                                       return r.use_count() == 1;
+                                   });
+        for (auto it = tail; it != draining_.end(); ++it) dead.push_back(std::move(*it));
+        draining_.erase(tail, draining_.end());
+    }
+    dead.clear();
 }
 
 bool ModelSupervisor::load(const std::string& model_dir, std::string& err,
@@ -262,19 +281,9 @@ void ModelSupervisor::run_load(std::string model_dir, ServeCliOptions load_opts)
 void ModelSupervisor::run_unload() {
     set_stage("draining");
     retire_cluster();
-    {
-        std::shared_ptr<LoadedModelRuntime> old;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            old = std::move(current_);
-            current_.reset();
-        }
-        if (old) {
-            old->drain();
-            std::lock_guard<std::mutex> lk(mu_);
-            draining_.push_back(std::move(old));
-        }
-    }
+    // retire_current() drains and then reaps, so an unload hands the weights back to the
+    // driver instead of parking them in `draining_` until some later load succeeds.
+    retire_current();
     std::lock_guard<std::mutex> lk(mu_);
     state_ = ModelState::Empty;
     state_message_ = "no model loaded";

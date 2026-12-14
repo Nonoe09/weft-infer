@@ -8,6 +8,7 @@ import { telemetryStore } from '../../stores/telemetry'
 import { fmtBytes, fmtNum } from '../../lib/format'
 import { AdvisorPanel } from './AdvisorPanel'
 import { LocalModels } from './LocalModels'
+import { Recommended } from './Recommended'
 
 export function ModelsView() {
   const { report, hardwareError, loading } = useStore(catalogStore)
@@ -30,6 +31,8 @@ export function ModelsView() {
       </div>
 
       {hardwareError ? <ErrorBanner message={hardwareError} /> : null}
+
+      <Recommended />
 
       <div className="mb-5 grid grid-cols-2 gap-2 lg:grid-cols-4">
         {loading && !hardware ? (

@@ -162,6 +162,74 @@ export interface SearchHit {
   created_at: number
 }
 
+export type Fit = 'recommended' | 'tiered_kv' | 'multi_node_pp' | 'insufficient'
+
+export interface CatalogAdvice {
+  id: string
+  name: string
+  family: string
+  params_b: number
+  quant: string
+  size_gb: number
+  tags: string[]
+  hf_repo: string
+  filename: string
+  sha256: string
+  downloaded: boolean
+  fit: Fit
+  max_seq_len: number
+  tiered_kv: boolean
+  tier0_blocks: number
+  pp_splits: number[]
+  temperature: number
+  top_p: number
+  headroom_gb: number
+  note: string
+}
+
+export interface HardwareAdvice {
+  scope: 'active_profile' | 'local_machine' | string
+  label: string
+  vram_gb: number
+  total_vram_gb: number
+  ram_gb: number
+  nodes: number
+  unified: boolean
+}
+
+export interface CatalogView {
+  hardware: HardwareAdvice
+  source: string
+  models: CatalogAdvice[]
+  mirror: string
+  models_dir: string
+}
+
+export interface DownloadProgress {
+  id: string
+  filename: string
+  status: 'downloading' | 'paused' | 'verifying' | 'done' | 'error' | 'canceled'
+  done_bytes: number
+  total_bytes: number
+  speed_bps: number
+  error: string
+  path: string
+}
+
+export interface ModelSettings {
+  models_dir: string
+  mirror: string
+}
+
+export interface SidecarStatus {
+  running: boolean
+  port: number
+  binary: string
+  profile_id: string
+  pid: number
+  log: string[]
+}
+
 export interface HostInfo {
   product: string
   version: string
@@ -289,6 +357,28 @@ export const desktop = {
     save: (input: McpInput) => invokeHost<McpServer>('mcp_save', { input }),
     remove: (id: string) => invokeHost<void>('mcp_delete', { id }),
     test: (id: string) => invokeHost<McpTestReport>('mcp_test', { id }),
+  },
+
+  models: {
+    catalog: (scope: 'active_profile' | 'local_machine') =>
+      invokeHost<CatalogView>('catalog_recommend', { scope }),
+    settings: () => invokeHost<ModelSettings>('model_settings'),
+    saveSettings: (modelsDir?: string | null, mirror?: string | null) =>
+      invokeHost<ModelSettings>('model_settings_set', {
+        modelsDir: modelsDir ?? null,
+        mirror: mirror ?? null,
+      }),
+    pickDir: () => invokeHost<string | null>('models_dir_pick'),
+    downloads: () => invokeHost<DownloadProgress[]>('downloads_list'),
+    download: (id: string) => invokeHost<string>('download_start', { id, sha256: null }),
+    pauseDownload: (id: string) => invokeHost<void>('download_pause', { id }),
+    cancelDownload: (id: string) => invokeHost<void>('download_cancel', { id }),
+  },
+
+  sidecar: {
+    status: () => invokeHost<SidecarStatus>('sidecar_status'),
+    start: () => invokeHost<SidecarStatus>('sidecar_start', { binaryPath: null, modelsDir: null, port: null }),
+    stop: () => invokeHost<SidecarStatus>('sidecar_stop'),
   },
 
   proxy: {

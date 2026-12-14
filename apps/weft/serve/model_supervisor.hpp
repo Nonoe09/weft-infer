@@ -112,6 +112,8 @@ public:
 private:
     void publish(std::shared_ptr<LoadedModelRuntime> rt);
     void retire_current();
+    /// Destroy drained runtimes nobody references, so an unload returns its device memory.
+    void reap_drained();
     void retire_cluster();
     void run_cluster_connect(ClusterConnectOptions cfg);
     void run_cluster_disconnect();

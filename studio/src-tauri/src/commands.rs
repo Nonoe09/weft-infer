@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::agent::Agent;
@@ -27,6 +27,8 @@ pub struct AppState {
     pub approvals: Arc<crate::approval::Approvals>,
     pub http: reqwest::Client,
     pub mcp: Arc<McpManager>,
+    pub sidecar: Arc<crate::sidecar::Sidecar>,
+    pub downloads: Arc<crate::downloader::Downloader>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -382,19 +384,3 @@ pub fn session_snapshots(
     Ok(paths)
 }
 
-/// Small identity payload so the UI can show the app/db location in diagnostics.
-#[tauri::command]
-pub fn host_info(app: AppHandle) -> serde_json::Value {
-    let version = app.package_info().version.to_string();
-    let db_path = app
-        .path()
-        .app_data_dir()
-        .map(|dir| dir.join("weft-studio.db").to_string_lossy().to_string())
-        .unwrap_or_default();
-    json!({
-        "product": "Weft Studio",
-        "version": version,
-        "tauri": tauri::VERSION,
-        "db": db_path,
-    })
-}

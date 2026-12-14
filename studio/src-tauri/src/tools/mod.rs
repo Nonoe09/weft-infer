@@ -111,11 +111,13 @@ pub fn specs(mode: PermissionMode) -> Vec<Value> {
         ),
         spec(
             READ_FILE,
-            "Read a UTF-8 text file with line numbers. Large files are truncated at 48 KB.",
+            "Read a text file with line numbers, or a PDF by page (native extraction, no external tools). Large files are truncated at 48 KB.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "start_page": { "type": "integer", "description": "PDF only: 1-based first page" },
+                    "end_page": { "type": "integer", "description": "PDF only: 1-based last page" },
                     "start_line": { "type": "integer", "description": "1-based inclusive" },
                     "end_line": { "type": "integer", "description": "1-based inclusive" }
                 },

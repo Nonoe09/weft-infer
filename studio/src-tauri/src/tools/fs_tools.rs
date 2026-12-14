@@ -61,6 +61,49 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, root: &Path, lines: &mut Vec
     }
 }
 
+/// A live top-level listing injected into the system prompt on every turn. It costs one
+/// `read_dir` (single-digit milliseconds for a normal folder) and makes a file the user just
+/// dropped in visible without a tool call — the model then never has to ask "what path?".
+pub fn snapshot(root: &Path, limit: usize) -> String {
+    let Ok(entries) = fs::read_dir(root) else {
+        return String::new();
+    };
+    let mut items: Vec<(String, u64, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_noise(&name) {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        items.push((name, size, is_dir));
+        if items.len() >= limit {
+            break;
+        }
+    }
+    if items.is_empty() {
+        return "--- live workspace listing ---\n(empty folder)\n".to_string();
+    }
+    items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let mut out = format!(
+        "--- live workspace listing (top level, {} entries, refreshed every turn) ---\n",
+        items.len()
+    );
+    for (name, size, is_dir) in &items {
+        if *is_dir {
+            out.push_str(&format!("{name}/\n"));
+        } else {
+            out.push_str(&format!("{name}  {}\n", human_size(*size)));
+        }
+    }
+    out.push_str(
+        "--- end listing (use list_dir for deeper folders and read_file to open a file; \
+         .pdf is read natively by page) ---\n",
+    );
+    out
+}
+
 pub fn list_dir(ctx: &ToolCtx, args: &Value) -> ToolResult {
     let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let depth = args
@@ -88,6 +131,12 @@ pub fn read_file(ctx: &ToolCtx, args: &Value) -> ToolResult {
     let meta = fs::metadata(&path).map_err(|e| format!("{rel}: {e}"))?;
     if meta.is_dir() {
         return Err(format!("{rel} is a directory; use list_dir"));
+    }
+    // A PDF carries a text layer we can read natively; pages, not lines, are the unit.
+    if rel.to_ascii_lowercase().ends_with(".pdf") {
+        let bytes = fs::read(&path).map_err(|e| format!("{rel}: {e}"))?;
+        let text = crate::pdf::read(&path, rel, &bytes, args)?;
+        return Ok(ToolOutcome::text(text));
     }
     if meta.len() > 8 * 1024 * 1024 {
         return Err(format!("{rel} is {}; refusing to read above 8 MB", human_size(meta.len())));

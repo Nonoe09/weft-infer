@@ -129,6 +129,31 @@ function turnStateMap(states: TurnState[]): Record<string, TurnState> {
   return Object.fromEntries(states.map((state) => [state.turn_id, state]))
 }
 
+/** Refresh the entry count/stack badge; cheap and safe to call after any file change. */
+export async function refreshWorkspace(): Promise<void> {
+  const root = desktopStore.get().session?.workspace_root ?? ''
+  if (!root) {
+    if (desktopStore.get().workspace) patch({ workspace: null })
+    return
+  }
+  try {
+    patch({ workspace: await desktop.workspace.summary(root) })
+  } catch {
+    // A folder can vanish or lose permissions mid-session; keep the last known summary.
+  }
+}
+
+let workspaceTimer: ReturnType<typeof setTimeout> | null = null
+
+/** Debounced: a turn can emit many tool events, but the badge only needs one update. */
+export function scheduleWorkspaceRefresh(): void {
+  if (workspaceTimer) return
+  workspaceTimer = setTimeout(() => {
+    workspaceTimer = null
+    void refreshWorkspace()
+  }, 400)
+}
+
 /** Re-read the active session after a turn so persisted messages replace the live view. */
 export async function reloadActive(): Promise<void> {
   const id = desktopStore.get().activeSessionId
@@ -229,6 +254,7 @@ export async function updateActiveSession(update: SessionPatch): Promise<void> {
     const next = await desktop.sessions.update(session.id, update)
     patch({ session: next })
     await refreshSessions()
+    if (update.workspace_root !== undefined) await refreshWorkspace()
   } catch (error) {
     patch({ error: describe(error) })
   }

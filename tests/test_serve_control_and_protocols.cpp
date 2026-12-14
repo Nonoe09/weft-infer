@@ -373,6 +373,10 @@ int main() {
 
         const auto after = http_post(port, "/v1/chat/completions", chat_body());
         expect(has(status_of(after), "503"), "inference after unload answers 503");
+        // An unloaded runtime must be destroyed, not parked: a leaked copy keeps every
+        // device buffer (and, on a real GPU, the whole VRAM allocation) alive.
+        expect(supervisor.runtimes().empty(),
+               "unload releases the runtime instead of retaining a drained copy");
     }
 
     // 3b. Context window: an explicit max_seq_len is reported verbatim, and an
