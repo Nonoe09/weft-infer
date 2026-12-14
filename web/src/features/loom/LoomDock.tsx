@@ -1,24 +1,23 @@
 // The Loom Dock: a floating composer with one context shelf, one tool row and one send action.
-import { Brain, FolderOpen, Paperclip, Send, Square } from 'lucide-react'
+import { FolderOpen, Paperclip, Send, Square } from 'lucide-react'
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
-import type { PermissionMode, ThinkingMode } from '../../api/desktop'
+import type { PermissionMode } from '../../api/desktop'
 import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { abortTurn, sendPrompt, useAgent } from '../../stores/agent'
-import { desktopStore, updateActiveSession, setPermission, bindWorkspace, unbindWorkspace } from '../../stores/desktop'
+import { desktopStore, setPermission, bindWorkspace, unbindWorkspace } from '../../stores/desktop'
 import { useSessionJobs } from '../../stores/media'
 import { ATTACH_ACCEPT, clipboardImages, MAX_ATTACHMENTS, useAttachments } from '../desktop/useAttachments'
 import { LoomDockContext } from './LoomDockContext'
 import { LoomToolsMenu } from './LoomToolsMenu'
 import { SkillSlashMenu } from './SkillSlashMenu'
+import { ThinkingControl } from './ThinkingControl'
 import { useSlashSkills } from './useSlashSkills'
 const MODES: Array<{ id: PermissionMode; key: 'Plan' | 'Ask' | 'Auto' }> = [
   { id: 'plan', key: 'Plan' },
   { id: 'ask', key: 'Ask' },
   { id: 'auto_edit', key: 'Auto' },
 ]
-const THINK_LABEL: Record<ThinkingMode, 'Auto' | 'Think' | 'Direct'> = { auto: 'Auto', on: 'Think', off: 'Direct' }
-const THINK_ORDER: ThinkingMode[] = ['auto', 'on', 'off']
 export function LoomDock() {
   const { session, workspace, activeSessionId } = useStore(desktopStore)
   const { running } = useAgent()
@@ -35,7 +34,6 @@ export function LoomDock() {
   const ready = Boolean(session)
   const bound = Boolean(session?.workspace_root)
   const mode = session?.permission_mode ?? 'ask'
-  const think = session?.thinking_mode ?? 'auto'
   const sendable = text.trim().length > 0 || attachments.items.length > 0
   const pickSkill = (name: string): void => {
     setText(`/${name} `)
@@ -80,10 +78,6 @@ export function LoomDock() {
       return
     }
     void setPermission(next)
-  }
-  const cycleThink = (): void => {
-    const next = THINK_ORDER[(THINK_ORDER.indexOf(think) + 1) % THINK_ORDER.length]!
-    void updateActiveSession({ thinking_mode: next })
   }
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
     if (!attachments.canAttach) return
@@ -167,16 +161,7 @@ export function LoomDock() {
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            className="loom-dock-tool"
-            aria-label={t('Thinking mode')}
-            title={`${t('Thinking mode')} · ${t(THINK_LABEL[think])}`}
-            onClick={cycleThink}
-          >
-            <Brain size={12} strokeWidth={1.7} />
-            <span className="loom-tooltext">{t(THINK_LABEL[think])}</span>
-          </button>
+          <ThinkingControl />
           {!bound ? (
             <button
               type="button"

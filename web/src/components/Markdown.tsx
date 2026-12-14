@@ -1,40 +1,44 @@
-import DOMPurify from 'dompurify'
-import { marked } from 'marked'
-import { useMemo } from 'react'
+import { useMemo, type MouseEvent } from 'react'
 
-import { CodeBlock } from './CodeBlock'
+import { useI18n } from '../i18n'
+import { copyText } from '../lib/clipboard'
+import { renderMarkdown } from '../lib/markdown'
+import { ui } from '../stores/ui'
 
-interface MarkdownToken {
-  type: string
-  raw: string
-  lang?: string
-  text?: string
-  tokens?: MarkdownToken[]
-}
+/** Markdown -> sanitised HTML with math, highlighted code blocks and delegated controls. */
+export function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
+  const { t, locale } = useI18n()
+  const html = useMemo(() => renderMarkdown(text, t, streaming), [text, t, locale, streaming])
 
-/** Markdown -> sanitised HTML, with fenced code blocks rendered by CodeBlock. */
-export function Markdown({ text }: { text: string }) {
-  const nodes = useMemo(() => {
-    const tokens = marked.lexer(text) as unknown as MarkdownToken[]
-    return tokens.map((token, index) => {
-      if (token.type === 'code') {
-        return (
-          <CodeBlock
-            key={index}
-            language={token.lang ?? ''}
-            code={token.text ?? ''}
-            previewable={token.lang === 'html' || token.lang === 'svg'}
-          />
-        )
-      }
-      const html = marked.parser([token] as never) as string
-      const clean = DOMPurify.sanitize(html, {
-        ADD_ATTR: ['target', 'rel'],
-        FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form'],
+  const onClick = (event: MouseEvent<HTMLDivElement>): void => {
+    const target = event.target
+    if (!(target instanceof Element)) return
+    const button = target.closest<HTMLButtonElement>('[data-code-action]')
+    if (!button) return
+    const block = button.closest<HTMLElement>('.code-block')
+    if (!block) return
+    const code = block.querySelector('code')?.textContent ?? ''
+    const action = button.dataset.codeAction
+    if (action === 'copy') {
+      void copyText(code).then((ok) => {
+        if (!ok) return
+        button.classList.add('copied')
+        window.setTimeout(() => button.classList.remove('copied'), 1300)
       })
-      return <div key={index} className="md" dangerouslySetInnerHTML={{ __html: clean }} />
-    })
-  }, [text])
+    } else if (action === 'wrap') {
+      const next = !block.classList.contains('is-wrap')
+      block.classList.toggle('is-wrap', next)
+      button.setAttribute('aria-pressed', next ? 'true' : 'false')
+    } else if (action === 'preview') {
+      ui.openPreview({ language: block.dataset.codeLang ?? '', source: code })
+    }
+  }
 
-  return <div className="md">{nodes}</div>
+  return (
+    <div
+      className={`md${streaming ? ' md-streaming' : ''}`}
+      onClick={onClick}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  )
 }

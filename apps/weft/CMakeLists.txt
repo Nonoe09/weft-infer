@@ -40,12 +40,14 @@ add_library(weft_cli STATIC
 )
 
 find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)
 target_link_libraries(weft_cli
     PUBLIC
         udf::core
         udf::pal
         udf::backends
         Threads::Threads
+        ZLIB::ZLIB
 )
 target_include_directories(weft_cli
     PUBLIC

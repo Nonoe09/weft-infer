@@ -96,6 +96,7 @@ export interface Telemetry {
   template: string
   auth_required: boolean
   vision?: boolean
+  thinking?: boolean
   vision_backend?: string
   vision_encode_ms?: number
   state: TelemetryState
@@ -180,6 +181,8 @@ export interface Health {
   max_seq_len: number
   backend: string
   model: string
+  vision?: boolean
+  thinking?: boolean
   vram_used_mb: number
   vram_budget_mb: number
   kv_blocks_free: number

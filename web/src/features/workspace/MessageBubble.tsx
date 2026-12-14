@@ -1,10 +1,10 @@
-import { ChevronRight, RefreshCw, Wrench } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { RefreshCw, Wrench } from 'lucide-react'
 
 import type { ChatMessage } from '../../api/types'
 import { Markdown } from '../../components/Markdown'
 import { useI18n } from '../../i18n'
 import { fmtMs, fmtNum } from '../../lib/format'
+import { Reasoning } from '../desktop/Reasoning'
 
 function prettyJson(raw: string): string {
   try {
@@ -12,38 +12,6 @@ function prettyJson(raw: string): string {
   } catch {
     return raw
   }
-}
-
-function ReasoningCard({ text, streaming }: { text: string; streaming: boolean }) {
-  const { t } = useI18n()
-  const [open, setOpen] = useState(true)
-  useEffect(() => {
-    if (!streaming) setOpen(false)
-  }, [streaming])
-  return (
-    <div className="mb-2 rounded-[var(--radius-md)] bg-[var(--bg-wash)]">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        className="flex h-7 w-full items-center gap-1.5 px-2.5 text-[11px] text-[var(--text-secondary)]"
-        aria-expanded={open}
-      >
-        <ChevronRight
-          size={12}
-          strokeWidth={1.5}
-          className="transition-transform"
-          style={{ transform: open ? 'rotate(90deg)' : 'none' }}
-        />
-        {t('reasoning')}
-        {streaming ? <span className="pulse-dot ml-1 h-1 w-1 rounded-full bg-[var(--chart-1)]" /> : null}
-      </button>
-      {open ? (
-        <pre className="scroll-y max-h-[220px] whitespace-pre-wrap px-2.5 py-2 font-mono text-[11px] leading-relaxed break-words text-[var(--text-secondary)]">
-          {text}
-        </pre>
-      ) : null}
-    </div>
-  )
 }
 
 export function MessageBubble({
@@ -61,9 +29,7 @@ export function MessageBubble({
   if (message.role === 'user') {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[86%] rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] break-words">
-          {message.content}
-        </div>
+        <div className="loom-user">{message.content}</div>
       </div>
     )
   }
@@ -71,7 +37,9 @@ export function MessageBubble({
   const empty = !message.content && message.toolCalls.length === 0
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      {message.reasoning ? <ReasoningCard text={message.reasoning} streaming={streaming} /> : null}
+      {message.reasoning ? (
+        <Reasoning text={message.reasoning} live={streaming && !message.content} turnId={message.id} />
+      ) : null}
 
       {message.toolCalls.map((call) => (
         <div
@@ -89,8 +57,8 @@ export function MessageBubble({
       ))}
 
       {message.content ? (
-        <div className={streaming ? 'caret min-w-0' : 'min-w-0'}>
-          <Markdown text={message.content} />
+        <div className="min-w-0">
+          <Markdown text={message.content} streaming={streaming} />
         </div>
       ) : null}
 
@@ -117,13 +85,7 @@ export function MessageBubble({
               <span className="tnum" title={t('prompt tokens served from the radix cache')}>
                 radix {message.receipt.radix_reused}
               </span>
-              <span
-                className={
-                  message.receipt.fidelity === 'approx'
-                    ? 'text-[var(--approx)]'
-                    : 'text-[var(--exact)]'
-                }
-              >
+              <span className={message.receipt.fidelity === 'approx' ? 'text-[var(--approx)]' : 'text-[var(--exact)]'}>
                 {message.receipt.fidelity}
               </span>
             </>

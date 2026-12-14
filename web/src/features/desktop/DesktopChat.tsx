@@ -1,21 +1,23 @@
-// The Loom conversation: a centred thread, woven tool nodes, and conflict-safe revert.
-import { useEffect, useRef, useState } from 'react'
+// The Loom conversation: a centred thread, woven tool nodes, smart follow-scroll and
+// conflict-safe revert.
+import { useEffect, useState } from 'react'
 
 import type { ToolView } from '../../api/desktop'
+import { BackToBottom } from '../../components/BackToBottom'
 import { Button } from '../../components/controls'
 import { Markdown } from '../../components/Markdown'
 import { Modal } from '../../components/Modal'
 import { useI18n } from '../../i18n'
+import { useAutoScroll } from '../../lib/useAutoScroll'
 import { useStore } from '../../stores/createStore'
 import { regenerate, retryTurn, revertTurn, useAgent } from '../../stores/agent'
 import { desktopStore } from '../../stores/desktop'
 import { refreshJobs, useSessionJobs } from '../../stores/media'
 import { TodoStrip } from '../agent/TodoStrip'
 import { ToolTimeline } from '../agent/ToolTimeline'
-import { RegenerateAction, RevertAction } from './ChatActions'
 import { FirstRunCard } from './FirstRunCard'
 import { MediaJobCard } from './MediaJobCard'
-import { MessageAttachments } from './MediaArtifacts'
+import { MessageRow } from './MessageRow'
 import { Reasoning } from './Reasoning'
 import { toolsForMessage } from './toolHistory'
 import { LoomZeroState } from '../loom/LoomZeroState'
@@ -26,32 +28,16 @@ export function DesktopChat() {
   const { t } = useI18n()
   const jobs = useSessionJobs(activeSessionId)
   const liveJobs = jobs.filter((job) => job.status === 'queued' || job.status === 'running')
-  const scroller = useRef<HTMLDivElement>(null)
-  const anchor = useRef<HTMLDivElement>(null)
-  const stick = useRef(true)
+  const revision = `${messages.length}:${agent.content.length}:${agent.reasoning.length}:${agent.tools.length}:${jobs.length}`
+  const { scrollerRef, contentRef, showJump, scrollToBottom, resetToBottom } =
+    useAutoScroll<HTMLDivElement>(activeSessionId, revision)
   const [note, setNote] = useState('')
   const [reverting, setReverting] = useState('')
   const [conflict, setConflict] = useState<{ turnId: string; files: string[] } | null>(null)
 
   useEffect(() => {
-    const element = scroller.current
-    if (!element) return
-    const onScroll = (): void => {
-      stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80
-    }
-    element.addEventListener('scroll', onScroll, { passive: true })
-    return () => element.removeEventListener('scroll', onScroll)
-  }, [])
-
-  useEffect(() => {
-    stick.current = true
-    anchor.current?.scrollIntoView({ block: 'end' })
     void refreshJobs(activeSessionId)
   }, [activeSessionId])
-
-  useEffect(() => {
-    if (stick.current) anchor.current?.scrollIntoView({ block: 'end' })
-  }, [messages.length, agent.content.length, agent.tools.length, jobs.length])
 
   const toolMap = new Map<string, ToolView[]>()
   messages.forEach((message, index) => {
@@ -60,8 +46,16 @@ export function DesktopChat() {
     }
   })
   const visible = messages.filter((m) => m.role === 'user' || m.role === 'assistant')
-  const liveVisible = agent.running || agent.content.length > 0 || agent.tools.length > 0
+  const lastUser = [...visible].reverse().find((m) => m.role === 'user')
+  const lastUserId = lastUser?.id ?? ''
+  const lastAssistant = [...visible].reverse().find((m) => m.role === 'assistant')
+  const liveVisible = agent.running || agent.content.length > 0 || agent.tools.length > 0 || liveJobs.length > 0
   const forceable = !(conflict?.files ?? []).some((file) => file.includes('different workspace'))
+
+  // A newly sent user message always re-pins and jumps to the fresh turn.
+  useEffect(() => {
+    if (lastUserId) resetToBottom()
+  }, [lastUserId, resetToBottom])
 
   const revert = async (turnId: string, force = false): Promise<void> => {
     setReverting(turnId)
@@ -82,96 +76,84 @@ export function DesktopChat() {
     setNote(`${t('Turn')} ${turnId.slice(-6)} · ${parts.join(' · ')}`)
   }
 
-  if (visible.length === 0 && !liveVisible && !agent.error) {
-    const { reachable } = desktopStore.get()
-    return (
-      <div className="loom-thread-scroll">
-        <div className="loom-thread-wrap">
-          {!reachable ? <FirstRunCard /> : null}
-          <LoomZeroState />
-        </div>
-      </div>
-    )
-  }
-
   return (
-    <div ref={scroller} className="loom-thread-scroll">
-      <div className="loom-thread-wrap flex flex-col gap-5">
-        <TodoStrip todos={agent.todos} />
+    <>
+      <div ref={scrollerRef} className="loom-thread-scroll">
+        <div ref={contentRef} className="loom-thread-wrap flex flex-col gap-5">
+          {visible.length === 0 && !liveVisible && !agent.error ? (
+            <>
+              {!desktopStore.get().reachable ? <FirstRunCard /> : null}
+              <LoomZeroState />
+            </>
+          ) : null}
+          <TodoStrip todos={agent.todos} />
 
-        {visible.map((message) =>
-          message.role === 'user' ? (
-            <div key={message.id} className="flex flex-col items-end gap-1.5">
-              <div className="loom-user">{message.content}</div>
-              <MessageAttachments items={message.attachments ?? []} />
-            </div>
-          ) : (
-            <div key={message.id} className="loom-assistant">
-              {message.reasoning_content || (toolMap.get(message.id) ?? []).length > 0 ? (
+          {visible.map((message) => (
+            <MessageRow
+              key={message.id}
+              message={message}
+              tools={toolMap.get(message.id) ?? []}
+              turnState={message.turn_id ? turnStates[message.turn_id] : undefined}
+              reverting={Boolean(message.turn_id) && reverting === message.turn_id}
+              canRegenerate={message.id === lastAssistant?.id && !agent.running}
+              onRegenerate={() => void regenerate()}
+              onRevert={() => {
+                if (message.turn_id) void revert(message.turn_id)
+              }}
+            />
+          ))}
+
+          {liveVisible ? (
+            <div className="loom-assistant">
+              {agent.reasoning || agent.tools.length > 0 || liveJobs.length > 0 ? (
                 <div className="loom-thread">
-                  {message.reasoning_content ? (
-                    <div className="loom-node">
-                      <Reasoning text={message.reasoning_content} live={false} />
+                  {agent.reasoning ? (
+                    <div className="loom-node" data-live={agent.running && agent.content.length === 0}>
+                      <Reasoning
+                        text={agent.reasoning}
+                        live={agent.running && agent.content.length === 0}
+                        turnId={agent.turnId}
+                      />
                     </div>
                   ) : null}
-                  <ToolTimeline tools={toolMap.get(message.id) ?? []} />
+                  <ToolTimeline tools={agent.tools} />
+                  {liveJobs.map((job) => (
+                    <div key={job.id} className="loom-node" data-live="true">
+                      <MediaJobCard job={job} />
+                    </div>
+                  ))}
                 </div>
               ) : null}
-              {message.content ? <Markdown text={message.content} /> : null}
-              <MessageAttachments items={message.attachments ?? []} />
-              {message.turn_id && turnStates[message.turn_id] && !agent.running ? (
-                <RevertAction
-                  turnId={message.turn_id}
-                  reverted={turnStates[message.turn_id]?.reverted ?? false}
-                  busy={reverting === message.turn_id}
-                  onClick={() => void revert(message.turn_id)}
-                />
+              {agent.content ? <Markdown text={agent.content} streaming={agent.running} /> : null}
+              {agent.running && !agent.content ? (
+                <p className="text-[12px] text-[var(--text-tertiary)]">
+                  {agent.tools.length > 0 ? t('Working…') : t('Thinking…')}
+                </p>
               ) : null}
             </div>
-          ),
-        )}
+          ) : null}
 
-        {liveVisible ? (
-          <div className="loom-assistant">
-            {agent.reasoning || agent.tools.length > 0 || liveJobs.length > 0 ? (
-              <div className="loom-thread">
-                {agent.reasoning ? (
-                  <div className="loom-node" data-live={agent.running}>
-                    <Reasoning text={agent.reasoning} live={agent.running} />
-                  </div>
-                ) : null}
-                <ToolTimeline tools={agent.tools} />
-                {liveJobs.map((job) => (
-                  <div key={job.id} className="loom-node" data-live="true">
-                    <MediaJobCard job={job} />
-                  </div>
-                ))}
-              </div>
-            ) : null}
-            {agent.content ? <Markdown text={agent.content} /> : null}
-            {agent.running && !agent.content ? (
-              <p className="text-[12px] text-[var(--text-tertiary)]">
-                {agent.tools.length > 0 ? t('Working…') : t('Thinking…')}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-
-        {!agent.running && visible.length > 0 ? (
-          <RegenerateAction busy={false} onClick={() => void regenerate()} />
-        ) : null}
-        {agent.error ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--badge-error-bg)] px-3 py-2 text-[11px] text-[var(--error-text)]">
-            <span className="min-w-0 break-words">{agent.error}</span>
-            <Button variant="ghost" onClick={() => void retryTurn()}>
-              {t('retry')}
-            </Button>
-          </div>
-        ) : null}
-        {note ? <p className="text-[10px] text-[var(--text-tertiary)]">{note}</p> : null}
-        {agent.compressed ? <p className="text-[10px] text-[var(--text-tertiary)]">{t('Context compacted to stay inside the window.')}</p> : null}
-        <div ref={anchor} />
+          {agent.error ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--badge-error-bg)] px-3 py-2 text-[11px] text-[var(--error-text)]">
+              <span className="min-w-0 break-words">{agent.error}</span>
+              <Button variant="ghost" onClick={() => void retryTurn()}>
+                {t('retry')}
+              </Button>
+            </div>
+          ) : null}
+          {note ? <p className="text-[10px] text-[var(--text-tertiary)]">{note}</p> : null}
+          {agent.compressed ? (
+            <p className="text-[10px] text-[var(--text-tertiary)]">
+              {t('Context compacted to stay inside the window.')}
+            </p>
+          ) : null}
+        </div>
       </div>
+      <BackToBottom
+        visible={showJump}
+        active={agent.running}
+        onClick={() => scrollToBottom(true)}
+      />
 
       <Modal
         open={conflict !== null}
@@ -198,7 +180,11 @@ export function DesktopChat() {
         }
       >
         <div className="space-y-3 text-[12px] text-[var(--text-secondary)]">
-          <p>{forceable ? t('These files changed after this turn. Force-reverting overwrites newer edits with the snapshot.') : t('This turn was recorded in a different workspace. Bind the original folder or start a new turn.')}</p>
+          <p>
+            {forceable
+              ? t('These files changed after this turn. Force-reverting overwrites newer edits with the snapshot.')
+              : t('This turn was recorded in a different workspace. Bind the original folder or start a new turn.')}
+          </p>
           <ul className="scroll-y max-h-[200px] space-y-0.5 font-mono text-[11px]">
             {(conflict?.files ?? []).map((file) => (
               <li key={file} className="break-all">
@@ -208,6 +194,6 @@ export function DesktopChat() {
           </ul>
         </div>
       </Modal>
-    </div>
+    </>
   )
 }

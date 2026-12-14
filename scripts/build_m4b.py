@@ -248,7 +248,7 @@ def compile_one(source: pathlib.Path, extra: list[str]) -> pathlib.Path:
 def link(name: str, objects: list[pathlib.Path]) -> None:
     target = OUT / name
     cmd = [CXX, "-std=c++20", "-O2", *STRICT, "-o", str(target), *map(str, objects),
-           *FRAMEWORKS]
+           *FRAMEWORKS, "-lz"]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise SystemExit(f"link failed: {name}\n{result.stderr}")

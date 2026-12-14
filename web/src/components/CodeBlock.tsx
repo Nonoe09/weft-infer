@@ -1,46 +1,27 @@
-import { Check, Copy, ExternalLink } from 'lucide-react'
+import { Check, Copy, ExternalLink, WrapText } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 
 import { ui } from '../stores/ui'
 import { useI18n } from '../i18n'
-import { highlight } from '../lib/highlight'
-
-/** `navigator.clipboard` needs a secure context; the console is often served over LAN HTTP. */
-function legacyCopy(text: string): boolean {
-  const area = document.createElement('textarea')
-  area.value = text
-  area.setAttribute('readonly', '')
-  area.style.position = 'fixed'
-  area.style.top = '-9999px'
-  area.style.opacity = '0'
-  document.body.appendChild(area)
-  area.select()
-  const ok = document.execCommand('copy')
-  document.body.removeChild(area)
-  return ok
-}
+import { copyText } from '../lib/clipboard'
+import { highlight, languageLabel } from '../lib/highlight'
 
 export function CopyButton({ text, label }: { text: string; label?: string }) {
   const { t } = useI18n()
   const [copied, setCopied] = useState(false)
   const copy = async (): Promise<void> => {
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(text)
-      } else if (!legacyCopy(text)) {
-        throw new Error('copy rejected')
-      }
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1200)
-    } catch {
+    if (!(await copyText(text))) {
       ui.toast('Copy failed — select the text manually', 'error')
+      return
     }
+    setCopied(true)
+    window.setTimeout(() => setCopied(false), 1200)
   }
   return (
     <button
       type="button"
       onClick={() => void copy()}
-      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-[10px] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      className={`code-btn${copied ? ' copied' : ''}`}
       title={copied ? t('Copied') : t('Copy code')}
       aria-label={label ?? (copied ? t('Copied') : t('Copy code'))}
     >
@@ -61,34 +42,42 @@ export function CodeBlock({
   previewable?: boolean
   children?: ReactNode
 }) {
-  const canPreview = previewable && (language === 'html' || language === 'svg')
+  const { t } = useI18n()
+  const [wrap, setWrap] = useState(false)
+  const raw = language.trim().toLowerCase()
+  const canPreview = previewable && (raw === 'html' || raw === 'svg')
   return (
-    <div className="my-2 max-w-full min-w-0 rounded-[var(--radius-md)] bg-[var(--bg-wash)]">
-      <div className="flex h-8 items-center justify-between gap-2 px-3">
-        <span className="truncate text-[10px] tracking-[0.04em] text-[var(--text-tertiary)]">
-          {language || 'text'}
-        </span>
-        <span className="flex flex-none items-center gap-1">
+    <div className={`code-block${wrap ? ' is-wrap' : ''}`} data-code-lang={raw}>
+      <div className="code-head">
+        <span className="code-lang">{languageLabel(language)}</span>
+        <span className="code-actions">
           {canPreview ? (
             <button
               type="button"
-              onClick={() => ui.openPreview({ language, source: code })}
-              title="Open in the preview drawer"
-              aria-label="Preview rendered output"
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-[10px] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              onClick={() => ui.openPreview({ language: raw, source: code })}
+              title={t('Preview')}
+              aria-label={t('Preview')}
+              className="code-btn"
             >
               <ExternalLink size={11} strokeWidth={1.5} />
-              preview
+              {t('Preview')}
             </button>
           ) : null}
+          <button
+            type="button"
+            onClick={() => setWrap((value) => !value)}
+            aria-pressed={wrap}
+            className="code-btn"
+            title={t('Wrap')}
+          >
+            <WrapText size={11} strokeWidth={1.5} />
+            {t('Wrap')}
+          </button>
           <CopyButton text={code} />
         </span>
       </div>
-      <pre className="scroll-y max-h-[420px] overflow-x-auto rounded-b-[var(--radius-md)] bg-[var(--bg-canvas)] p-3 text-[12px] leading-[1.65]">
-        <code
-          className="font-mono"
-          dangerouslySetInnerHTML={{ __html: highlight(code, language) }}
-        />
+      <pre className="code-pre">
+        <code className="hljs" dangerouslySetInnerHTML={{ __html: highlight(code, language) }} />
       </pre>
       {children}
     </div>

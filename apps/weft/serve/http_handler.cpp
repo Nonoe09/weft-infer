@@ -130,9 +130,7 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
     if (req.method == "GET" && (path == "/" || path == "/index.html")) {
         server_->send_response_bytes(
             req.conn_id,
-            make_http_response(200, "OK", kHtmlContentType,
-                               std::string_view(ui_index_html(), ui_index_html_size()),
-                               req.keep_alive),
+            build_ui_html_response(req.header("accept-encoding"), req.keep_alive),
             !req.keep_alive);
         return;
     }

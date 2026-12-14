@@ -172,6 +172,31 @@ void test_payloads() {
     expect(weft::ui_html_looks_valid(&why), "ui: embedded HTML passes the structural check");
     if (!why.empty()) std::fprintf(stderr, "  reason: %s\n", why.c_str());
     expect(weft::ui_index_html_size() > 4096U, "ui: embedded page is non-trivial");
+    expect(weft::ui_index_html_gzip_size() > 0U, "ui: gzip payload is present");
+    expect(weft::ui_index_html_gzip_size() < weft::ui_index_html_size(),
+           "ui: gzip payload is smaller than raw HTML");
+    const std::string gzip_bytes(weft::ui_index_html_gzip(), weft::ui_index_html_gzip_size());
+    expect(gzip_bytes.size() >= 2U &&
+               static_cast<unsigned char>(gzip_bytes[0]) == 0x1fU &&
+               static_cast<unsigned char>(gzip_bytes[1]) == 0x8bU,
+           "ui: gzip payload has the gzip magic");
+    expect(weft::accepts_gzip_encoding("gzip, deflate, br"), "ui: accepts gzip token");
+    expect(weft::accepts_gzip_encoding("deflate, gzip;q=0.8"), "ui: accepts weighted gzip");
+    expect(!weft::accepts_gzip_encoding("gzip;q=0"), "ui: honors gzip;q=0");
+    expect(!weft::accepts_gzip_encoding("br, deflate"), "ui: rejects clients without gzip");
+    const std::string gz_response = weft::build_ui_html_response("gzip, deflate", false);
+    expect(has(gz_response, "Content-Type: text/html; charset=utf-8"),
+           "ui gzip: content type");
+    expect(has(gz_response, "Content-Encoding: gzip"), "ui gzip: encoding header");
+    expect(has(gz_response, "Vary: Accept-Encoding"), "ui gzip: vary header");
+    const std::string gz_body = body_of(gz_response);
+    expect(gz_body == gzip_bytes, "ui gzip: body is the precompressed payload");
+    const std::string plain_response = weft::build_ui_html_response("identity", false);
+    expect(!has(plain_response, "Content-Encoding: gzip"), "ui plain: no gzip header");
+    expect(has(plain_response, "Vary: Accept-Encoding"), "ui plain: vary header");
+    const std::string plain_body = body_of(plain_response);
+    expect(plain_body.size() == weft::ui_index_html_size(), "ui plain: raw size");
+    expect(has(plain_body, "<!doctype html>"), "ui plain: decompressed dashboard");
 
     const std::string health = weft::build_health_json(sample_telemetry());
     expect(json_balanced(health), "health json: balanced");

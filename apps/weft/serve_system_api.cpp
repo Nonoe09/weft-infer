@@ -1,8 +1,11 @@
 #include "serve_system_api.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
+
+#include <zlib.h>
 
 #include "ui/weft_ui_embedded.hpp"
 
@@ -274,25 +277,139 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     return out;
 }
 
-const char* ui_index_html() {
-    // Joined once: the generator emits parts because a single literal above 64 KiB is
-    // not portable (MSVC/Clang warn, some compilers reject).
+namespace {
+
+const std::string& ui_index_html_storage() {
+    // Decompressed once on first use and kept for the process lifetime. The response path
+    // for gzip-capable clients never touches this buffer.
     static const std::string page = [] {
-        std::string out;
-        out.reserve(ui::kIndexHtmlSize);
-        for (std::size_t i = 0; i < ui::kIndexHtmlPartCount; ++i) out += ui::kIndexHtmlParts[i];
+        std::string out(ui::kIndexHtmlSize, '\0');
+        z_stream stream{};
+        stream.next_in = reinterpret_cast<Bytef*>(
+            const_cast<char*>(ui_index_html_gzip()));
+        stream.avail_in = static_cast<uInt>(ui::kIndexHtmlGzipSize);
+        stream.next_out = reinterpret_cast<Bytef*>(out.data());
+        stream.avail_out = static_cast<uInt>(out.size());
+        if (inflateInit2(&stream, MAX_WBITS + 16) != Z_OK) return std::string();
+        const int rc = inflate(&stream, Z_FINISH);
+        const std::size_t produced = static_cast<std::size_t>(stream.total_out);
+        inflateEnd(&stream);
+        if (rc != Z_STREAM_END || produced != out.size()) return std::string();
         return out;
     }();
-    return page.c_str();
+    return page;
 }
+
+bool equals_ci(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = ca >= 'A' && ca <= 'Z' ? static_cast<unsigned char>(ca + 32) : ca;
+        const unsigned char lb = cb >= 'A' && cb <= 'Z' ? static_cast<unsigned char>(cb + 32) : cb;
+        if (la != lb) return false;
+    }
+    return true;
+}
+
+std::string_view trim_ascii(std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+}  // namespace
+
+bool accepts_gzip_encoding(std::string_view accept_encoding) {
+    bool gzip_seen = false;
+    bool gzip_ok = false;
+    bool star_ok = false;
+    std::size_t pos = 0;
+    while (pos <= accept_encoding.size()) {
+        const std::size_t comma = accept_encoding.find(',', pos);
+        std::string_view item = trim_ascii(accept_encoding.substr(
+            pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+        std::string_view coding = item;
+        std::string_view params;
+        const std::size_t semi = item.find(';');
+        if (semi != std::string_view::npos) {
+            coding = trim_ascii(item.substr(0, semi));
+            params = item.substr(semi + 1);
+        }
+        bool allowed = true;
+        while (!params.empty()) {
+            const std::size_t next = params.find(';');
+            const std::string_view param = trim_ascii(params.substr(
+                0, next == std::string_view::npos ? std::string_view::npos : next));
+            if (param.size() >= 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=') {
+                const std::string value(trim_ascii(param.substr(2)));
+                char* end = nullptr;
+                const double q = value.empty() ? 0.0 : std::strtod(value.c_str(), &end);
+                allowed = !value.empty() && end != value.c_str() && q > 0.0;
+            }
+            if (next == std::string_view::npos) break;
+            params.remove_prefix(next + 1);
+        }
+        if (equals_ci(coding, "gzip") || equals_ci(coding, "x-gzip")) {
+            gzip_seen = true;
+            gzip_ok = allowed;
+        } else if (coding == "*") {
+            star_ok = allowed;
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    return gzip_seen ? gzip_ok : star_ok;
+}
+
+std::string build_ui_html_response(std::string_view accept_encoding, bool keep_alive) {
+    if (accepts_gzip_encoding(accept_encoding)) {
+        const char* extra =
+            "Content-Encoding: gzip\r\n"
+            "Vary: Accept-Encoding\r\n";
+        return make_http_response(200, "OK", kHtmlContentType,
+                                  std::string_view(ui_index_html_gzip(),
+                                                   ui_index_html_gzip_size()),
+                                  keep_alive, extra);
+    }
+    return make_http_response(200, "OK", kHtmlContentType,
+                              std::string_view(ui_index_html(), ui_index_html_size()),
+                              keep_alive, "Vary: Accept-Encoding\r\n");
+}
+
+const char* ui_index_html() { return ui_index_html_storage().c_str(); }
 std::size_t ui_index_html_size() { return ui::kIndexHtmlSize; }
+
+const char* ui_index_html_gzip() {
+    static const std::string packed = [] {
+        std::string out;
+        out.reserve(ui::kIndexHtmlGzipSize);
+        std::size_t remaining = ui::kIndexHtmlGzipSize;
+        for (std::size_t i = 0; i < ui::kIndexHtmlGzipPartCount && remaining > 0; ++i) {
+            const std::size_t take = remaining < ui::kIndexHtmlGzipPartSize
+                                         ? remaining
+                                         : ui::kIndexHtmlGzipPartSize;
+            out.append(ui::kIndexHtmlGzipParts[i], take);
+            remaining -= take;
+        }
+        return out;
+    }();
+    return packed.c_str();
+}
+
+std::size_t ui_index_html_gzip_size() { return ui::kIndexHtmlGzipSize; }
 
 bool ui_html_looks_valid(std::string* why) {
     auto fail = [&](const char* message) {
         if (why) *why = message;
         return false;
     };
-    const std::string html(ui_index_html(), ui_index_html_size());
+    const std::string html = ui_index_html_storage();
+    if (html.size() != ui_index_html_size()) return fail("dashboard failed to decompress");
     if (html.size() < 4096U) return fail("dashboard is unexpectedly small");
     if (html.find("<!doctype html>") == std::string::npos) return fail("missing doctype");
     if (html.find("tab-chat") == std::string::npos) return fail("missing chat tab");

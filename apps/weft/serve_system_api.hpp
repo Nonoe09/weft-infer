@@ -98,9 +98,19 @@ struct SystemTelemetry {
 /// Nested snapshot for the dashboard: device / memory / kv / radix / scheduler / perf.
 [[nodiscard]] std::string build_telemetry_json(const SystemTelemetry& t);
 
-/// The embedded single-file dashboard.
+/// The embedded single-file dashboard (gzip-9 compressed bytes and decoded HTML).
 [[nodiscard]] const char* ui_index_html();
 [[nodiscard]] std::size_t ui_index_html_size();
+[[nodiscard]] const char* ui_index_html_gzip();
+[[nodiscard]] std::size_t ui_index_html_gzip_size();
+
+/// True when an `Accept-Encoding` header permits a gzip response.
+[[nodiscard]] bool accepts_gzip_encoding(std::string_view accept_encoding);
+
+/// HTTP response for `/` and `/index.html`: precompressed gzip when accepted, plain
+/// HTML otherwise. Both carry `Content-Type: text/html; charset=utf-8`.
+[[nodiscard]] std::string build_ui_html_response(std::string_view accept_encoding,
+                                                 bool keep_alive);
 
 /// Structural sanity check used by the integration test: doctype, both tabs, the
 /// endpoints the page calls, and no external network references.

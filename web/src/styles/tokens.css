@@ -27,6 +27,8 @@
   --error-text: #e08080;
   --chart-1: #5ea9c4;
   --chart-2: #e09b4b;
+  --indigo: #8b9cf7;
+  --indigo-wash: rgba(139, 156, 247, 0.12);
 
   --badge-neutral-bg: rgba(255, 255, 255, 0.045);
   --badge-exact-bg: color-mix(in srgb, var(--exact) 14%, transparent);
@@ -39,6 +41,10 @@
   --syntax-number: #8cc7da;
   --syntax-keyword: #9dbde6;
   --syntax-function: #7fb8d4;
+  --syntax-attr: #d8b27a;
+  --syntax-tag: #e08d8d;
+  --syntax-built: #72c4b2;
+  --syntax-punct: #9aa3af;
 
   --grid-line: rgba(255, 255, 255, 0.065);
   --axis-line: rgba(255, 255, 255, 0.14);
@@ -105,6 +111,8 @@
   --error-text: #b13c3c;
   --chart-1: #1e5566;
   --chart-2: #c97d2e;
+  --indigo: #4c5fd5;
+  --indigo-wash: rgba(76, 95, 213, 0.1);
 
   --badge-neutral-bg: rgba(26, 30, 36, 0.045);
   --badge-exact-bg: color-mix(in srgb, var(--exact) 12%, transparent);
@@ -117,6 +125,10 @@
   --syntax-number: #1e5566;
   --syntax-keyword: #2a4f75;
   --syntax-function: #1d5c72;
+  --syntax-attr: #8a5a18;
+  --syntax-tag: #9b3d3d;
+  --syntax-built: #1d6b5a;
+  --syntax-punct: #5e6670;
 
   --grid-line: rgba(26, 30, 36, 0.07);
   --axis-line: rgba(26, 30, 36, 0.16);

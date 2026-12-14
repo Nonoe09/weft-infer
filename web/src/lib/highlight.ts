@@ -1,102 +1,107 @@
-// Very small, allocation-conscious syntax highlighter. It exists so code blocks do not
-// look like a wall of grey; it is not a parser and never claims to be one. Input is
-// HTML-escaped as we scan, so the output is safe to inject.
+// Offline syntax highlighting backed by a curated highlight.js core subset. Only the
+// languages the console actually documents are registered, keeping the single-file
+// bundle inside the gzip budget. Output is escaped by highlight.js and safe as innerHTML.
 
-const KEYWORDS = new Set([
-  'const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while', 'class',
-  'import', 'from', 'export', 'default', 'async', 'await', 'try', 'catch', 'throw',
-  'new', 'typeof', 'interface', 'type', 'extends', 'implements', 'public', 'private',
-  'def', 'elif', 'lambda', 'yield', 'with', 'as', 'in', 'is', 'not', 'and', 'or',
-  'fn', 'pub', 'mut', 'impl', 'struct', 'enum', 'match', 'use', 'mod', 'crate',
-  'true', 'false', 'null', 'None', 'True', 'False',
-])
+import hljs from 'highlight.js/lib/core'
+import bash from 'highlight.js/lib/languages/bash'
+import c from 'highlight.js/lib/languages/c'
+import cpp from 'highlight.js/lib/languages/cpp'
+import css from 'highlight.js/lib/languages/css'
+import diff from 'highlight.js/lib/languages/diff'
+import javascript from 'highlight.js/lib/languages/javascript'
+import json from 'highlight.js/lib/languages/json'
+import latex from 'highlight.js/lib/languages/latex'
+import markdown from 'highlight.js/lib/languages/markdown'
+import python from 'highlight.js/lib/languages/python'
+import rust from 'highlight.js/lib/languages/rust'
+import sql from 'highlight.js/lib/languages/sql'
+import typescript from 'highlight.js/lib/languages/typescript'
+import xml from 'highlight.js/lib/languages/xml'
+import yaml from 'highlight.js/lib/languages/yaml'
 
-const COMMENT_PREFIX: Record<string, string[]> = {
-  python: ['#'],
-  py: ['#'],
-  bash: ['#'],
-  sh: ['#'],
-  shell: ['#'],
-  yaml: ['#'],
-  toml: ['#'],
-  json: [],
+const LANGUAGES = {
+  bash,
+  c,
+  cpp,
+  css,
+  diff,
+  javascript,
+  json,
+  latex,
+  markdown,
+  python,
+  rust,
+  sql,
+  typescript,
+  xml,
+  yaml,
 }
 
-function esc(ch: string): string {
-  if (ch === '&') return '&amp;'
-  if (ch === '<') return '&lt;'
-  if (ch === '>') return '&gt;'
-  return ch
+for (const [name, definition] of Object.entries(LANGUAGES)) {
+  hljs.registerLanguage(name, definition)
 }
 
-function span(kind: string, text: string): string {
-  return `<span class="hl-${kind}">${text}</span>`
+const ALIASES: Record<string, string> = {
+  py: 'python',
+  python3: 'python',
+  rs: 'rust',
+  'c++': 'cpp',
+  cc: 'cpp',
+  cxx: 'cpp',
+  h: 'cpp',
+  hpp: 'cpp',
+  hh: 'cpp',
+  hxx: 'cpp',
+  ts: 'typescript',
+  tsx: 'typescript',
+  js: 'javascript',
+  jsx: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  sh: 'bash',
+  zsh: 'bash',
+  shell: 'bash',
+  console: 'bash',
+  yml: 'yaml',
+  tex: 'latex',
+  html: 'xml',
+  svg: 'xml',
+  xhtml: 'xml',
+  md: 'markdown',
+  postgres: 'sql',
+  postgresql: 'sql',
+  mysql: 'sql',
 }
 
-/** Returns HTML with `hl-*` spans; callers must render it as innerHTML. */
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+export function normalizeLanguage(language: string): string {
+  const raw = language.trim().toLowerCase().replace(/^language-/, '')
+  if (!raw) return ''
+  if (Object.prototype.hasOwnProperty.call(LANGUAGES, raw)) return raw
+  return ALIASES[raw] ?? ''
+}
+
+export function languageLabel(language: string): string {
+  const raw = language.trim().toLowerCase().replace(/^language-/, '')
+  if (!raw) return 'text'
+  return normalizeLanguage(raw) || raw
+}
+
+/** Returns HTML with highlight.js token spans; unknown languages are escaped plain text. */
 export function highlight(code: string, language: string): string {
-  const lang = language.toLowerCase()
-  const lineComments = COMMENT_PREFIX[lang] ?? ['//']
-  let out = ''
-  let i = 0
-  while (i < code.length) {
-    const ch = code[i]!
-    const rest = code.slice(i)
-
-    const prefix = lineComments.find((p) => rest.startsWith(p))
-    if (prefix) {
-      const end = code.indexOf('\n', i)
-      const stop = end < 0 ? code.length : end
-      out += span('comment', esc(code.slice(i, stop)))
-      i = stop
-      continue
-    }
-    if (rest.startsWith('/*')) {
-      const end = code.indexOf('*/', i + 2)
-      const stop = end < 0 ? code.length : end + 2
-      out += span('comment', esc(code.slice(i, stop)))
-      i = stop
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      let j = i + 1
-      while (j < code.length) {
-        if (code[j] === '\\') {
-          j += 2
-          continue
-        }
-        if (code[j] === ch) {
-          j += 1
-          break
-        }
-        j += 1
-      }
-      out += span('string', esc(code.slice(i, j)))
-      i = j
-      continue
-    }
-    if (/[0-9]/.test(ch) && !/[A-Za-z_]/.test(code[i - 1] ?? '')) {
-      let j = i
-      while (j < code.length && /[0-9a-fA-FxX._]/.test(code[j]!)) j += 1
-      out += span('number', esc(code.slice(i, j)))
-      i = j
-      continue
-    }
-    if (/[A-Za-z_$]/.test(ch)) {
-      let j = i
-      while (j < code.length && /[A-Za-z0-9_$]/.test(code[j]!)) j += 1
-      const word = code.slice(i, j)
-      const call = code[j] === '(' || code[j] === '<'
-      out += KEYWORDS.has(word)
-        ? span('keyword', word)
-        : call
-          ? span('function', word)
-          : esc(word)
-      i = j
-      continue
-    }
-    out += esc(ch)
-    i += 1
+  const canonical = normalizeLanguage(language)
+  if (!canonical) return escapeHtml(code)
+  try {
+    return hljs.highlight(code, { language: canonical, ignoreIllegals: true }).value
+  } catch {
+    return escapeHtml(code)
   }
-  return out
 }
