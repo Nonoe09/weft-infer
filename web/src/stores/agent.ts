@@ -6,6 +6,7 @@ import {
   desktop,
   type AgentEvent,
   type ApprovalRequest,
+  type Attachment,
   type RevertReport,
   type TodoItem,
   type ToolView,
@@ -160,7 +161,7 @@ async function retitle(prompt: string): Promise<void> {
   if (title) await updateActiveSession({ title })
 }
 
-export async function sendPrompt(prompt: string): Promise<void> {
+export async function sendPrompt(prompt: string, attachments: Attachment[] = []): Promise<void> {
   const session = desktopStore.get().session
   if (!session) return
   if (agentStore.get().bySession[session.id]?.running) return
@@ -180,12 +181,17 @@ export async function sendPrompt(prompt: string): Promise<void> {
       tool_calls: [],
       tool_call_id: '',
       stats_json: '{}',
+      attachments,
       created_at: Date.now(),
     },
   ])
   try {
     await retitle(text)
-    await desktop.agent.send(session.id, text)
+    await desktop.agent.send(
+      session.id,
+      text,
+      attachments.map((item) => item.id),
+    )
   } catch (error) {
     setFor(session.id, (state) => ({ ...state, running: false, status: 'error', error: describe(error) }))
   }

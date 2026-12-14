@@ -171,6 +171,13 @@ async fn main() {
     let runtime = Arc::new(SessionRuntime::default());
     let approvals = Arc::new(Approvals::new());
     let stop = Arc::new(AtomicBool::new(false));
+    // Media is configured separately; the smoke run never generates any.
+    let store = Arc::new(weft_studio_lib::attachments::Store::new(&dir.join("appdata")));
+    let jobs = Arc::new(weft_studio_lib::media::jobs::MediaJobs::new(
+        db.clone(),
+        store.clone(),
+        Arc::new(ConsoleSink),
+    ));
 
     // The interactive UI would click Approve; the harness does it for shell commands only.
     let gate = {
@@ -207,8 +214,15 @@ async fn main() {
             approvals: approvals.clone(),
             sink: Arc::new(ConsoleSink),
             mcp: Arc::new(weft_studio_lib::mcp::McpManager::new()),
+            store: store.clone(),
+            media: jobs.clone(),
         };
-        let handle = tokio::spawn(agent.run(session.id.clone(), (*prompt).to_string(), turn));
+        let handle = tokio::spawn(agent.run(
+            session.id.clone(),
+            (*prompt).to_string(),
+            turn,
+            Vec::new(),
+        ));
         let waited = tokio::time::timeout(Duration::from_secs(240), handle).await;
         if waited.is_err() {
             println!("\n[smoke] turn timed out");

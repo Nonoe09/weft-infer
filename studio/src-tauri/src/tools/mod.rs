@@ -41,6 +41,8 @@ pub struct ToolCtx {
 pub struct ToolOutcome {
     pub output: String,
     pub diff: Option<DiffPayload>,
+    /// Set only by the media tools: the artefact the chat renders natively.
+    pub media: Option<serde_json::Value>,
     pub summary: String,
 }
 
@@ -51,6 +53,7 @@ impl ToolOutcome {
             summary: output.lines().next().unwrap_or_default().to_string(),
             output,
             diff: None,
+            media: None,
         }
     }
 }

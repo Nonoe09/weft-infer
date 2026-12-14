@@ -4,22 +4,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde_json::json;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::agent::Agent;
-use crate::approval::Decision;
-use crate::mcp::McpManager;
 use crate::db::{audit, messages, profiles, sessions, snapshots, Db};
+use crate::mcp::McpManager;
 use crate::models::{
     ProfileInput, ProfileProbe, ProfileView,
-    ProxyResponse, RevertReport, SearchHit, Session, SessionDetail, SessionSummary, TodoItem,
+    ProxyResponse, SearchHit, Session, SessionDetail, SessionSummary,
     TurnState, WorkspaceSummary,
 };
 use crate::runtime::SessionRuntime;
 use crate::sandbox::Workspace;
-use crate::util::new_id;
 
 pub struct AppState {
     pub db: Arc<Db>,
@@ -29,9 +25,13 @@ pub struct AppState {
     pub mcp: Arc<McpManager>,
     pub sidecar: Arc<crate::sidecar::Sidecar>,
     pub downloads: Arc<crate::downloader::Downloader>,
+    /// Attachment store: uploaded images in, sandboxed data URLs out.
+    pub store: Arc<crate::attachments::Store>,
+    /// Media job engine shared by the agent tools and the Media dialog.
+    pub jobs: Arc<crate::media::jobs::MediaJobs>,
 }
 
-fn err(e: impl std::fmt::Display) -> String {
+pub(crate) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
@@ -128,6 +128,13 @@ pub fn session_delete(state: State<'_, AppState>, id: String) -> Result<(), Stri
     state.runtime.abort(&id);
     state.approvals.cancel_session(&id);
     state.runtime.forget(&id);
+    // A generation for this session can never be useful now; stop it and drop its files.
+    for job in state.jobs.list(&id, 50) {
+        if !job.status.terminal() {
+            state.jobs.cancel(&job.id);
+        }
+    }
+    state.store.clear_session(&id);
     sessions::delete(&state.db, &id).map_err(err)
 }
 
@@ -178,169 +185,27 @@ pub async fn workspace_summary(
     Ok(crate::tools::project::workspace_summary(&ctx).await)
 }
 
-// ------------------------------------------------------------------ agent
-
 #[tauri::command]
-pub fn agent_send(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-    prompt: String,
-) -> Result<String, String> {
-    if prompt.trim().is_empty() {
-        return Err("prompt is empty".into());
-    }
-    if state.runtime.is_running(&session_id) {
-        return Err("a turn is already running for this session".into());
-    }
-    let turn_id = new_id("turn");
-    let agent = Agent {
-        db: state.db.clone(),
-        runtime: state.runtime.clone(),
-        approvals: state.approvals.clone(),
-        sink: Arc::new(crate::agent::TauriSink(app.clone())),
-        mcp: state.mcp.clone(),
-    };
-    let sid = session_id.clone();
-    let tid = turn_id.clone();
-    tauri::async_runtime::spawn(async move {
-        agent.run(sid, prompt, tid).await;
-    });
-    Ok(turn_id)
-}
-
-#[tauri::command]
-pub fn agent_abort(state: State<'_, AppState>, session_id: String) {
-    // Stop must also release a parked approval: otherwise the loop keeps waiting on the
-    // oneshot and the modal stays on screen while the turn is already cancelled.
-    state.approvals.cancel_session(&session_id);
-    state.runtime.abort(&session_id);
-}
-
-#[tauri::command]
-pub fn agent_approve(
-    state: State<'_, AppState>,
-    approval_id: String,
-    approved: bool,
-    trust_prefix: Option<String>,
-) -> bool {
-    let decision = if approved {
-        Decision::Approved { trust_prefix }
-    } else {
-        Decision::Rejected
-    };
-    state.approvals.resolve(&approval_id, decision)
-}
-
-#[tauri::command]
-pub fn agent_todos(state: State<'_, AppState>, session_id: String) -> Vec<TodoItem> {
-    // Live board first, then the persisted copy: a fresh app still shows the last plan.
-    let live = state.runtime.todos(&session_id);
-    if !live.is_empty() {
-        return live;
-    }
-    crate::db::todos::get(&state.db, &session_id).unwrap_or_default()
-}
-
-#[tauri::command]
-pub fn session_todos(state: State<'_, AppState>, session_id: String) -> Vec<TodoItem> {
-    crate::db::todos::get(&state.db, &session_id).unwrap_or_default()
-}
-
-/// Regenerate the last answer: hide the final assistant turn, then re-run the same prompt.
-#[tauri::command]
-pub fn agent_regenerate(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<String, String> {
-    if state.runtime.is_running(&session_id) {
-        return Err("a turn is already running for this session".into());
-    }
-    let (prompt, _) = crate::db::messages::last_user_prompt(&state.db, &session_id)
-        .map_err(err)?
-        .ok_or_else(|| "this session has no prompt to regenerate".to_string())?;
-    // Mark the previous tail as superseded so the transcript shows one answer, not two.
-    crate::db::messages::mark_tail_superseded(&state.db, &session_id).map_err(err)?;
-    let turn_id = new_id("turn");
-    let agent = Agent {
-        db: state.db.clone(),
-        runtime: state.runtime.clone(),
-        approvals: state.approvals.clone(),
-        sink: Arc::new(crate::agent::TauriSink(app)),
-        mcp: state.mcp.clone(),
-    };
-    let sid = session_id.clone();
-    let tid = turn_id.clone();
-    tauri::async_runtime::spawn(async move {
-        agent.run(sid, prompt, tid).await;
-    });
-    Ok(turn_id)
-}
-
-#[tauri::command]
-pub fn agent_revert_turn(
-    app: AppHandle,
+pub fn session_snapshots(
     state: State<'_, AppState>,
     session_id: String,
     turn_id: String,
-    force: Option<bool>,
-) -> Result<RevertReport, String> {
-    let session = sessions::get(&state.db, &session_id)
-        .map_err(err)?
-        .ok_or_else(|| format!("session {session_id} not found"))?;
-    let workspace = Workspace::open(&session.workspace_root).map_err(err)?;
-    let forced = force.unwrap_or(false);
-    let report = crate::tools::revert::revert_turn(
-        &state.db,
-        &workspace,
-        &session_id,
-        &turn_id,
-        forced,
-    )?;
-    let summary = format!(
-        "restored {} · deleted {} · failed {} · conflicts {} · already_reverted {}",
-        report.restored.len(),
-        report.deleted.len(),
-        report.failed.len(),
-        report.conflicts.len(),
-        report.already_reverted
-    );
-    let decision = if report.already_reverted {
-        "already_reverted"
-    } else if !report.failed.is_empty() {
-        "partial"
-    } else if forced && !report.conflicts.is_empty() {
-        "forced"
-    } else {
-        "auto"
-    };
-    let _ = audit::record(
-        &state.db,
-        &session_id,
-        &turn_id,
-        "agent_revert_turn",
-        &json!({ "turn_id": turn_id, "force": forced }).to_string(),
-        decision,
-        &summary,
-        0,
-    );
-    let _ = app.emit(
-        "agent:event",
-        json!({
-            "type": "reverted",
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "restored": report.restored,
-            "deleted": report.deleted,
-            "failed": report.failed,
-            "conflicts": report.conflicts,
-            "already_reverted": report.already_reverted,
-        }),
-    );
-    Ok(report)
+) -> Result<Vec<String>, String> {
+    let rows = snapshots::for_turn(&state.db, &session_id, &turn_id).map_err(err)?;
+    let mut paths: Vec<String> = Vec::new();
+    for row in rows {
+        if !paths.contains(&row.rel_path) {
+            paths.push(row.rel_path);
+        }
+    }
+    Ok(paths)
 }
 
+
+// ------------------------------------------------------------------ proxy
+
+/// Proxied HTTP for console-only views (telemetry, cluster). The key is injected here and
+/// never crosses into JavaScript.
 #[tauri::command]
 pub async fn profile_http_request(
     state: State<'_, AppState>,
@@ -361,26 +226,3 @@ pub async fn profile_http_request(
     let http = state.http.clone();
     crate::proxy::forward(&http, &profile, &method, &path, headers, body).await
 }
-
-/// Kept for the UI: which approvals are currently waiting (diagnostics only).
-#[tauri::command]
-pub fn agent_pending_approvals(state: State<'_, AppState>) -> Vec<String> {
-    state.approvals.pending_ids()
-}
-
-#[tauri::command]
-pub fn session_snapshots(
-    state: State<'_, AppState>,
-    session_id: String,
-    turn_id: String,
-) -> Result<Vec<String>, String> {
-    let rows = snapshots::for_turn(&state.db, &session_id, &turn_id).map_err(err)?;
-    let mut paths: Vec<String> = Vec::new();
-    for row in rows {
-        if !paths.contains(&row.rel_path) {
-            paths.push(row.rel_path);
-        }
-    }
-    Ok(paths)
-}
-

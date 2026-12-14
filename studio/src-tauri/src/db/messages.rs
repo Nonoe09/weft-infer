@@ -7,8 +7,12 @@ use super::Db;
 use crate::models::{Message, ToolCall};
 use crate::util::{new_id, now_ms};
 
+const COLUMNS: &str = "id,session_id,turn_id,seq,role,content,reasoning_content,tool_calls_json,\
+tool_call_id,stats_json,attachments_json,created_at";
+
 fn map(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let raw_calls: String = row.get(7)?;
+    let raw_attachments: String = row.get(10)?;
     Ok(Message {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -20,7 +24,8 @@ fn map(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         tool_calls: serde_json::from_str(&raw_calls).unwrap_or_default(),
         tool_call_id: row.get(8)?,
         stats_json: row.get(9)?,
-        created_at: row.get(10)?,
+        attachments: crate::attachments::parse_list(&raw_attachments),
+        created_at: row.get(11)?,
     })
 }
 
@@ -36,9 +41,39 @@ pub fn insert(
     tool_call_id: &str,
     stats_json: &str,
 ) -> rusqlite::Result<Message> {
+    insert_with(
+        db,
+        session_id,
+        turn_id,
+        role,
+        content,
+        reasoning,
+        tool_calls,
+        tool_call_id,
+        stats_json,
+        &[],
+    )
+}
+
+/// Same insert, plus attachments. A user message carrying screenshots is the only caller
+/// that needs this, so the nine-argument `insert` stays the common path.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_with(
+    db: &Db,
+    session_id: &str,
+    turn_id: &str,
+    role: &str,
+    content: &str,
+    reasoning: &str,
+    tool_calls: &[ToolCall],
+    tool_call_id: &str,
+    stats_json: &str,
+    attachments: &[crate::attachments::Attachment],
+) -> rusqlite::Result<Message> {
     let now = now_ms();
     let id = new_id("m");
     let calls_json = serde_json::to_string(tool_calls).unwrap_or_else(|_| "[]".into());
+    let attachments_json = crate::attachments::list_json(attachments);
     db.with(|conn| {
         let seq: i64 = conn.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
@@ -47,9 +82,9 @@ pub fn insert(
         )?;
         conn.execute(
             "INSERT INTO messages (id,session_id,turn_id,seq,role,content,reasoning_content,
-             tool_calls_json,tool_call_id,stats_json,created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![id, session_id, turn_id, seq, role, content, reasoning, calls_json, tool_call_id, stats_json, now],
+             tool_calls_json,tool_call_id,stats_json,attachments_json,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![id, session_id, turn_id, seq, role, content, reasoning, calls_json, tool_call_id, stats_json, attachments_json, now],
         )?;
         conn.execute(
             "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
@@ -68,17 +103,48 @@ pub fn insert(
         tool_calls: tool_calls.to_vec(),
         tool_call_id: tool_call_id.to_string(),
         stats_json: stats_json.to_string(),
+        attachments: attachments.to_vec(),
         created_at: now,
+    })
+}
+
+/// Hang a generated artefact on the assistant row of this turn so a reload still renders
+/// it. No-op when the turn has no assistant row yet.
+pub fn attach_to_latest_assistant(
+    db: &Db,
+    session_id: &str,
+    turn_id: &str,
+    attachment: &crate::attachments::Attachment,
+) -> rusqlite::Result<bool> {
+    db.with(|conn| {
+        let current: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, attachments_json FROM messages
+                 WHERE session_id = ?1 AND turn_id = ?2 AND role = 'assistant'
+                 ORDER BY seq DESC LIMIT 1",
+                params![session_id, turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let Some((id, raw)) = current else { return Ok(false) };
+        let mut list = crate::attachments::parse_list(&raw);
+        if list.iter().any(|item| item.id == attachment.id) {
+            return Ok(true);
+        }
+        list.push(attachment.clone());
+        conn.execute(
+            "UPDATE messages SET attachments_json = ?2 WHERE id = ?1",
+            params![id, crate::attachments::list_json(&list)],
+        )?;
+        Ok(true)
     })
 }
 
 pub fn list(db: &Db, session_id: &str) -> rusqlite::Result<Vec<Message>> {
     db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id,session_id,turn_id,seq,role,content,reasoning_content,tool_calls_json,
-                    tool_call_id,stats_json,created_at
-             FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM messages WHERE session_id = ?1 ORDER BY seq ASC"
+        ))?;
         let rows = stmt.query_map(params![session_id], map)?;
         rows.collect()
     })
@@ -86,11 +152,9 @@ pub fn list(db: &Db, session_id: &str) -> rusqlite::Result<Vec<Message>> {
 
 pub fn list_turn(db: &Db, session_id: &str, turn_id: &str) -> rusqlite::Result<Vec<Message>> {
     db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id,session_id,turn_id,seq,role,content,reasoning_content,tool_calls_json,
-                    tool_call_id,stats_json,created_at
-             FROM messages WHERE session_id = ?1 AND turn_id = ?2 ORDER BY seq ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM messages WHERE session_id = ?1 AND turn_id = ?2 ORDER BY seq ASC"
+        ))?;
         let rows = stmt.query_map(params![session_id, turn_id], map)?;
         rows.collect()
     })
@@ -115,11 +179,10 @@ pub fn live(db: &Db, session_id: &str) -> rusqlite::Result<Vec<Message>> {
 
 pub fn latest_summary(db: &Db, session_id: &str) -> rusqlite::Result<Option<Message>> {
     db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id,session_id,turn_id,seq,role,content,reasoning_content,tool_calls_json,
-                    tool_call_id,stats_json,created_at
-             FROM messages WHERE session_id = ?1 AND role = 'summary' ORDER BY seq DESC LIMIT 1",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM messages WHERE session_id = ?1 AND role = 'summary'
+             ORDER BY seq DESC LIMIT 1"
+        ))?;
         let mut rows = stmt.query_map(params![session_id], map)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),

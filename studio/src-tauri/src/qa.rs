@@ -1,16 +1,18 @@
 // Env-gated diagnostics for the real-webview end-to-end run.
 //
 // Inert unless `WEFT_QA_SCRIPT` and `WEFT_QA_REPORT` are set when the app starts, so a
-// normal launch behaves exactly like a shipping build. The profile key is seeded here in
-// Rust: the script never sees it, which is the same guarantee the product makes to users.
+// normal launch behaves exactly like a shipping build. Profile keys are seeded here in
+// Rust: the script never sees them, which is the same guarantee the product makes to users.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde_json::json;
 use tauri::{AppHandle, Manager};
 
 use crate::commands::AppState;
 use crate::db::profiles;
+use crate::media::MediaProviderInput;
 use crate::models::ProfileInput;
 use crate::util::new_id;
 
@@ -18,49 +20,46 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
-/// Seeds the target profile (key stays in Rust), then injects the QA script into the live
-/// webview after it has booted. The script drives the real UI and the real IPC bridge.
+/// Seeds the QA profiles and the media providers, then injects the script into the live
+/// webview once it has booted. The script drives the real UI and the real IPC bridge.
 pub fn maybe_start(app: AppHandle) {
     let (Some(script_path), Some(_report)) = (env("WEFT_QA_SCRIPT"), env("WEFT_QA_REPORT")) else {
         return;
     };
+    let state = app.state::<AppState>();
     if let (Some(base), Some(key)) = (env("WEFT_QA_BASE"), env("WEFT_QA_KEY")) {
-        let state = app.state::<AppState>();
-        let input = ProfileInput {
-            id: None,
-            name: format!("QA {}", new_id("target")),
-            base_url: base,
-            api_key: Some(key),
-            kind: None,
-            default_model: None,
-        };
-        match profiles::upsert(&state.db, &input) {
-            Ok(profile) => {
-                if let Err(e) = profiles::activate(&state.db, &profile.id) {
-                    eprintln!("[qa] profile activation failed: {e}");
-                }
+        let id = seed_profile(&state, "QA vision mock", &base, &key);
+        // The first turn must go to the mock, so the seeded profile is the active one.
+        if !id.is_empty() {
+            if let Err(e) = profiles::activate(&state.db, &id) {
+                eprintln!("[qa] profile activation failed: {e}");
             }
-            Err(e) => eprintln!("[qa] profile seed failed: {e}"),
         }
     }
-    let workspace = env("WEFT_QA_WORKSPACE").unwrap_or_default();
-    let mcp_script = env("WEFT_QA_MCP").unwrap_or_default();
+    let text_profile = match (env("WEFT_QA_TEXT_BASE"), env("WEFT_QA_TEXT_KEY")) {
+        (Some(base), Some(key)) => seed_profile(&state, "QA weft 102", &base, &key),
+        _ => String::new(),
+    };
+    seed_media(&state);
+
     let delay = env("WEFT_QA_DELAY_MS")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(3_000);
+    let config = json!({
+        "workspace": env("WEFT_QA_WORKSPACE").unwrap_or_default(),
+        "png_b64": env("WEFT_QA_PNG_B64").unwrap_or_default(),
+        "text_profile_id": text_profile,
+        "mock_base": env("WEFT_QA_BASE").unwrap_or_default(),
+    });
+    let config = serde_json::to_string(&config).unwrap_or_else(|_| "{}".into());
+
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(delay)).await;
         // An explicit file wins (handy when iterating on the harness); otherwise the
         // embedded scenario runs.
         let script = std::fs::read_to_string(&script_path)
             .unwrap_or_else(|_| include_str!("qa_script.js").to_string());
-        // Only the workspace path is substituted; it is JSON-quoted so a path with quotes
-        // or backslashes cannot break out of the string literal.
-        let quoted = serde_json::to_string(&workspace).unwrap_or_else(|_| "\"\"".to_string());
-        let mcp_quoted = serde_json::to_string(&mcp_script).unwrap_or_else(|_| "\"\"".to_string());
-        let script = script
-            .replace("__WORKSPACE__", &quoted)
-            .replace("__MCP_SERVER__", &mcp_quoted);
+        let script = script.replace("__CONFIG__", &config);
         let Some(window) = app.get_webview_window("main") else {
             eprintln!("[qa] no main window");
             return;
@@ -69,6 +68,69 @@ pub fn maybe_start(app: AppHandle) {
             eprintln!("[qa] eval failed: {e}");
         }
     });
+}
+
+fn seed_profile(state: &AppState, name: &str, base: &str, key: &str) -> String {
+    let input = ProfileInput {
+        id: None,
+        name: format!("{name} {}", new_id("t").rsplit('_').next().unwrap_or("")),
+        base_url: base.to_string(),
+        api_key: Some(key.to_string()),
+        kind: None,
+        default_model: None,
+    };
+    match profiles::upsert(&state.db, &input) {
+        Ok(profile) => profile.id,
+        Err(e) => {
+            eprintln!("[qa] profile seed failed: {e}");
+            String::new()
+        }
+    }
+}
+
+/// Two providers, both pointing at the mock: an OpenAI Images endpoint for stills and a
+/// ComfyUI graph for the MP4. Written through the shipped storage layer.
+fn seed_media(state: &AppState) {
+    if let Some(base) = env("WEFT_QA_IMAGE_BASE") {
+        let input = MediaProviderInput {
+            name: "QA openai images".into(),
+            adapter: "openai_images".into(),
+            base_url: Some(base),
+            api_key: Some("sk-qa".into()),
+            model: Some("gpt-image-1".into()),
+            is_default_image: Some(true),
+            enabled: Some(true),
+            ..Default::default()
+        };
+        if let Err(e) = crate::db::media_providers::upsert(&state.db, &input) {
+            eprintln!("[qa] image provider seed failed: {e}");
+        }
+    }
+    if let Some(base) = env("WEFT_QA_VIDEO_BASE") {
+        let input = MediaProviderInput {
+            name: "QA comfy video".into(),
+            adapter: "comfyui".into(),
+            base_url: Some(base),
+            capability: Some("both".into()),
+            model: Some("sd_xl_base_1.0.safetensors".into()),
+            workflow_json: Some(
+                json!({
+                    "10": {"class_type": "WanVideoSampler",
+                           "inputs": {"prompt": "{{prompt}}", "width": "{{width}}",
+                                      "height": "{{height}}", "frames": "{{frames}}"}},
+                    "12": {"class_type": "VHS_VideoCombine",
+                           "inputs": {"images": ["10", 0], "frame_rate": 16}}
+                })
+                .to_string(),
+            ),
+            is_default_video: Some(true),
+            enabled: Some(true),
+            ..Default::default()
+        };
+        if let Err(e) = crate::db::media_providers::upsert(&state.db, &input) {
+            eprintln!("[qa] video provider seed failed: {e}");
+        }
+    }
 }
 
 /// Writes the QA report. The destination comes from the process environment, never from

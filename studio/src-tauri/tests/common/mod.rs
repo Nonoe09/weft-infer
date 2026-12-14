@@ -12,13 +12,29 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use weft_studio_lib::agent::{Agent, AgentSink};
 use weft_studio_lib::approval::{Approvals, Decision};
+use weft_studio_lib::attachments::Store as AttachmentStore;
 use weft_studio_lib::db::{profiles, sessions, Db};
+use weft_studio_lib::media::jobs::MediaJobs;
 use weft_studio_lib::models::{PermissionMode, ProfileInput};
 use weft_studio_lib::mcp::McpManager;
 use weft_studio_lib::runtime::SessionRuntime;
 
+mod media_mock;
 mod mock;
+#[allow(unused_imports)]
+pub use media_mock::*;
 pub use mock::*;
+
+/// Loopback tests each need a listener, a client and a SQLite file. A default `cargo test`
+/// runs one thread per core, and macOS's default descriptor budget is small enough that a
+/// dozen concurrent socket tests made connects fail intermittently. Four at a time is
+/// plenty for wall-clock time and removes the flake entirely.
+static NET_SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+pub async fn net_slot() -> tokio::sync::SemaphorePermit<'static> {
+    let semaphore = NET_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(4));
+    semaphore.acquire().await.expect("net semaphore")
+}
 
 pub struct ChannelSink(pub UnboundedSender<(String, Value)>);
 
@@ -36,6 +52,9 @@ pub struct Harness {
     pub session_id: String,
     pub dir: PathBuf,
     pub mcp: Arc<McpManager>,
+    /// Attachment sandbox rooted in this harness's scratch directory.
+    pub store: Arc<AttachmentStore>,
+    pub jobs: Arc<MediaJobs>,
     tx: UnboundedSender<(String, Value)>,
     rx: UnboundedReceiver<(String, Value)>,
     turn: usize,
@@ -83,6 +102,12 @@ impl Harness {
         )
         .unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
+        let store = Arc::new(AttachmentStore::new(&dir.join("appdata")));
+        let jobs = Arc::new(MediaJobs::new(
+            db.clone(),
+            store.clone(),
+            Arc::new(ChannelSink(tx.clone())),
+        ));
         Self {
             engine,
             db,
@@ -91,6 +116,8 @@ impl Harness {
             session_id: session.id,
             dir,
             mcp: Arc::new(McpManager::new()),
+            store,
+            jobs,
             tx,
             rx,
             turn: 0,
@@ -122,6 +149,12 @@ impl Harness {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
+        let store = Arc::new(AttachmentStore::new(&dir.join("appdata")));
+        let jobs = Arc::new(MediaJobs::new(
+            db.clone(),
+            store.clone(),
+            Arc::new(ChannelSink(tx.clone())),
+        ));
         Self {
             engine,
             db,
@@ -130,6 +163,8 @@ impl Harness {
             session_id: session.id,
             dir,
             mcp: Arc::new(McpManager::new()),
+            store,
+            jobs,
             tx,
             rx,
             turn: 0,
@@ -157,6 +192,15 @@ impl Harness {
     }
 
     pub async fn run(&mut self, prompt: &str, auto: Auto) -> Vec<(String, Value)> {
+        self.run_with(prompt, auto, Vec::new()).await
+    }
+
+    pub async fn run_with(
+        &mut self,
+        prompt: &str,
+        auto: Auto,
+        attachments: Vec<weft_studio_lib::attachments::Attachment>,
+    ) -> Vec<(String, Value)> {
         self.turn += 1;
         let turn_id = format!("turn_{}", self.turn);
         let agent = Agent {
@@ -165,11 +209,13 @@ impl Harness {
             approvals: self.approvals.clone(),
             sink: Arc::new(ChannelSink(self.tx.clone())),
             mcp: self.mcp.clone(),
+            store: self.store.clone(),
+            media: self.jobs.clone(),
         };
         let session_id = self.session_id.clone();
         let prompt = prompt.to_string();
         tokio::spawn(async move {
-            agent.run(session_id, prompt, turn_id).await;
+            agent.run(session_id, prompt, turn_id, attachments).await;
         });
         let mut events = Vec::new();
         loop {
@@ -204,6 +250,16 @@ impl Harness {
             runtime.abort(&session_id);
         });
         self.run(prompt, Auto::Manual).await
+    }
+
+    /// Where a stored `rel_path` really lives: generated media uses `weft_media/` inside
+    /// the bound folder, while a pure-chat job lands under the app-data attachment store.
+    pub fn media_path(&self, rel: &str) -> PathBuf {
+        if rel.starts_with("attachments/") {
+            let appdata = self.store.root().parent().unwrap_or(self.store.root());
+            return appdata.join(rel);
+        }
+        self.dir.join(rel)
     }
 
     pub fn read(&self, rel: &str) -> String {

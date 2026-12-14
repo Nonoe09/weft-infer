@@ -1,7 +1,6 @@
 // Conversation surface for the desktop agent: persisted transcript plus the live turn.
 // Tool cards are rebuilt from the transcript, and revert is conflict-aware and idempotent.
 
-import { ChevronRight } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import type { ToolView } from '../../api/desktop'
@@ -14,42 +13,17 @@ import { desktopStore } from '../../stores/desktop'
 import { ToolTimeline } from '../agent/ToolTimeline'
 import { RegenerateAction, RevertAction } from './ChatActions'
 import { FirstRunCard } from './FirstRunCard'
+import { MediaJobCard } from './MediaJobCard'
+import { MessageAttachments } from './MediaArtifacts'
+import { Reasoning } from './Reasoning'
 import { toolsForMessage } from './toolHistory'
-
-function Reasoning({ text, live }: { text: string; live: boolean }) {
-  const [open, setOpen] = useState(live)
-  useEffect(() => {
-    if (!live) setOpen(false)
-  }, [live])
-  return (
-    <div className="mb-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex h-7 w-full items-center gap-1.5 px-2 text-[11px] text-[var(--text-secondary)]"
-      >
-        <ChevronRight
-          size={12}
-          strokeWidth={1.5}
-          className="transition-transform"
-          style={{ transform: open ? 'rotate(90deg)' : 'none' }}
-        />
-        reasoning
-        {live ? <span className="pulse-dot ml-1 h-1 w-1 rounded-full bg-[var(--chart-1)]" /> : null}
-      </button>
-      {open ? (
-        <pre className="scroll-y max-h-[220px] whitespace-pre-wrap border-t border-[var(--border-subtle)] px-2 py-1.5 font-mono text-[11px] leading-relaxed break-words text-[var(--text-secondary)]">
-          {text}
-        </pre>
-      ) : null}
-    </div>
-  )
-}
+import { refreshJobs, useSessionJobs } from '../../stores/media'
 
 export function DesktopChat() {
   const { messages, session, activeSessionId, turnStates } = useStore(desktopStore)
   const agent = useAgent()
+  const jobs = useSessionJobs(activeSessionId)
+  const liveJobs = jobs.filter((job) => job.status === 'queued' || job.status === 'running')
   const scroller = useRef<HTMLDivElement>(null)
   const anchor = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
@@ -70,12 +44,14 @@ export function DesktopChat() {
   useEffect(() => {
     stick.current = true
     anchor.current?.scrollIntoView({ block: 'end' })
+    // The queue is persisted, so a session switch (or a restart) still shows its jobs.
+    void refreshJobs(activeSessionId)
   }, [activeSessionId])
 
   useEffect(() => {
     if (!stick.current) return
     anchor.current?.scrollIntoView({ block: 'end' })
-  }, [messages.length, agent.content.length, agent.tools.length])
+  }, [messages.length, agent.content.length, agent.tools.length, jobs.length])
 
   const toolMap = new Map<string, ToolView[]>()
   messages.forEach((message, index) => {
@@ -128,10 +104,11 @@ export function DesktopChat() {
       <div className="mx-auto flex w-full max-w-[820px] flex-col gap-3">
         {visible.map((message) =>
           message.role === 'user' ? (
-            <div key={message.id} className="flex justify-end">
+            <div key={message.id} className="flex flex-col items-end gap-1">
               <div className="max-w-[86%] rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] break-words">
                 {message.content}
               </div>
+              <MessageAttachments items={message.attachments ?? []} />
             </div>
           ) : (
             <div key={message.id} className="flex min-w-0 flex-col gap-1">
@@ -140,6 +117,7 @@ export function DesktopChat() {
               ) : null}
               <ToolTimeline tools={toolMap.get(message.id) ?? []} />
               {message.content ? <Markdown text={message.content} /> : null}
+              <MessageAttachments items={message.attachments ?? []} />
               {message.turn_id && turnStates[message.turn_id] && !agent.running ? (
                 <RevertAction
                   turnId={message.turn_id}
@@ -156,6 +134,9 @@ export function DesktopChat() {
           <div className="flex min-w-0 flex-col gap-1">
             {agent.reasoning ? <Reasoning text={agent.reasoning} live={agent.running} /> : null}
             <ToolTimeline tools={agent.tools} />
+            {liveJobs.map((job) => (
+              <MediaJobCard key={job.id} job={job} />
+            ))}
             {agent.content ? <Markdown text={agent.content} /> : null}
             {agent.running && !agent.content ? (
               <p className="text-[12px] text-[var(--text-tertiary)]">

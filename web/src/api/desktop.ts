@@ -69,7 +69,85 @@ export interface AgentMessage {
   tool_calls: ToolCall[]
   tool_call_id: string
   stats_json: string
+  attachments: Attachment[]
   created_at: number
+}
+
+/** Metadata for one upload or generated artefact. The bytes never enter this object. */
+export interface Attachment {
+  id: string
+  kind: 'image' | 'video' | string
+  mime: string
+  rel_path: string
+  name: string
+  bytes: number
+  width?: number
+  height?: number
+}
+
+export type MediaAdapter = 'openai_images' | 'comfyui' | 'async_video_http' | 'local_sd_cli'
+export type MediaCapability = 'image' | 'video' | 'both'
+
+export interface MediaProvider {
+  id: string
+  name: string
+  capability: MediaCapability
+  adapter: MediaAdapter
+  base_url: string
+  model: string
+  has_key: boolean
+  has_workflow: boolean
+  binary_path: string
+  extra_json: string
+  enabled: boolean
+  is_default_image: boolean
+  is_default_video: boolean
+  created_at: number
+  updated_at: number
+}
+
+export interface MediaProviderInput {
+  id?: string
+  name: string
+  capability?: MediaCapability
+  adapter: MediaAdapter
+  base_url?: string
+  api_key?: string
+  model?: string
+  workflow_json?: string
+  binary_path?: string
+  extra_json?: string
+  enabled?: boolean
+  is_default_image?: boolean
+  is_default_video?: boolean
+}
+
+export type MediaJobStatus = 'queued' | 'running' | 'done' | 'failed' | 'canceled'
+
+export interface MediaJob {
+  id: string
+  session_id: string
+  turn_id: string
+  provider_id: string
+  kind: 'image' | 'video'
+  prompt: string
+  params_json: string
+  status: MediaJobStatus
+  progress: number
+  output_rel_path: string
+  output_mime: string
+  error: string
+  note?: string
+  created_at: number
+  updated_at: number
+}
+
+export interface MediaTestReport {
+  ok: boolean
+  adapter: string
+  detail: string
+  latency_ms: number
+  error: string
 }
 
 export interface SessionDetail {
@@ -107,6 +185,18 @@ export interface ToolView {
   decision: string
   output: string
   diff: ToolDiff | null
+  media?: MediaArtifact | null
+  duration_ms: number
+}
+
+/** Set by generate_image / generate_video so the chat can render the artefact inline. */
+export interface MediaArtifact {
+  kind: 'image' | 'video'
+  rel_path: string
+  mime: string
+  job_id: string
+  width: number
+  height: number
   duration_ms: number
 }
 
@@ -342,7 +432,12 @@ export const desktop = {
   },
 
   agent: {
-    send: (sessionId: string, prompt: string) => invokeHost<string>('agent_send', { sessionId, prompt }),
+    send: (sessionId: string, prompt: string, attachmentIds?: string[]) =>
+      invokeHost<string>('agent_send', {
+        sessionId,
+        prompt,
+        attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : null,
+      }),
     abort: (sessionId: string) => invokeHost<void>('agent_abort', { sessionId }),
     approve: (approvalId: string, approved: boolean, trustPrefix?: string) =>
       invokeHost<boolean>('agent_approve', { approvalId, approved, trustPrefix: trustPrefix ?? null }),
@@ -357,6 +452,41 @@ export const desktop = {
     save: (input: McpInput) => invokeHost<McpServer>('mcp_save', { input }),
     remove: (id: string) => invokeHost<void>('mcp_delete', { id }),
     test: (id: string) => invokeHost<McpTestReport>('mcp_test', { id }),
+  },
+
+  attachments: {
+    /** Save a pasted data URL or a picked file path; the header decides the type. */
+    save: (sessionId: string, dataBase64?: string, path?: string, name?: string) =>
+      invokeHost<Attachment>('attachment_save_image', {
+        sessionId,
+        dataBase64: dataBase64 ?? null,
+        path: path ?? null,
+        name: name ?? null,
+      }),
+    /** Data URL for a stored attachment or a workspace-relative generated file. */
+    dataUrl: (path: string, workspaceRoot?: string) =>
+      invokeHost<string>('attachment_read_data_url', {
+        path,
+        workspaceRoot: workspaceRoot ?? null,
+      }),
+    /** Same reader, named for the video surface. */
+    mediaDataUrl: (path: string, workspaceRoot?: string) =>
+      invokeHost<string>('media_read_data_url', {
+        path,
+        workspaceRoot: workspaceRoot ?? null,
+      }),
+  },
+
+  media: {
+    providers: () => invokeHost<MediaProvider[]>('media_provider_list'),
+    saveProvider: (input: MediaProviderInput) =>
+      invokeHost<MediaProvider>('media_provider_save', { input }),
+    removeProvider: (id: string) => invokeHost<void>('media_provider_delete', { id }),
+    testProvider: (id: string) => invokeHost<MediaTestReport>('media_provider_test', { id }),
+    jobs: (sessionId: string) => invokeHost<MediaJob[]>('media_job_list', { sessionId }),
+    cancel: (jobId: string) => invokeHost<boolean>('media_job_cancel', { jobId }),
+    generate: (sessionId: string, kind: 'image' | 'video', prompt: string) =>
+      invokeHost<MediaJob>('media_generate', { sessionId, kind, prompt, width: null, height: null }),
   },
 
   models: {

@@ -108,6 +108,9 @@ pub struct ChatRequest<'a> {
     pub temperature: f64,
     pub max_tokens: u32,
     pub abort: Arc<AtomicBool>,
+    /// True when this request carries `image_url` parts, so a 400 can be explained as a
+    /// missing vision encoder instead of a generic protocol failure.
+    pub has_images: bool,
 }
 
 fn client() -> reqwest::Client {
@@ -151,6 +154,9 @@ where
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
+        if let Some(message) = vision_error(status.as_u16(), request.has_images, request.model) {
+            return Err(format!("{message} ({})", text.chars().take(300).collect::<String>()));
+        }
         let text = text.chars().take(600).collect::<String>();
         return Err(format!("engine returned {status}: {text}"));
     }
@@ -313,6 +319,20 @@ pub async fn context_length(base_url: &str, api_key: &str, model: &str) -> usize
     }
 }
 
+/// A text-only chat template answers an `image_url` part with a protocol error, not with
+/// advice. Turn that into the sentence the user needs: the model has no vision encoder.
+pub fn vision_error(status: u16, has_images: bool, model: &str) -> Option<String> {
+    if !has_images || !matches!(status, 400 | 415 | 422) {
+        return None;
+    }
+    Some(format!(
+        "The model `{model}` rejected the image input (HTTP {status}). This endpoint is \
+         serving a text-only model: switch to a multimodal model (for example Qwen2.5-VL or \
+         a vision-capable gateway) or send the message without attachments. Native vision \
+         inside the Weft engine arrives in the next checkpoint."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +363,16 @@ mod tests {
         let out = acc.into_outcome();
         assert_eq!(out.tool_calls[0].id, "call_1");
         assert_eq!(out.tool_calls[0].arguments, "{}");
+    }
+
+    #[test]
+    fn a_vision_rejection_is_explained_not_echoed() {
+        let message = vision_error(400, true, "qwen2.5-7b-instruct").unwrap();
+        assert!(message.contains("text-only model"), "{message}");
+        assert!(message.contains("Qwen2.5-VL"), "{message}");
+        assert!(vision_error(422, true, "m").is_some());
+        // A plain text request keeps the raw engine error: nothing to explain.
+        assert!(vision_error(400, false, "m").is_none());
+        assert!(vision_error(500, true, "m").is_none());
     }
 }

@@ -8,6 +8,8 @@ use rusqlite::Connection;
 
 pub mod audit;
 pub mod mcp;
+pub mod media_jobs;
+pub mod media_providers;
 pub mod messages;
 pub mod profiles;
 pub mod settings;
@@ -15,7 +17,7 @@ pub mod sessions;
 pub mod snapshots;
 pub mod todos;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS profiles (
@@ -58,6 +60,9 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_calls_json   TEXT NOT NULL DEFAULT '[]',
     tool_call_id      TEXT NOT NULL DEFAULT '',
     stats_json        TEXT NOT NULL DEFAULT '{}',
+    -- Lightweight attachment metadata (id, kind, mime, rel_path, name, bytes, width,
+    -- height). The bytes live under the app data directory, never in SQLite.
+    attachments_json  TEXT NOT NULL DEFAULT '[]',
     created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
@@ -117,6 +122,46 @@ CREATE TABLE IF NOT EXISTS session_todos (
     todos_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
 );
+
+-- Media generation endpoints: independent of chat profiles, so a text-only LLM profile
+-- can still drive FLUX on another machine. The key never leaves Rust.
+CREATE TABLE IF NOT EXISTS media_providers (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    capability       TEXT NOT NULL DEFAULT 'image',
+    adapter          TEXT NOT NULL,
+    base_url         TEXT NOT NULL DEFAULT '',
+    api_key          TEXT NOT NULL DEFAULT '',
+    model            TEXT NOT NULL DEFAULT '',
+    workflow_json    TEXT NOT NULL DEFAULT '',
+    binary_path      TEXT NOT NULL DEFAULT '',
+    extra_json       TEXT NOT NULL DEFAULT '{}',
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    is_default_image INTEGER NOT NULL DEFAULT 0,
+    is_default_video INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+
+-- One row per generation. It outlives the turn so a cancelled or failed job still has a
+-- record, and so a restart can close rows that can never finish.
+CREATE TABLE IF NOT EXISTS media_jobs (
+    id              TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id         TEXT NOT NULL DEFAULT '',
+    provider_id     TEXT NOT NULL DEFAULT '',
+    kind            TEXT NOT NULL DEFAULT 'image',
+    prompt          TEXT NOT NULL DEFAULT '',
+    params_json     TEXT NOT NULL DEFAULT '{}',
+    status          TEXT NOT NULL DEFAULT 'queued',
+    progress        INTEGER NOT NULL DEFAULT 0,
+    output_rel_path TEXT NOT NULL DEFAULT '',
+    output_mime     TEXT NOT NULL DEFAULT '',
+    error           TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS media_jobs_session ON media_jobs(session_id, created_at DESC);
 "#;
 
 pub struct Db {
@@ -193,6 +238,15 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             conn.execute_batch(ddl)?;
         }
     }
+    // v5: multimodal metadata and the media tables. `CREATE TABLE IF NOT EXISTS` in
+    // SCHEMA already ran above, so only the message column needs an ALTER; the media
+    // tables exist for a legacy file by the time this point is reached.
+    let message_columns = columns(conn, "messages")?;
+    if !message_columns.iter().any(|column| column == "attachments_json") {
+        conn.execute_batch(
+            "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
     conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
     Ok(())
 }
@@ -225,174 +279,5 @@ pub fn bool_of(value: i64) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn schema_creation_is_idempotent_across_reopens() {
-        let path = std::env::temp_dir().join(format!("weft-db-{}.db", uuid::Uuid::new_v4().simple()));
-        {
-            let db = Db::open(&path).unwrap();
-            db.seed_default_profile().unwrap();
-        }
-        {
-            let db = Db::open(&path).unwrap();
-            let version: i64 = db
-                .with(|c| c.query_row("PRAGMA user_version", [], |row| row.get(0)))
-                .unwrap();
-            assert_eq!(version, SCHEMA_VERSION);
-            let tables: i64 = db
-                .with(|c| {
-                    c.query_row(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-                        [],
-                        |row| row.get(0),
-                    )
-                })
-                .unwrap();
-            assert_eq!(tables, 8, "profiles, sessions, messages, snapshots, audit, mcp_servers, session_todos, settings");
-            assert_eq!(profiles::list(&db).unwrap().len(), 1);
-            assert!(profiles::active(&db).unwrap().is_some());
-        }
-        let _ = std::fs::remove_file(&path);
-        for suffix in ["-wal", "-shm"] {
-            if let Some(sidecar) = sibling(&path, suffix) {
-                let _ = std::fs::remove_file(sidecar);
-            }
-        }
-    }
-
-    #[test]
-    fn migrates_a_v1_database_without_losing_rows() {
-        let path = std::env::temp_dir().join(format!("weft-db-v1-{}.db", uuid::Uuid::new_v4().simple()));
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                r#"
-CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
-  api_key TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, profile_id TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '',
-  params_json TEXT NOT NULL DEFAULT '{}', workspace_root TEXT NOT NULL DEFAULT '',
-  permission_mode TEXT NOT NULL DEFAULT 'ask', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT NOT NULL DEFAULT '',
-  seq INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '',
-  reasoning_content TEXT NOT NULL DEFAULT '', tool_calls_json TEXT NOT NULL DEFAULT '[]',
-  tool_call_id TEXT NOT NULL DEFAULT '', stats_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL);
-CREATE TABLE file_snapshots (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
-  rel_path TEXT NOT NULL, existed INTEGER NOT NULL, prev_content TEXT, created_at INTEGER NOT NULL);
-CREATE TABLE audit_logs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '',
-  turn_id TEXT NOT NULL DEFAULT '', tool_name TEXT NOT NULL, args_json TEXT NOT NULL DEFAULT '{}',
-  decision TEXT NOT NULL DEFAULT '', output_summary TEXT NOT NULL DEFAULT '',
-  duration_ms INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
-PRAGMA user_version=1;
-INSERT INTO profiles VALUES ('p1','legacy','http://127.0.0.1:8080','k',1,1,1);
-INSERT INTO sessions VALUES ('s1','legacy session','p1','m','','{}','/tmp/ws','ask',1,1);
-INSERT INTO file_snapshots VALUES ('f1','s1','t1','a.txt',1,'old',1);
-"#,
-            )
-            .unwrap();
-        }
-        let db = Db::open(&path).unwrap();
-        let version: i64 = db.with(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0))).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        let cols = db.with(|c| columns(c, "file_snapshots")).unwrap();
-        assert!(cols.iter().any(|c| c == "workspace_root"));
-        assert!(cols.iter().any(|c| c == "post_hash"));
-        assert!(cols.iter().any(|c| c == "reverted_at"));
-        let kept: (String, String) = db
-            .with(|c| {
-                c.query_row(
-                    "SELECT rel_path, prev_content FROM file_snapshots WHERE id='f1'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-            })
-            .unwrap();
-        assert_eq!(kept, ("a.txt".to_string(), "old".to_string()));
-        let count: i64 = db.with(|c| c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))).unwrap();
-        assert_eq!(count, 1);
-        // Re-opening must not try to add the columns twice.
-        drop(db);
-        Db::open(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        for suffix in ["-wal", "-shm"] {
-            if let Some(sidecar) = sibling(&path, suffix) {
-                let _ = std::fs::remove_file(sidecar);
-            }
-        }
-    }
-
-    #[test]
-    fn migrates_a_v2_database_and_adds_kind_default_model_and_mcp_tables() {
-        let path = std::env::temp_dir().join(format!("weft-db-v2-{}.db", uuid::Uuid::new_v4().simple()));
-        {
-            // A v2 file: profiles without `kind`, no MCP or todos tables.
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                r#"
-CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
-  api_key TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, profile_id TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '',
-  params_json TEXT NOT NULL DEFAULT '{}', workspace_root TEXT NOT NULL DEFAULT '',
-  permission_mode TEXT NOT NULL DEFAULT 'ask', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-CREATE TABLE file_snapshots (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
-  rel_path TEXT NOT NULL, workspace_root TEXT NOT NULL DEFAULT '',
-  existed INTEGER NOT NULL, prev_content TEXT, post_hash TEXT NOT NULL DEFAULT '',
-  reverted_at INTEGER, created_at INTEGER NOT NULL);
-PRAGMA user_version=2;
-INSERT INTO profiles VALUES ('p1','legacy','http://127.0.0.1:8080','k',1,1,1);
-INSERT INTO sessions VALUES ('s1','legacy session','p1','m','','{}','/tmp/ws','ask',1,1);
-"#,
-            )
-            .unwrap();
-        }
-        let db = Db::open(&path).unwrap();
-        let version: i64 = db.with(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0))).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        let cols = db.with(|c| columns(c, "profiles")).unwrap();
-        assert!(cols.iter().any(|c| c == "kind"), "{cols:?}");
-        assert!(cols.iter().any(|c| c == "default_model"), "{cols:?}");
-        let profile = profiles::get(&db, "p1").unwrap().expect("row kept");
-        assert_eq!(profile.name, "legacy");
-        assert!(matches!(profile.kind, crate::models::ProfileKind::Weft), "old rows default to weft");
-        assert_eq!(profile.default_model, "");
-        let tables: i64 = db
-            .with(|c| {
-                c.query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('mcp_servers','session_todos')",
-                    [],
-                    |r| r.get(0),
-                )
-            })
-            .unwrap();
-        assert_eq!(tables, 2);
-        // Opening twice must stay a no-op.
-        drop(db);
-        Db::open(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        for suffix in ["-wal", "-shm"] {
-            if let Some(sidecar) = sibling(&path, suffix) {
-                let _ = std::fs::remove_file(sidecar);
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn database_and_directory_are_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("weft-db-perm-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.db");
-        let db = Db::open(&path).unwrap();
-        db.seed_default_profile().unwrap();
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "mod_tests.rs"]
+mod tests;

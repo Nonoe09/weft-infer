@@ -114,6 +114,7 @@ impl Agent {
                     started.elapsed().as_millis() as u64,
                     &body,
                     None,
+                    None,
                     "ok",
                 );
             }
@@ -127,6 +128,7 @@ impl Agent {
                     &e,
                     started.elapsed().as_millis() as u64,
                     &format!("[mcp error] {e}"),
+                    None,
                     None,
                     "error",
                 );

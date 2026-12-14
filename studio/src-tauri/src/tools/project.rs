@@ -145,6 +145,7 @@ pub async fn project_context(ctx: &ToolCtx) -> ToolResult {
     Ok(ToolOutcome {
         output: text,
         diff: None,
+        media: None,
         summary: format!("project context: {}", stack.join(", ")),
     })
 }

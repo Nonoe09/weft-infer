@@ -5,15 +5,16 @@
 // dimmed and clicking it opens the folder picker: a silent "Ask" pill would suggest file
 // access that does not exist. The tool badge makes the active tool count explicit.
 
-import { FolderOpen, Layers, SlidersHorizontal, Wrench, X } from 'lucide-react'
+import { FolderOpen, ImagePlus, Layers, SlidersHorizontal, Wrench, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import { desktop, type PermissionMode } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
-import { bindWorkspace, desktopStore, setPermission, unbindWorkspace } from '../../stores/desktop'
+import { bindWorkspace, caps, desktopStore, setPermission, unbindWorkspace } from '../../stores/desktop'
 import { McpDialog } from './McpDialog'
+import { MediaDialog } from './MediaDialog'
 import { SessionParamsDialog } from './SessionParamsDialog'
 
 const MODES: { id: PermissionMode; label: string; hint: string }[] = [
@@ -33,6 +34,7 @@ export function WorkspaceBar() {
   const [paramsOpen, setParamsOpen] = useState(false)
   const [toolsOpen, setToolsOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
+  const [mediaOpen, setMediaOpen] = useState(false)
   const [tools, setTools] = useState<string[]>([])
   const bound = Boolean(session?.workspace_root)
   const mode = session?.permission_mode ?? 'ask'
@@ -145,6 +147,16 @@ export function WorkspaceBar() {
       >
         MCP
       </Button>
+      {caps.localMedia ? (
+        <Button
+          variant="ghost"
+          onClick={() => setMediaOpen(true)}
+          icon={<ImagePlus size={13} strokeWidth={1.5} />}
+          title="Image and video providers: OpenAI Images, ComfyUI, async video, local sd.cpp"
+        >
+          Media
+        </Button>
+      ) : null}
       <Button
         variant="ghost"
         onClick={() => setParamsOpen(true)}
@@ -165,6 +177,7 @@ export function WorkspaceBar() {
 
       <SessionParamsDialog open={paramsOpen} onClose={() => setParamsOpen(false)} />
       <McpDialog open={mcpOpen} onClose={() => setMcpOpen(false)} />
+      <MediaDialog open={mediaOpen} onClose={() => setMediaOpen(false)} />
 
       <Modal open={toolsOpen} title="Tools in this mode" onClose={() => setToolsOpen(false)} width={420}>
         {tools.length === 0 ? (

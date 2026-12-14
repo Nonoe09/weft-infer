@@ -195,6 +195,10 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: String,
     pub stats_json: String,
+    /// Images (and generated media) attached to this row. Metadata only; the bytes live
+    /// in the app-data attachment store or in the bound workspace.
+    #[serde(default)]
+    pub attachments: Vec<crate::attachments::Attachment>,
     pub created_at: i64,
 }
 

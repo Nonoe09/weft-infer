@@ -42,6 +42,12 @@ Operating rules:
 - Answer in the user's language, terse and concrete.
 - If the request needs a repository, say exactly what you would need and ask the user to bind a folder in the workspace bar.";
 
+/// Media generation writes a file and may cost money, so `ask` confirms it. Plan mode has
+/// no media tool at all; `auto_edit` runs it and the audit row records the call.
+pub fn needs_approval_media(mode: PermissionMode) -> bool {
+    matches!(mode, PermissionMode::Ask)
+}
+
 /// `auto_edit` auto-applies file writes (snapshotted) but still asks for shell commands.
 pub fn needs_approval(mode: PermissionMode, tool: &str) -> bool {
     match mode {
@@ -142,6 +148,13 @@ mod tests {
         assert!(needs_approval(PermissionMode::Ask, tools::RUN_SHELL));
         assert!(!needs_approval(PermissionMode::AutoEdit, tools::EDIT_FILE));
         assert!(needs_approval(PermissionMode::AutoEdit, tools::RUN_SHELL));
+    }
+
+    #[test]
+    fn media_asks_only_in_ask_mode() {
+        assert!(!needs_approval_media(PermissionMode::Plan));
+        assert!(needs_approval_media(PermissionMode::Ask));
+        assert!(!needs_approval_media(PermissionMode::AutoEdit));
     }
 
     #[test]

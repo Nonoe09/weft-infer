@@ -3,16 +3,20 @@
 
 pub mod agent;
 pub mod agent_mcp;
+pub mod agent_media;
 pub mod agent_policy;
+pub mod agent_sink;
 pub mod agent_tools;
 pub mod approval;
+pub mod attachments;
 pub mod catalog;
 pub mod commands;
+pub mod commands_agent;
 pub mod commands_mcp;
 pub mod commands_host;
+pub mod commands_media;
 pub mod commands_models;
-pub mod commands_sidecar;
-pub mod context;
+pub mod commands_sidecar;pub mod context;
 #[cfg(test)]
 mod contract_tests;
 pub mod advisor;
@@ -20,6 +24,7 @@ pub mod db;
 pub mod downloader;
 pub mod llm;
 pub mod mcp;
+pub mod media;
 pub mod models;
 pub mod pdf;
 pub mod proxy;
@@ -60,14 +65,27 @@ macro_rules! build_app {
                 let db = db::Db::open(&db_path)?;
                 db.seed_default_profile()?;
                 let mcp = mcp::McpManager::new();
+                let db = Arc::new(db);
+                let store = Arc::new(attachments::Store::new(&dir));
+                // The job engine emits on the same event bridge as the agent, so the UI
+                // needs no second listener topology.
+                let jobs = Arc::new(media::jobs::MediaJobs::new(
+                    db.clone(),
+                    store.clone(),
+                    Arc::new(agent::TauriSink(app.handle().clone())),
+                ));
+                // A generation cannot survive a restart: close those rows truthfully.
+                jobs.recover();
                 app.manage(AppState {
-                    db: Arc::new(db),
+                    db,
                     runtime: Arc::new(runtime::SessionRuntime::default()),
                     approvals: Arc::new(approval::Approvals::new()),
                     http: llm::http(),
                     mcp: Arc::new(mcp),
                     sidecar: Arc::new(sidecar::Sidecar::new()),
                     downloads: Arc::new(downloader::Downloader::new()),
+                    store,
+                    jobs,
                 });
                 if let Err(error) = tray::install(app.handle()) {
                     eprintln!("[tray] install failed: {error}");
@@ -93,17 +111,27 @@ macro_rules! build_app {
                 commands::session_delete,
                 commands::session_snapshots,
                 commands::session_turn_states,
-                commands::session_todos,
                 commands::audit_list,
                 commands::workspace_pick,
                 commands::workspace_summary,
-                commands::agent_send,
-                commands::agent_abort,
-                commands::agent_approve,
-                commands::agent_todos,
-                commands::agent_revert_turn,
-                commands::agent_pending_approvals,
-                commands::agent_regenerate,
+                commands_agent::agent_send,
+                commands_agent::agent_abort,
+                commands_agent::agent_approve,
+                commands_agent::agent_todos,
+                commands_agent::session_todos,
+                commands_agent::agent_revert_turn,
+                commands_agent::agent_pending_approvals,
+                commands_agent::agent_regenerate,
+                commands_media::attachment_save_image,
+                commands_media::attachment_read_data_url,
+                commands_media::media_read_data_url,
+                commands_media::media_provider_list,
+                commands_media::media_provider_save,
+                commands_media::media_provider_delete,
+                commands_media::media_provider_test,
+                commands_media::media_job_list,
+                commands_media::media_job_cancel,
+                commands_media::media_generate,
                 commands_mcp::mcp_list,
                 commands_mcp::mcp_save,
                 commands_mcp::mcp_delete,
@@ -137,6 +165,7 @@ pub fn run() {
             // Quitting must not leave an engine, a tool server or a download behind.
             if let tauri::RunEvent::Exit = event {
                 let state = app.state::<AppState>();
+                state.jobs.cancel_all();
                 state.downloads.shutdown();
                 commands_mcp::shutdown(&state);
                 state.sidecar.stop_now();

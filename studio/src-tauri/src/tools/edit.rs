@@ -205,6 +205,7 @@ pub fn edit_file(ctx: &ToolCtx, args: &Value) -> ToolResult {
             format!("edited {canonical_rel} (+{added}/-{removed})")
         },
         diff: Some(DiffPayload { path: canonical_rel, diff, added, removed }),
+        media: None,
     })
 }
 
@@ -246,6 +247,7 @@ pub fn write_file(ctx: &ToolCtx, args: &Value) -> ToolResult {
         output: format!("{verb} {canonical_rel} (+{added}/-{removed})\n{shown}"),
         summary: format!("{verb} {canonical_rel} (+{added}/-{removed})"),
         diff: Some(DiffPayload { path: canonical_rel, diff, added, removed }),
+        media: None,
     })
 }
 

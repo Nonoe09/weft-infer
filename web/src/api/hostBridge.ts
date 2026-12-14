@@ -16,8 +16,10 @@ export interface HostCapabilities {
   localWorkspace: boolean
   /** Audited, permission-gated shell execution. */
   localShell: boolean
-  /** External MCP clients arrive in checkpoint 4B. */
+  /** External MCP clients. */
   localMcp: boolean
+  /** Attachment sandbox and the media job queue (desktop only). */
+  localMedia: boolean
 }
 
 interface TauriEvent {
@@ -64,6 +66,7 @@ export function hostCapabilities(): HostCapabilities {
     localWorkspace: desktop,
     localShell: desktop,
     localMcp: desktop,
+    localMedia: desktop,
   }
 }
 

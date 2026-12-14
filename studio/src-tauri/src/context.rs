@@ -31,9 +31,19 @@ pub fn estimate_messages(messages: &[Message]) -> usize {
             estimate_tokens(&m.content)
                 + estimate_tokens(&m.reasoning_content)
                 + m.tool_calls.iter().map(|c| estimate_tokens(&c.arguments) + 8).sum::<usize>()
+                // A screenshot costs roughly a thousand tokens once encoded; ignoring it
+                // would let a long image thread overflow the window before compaction.
+                + m.attachments.iter().filter(|a| a.is_image()).count() * 1_100
                 + 6
         })
         .sum()
+}
+
+/// Does this conversation carry image input? Drives the vision-capability hint in `llm`.
+pub fn has_images(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .any(|m| m.attachments.iter().any(|a| a.is_image()))
 }
 
 /// 75% of the advertised window is the compaction trigger, leaving room for the reply.
@@ -43,6 +53,17 @@ pub fn needs_compaction(used: usize, context_length: usize) -> bool {
 
 /// OpenAI wire format, including assistant tool_calls and paired tool results.
 pub fn build_chat(messages: &[Message], system: &str) -> Vec<Value> {
+    build_chat_with(messages, system, &|_| None)
+}
+
+/// Same, but a user message carrying images becomes the standard multimodal array:
+/// `content: [{type:text}, {type:image_url, image_url:{url}}]`. A text-only message keeps
+/// a plain string, which is what every non-vision backend expects.
+pub fn build_chat_with(
+    messages: &[Message],
+    system: &str,
+    image_url: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     if !system.trim().is_empty() {
         out.push(json!({ "role": "system", "content": system }));
@@ -76,10 +97,33 @@ pub fn build_chat(messages: &[Message], system: &str) -> Vec<Value> {
                 "tool_call_id": m.tool_call_id,
                 "content": m.content,
             })),
-            _ => out.push(json!({ "role": "user", "content": m.content })),
+            _ => out.push(user_message(m, image_url)),
         }
     }
     out
+}
+
+fn user_message(
+    m: &Message,
+    image_url: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+) -> Value {
+    let images: Vec<String> = m
+        .attachments
+        .iter()
+        .filter(|a| a.is_image())
+        .filter_map(image_url)
+        .collect();
+    if images.is_empty() {
+        return json!({ "role": "user", "content": m.content });
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    if !m.content.trim().is_empty() {
+        parts.push(json!({ "type": "text", "text": m.content }));
+    }
+    for url in images {
+        parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+    }
+    json!({ "role": "user", "content": parts })
 }
 
 fn normalise_args(raw: &str) -> String {

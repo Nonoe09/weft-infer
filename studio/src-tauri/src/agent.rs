@@ -6,39 +6,21 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
 
 use crate::agent_policy::{build_system, max_steps, tuning};
+use crate::agent_sink::TurnReport;
 use crate::approval::Approvals;
+use crate::attachments::{Attachment, Store};
 use crate::context;
 use crate::db::{messages, profiles, sessions, Db};
 use crate::llm::{self, ChatRequest};
+use crate::media::jobs::MediaJobs;
 use crate::models::{Profile, Session, TodoItem};
 use crate::runtime::SessionRuntime;
 use crate::sandbox::Workspace;
 use crate::tools::{self, ToolCtx};
 
-#[derive(Debug)]
-struct TurnReport {
-    status: &'static str,
-    steps: usize,
-    compressed: bool,
-    error: String,
-}
-
-/// Anything that can deliver an event to the UI. Tauri wraps the app handle; tests use a
-/// channel, so the whole ReAct loop runs without a window.
-pub trait AgentSink: Send + Sync {
-    fn emit(&self, event: &str, payload: Value);
-}
-
-pub struct TauriSink(pub AppHandle);
-
-impl AgentSink for TauriSink {
-    fn emit(&self, event: &str, payload: Value) {
-        let _ = self.0.emit(event, payload);
-    }
-}
+pub use crate::agent_sink::{AgentSink, TauriSink};
 
 pub struct Agent {
     pub db: Arc<Db>,
@@ -47,6 +29,10 @@ pub struct Agent {
     pub sink: Arc<dyn AgentSink>,
     /// External MCP tools, available even in a session with no folder bound.
     pub mcp: Arc<crate::mcp::McpManager>,
+    /// Attachment sandbox: uploads in, data URLs out for the multimodal wire format.
+    pub store: Arc<Store>,
+    /// Media job engine. Tools and the manual dialog share one queue.
+    pub media: Arc<MediaJobs>,
 }
 
 impl Agent {
@@ -73,8 +59,14 @@ impl Agent {
         self.emit(json!({ "type": "todos", "session_id": session_id, "todos": todos }));
     }
 
-    pub async fn run(self, session_id: String, prompt: String, turn_id: String) {
-        let report = self.drive(&session_id, &prompt, &turn_id).await;
+    pub async fn run(
+        self,
+        session_id: String,
+        prompt: String,
+        turn_id: String,
+        attachments: Vec<Attachment>,
+    ) {
+        let report = self.drive(&session_id, &prompt, &turn_id, &attachments).await;
         let (status, steps, compressed, error) = match report {
             Ok(r) => (r.status, r.steps, r.compressed, r.error),
             Err(e) => ("error", 0, false, e),
@@ -111,7 +103,13 @@ impl Agent {
         value
     }
 
-    async fn drive(&self, session_id: &str, prompt: &str, turn_id: &str) -> Result<TurnReport, String> {
+    async fn drive(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        turn_id: &str,
+        attachments: &[Attachment],
+    ) -> Result<TurnReport, String> {
         let mut session = sessions::get(&self.db, session_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("session {session_id} not found"))?;
@@ -158,8 +156,19 @@ impl Agent {
         let abort = self.runtime.begin(session_id);
         self.emit(json!({ "type": "turn_start", "session_id": session_id, "turn_id": turn_id }));
 
-        messages::insert(&self.db, session_id, turn_id, "user", prompt, "", &[], "", "{}")
-            .map_err(|e| e.to_string())?;
+        messages::insert_with(
+            &self.db,
+            session_id,
+            turn_id,
+            "user",
+            prompt,
+            "",
+            &[],
+            "",
+            "{}",
+            attachments,
+        )
+        .map_err(|e| e.to_string())?;
 
         let context_len = self.context_window(&profile, &session.model).await;
         let mut system = build_system(&session, &profile, context_len);
@@ -218,6 +227,15 @@ impl Agent {
         } else {
             Vec::new()
         };
+        // Media tools are injected only when a capable default provider is configured; a
+        // plan-mode turn never sees them, so the model cannot even try.
+        let (media_schemas, media_names) =
+            crate::agent_media::specs(&self.db, session.permission_mode);
+        if !media_names.is_empty() {
+            tool_schemas.extend(media_schemas);
+            tool_names.extend(media_names);
+            system.push_str(crate::agent_media::PROMPT_NOTE);
+        }
         let mcp_catalog = self.mcp.catalog(&self.db, session.permission_mode).await;
         if !mcp_catalog.errors.is_empty() {
             for error in &mcp_catalog.errors {
@@ -250,7 +268,15 @@ impl Agent {
             }
 
             let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
-            let wire = context::build_chat(&live, &system);
+            // Images are resolved lazily: a text-only thread pays nothing, and a broken
+            // attachment file degrades to a text-only request instead of failing the turn.
+            let workspace_root = session.workspace_root.clone();
+            let store = self.store.clone();
+            let load_image = move |attachment: &Attachment| {
+                attachment.data_url(&store, &workspace_root).ok()
+            };
+            let wire = context::build_chat_with(&live, &system, &load_image);
+            let has_images = context::has_images(&live);
             // Leave room for the reply: a 75% history plus 4K output cannot fit an 8K model.
             let used = context::estimate_messages(&live) + context::estimate_tokens(&system);
             let budget = context_len.saturating_sub(used).saturating_sub(512);
@@ -270,6 +296,7 @@ impl Agent {
                 temperature,
                 max_tokens,
                 abort: abort.clone(),
+                has_images,
             };
             let mut outcome = match llm::stream_chat(request, &mut on_delta).await {
                 Ok(outcome) => outcome,

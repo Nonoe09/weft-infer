@@ -16,6 +16,7 @@ import { Topbar } from './features/shell/Topbar'
 import { useStore } from './stores/createStore'
 import { attachAgent, useAgent } from './stores/agent'
 import { bootDesktop, caps } from './stores/desktop'
+import { attachMedia, refreshProviders } from './stores/media'
 import { refreshAll } from './stores/catalog'
 import { bootstrapAuth } from './stores/auth'
 import { startTelemetry } from './stores/telemetry'
@@ -31,7 +32,11 @@ export function App() {
 
   useEffect(() => {
     if (!caps.isDesktop) return
-    void bootDesktop().then(() => attachAgent())
+    void bootDesktop().then(async () => {
+      await attachAgent()
+      await attachMedia()
+      await refreshProviders()
+    })
   }, [])
 
   useEffect(() => {

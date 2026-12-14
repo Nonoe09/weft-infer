@@ -202,6 +202,7 @@ pub fn todo_write(ctx: &ToolCtx, args: &Value) -> ToolResult {
     Ok(ToolOutcome {
         output: format!("todo board updated: {done}/{} complete, current: {current}", items.len()),
         diff: None,
+        media: None,
         summary: format!("{done}/{} todos complete", items.len()),
     })
 }

@@ -1,11 +1,12 @@
 // The agent's tool calls as a compact, expandable stream. edit_file/write_file show the
 // unified diff inline; everything else shows its truncated output.
 
-import { ChevronRight, FilePen, FolderTree, Search, Terminal, Wrench } from 'lucide-react'
+import { ChevronRight, FilePen, FolderTree, ImageIcon, Search, Terminal, Video, Wrench } from 'lucide-react'
 import { useState } from 'react'
 
 import type { ToolView } from '../../api/desktop'
 import { Badge, type BadgeProps } from '../../components/controls'
+import { MediaArtifactCard } from '../desktop/MediaArtifacts'
 import { DiffView } from './DiffView'
 
 function icon(name: string) {
@@ -13,6 +14,8 @@ function icon(name: string) {
   if (name === 'edit_file' || name === 'write_file') return <FilePen size={12} strokeWidth={1.5} />
   if (name === 'search_files') return <Search size={12} strokeWidth={1.5} />
   if (name === 'list_dir' || name === 'project_context') return <FolderTree size={12} strokeWidth={1.5} />
+  if (name === 'generate_image') return <ImageIcon size={12} strokeWidth={1.5} />
+  if (name === 'generate_video') return <Video size={12} strokeWidth={1.5} />
   return <Wrench size={12} strokeWidth={1.5} />
 }
 
@@ -34,6 +37,7 @@ function decisionLabel(decision: string): string {
 function ToolCard({ tool }: { tool: ToolView }) {
   const [open, setOpen] = useState(Boolean(tool.diff) || tool.status !== 'ok')
   const hasBody = Boolean(tool.diff) || tool.output.trim().length > 0
+  const media = tool.media ?? null
   return (
     <div className="min-w-0 overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
       <button
@@ -66,6 +70,11 @@ function ToolCard({ tool }: { tool: ToolView }) {
               {tool.output}
             </pre>
           ) : null}
+        </div>
+      ) : null}
+      {media ? (
+        <div className="border-t border-[var(--border-subtle)] px-2 py-1.5">
+          <MediaArtifactCard artifact={media} />
         </div>
       ) : null}
     </div>

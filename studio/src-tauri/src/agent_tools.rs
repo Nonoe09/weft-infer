@@ -83,6 +83,13 @@ impl Agent {
             return;
         }
 
+        // Media tools are independent of the workspace: a pure-chat session can generate a
+        // picture, and the job engine owns its own output sandbox.
+        if crate::media::is_tool(&call.name) {
+            self.execute_media(call, &args, mode, session_id, turn_id, started).await;
+            return;
+        }
+
         // Pure chat has no workspace: refuse a model-emitted local call instead of
         // inventing one. MCP calls were handled above and do not need a folder.
         let Some(ctx) = ctx else {
@@ -212,6 +219,7 @@ impl Agent {
                     duration,
                     &text,
                     diff,
+                    outcome.media,
                     "ok",
                 );
             }
@@ -225,6 +233,7 @@ impl Agent {
                     &e,
                     duration,
                     &format!("[tool error] {e}"),
+                    None,
                     None,
                     "error",
                 );
@@ -244,6 +253,7 @@ impl Agent {
         duration: u64,
         output: &str,
         diff: Option<Value>,
+        media: Option<Value>,
         status: &str,
     ) {
         let args_summary = tools::args_summary(&call.name, args);
@@ -298,6 +308,7 @@ impl Agent {
                 "decision": decision,
                 "output": final_output,
                 "diff": diff,
+                "media": media,
                 "duration_ms": duration,
             }
         }));
@@ -326,6 +337,7 @@ impl Agent {
             duration,
             &message,
             diff,
+            None,
             status,
         );
     }

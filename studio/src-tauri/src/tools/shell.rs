@@ -57,5 +57,6 @@ pub async fn run_shell(ctx: &ToolCtx, args: &Value) -> ToolResult {
         summary: format!("`{command}` exited {}", outcome.exit_code),
         output: out,
         diff: None,
+        media: None,
     })
 }
