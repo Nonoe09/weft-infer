@@ -2,6 +2,7 @@ import { useState } from 'react'
 
 import type { LocalModel } from '../../api/types'
 import { Button, Field, Select, TextInput } from '../../components/controls'
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { loadModel } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
@@ -22,6 +23,7 @@ const CONTEXTS: Array<{ label: string; value: string }> = [
  */
 export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () => void }) {
   const telemetry = useStore(telemetryStore)
+  const { t } = useI18n()
   const [budget, setBudget] = useState('')
   const [concurrency, setConcurrency] = useState('4')
   const [context, setContext] = useState('auto')
@@ -48,7 +50,7 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
 
   return (
     <div
-      className="grid grid-cols-1 gap-2 border-t border-[var(--border-subtle)] px-2 py-2 md:grid-cols-4"
+      className="loom-field-grid rounded-[var(--radius-md)] bg-[var(--bg-wash)] p-3"
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
           event.stopPropagation()
@@ -59,7 +61,7 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
         }
       }}
     >
-      <Field label="vram_budget" hint="MiB, blank = auto">
+      <Field label={t('VRAM budget')} hint={t('MiB, blank = auto')}>
         <TextInput
           autoFocus
           inputMode="numeric"
@@ -68,46 +70,43 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
           onChange={(event) => setBudget(event.target.value.replace(/[^0-9]/g, ''))}
         />
       </Field>
-      <Field label="context" hint={context === 'auto' ? 'from VRAM budget' : 'explicit window'}>
+      <Field label={t('context')} hint={context === 'auto' ? t('from VRAM budget') : t('explicit window')}>
         <Select value={context} onChange={(event) => setContext(event.target.value)}>
           {CONTEXTS.map((c) => (
             <option key={c.value} value={c.value}>
-              {c.label}
+              {c.value === 'auto' ? t('Auto') : c.label}
             </option>
           ))}
         </Select>
       </Field>
-      <Field label="max_concurrency">
+      <Field label={t('max_concurrency')}>
         <TextInput
           inputMode="numeric"
           value={concurrency}
           onChange={(event) => setConcurrency(event.target.value.replace(/[^0-9]/g, ''))}
         />
       </Field>
-      <Field
-        label="tiered KV"
-        hint={tiered ? 'Disables Radix prefix cache' : 'VRAM only'}
-      >
-        <label className="flex h-7 items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+      <Field label={t('tiered KV')} hint={tiered ? t('Disables Radix prefix cache') : t('VRAM only')}>
+        <label className="flex h-8 min-w-0 items-center gap-2 text-[11px] text-[var(--text-secondary)]">
           <input
             type="checkbox"
             checked={tiered}
             onChange={(event) => setTiered(event.target.checked)}
-            className="h-3 w-3 accent-[var(--chart-1)]"
+            className="h-3.5 w-3.5 accent-[var(--chart-1)]"
           />
-          RAM / SSD spill
+          <span className="truncate">{t('RAM / SSD spill')}</span>
         </label>
       </Field>
       {tiered ? (
         <>
-          <Field label="tier0 blocks" hint="blank = auto quarter">
+          <Field label={t('tier0 blocks')} hint={t('blank = auto quarter')}>
             <TextInput
               inputMode="numeric"
               value={tier0}
               onChange={(event) => setTier0(event.target.value.replace(/[^0-9]/g, ''))}
             />
           </Field>
-          <Field label="ram budget" hint="MiB">
+          <Field label={t('ram budget')} hint="MiB">
             <TextInput
               inputMode="numeric"
               value={ramBudget}
@@ -116,21 +115,21 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
           </Field>
         </>
       ) : null}
-      <Field label="kv_sparse_offload">
+      <Field label={t('kv_sparse_offload')}>
         <Select value={sparse} onChange={(event) => setSparse(event.target.value)}>
-          <option value="off">off</option>
-          <option value="auto">auto</option>
+          <option value="off">{t('off')}</option>
+          <option value="auto">{t('auto')}</option>
           <option value="topk">topk</option>
         </Select>
       </Field>
-      <div className="flex items-end">
+      <div className="flex min-w-0 items-end">
         <Button
           variant="primary"
           className="w-full"
-          aria-label={`Load ${model.id}`}
+          aria-label={t('Load {id}', { id: model.id })}
           onClick={submit}
         >
-          Load model
+          {t('Load model')}
         </Button>
       </div>
     </div>

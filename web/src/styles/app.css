@@ -70,7 +70,8 @@
   }
   .panel {
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    border: 0;
+    box-shadow: var(--shadow-card);
   }
   .hairline {
     border-color: var(--border-subtle);
@@ -332,6 +333,18 @@
   min-height: 0;
   flex: 1;
   flex-direction: column;
+  overflow-y: auto;
+  container-type: inline-size;
+  container-name: loom;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.loom-main::-webkit-scrollbar {
+  width: 8px;
+}
+.loom-main::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 99px;
 }
 .loom-scroll {
   overflow-y: auto;
@@ -571,7 +584,7 @@
 }
 .loom-session.active {
   background: color-mix(in srgb, var(--bg-surface) 82%, transparent);
-  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  box-shadow: none;
 }
 .loom-session-title {
   display: block;
@@ -620,9 +633,9 @@
   color: var(--text-primary);
 }
 .loom-nav-item.active {
-  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
-  color: var(--text-primary);
-  box-shadow: inset 2px 0 0 var(--accent);
+  background: var(--accent-wash);
+  color: var(--accent);
+  box-shadow: none;
 }
 .loom-sidebar-foot {
   flex: none;
@@ -876,7 +889,7 @@
 
 /* Form surfaces across every view */
 .panel {
-  border: 1px solid var(--border-subtle);
+  border: 0;
   background: var(--bg-surface);
   box-shadow: var(--shadow-card);
 }
@@ -908,6 +921,302 @@ select {
 .md blockquote {
   border-left-color: var(--accent);
   color: var(--text-secondary);
+}
+
+/* Fluid Loom surfaces: secondary views inherit the same warm, layered material. */
+.loom-surface {
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+.loom-page {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  gap: clamp(14px, 1.8vw, 22px);
+  padding: clamp(16px, 2.5vw, 28px);
+}
+.loom-page-head {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.loom-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: clamp(10px, 1.2vw, 16px);
+}
+.loom-kpi {
+  display: flex;
+  min-width: 0;
+  min-height: 88px;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  padding: clamp(12px, 1.4vw, 17px);
+}
+.loom-kpi-label {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.loom-kpi-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: clamp(15px, 1.4vw, 20px);
+  line-height: 1.15;
+  color: var(--text-primary);
+}
+.loom-kpi-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+.loom-models-cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 370px);
+  gap: clamp(14px, 2vw, 22px);
+  align-items: start;
+}
+.loom-picks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+}
+.loom-tri-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: clamp(10px, 1.2vw, 16px);
+}
+.loom-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 10px 12px;
+}
+.loom-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 8px;
+}
+.loom-catalog-row {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  transition: background var(--dur-fast) var(--ease);
+}
+.loom-catalog-row:hover {
+  background: var(--bg-hover);
+}
+.loom-catalog-main {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.loom-catalog-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.loom-cmd {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-wash);
+  padding: 4px 6px 4px 9px;
+}
+.loom-cmd code {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+.loom-table-wrap {
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  overscroll-behavior-x: contain;
+}
+.loom-table {
+  width: 100%;
+  min-width: 0;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 12px;
+}
+.loom-table th {
+  padding: 6px 8px;
+  border: 0;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+  white-space: nowrap;
+  text-transform: none;
+  color: var(--text-tertiary);
+}
+.loom-table td {
+  padding: 8px;
+  border-top: 1px solid var(--hairline);
+  vertical-align: middle;
+}
+.loom-table tbody tr {
+  transition: background var(--dur-fast) var(--ease);
+}
+.loom-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+.loom-table .loom-col-grow {
+  width: 100%;
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.loom-table .loom-col-nowrap {
+  white-space: nowrap;
+}
+.loom-table .loom-col-actions {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+}
+.loom-newbtn {
+  background: var(--accent);
+  color: var(--text-inverse);
+}
+.loom-newbtn:hover {
+  background: var(--accent);
+  color: var(--text-inverse);
+  opacity: 0.88;
+}
+.loom-badge-soft {
+  border: 0;
+  border-radius: 999px;
+  background: var(--bg-wash);
+}
+.loom-soft-note {
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-tertiary);
+}
+.loom-stage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.loom-cluster-cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(12px, 1.8vw, 20px);
+  align-items: start;
+}
+@container loom (min-width: 760px) {
+  .loom-stage-row {
+    grid-template-columns: minmax(0, 1fr) minmax(150px, 0.42fr) minmax(0, 1fr);
+    align-items: stretch;
+  }
+}
+@container loom (min-width: 1040px) {
+  .loom-cluster-cols {
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.85fr);
+  }
+}
+@container loom (max-width: 1040px) {
+  .loom-models-cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container loom (max-width: 960px) {
+  .loom-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container loom (max-width: 620px) {
+  .loom-rtable thead {
+    display: none;
+  }
+  .loom-rtable,
+  .loom-rtable tbody {
+    display: block;
+    width: 100%;
+  }
+  .loom-rtable tr.loom-rrow {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto auto;
+    align-items: center;
+    gap: 3px 8px;
+    padding: 10px 2px;
+    border-top: 1px solid var(--hairline);
+  }
+  .loom-rtable tr.loom-rrow td {
+    display: block;
+    width: auto;
+    max-width: none;
+    padding: 0;
+    border: 0;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+  .loom-rtable tr.loom-rrow td:nth-child(1) {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .loom-rtable tr.loom-rrow td:nth-child(2) {
+    grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .loom-rtable tr.loom-rrow td:nth-child(3) { grid-column: 2; grid-row: 2; text-align: right; }
+  .loom-rtable tr.loom-rrow td:nth-child(4) { grid-column: 3; grid-row: 2; text-align: right; }
+  .loom-rtable tr.loom-rrow td:nth-child(5) { grid-column: 4; grid-row: 2; text-align: right; }
+  .loom-rtable tr.loom-rrow td:nth-child(6) { grid-column: 1; grid-row: 3; }
+  .loom-rtable tr.loom-rrow td:nth-child(7) {
+    grid-column: 2 / -1;
+    grid-row: 3;
+    justify-self: end;
+    text-align: right;
+  }
+  .loom-rtable tr.loom-rexpand td {
+    display: block;
+    padding: 0 0 10px;
+    border: 0;
+  }
+}
+@container loom (max-width: 520px) {
+  .loom-kpi-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 1023px) {

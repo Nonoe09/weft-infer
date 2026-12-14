@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 
 import { Badge, Button } from '../../components/controls'
 import { ErrorBanner, Skeleton } from '../../components/feedback'
+import { useI18n } from '../../i18n'
 import { fmtRelative } from '../../lib/format'
 import { clusterStore, refreshCluster } from '../../stores/cluster'
 import { useStore } from '../../stores/createStore'
@@ -18,6 +19,7 @@ import { PairingForm } from './PairingForm'
  */
 export function ClusterView() {
   const { data, error, lastAt } = useStore(clusterStore)
+  const { t } = useI18n()
   const [refreshing, setRefreshing] = useState(false)
 
   useEffect(() => {
@@ -31,14 +33,16 @@ export function ClusterView() {
   }
 
   return (
-    <div className="scroll-y h-full p-3 sm:p-4">
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-tertiary)]">
-            Cluster mesh
-          </h2>
+    <div className="loom-page" data-view="cluster">
+      <div className="loom-page-head">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h1 className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+            {t('Cluster mesh')}
+          </h1>
           {data ? (
-            <Badge tone={data.mode === 'degraded_local' ? 'approx' : 'neutral'}>{data.mode}</Badge>
+            <Badge tone={data.mode === 'degraded_local' ? 'approx' : 'neutral'}>
+              {t(data.mode)}
+            </Badge>
           ) : null}
         </div>
         <Button
@@ -47,14 +51,14 @@ export function ClusterView() {
           onClick={() => void refresh()}
           icon={<RefreshCw size={12} strokeWidth={1.5} className={refreshing ? 'animate-spin' : ''} />}
         >
-          Refresh
+          {t('Refresh')}
         </Button>
       </div>
 
       {error ? <ErrorBanner message={error} onRetry={() => void refresh()} /> : null}
 
       {!data && !error ? (
-        <div className="flex flex-col gap-2">
+        <div className="flex min-w-0 flex-col gap-2">
           <Skeleton className="h-8 w-[220px]" />
           <Skeleton className="h-[180px] w-full" />
           <Skeleton className="h-[120px] w-full" />
@@ -62,22 +66,26 @@ export function ClusterView() {
       ) : null}
 
       {data && data.mode === 'single_node' ? <PairingForm cluster={data} /> : null}
-
       {data && data.mode === 'hetero_pp_active' ? <ClusterTopology cluster={data} /> : null}
-
       {data && data.mode === 'degraded_local' ? (
-        <div className="flex flex-col gap-3">
+        <div className="flex min-w-0 flex-col gap-3">
           <DegradedBanner cluster={data} />
           <ClusterTopology cluster={data} />
         </div>
       ) : null}
 
       {data ? (
-        <p className="mt-3 flex items-center gap-1.5 text-[10px] text-[var(--text-tertiary)]">
-          <Network size={11} strokeWidth={1.5} />
-          <span className="tnum">loading_stage {data.loading_stage || '—'}</span>
+        <p className="loom-soft-note flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+          <Network size={11} strokeWidth={1.5} className="flex-none" />
+          <span className="tnum">
+            {t('loading_stage')} {data.loading_stage || '—'}
+          </span>
           <span>·</span>
-          <span>{lastAt > 0 ? `updated ${fmtRelative(lastAt)}` : 'waiting for first sample'}</span>
+          <span className="min-w-0 truncate">
+            {lastAt > 0
+              ? t('updated {time}', { time: fmtRelative(lastAt) })
+              : t('waiting for first sample')}
+          </span>
         </p>
       ) : null}
     </div>

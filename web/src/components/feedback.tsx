@@ -3,6 +3,7 @@ import { useEffect, type ReactNode } from 'react'
 
 import { ui, uiStore } from '../stores/ui'
 import { useStore } from '../stores/createStore'
+import { useI18n } from '../i18n'
 
 export function EmptyState({
   title,
@@ -16,7 +17,7 @@ export function EmptyState({
   icon?: ReactNode
 }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-2 rounded-[var(--radius-md)] border border-dashed border-[var(--border-subtle)] px-6 py-10 text-center">
+    <div className="flex flex-col items-center justify-center gap-2 rounded-[var(--radius-md)] bg-[var(--bg-wash)] px-6 py-10 text-center">
       {icon ? <div className="text-[var(--text-tertiary)]">{icon}</div> : null}
       <p className="text-[13px] font-medium text-[var(--text-primary)]">{title}</p>
       <p className="max-w-[420px] text-[12px] leading-relaxed text-[var(--text-secondary)]">{body}</p>
@@ -32,9 +33,10 @@ export function ErrorBanner({
   message: string
   onRetry?: () => void
 }) {
+  const { t } = useI18n()
   if (!message) return null
   return (
-    <div className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--error)] bg-[color-mix(in_srgb,var(--error)_10%,transparent)] px-3 py-2">
+    <div className="flex items-start gap-2 rounded-[var(--radius-sm)] bg-[var(--badge-error-bg)] px-3 py-2">
       <span className="mt-[3px] h-1.5 w-1.5 flex-none rounded-full bg-[var(--error)]" />
       <p className="flex-1 text-[12px] leading-relaxed text-[var(--text-primary)]">{message}</p>
       {onRetry ? (
@@ -43,7 +45,7 @@ export function ErrorBanner({
           onClick={onRetry}
           className="text-[11px] font-medium text-[var(--text-secondary)] underline underline-offset-2 hover:text-[var(--text-primary)]"
         >
-          retry
+          {t('retry')}
         </button>
       ) : null}
     </div>

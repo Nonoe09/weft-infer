@@ -71,7 +71,7 @@ export function DocChip({ item, onRemove }: { item: Attachment; onRemove?: (id: 
           <FileText size={12} strokeWidth={1.7} className="flex-none text-[var(--accent)]" />
           <span className="flex min-w-0 flex-col">
             <span className="max-w-[190px] truncate text-[11px] text-[var(--text-primary)]">{item.name}</span>
-            <span className="tnum text-[9px] text-[var(--text-tertiary)]">{meta}</span>
+            <span className="tnum text-[10px] text-[var(--text-tertiary)]">{meta}</span>
           </span>
         </button>
         {onRemove ? (

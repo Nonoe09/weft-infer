@@ -3,6 +3,7 @@ import { useState } from 'react'
 
 import type { ClusterInfo } from '../../api/types'
 import { Badge, Button } from '../../components/controls'
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { clusterStore, connectCluster, disconnectCluster } from '../../stores/cluster'
 import { fmtNum } from '../../lib/format'
@@ -13,6 +14,7 @@ import { fmtNum } from '../../lib/format'
  */
 export function DegradedBanner({ cluster }: { cluster: ClusterInfo }) {
   const lastPair = useStore(clusterStore).lastPair
+  const { t } = useI18n()
   const [busy, setBusy] = useState(false)
   const peer = cluster.peer_node
 
@@ -30,20 +32,21 @@ export function DegradedBanner({ cluster }: { cluster: ClusterInfo }) {
   }
 
   return (
-    <div className="rounded-[var(--radius-md)] border border-[var(--approx)] bg-[color-mix(in_srgb,var(--approx)_10%,transparent)] p-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 items-start gap-2">
+    <div className="min-w-0 rounded-[var(--radius-md)] bg-[var(--amber-wash)] p-3 sm:p-4">
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-start gap-2">
           <AlertTriangle size={14} strokeWidth={1.5} className="mt-[2px] flex-none text-[var(--approx)]" />
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="approx" className="normal-case">Degraded Local · Epoch {cluster.session_epoch}</Badge>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Badge tone="approx">
+                {t('Degraded Local · Epoch {n}', { n: cluster.session_epoch })}
+              </Badge>
               <span className="text-[12px] text-[var(--text-primary)]">
-                The tail stage stopped; this node is completing the turn locally.
+                {t('The tail stage stopped; this node is completing the turn locally.')}
               </span>
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              The open SSE stream was not broken — the head replayed its committed transcript
-              after bumping session_epoch.
+              {t('The open SSE stream was not broken — the head replayed its committed transcript after bumping session_epoch.')}
             </p>
           </div>
         </div>
@@ -52,32 +55,32 @@ export function DegradedBanner({ cluster }: { cluster: ClusterInfo }) {
             variant="primary"
             disabled={busy || !lastPair}
             onClick={() => void reconnect()}
-            title={lastPair ? 'Replay the saved pairing' : 'No saved pairing with a psk'}
+            title={lastPair ? t('Replay the saved pairing') : t('No saved pairing with a psk')}
           >
-            Reconnect
+            {t('Reconnect')}
           </Button>
           <Button variant="danger" disabled={busy} onClick={() => void drop()}>
-            Disconnect / Unload
+            {t('Disconnect / Unload')}
           </Button>
         </div>
       </div>
 
-      <div className="tnum mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)] md:grid-cols-4">
-        <span>
-          <span className="text-[var(--text-tertiary)]">last_fault </span>
-          {cluster.recovery.last_fault || 'none'}
+      <div className="tnum mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)] md:grid-cols-4">
+        <span className="min-w-0 truncate">
+          <span className="text-[var(--text-tertiary)]">{t('last_fault')} </span>
+          {cluster.recovery.last_fault || t('none')}
         </span>
-        <span>
-          <span className="text-[var(--text-tertiary)]">recovery_ms </span>
+        <span className="min-w-0 truncate">
+          <span className="text-[var(--text-tertiary)]">{t('recovery_ms')} </span>
           {fmtNum(cluster.recovery.recovery_ms, 1)}
         </span>
-        <span>
-          <span className="text-[var(--text-tertiary)]">replayed_tokens </span>
+        <span className="min-w-0 truncate">
+          <span className="text-[var(--text-tertiary)]">{t('replayed_tokens')} </span>
           {cluster.recovery.replayed_tokens}
         </span>
-        <span>
-          <span className="text-[var(--text-tertiary)]">peer </span>
-          {peer ? `${peer.host}:${peer.port}` : 'gone'}
+        <span className="min-w-0 truncate">
+          <span className="text-[var(--text-tertiary)]">{t('peer')} </span>
+          {peer ? `${peer.host}:${peer.port}` : t('gone')}
         </span>
       </div>
     </div>

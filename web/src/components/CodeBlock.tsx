@@ -2,6 +2,7 @@ import { Check, Copy, ExternalLink } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 
 import { ui } from '../stores/ui'
+import { useI18n } from '../i18n'
 import { highlight } from '../lib/highlight'
 
 /** `navigator.clipboard` needs a secure context; the console is often served over LAN HTTP. */
@@ -20,6 +21,7 @@ function legacyCopy(text: string): boolean {
 }
 
 export function CopyButton({ text, label }: { text: string; label?: string }) {
+  const { t } = useI18n()
   const [copied, setCopied] = useState(false)
   const copy = async (): Promise<void> => {
     try {
@@ -38,12 +40,12 @@ export function CopyButton({ text, label }: { text: string; label?: string }) {
     <button
       type="button"
       onClick={() => void copy()}
-      className="inline-flex h-6 items-center gap-1 rounded-[4px] px-1.5 text-[10px] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-      title={copied ? 'Copied' : 'Copy code'}
-      aria-label={label ?? (copied ? 'Copied' : 'Copy code')}
+      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-[10px] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      title={copied ? t('Copied') : t('Copy code')}
+      aria-label={label ?? (copied ? t('Copied') : t('Copy code'))}
     >
       {copied ? <Check size={11} strokeWidth={1.5} /> : <Copy size={11} strokeWidth={1.5} />}
-      {label ?? (copied ? 'copied' : 'copy')}
+      {label ?? (copied ? t('Copied') : t('Copy'))}
     </button>
   )
 }
@@ -61,9 +63,9 @@ export function CodeBlock({
 }) {
   const canPreview = previewable && (language === 'html' || language === 'svg')
   return (
-    <div className="my-2 max-w-full min-w-0 overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
-      <div className="flex h-7 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2">
-        <span className="truncate text-[10px] tracking-[0.06em] uppercase text-[var(--text-tertiary)]">
+    <div className="my-2 max-w-full min-w-0 rounded-[var(--radius-md)] bg-[var(--bg-wash)]">
+      <div className="flex h-8 items-center justify-between gap-2 px-3">
+        <span className="truncate text-[10px] tracking-[0.04em] text-[var(--text-tertiary)]">
           {language || 'text'}
         </span>
         <span className="flex flex-none items-center gap-1">
@@ -73,7 +75,7 @@ export function CodeBlock({
               onClick={() => ui.openPreview({ language, source: code })}
               title="Open in the preview drawer"
               aria-label="Preview rendered output"
-              className="inline-flex h-6 items-center gap-1 rounded-[4px] px-1.5 text-[10px] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-[10px] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <ExternalLink size={11} strokeWidth={1.5} />
               preview
@@ -82,7 +84,7 @@ export function CodeBlock({
           <CopyButton text={code} />
         </span>
       </div>
-      <pre className="scroll-y max-h-[420px] overflow-x-auto p-3 text-[12px] leading-[1.65]">
+      <pre className="scroll-y max-h-[420px] overflow-x-auto rounded-b-[var(--radius-md)] bg-[var(--bg-canvas)] p-3 text-[12px] leading-[1.65]">
         <code
           className="font-mono"
           dangerouslySetInnerHTML={{ __html: highlight(code, language) }}

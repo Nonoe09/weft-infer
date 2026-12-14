@@ -4,51 +4,59 @@ import { useMemo, useState } from 'react'
 import type { AdvisorPick } from '../../api/types'
 import { Badge, Button, Card, SectionTitle, Select } from '../../components/controls'
 import { CopyButton } from '../../components/CodeBlock'
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { catalogStore, loadModel } from '../../stores/catalog'
 import { fmtBytes, fmtInt, fmtNum } from '../../lib/format'
 
-const PICK_LABELS: Record<string, { label: string; icon: typeof Gauge }> = {
-  fastest: { label: 'Fastest', icon: Gauge },
-  most_capable: { label: 'Strongest', icon: Sparkles },
-  longest_context: { label: 'Longest context', icon: Layers },
-}
+const PICK_LABELS = {
+  fastest: { key: 'Fastest', icon: Gauge },
+  most_capable: { key: 'Strongest', icon: Sparkles },
+  longest_context: { key: 'Longest context', icon: Layers },
+} as const
+
+const MODE_KEYS = {
+  FullResident: 'FullResident',
+  TieredLongContext: 'TieredLongContext',
+  HeteroMoE: 'HeteroMoE',
+  NeedsCluster: 'NeedsCluster',
+} as const
 
 function PickCard({
   kind,
   pick,
   localPath,
 }: {
-  kind: string
+  kind: keyof typeof PICK_LABELS
   pick: AdvisorPick
   localPath?: string
 }) {
-  const meta = PICK_LABELS[kind] ?? { label: kind, icon: Gauge }
+  const { t } = useI18n()
+  const meta = PICK_LABELS[kind]
   const Icon = meta.icon
+  const modeKey = MODE_KEYS[pick.mode as keyof typeof MODE_KEYS]
   return (
-    <Card className="flex h-full flex-col gap-1.5 p-3">
-      <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
-        <Icon size={12} strokeWidth={1.5} />
-        {meta.label}
+    <Card className="flex h-full min-w-0 flex-col gap-2 p-3">
+      <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-tertiary)]">
+        <Icon size={12} strokeWidth={1.6} className="flex-none" />
+        {t(meta.key)}
       </div>
-      <p className="truncate text-[12px]" title={pick.id}>
+      <p className="truncate text-[12px] font-medium text-[var(--text-primary)]" title={pick.id}>
         {pick.id}
       </p>
-      <div className="flex items-center gap-2 text-[10px] text-[var(--text-secondary)]">
-        <span className="tnum">{fmtNum(pick.decode_tok_s)} tok/s</span>
-        <span className="tnum">{fmtInt(pick.safe_context)} ctx</span>
-        <Badge tone="neutral">{pick.mode}</Badge>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-[var(--text-secondary)]">
+        <span className="tnum whitespace-nowrap">{fmtNum(pick.decode_tok_s)} tok/s</span>
+        <span className="tnum whitespace-nowrap">{fmtInt(pick.safe_context)} ctx</span>
+        <Badge tone="neutral">{modeKey ? t(modeKey) : pick.mode}</Badge>
       </div>
       {localPath ? (
-        <Button variant="primary" className="mt-auto" onClick={() => void loadModel(localPath)}>
-          Load now
+        <Button variant="primary" className="mt-auto w-full" onClick={() => void loadModel(localPath)}>
+          {t('Load now')}
         </Button>
       ) : (
-        <div className="mt-auto flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-1">
-          <code className="truncate font-mono text-[10px] text-[var(--text-secondary)]" title={pick.launch}>
-            {pick.launch}
-          </code>
-          <CopyButton text={pick.launch} label="cli" />
+        <div className="loom-cmd mt-auto">
+          <code title={pick.launch}>{pick.launch}</code>
+          <CopyButton text={pick.launch} />
         </div>
       )}
     </Card>
@@ -57,6 +65,7 @@ function PickCard({
 
 export function AdvisorPanel() {
   const { report, models, hardwareError } = useStore(catalogStore)
+  const { t } = useI18n()
   const [family, setFamily] = useState('all')
 
   const families = useMemo(() => {
@@ -94,20 +103,20 @@ export function AdvisorPanel() {
 
   if (!report || !report.picks) {
     return (
-      <Card className="p-3">
-        <SectionTitle>Advisor</SectionTitle>
+      <Card className="min-w-0 p-3 sm:p-4">
+        <SectionTitle>{t('Advisor')}</SectionTitle>
         <p className="text-[12px] text-[var(--text-tertiary)]">
-          {hardwareError || 'Waiting for /v1/system/recommend…'}
+          {hardwareError || t('Waiting for /v1/system/recommend…')}
         </p>
       </Card>
     )
   }
 
   return (
-    <div className="flex flex-col gap-4">
-      <div>
-        <SectionTitle>Advisor picks</SectionTitle>
-        <div className="grid auto-rows-fr grid-cols-1 gap-2">
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="min-w-0">
+        <SectionTitle>{t('Advisor picks')}</SectionTitle>
+        <div className="loom-picks-grid">
           {(['fastest', 'most_capable', 'longest_context'] as const).map((kind) => (
             <PickCard
               key={kind}
@@ -119,49 +128,57 @@ export function AdvisorPanel() {
         </div>
       </div>
 
-      <Card className="p-3">
+      <Card className="min-w-0 p-3 sm:p-4">
         <SectionTitle
           right={
-            <Select value={family} onChange={(event) => setFamily(event.target.value)} className="w-[110px]">
+            <Select
+              value={family}
+              onChange={(event) => setFamily(event.target.value)}
+              className="w-auto min-w-[94px] max-w-[132px]"
+              aria-label={t('Model family')}
+            >
               {families.map((value) => (
                 <option key={value} value={value}>
-                  {value}
+                  {value === 'all' ? t('all') : value}
                 </option>
               ))}
             </Select>
           }
         >
-          Compatibility ({rows.length})
+          {t('Compatibility')} ({rows.length})
         </SectionTitle>
-        <div className="scroll-x max-h-[300px] overflow-y-auto">
-          <table className="w-full min-w-[340px] border-collapse text-left text-[11px]">
+        <div className="loom-table-wrap scroll-y max-h-[320px]">
+          <table className="loom-table text-[11px]">
             <thead className="sticky top-0 z-10 bg-[var(--bg-surface)]">
-              <tr className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
-                <th scope="col" className="border-b border-[var(--border-subtle)] py-1 pr-2 font-medium">model</th>
-                <th scope="col" className="border-b border-[var(--border-subtle)] py-1 pr-2 font-medium">mode</th>
-                <th scope="col" className="border-b border-[var(--border-subtle)] py-1 pr-2 text-right font-medium">tok/s</th>
-                <th scope="col" className="border-b border-[var(--border-subtle)] py-1 pr-2 text-right font-medium">ctx</th>
-                <th scope="col" className="border-b border-[var(--border-subtle)] py-1 text-right font-medium">resident</th>
+              <tr>
+                <th scope="col">{t('model')}</th>
+                <th scope="col">{t('mode')}</th>
+                <th scope="col" className="text-right">{t('tok/s')}</th>
+                <th scope="col" className="text-right">{t('ctx')}</th>
+                <th scope="col" className="text-right">{t('resident')}</th>
               </tr>
             </thead>
             <tbody>
-              {rows.map((model) => (
-                <tr key={model.id} className="hover:bg-[var(--bg-hover)]">
-                  <td className="max-w-[150px] truncate py-1 pr-2" title={model.repo}>
-                    {model.id}
-                  </td>
-                  <td className="py-1 pr-2 whitespace-nowrap">
-                    <Badge tone={model.mode === 'NeedsCluster' ? 'approx' : 'neutral'}>
-                      {model.mode}
-                    </Badge>
-                  </td>
-                  <td className="tnum py-1 pr-2 text-right">{fmtNum(model.decode_tok_s)}</td>
-                  <td className="tnum py-1 pr-2 text-right">{fmtInt(model.safe_context)}</td>
-                  <td className="tnum py-1 text-right text-[var(--text-secondary)]">
-                    {fmtBytes(model.resident_bytes)}
-                  </td>
-                </tr>
-              ))}
+              {rows.map((model) => {
+                const modeKey = MODE_KEYS[model.mode as keyof typeof MODE_KEYS]
+                return (
+                  <tr key={model.id}>
+                    <td className="loom-col-grow" title={model.repo}>
+                      {model.id}
+                    </td>
+                    <td className="loom-col-nowrap">
+                      <Badge tone={model.mode === 'NeedsCluster' ? 'approx' : 'neutral'}>
+                        {modeKey ? t(modeKey) : model.mode}
+                      </Badge>
+                    </td>
+                    <td className="loom-col-nowrap tnum text-right">{fmtNum(model.decode_tok_s)}</td>
+                    <td className="loom-col-nowrap tnum text-right">{fmtInt(model.safe_context)}</td>
+                    <td className="loom-col-nowrap tnum text-right text-[var(--text-secondary)]">
+                      {fmtBytes(model.resident_bytes)}
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>

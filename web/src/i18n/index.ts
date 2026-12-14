@@ -1,8 +1,8 @@
 // Typed zero-dependency i18n: English is the literal key, zh.ts maps it to Chinese.
 import { useSyncExternalStore } from 'react'
 
-import { en } from './en'
-import { zh, type MessageKey } from './zh'
+import type { MessageKey } from './keys'
+import { zh } from './zh'
 
 export type Locale = 'zh-CN' | 'en-US'
 export { type MessageKey }
@@ -27,8 +27,17 @@ function interpolate(value: string, vars?: Record<string, string | number>): str
   )
 }
 
+function hashKey(value: string): string {
+  let hash = 2166136261
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return ((hash >>> 0) % 1679616).toString(36)
+}
+
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {
-  const raw = locale === 'zh-CN' ? zh[key] : en[key] ?? key
+  const raw = locale === 'zh-CN' ? zh[hashKey(key)] ?? key : key
   return interpolate(raw, vars)
 }
 

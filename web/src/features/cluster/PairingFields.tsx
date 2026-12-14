@@ -2,6 +2,7 @@ import { Eye, EyeOff } from 'lucide-react'
 
 import type { ClusterPolicy, ClusterWireCodec, LocalModel } from '../../api/types'
 import { Field, Select, TextInput } from '../../components/controls'
+import { useI18n } from '../../i18n'
 
 export interface Draft {
   model: string
@@ -25,11 +26,12 @@ export interface PairingFieldsProps {
 
 /** The pairing form body. All values are the exact fields `POST /v1/cluster/connect` reads. */
 export function PairingFields({ draft, models, visible, set, toggleVisible }: PairingFieldsProps) {
+  const { t } = useI18n()
   return (
-    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-      <Field label="local model" hint="this head">
+    <div className="loom-field-grid">
+      <Field label={t('local model')} hint={t('this head')}>
         <Select value={draft.model} onChange={(e) => set('model', e.target.value)}>
-          {models.length === 0 ? <option value="">no local models</option> : null}
+          {models.length === 0 ? <option value="">{t('no local models')}</option> : null}
           {models.map((m) => (
             <option key={m.id} value={m.id}>
               {m.id} · {m.quant || 'fp16'}
@@ -37,16 +39,16 @@ export function PairingFields({ draft, models, visible, set, toggleVisible }: Pa
           ))}
         </Select>
       </Field>
-      <Field label="policy">
+      <Field label={t('policy')}>
         <Select
           value={draft.policy}
           onChange={(e) => set('policy', e.target.value as ClusterPolicy)}
         >
-          <option value="balanced">balanced</option>
-          <option value="capacity">capacity</option>
+          <option value="balanced">{t('balanced')}</option>
+          <option value="capacity">{t('capacity')}</option>
         </Select>
       </Field>
-      <Field label="peer host">
+      <Field label={t('peer host')}>
         <TextInput
           value={draft.peerHost}
           placeholder="192.168.1.102"
@@ -54,7 +56,7 @@ export function PairingFields({ draft, models, visible, set, toggleVisible }: Pa
           onChange={(e) => set('peerHost', e.target.value)}
         />
       </Field>
-      <Field label="peer port">
+      <Field label={t('peer port')}>
         <TextInput
           value={draft.peerPort}
           inputMode="numeric"
@@ -62,23 +64,23 @@ export function PairingFields({ draft, models, visible, set, toggleVisible }: Pa
           onChange={(e) => set('peerPort', e.target.value)}
         />
       </Field>
-      <Field label="psk" hint="min 8 bytes">
-        <div className="relative">
+      <Field label={t('psk')} hint={t('min 8 bytes')}>
+        <div className="relative min-w-0">
           <TextInput
             type={visible ? 'text' : 'password'}
             value={draft.psk}
             spellCheck={false}
             autoComplete="off"
-            placeholder="shared secret"
-            className="pr-8 font-mono"
+            placeholder={t('shared secret')}
+            className="pr-9 font-mono"
             onChange={(e) => set('psk', e.target.value)}
           />
           <button
             type="button"
-            aria-label={visible ? 'Hide psk' : 'Show psk'}
-            title={visible ? 'Hide psk' : 'Show psk'}
+            aria-label={visible ? t('Hide psk') : t('Show psk')}
+            title={visible ? t('Hide psk') : t('Show psk')}
             onClick={toggleVisible}
-            className="absolute right-1 top-1 grid h-5 w-6 place-items-center rounded-[4px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="absolute top-1 right-1 grid h-6 w-7 place-items-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {visible ? (
               <EyeOff size={13} strokeWidth={1.5} />
@@ -88,37 +90,37 @@ export function PairingFields({ draft, models, visible, set, toggleVisible }: Pa
           </button>
         </div>
       </Field>
-      <Field label="wire codec">
+      <Field label={t('wire codec')}>
         <Select
           value={draft.codec}
           onChange={(e) => set('codec', e.target.value as ClusterWireCodec)}
         >
-          <option value="auto">auto</option>
+          <option value="auto">{t('auto')}</option>
           <option value="fp16">fp16</option>
           <option value="int8">int8</option>
         </Select>
       </Field>
-      <Field label="split">
-        <div className="flex gap-1">
+      <Field label={t('split')}>
+        <div className="flex min-w-0 gap-1.5">
           <Select
             value={draft.splitMode}
             onChange={(e) => set('splitMode', e.target.value as Draft['splitMode'])}
           >
-            <option value="auto">auto</option>
-            <option value="manual">layers</option>
+            <option value="auto">{t('auto')}</option>
+            <option value="manual">{t('layers')}</option>
           </Select>
           {draft.splitMode === 'manual' ? (
             <TextInput
               value={draft.splitLayers}
               inputMode="numeric"
               placeholder="24"
-              className="tnum w-20"
+              className="tnum w-20 flex-none"
               onChange={(e) => set('splitLayers', e.target.value)}
             />
           ) : null}
         </div>
       </Field>
-      <Field label="local vram budget" hint="MiB, optional">
+      <Field label={t('local vram budget')} hint={t('MiB, optional')}>
         <TextInput
           value={draft.vramBudget}
           inputMode="numeric"

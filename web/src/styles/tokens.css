@@ -9,6 +9,7 @@
   --bg-wash: #1b1f25;
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
+  --hairline: rgba(255, 255, 255, 0.06);
 
   --text-primary: #eceff4;
   --text-secondary: #929aa6;
@@ -86,6 +87,7 @@
   --bg-wash: #f1eee8;
   --border-subtle: rgba(26, 30, 36, 0.08);
   --border-strong: rgba(26, 30, 36, 0.14);
+  --hairline: rgba(26, 30, 36, 0.06);
 
   --text-primary: #1a1e24;
   --text-secondary: #5e6670;

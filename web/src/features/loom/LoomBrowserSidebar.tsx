@@ -31,14 +31,17 @@ export function LoomBrowserSidebar({ drawer = false, onClose }: { drawer?: boole
   const themeIcon = theme === 'system' ? <Monitor size={13} /> : theme === 'dark' ? <Moon size={13} /> : <Sun size={13} />
 
   return (
-    <aside className={`loom-sidebar ${drawer ? 'h-full w-full' : 'hidden lg:flex'}`} aria-label="Primary navigation">
+    <aside className={`loom-sidebar ${drawer ? 'h-full w-full' : 'hidden lg:flex'}`} aria-label={t('Primary navigation')}>
       <div className="loom-sidebar-head">
         <WeftMark size={22} className="text-[var(--accent)]" />
         <span className="loom-wordmark min-w-0 flex-1 truncate">Weft Loom</span>
         <button
           type="button"
-          onClick={() => chat.newSession()}
-          className="loom-iconbtn bg-[var(--accent)] text-[var(--text-inverse)]"
+          onClick={() => {
+            ui.setView('workspace')
+            chat.newSession()
+          }}
+          className="loom-iconbtn loom-newbtn"
           aria-label={t('New session')}
           title={t('New session')}
         >
@@ -79,18 +82,29 @@ export function LoomBrowserSidebar({ drawer = false, onClose }: { drawer?: boole
                   className="min-w-0 flex-1 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-wash)] px-1 py-0.5 text-[12px] outline-none"
                 />
               ) : (
-                <button type="button" onClick={() => chat.select(session.id)} onDoubleClick={() => setRenaming(session.id)} className="min-w-0 flex-1 text-left">
-                  <span className="loom-session-title">{session.title}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    ui.setView('workspace')
+                    chat.select(session.id)
+                  }}
+                  onDoubleClick={() => setRenaming(session.id)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <span className="loom-session-title">
+                    {session.title === 'New session' ? t('New session') : session.title}
+                  </span>
                   <span className="loom-session-meta tnum block">
-                    {fmtRelative(session.updatedAt)} · {session.messages.filter((message) => message.role === 'user').length} turns
+                    {fmtRelative(session.updatedAt)} ·{' '}
+                    {t('{n} msg', { n: session.messages.filter((message) => message.role === 'user').length })}
                   </span>
                 </button>
               )}
               <div className="loom-session-actions">
-                <button type="button" aria-label="Rename session" title={t('Double-click to rename')} onClick={() => setRenaming(session.id)} className="loom-iconbtn h-6 w-6">
+                <button type="button" aria-label={t('Rename session')} title={t('Double-click to rename')} onClick={() => setRenaming(session.id)} className="loom-iconbtn h-6 w-6">
                   <Pencil size={11} />
                 </button>
-                <button type="button" aria-label="Delete session" title={t('Delete session (asks once)')} onClick={() => chat.remove(session.id)} className="loom-iconbtn h-6 w-6 hover:text-[var(--error-text)]">
+                <button type="button" aria-label={t('Delete session')} title={t('Delete session (asks once)')} onClick={() => chat.remove(session.id)} className="loom-iconbtn h-6 w-6 hover:text-[var(--error-text)]">
                   <Trash2 size={11} />
                 </button>
               </div>

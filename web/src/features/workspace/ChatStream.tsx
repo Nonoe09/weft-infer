@@ -66,10 +66,10 @@ export function ChatStream() {
           type="button"
           onClick={() => bottom.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })}
           className="sticky bottom-3 left-1/2 z-10 flex h-7 -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11px] text-[var(--text-secondary)] shadow-[var(--shadow-overlay)]"
-          aria-label="Jump to the latest message"
+          aria-label={t('Jump to the latest message')}
         >
           <ArrowDown size={12} strokeWidth={1.5} />
-          jump to latest
+          {t('Jump to latest')}
         </button>
       ) : null}
     </div>

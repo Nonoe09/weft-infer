@@ -33,7 +33,8 @@ export function LoomTopbar() {
   const [draft, setDraft] = useState('')
   const active = profiles.find((profile) => profile.is_active) ?? profiles[0] ?? null
   const browserTitle = browser.sessions.find((entry) => entry.id === browser.activeId)?.title
-  const title = view === 'workspace' ? ((caps.isDesktop ? session?.title : browserTitle) ?? t('New session')) : t(TITLES[view])
+  const rawTitle = view === 'workspace' ? ((caps.isDesktop ? session?.title : browserTitle) ?? t('New session')) : t(TITLES[view])
+  const title = rawTitle === 'New session' ? t('New session') : rawTitle
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {

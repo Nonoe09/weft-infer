@@ -3,13 +3,10 @@ import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAt
 type Variant = 'primary' | 'secondary' | 'ghost' | 'danger'
 
 const VARIANTS: Record<Variant, string> = {
-  primary:
-    'bg-[var(--accent)] text-[var(--text-inverse)] border border-transparent hover:opacity-90',
-  secondary:
-    'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)]',
-  ghost:
-    'bg-transparent text-[var(--text-secondary)] border border-transparent hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-  danger: 'bg-[var(--error)] text-[var(--text-inverse)] border border-transparent hover:opacity-90',
+  primary: 'bg-[var(--accent)] text-[var(--text-inverse)] hover:opacity-90',
+  secondary: 'bg-[var(--bg-wash)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+  ghost: 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+  danger: 'bg-[var(--error)] text-[var(--text-inverse)] hover:opacity-90',
 }
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -30,7 +27,7 @@ export function Button({
   return (
     <button
       type="button"
-      className={`inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] whitespace-nowrap font-medium transition-colors duration-[var(--dur-fast)] disabled:cursor-not-allowed disabled:opacity-40 ${pad} ${VARIANTS[variant]} ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full whitespace-nowrap font-medium transition-colors duration-[var(--dur-fast)] disabled:cursor-not-allowed disabled:opacity-40 ${pad} ${VARIANTS[variant]} ${className}`}
       {...rest}
     >
       {icon}
@@ -47,18 +44,18 @@ export interface BadgeProps {
 }
 
 const TONES: Record<NonNullable<BadgeProps['tone']>, string> = {
-  neutral: 'border-[var(--border-strong)] bg-[var(--badge-neutral-bg)] text-[var(--text-secondary)]',
-  exact: 'border-[var(--exact)] bg-[var(--badge-exact-bg)] text-[var(--exact)]',
-  approx: 'border-[var(--approx)] bg-[var(--badge-approx-bg)] text-[var(--approx)]',
-  error: 'border-[var(--error)] bg-[var(--badge-error-bg)] text-[var(--error-text)]',
-  accent: 'border-[var(--chart-1)] bg-[var(--badge-accent-bg)] text-[var(--chart-1)]',
+  neutral: 'bg-[var(--bg-wash)] text-[var(--text-secondary)]',
+  exact: 'bg-[var(--badge-exact-bg)] text-[var(--exact)]',
+  approx: 'bg-[var(--badge-approx-bg)] text-[var(--approx)]',
+  error: 'bg-[var(--badge-error-bg)] text-[var(--error-text)]',
+  accent: 'bg-[var(--badge-accent-bg)] text-[var(--chart-1)]',
 }
 
 export function Badge({ tone = 'neutral', children, title, className = '' }: BadgeProps) {
   return (
     <span
       title={title}
-      className={`inline-flex h-[18px] items-center gap-1 rounded-[4px] border px-1.5 text-[10px] leading-none font-medium uppercase tracking-[0.04em] ${TONES[tone]} ${className}`}
+      className={`inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-2 text-[10px] leading-none font-medium whitespace-nowrap ${TONES[tone]} ${className}`}
     >
       {children}
     </span>
@@ -72,15 +69,15 @@ export function Card({
   children: ReactNode
   className?: string
 }) {
-  return <div className={`panel rounded-[var(--radius-md)] ${className}`}>{children}</div>
+  return <div className={`loom-surface ${className}`}>{children}</div>
 }
 
 export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
-    <label className="flex flex-col gap-1">
-      <span className="flex items-baseline justify-between text-[11px] uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
-        {label}
-        {hint ? <span className="normal-case tracking-normal text-[var(--text-tertiary)]">{hint}</span> : null}
+    <label className="flex min-w-0 flex-col gap-1.5">
+      <span className="flex min-w-0 items-baseline justify-between gap-2 text-[11px] text-[var(--text-tertiary)]">
+        <span className="min-w-0 truncate">{label}</span>
+        {hint ? <span className="min-w-0 truncate text-[10px] text-[var(--text-tertiary)]">{hint}</span> : null}
       </span>
       {children}
     </label>
@@ -90,7 +87,7 @@ export function Field({ label, hint, children }: { label: string; hint?: string;
 export function TextInput({ className = '', ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return (
     <input
-      className={`h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)] placeholder:opacity-100 transition-colors focus:border-[var(--border-strong)] ${className}`}
+      className={`h-8 w-full min-w-0 rounded-[var(--radius-sm)] border-0 bg-[var(--bg-wash)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)] placeholder:opacity-100 transition-colors focus:bg-[var(--bg-elevated)] ${className}`}
       {...rest}
     />
   )
@@ -99,7 +96,7 @@ export function TextInput({ className = '', ...rest }: InputHTMLAttributes<HTMLI
 export function Select({ className = '', children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
     <select
-      className={`h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] text-[var(--text-primary)] outline-none transition-colors focus:border-[var(--border-strong)] ${className}`}
+      className={`h-8 w-full min-w-0 rounded-[var(--radius-sm)] border-0 bg-[var(--bg-wash)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none transition-colors focus:bg-[var(--bg-elevated)] ${className}`}
       {...rest}
     >
       {children}
@@ -109,11 +106,11 @@ export function Select({ className = '', children, ...rest }: SelectHTMLAttribut
 
 export function SectionTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
   return (
-    <div className="mb-2 flex items-center justify-between">
-      <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-tertiary)]">
+    <div className="mb-2.5 flex min-w-0 items-center justify-between gap-2">
+      <h2 className="min-w-0 truncate text-[12px] font-medium text-[var(--text-secondary)]">
         {children}
       </h2>
-      {right}
+      {right ? <span className="flex shrink-0 items-center gap-1.5">{right}</span> : null}
     </div>
   )
 }

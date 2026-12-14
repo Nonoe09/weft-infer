@@ -1,3 +1,4 @@
+import { useI18n } from '../../i18n'
 import { fmtNum } from '../../lib/format'
 
 export interface StageRange {
@@ -17,6 +18,7 @@ export interface StageRange {
  * embed / lm_head owners spelled out. Percentages come straight from the cluster JSON.
  */
 export function LayerBar({ total, stages }: { total: number; stages: StageRange[] }) {
+  const { t } = useI18n()
   const safeTotal = Math.max(1, total)
   const left = (value: number): number => Math.max(0, Math.min(100, (value / safeTotal) * 100))
   const span = (begin: number, end: number): number => Math.max(0, left(end) - left(begin))
@@ -24,13 +26,13 @@ export function LayerBar({ total, stages }: { total: number; stages: StageRange[
   return (
     <div>
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
-          layer distribution
+        <span className="text-[11px] text-[var(--text-tertiary)]">{t('layer distribution')}</span>
+        <span className="tnum text-[10px] text-[var(--text-tertiary)]">
+          {t('{n} layers', { n: total })}
         </span>
-        <span className="tnum text-[10px] text-[var(--text-tertiary)]">{total} layers</span>
       </div>
 
-      <div className="relative mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]" role="img" aria-label={`Layer distribution across ${total} layers`}>
+      <div className="relative mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-wash)]" role="img" aria-label={t('layer distribution')}>
         {stages.map((stage) => (
           <span
             key={`bar-${stage.label}`}
@@ -45,7 +47,7 @@ export function LayerBar({ total, stages }: { total: number; stages: StageRange[
         ))}
       </div>
 
-      <div className="tnum mt-1 flex items-center justify-between text-[9px] text-[var(--text-tertiary)]">
+      <div className="tnum mt-1 flex items-center justify-between text-[10px] text-[var(--text-tertiary)]">
         <span>L0</span>
         <span>L{total}</span>
       </div>
@@ -75,7 +77,7 @@ export function LayerBar({ total, stages }: { total: number; stages: StageRange[
               </span>
             </span>
             <span className="tnum text-[10px] text-[var(--text-tertiary)]">
-              {stage.stepMs > 0 ? `${fmtNum(stage.stepMs, 2)} ms/step` : 'no samples'}
+              {stage.stepMs > 0 ? `${fmtNum(stage.stepMs, 2)} ms/step` : t('no samples')}
             </span>
           </div>
         ))}

@@ -52,7 +52,6 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
   const active = profiles.find((profile) => profile.is_active) ?? profiles[0] ?? null
   const consoleMode = !caps.isDesktop || (active?.kind ?? 'weft') === 'weft'
   const items = consoleMode ? ITEMS : ITEMS.filter((item) => item.id === 'workspace' || item.id === 'connect')
-
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void refreshSessions(query)
@@ -61,11 +60,10 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
   }, [query])
 
   const themeIcon = theme === 'system' ? <Monitor size={13} /> : theme === 'dark' ? <Moon size={13} /> : <Sun size={13} />
-  const themeLabel =
-    theme === 'system' ? t('System') : theme === 'dark' ? t('Dark') : t('Light')
+  const themeLabel = theme === 'system' ? t('System') : theme === 'dark' ? t('Dark') : t('Light')
 
   return (
-    <aside className={`loom-sidebar ${drawer ? 'h-full w-full' : 'hidden lg:flex'}`} aria-label="Primary navigation">
+    <aside className={`loom-sidebar ${drawer ? 'h-full w-full' : 'hidden lg:flex'}`} aria-label={t('Primary navigation')}>
       <div className="loom-sidebar-head">
         <WeftMark size={22} className="text-[var(--accent)]" />
         <span className="loom-wordmark min-w-0 flex-1">
@@ -76,8 +74,11 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
         </span>
         <button
           type="button"
-          onClick={() => void newSession()}
-          className="loom-iconbtn bg-[var(--accent)] text-[var(--text-inverse)] hover:bg-[var(--accent)] hover:opacity-90"
+          onClick={() => {
+            ui.setView('workspace')
+            void newSession()
+          }}
+          className="loom-iconbtn loom-newbtn"
           aria-label={t('New session')}
           title={t('New session')}
         >
@@ -129,15 +130,20 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
               ) : (
                 <button
                   type="button"
-                  onClick={() => void selectSession(session.id)}
+                  onClick={() => {
+                    ui.setView('workspace')
+                    void selectSession(session.id)
+                  }}
                   onDoubleClick={() => {
                     setDraft(session.title)
                     setRenaming(session.id)
                   }}
-                  title={`${session.title} · ${t('Double-click to rename')}`}
+                  title={`${session.title === 'New session' ? t('New session') : session.title} · ${t('Double-click to rename')}`}
                   className="min-w-0 flex-1 text-left"
                 >
-                  <span className="loom-session-title">{session.title}</span>
+                  <span className="loom-session-title">
+                    {session.title === 'New session' ? t('New session') : session.title}
+                  </span>
                   <span className="loom-session-meta tnum block">
                     {fmtRelative(session.updated_at)} · {t('{n} msg', { n: session.message_count })}
                   </span>
@@ -163,7 +169,7 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
                       void abortSession(session.id).then(() => deleteSession(session.id))
                       setConfirmId('')
                     }}
-                    className="h-6 rounded-[5px] bg-[var(--error)] px-1.5 text-[9px] text-[var(--text-inverse)]"
+                    className="h-6 rounded-[5px] bg-[var(--error)] px-1.5 text-[10px] text-[var(--text-inverse)]"
                   >
                     {t('Sure?')}
                   </button>
@@ -234,7 +240,7 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
             {themeLabel}
           </button>
         </div>
-        <p className="mt-1 px-1 text-[9px] text-[var(--text-tertiary)] opacity-70">
+        <p className="mt-1 px-1 text-[10px] text-[var(--text-tertiary)] opacity-70">
           {locale === 'zh-CN' ? 'Weft Loom · 精工织纬' : 'Weft Loom · woven with care'}
         </p>
       </div>

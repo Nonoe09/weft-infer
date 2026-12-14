@@ -1,7 +1,8 @@
 import { HardDrive, RefreshCw } from 'lucide-react'
 
-import { Button, Card } from '../../components/controls'
+import { Button } from '../../components/controls'
 import { ErrorBanner, Skeleton } from '../../components/feedback'
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { catalogStore, refreshAll } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
@@ -13,90 +14,89 @@ import { Recommended } from './Recommended'
 export function ModelsView() {
   const { report, hardwareError, loading } = useStore(catalogStore)
   const telemetry = useStore(telemetryStore)
+  const { t } = useI18n()
   const hardware = report?.hardware
+  const deviceName = hardware?.device || telemetry.data?.device.name || t('unknown')
+  const backend = hardware?.backend || telemetry.data?.backend || '—'
+  const unified = hardware?.unified_memory ? ` · ${t('unified')}` : ''
 
   return (
-    <div className="scroll-y h-full p-3 sm:p-4">
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-tertiary)]">
-          Hardware profile
-        </h2>
+    <div className="loom-page" data-view="models">
+      <div className="loom-page-head">
+        <div className="min-w-0">
+          <h1 className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+            {t('Hardware profile')}
+          </h1>
+          <p className="mt-0.5 truncate text-[11px] text-[var(--text-tertiary)]">
+            {deviceName} · {backend}
+          </p>
+        </div>
         <Button
           variant="secondary"
           onClick={() => void refreshAll()}
           icon={<RefreshCw size={12} strokeWidth={1.5} />}
         >
-          Refresh
+          {t('Refresh')}
         </Button>
       </div>
 
       {hardwareError ? <ErrorBanner message={hardwareError} /> : null}
 
-      <Recommended />
-
-      <div className="mb-5 grid grid-cols-2 gap-2 lg:grid-cols-4">
+      <div className="loom-kpi-grid">
         {loading && !hardware ? (
           <>
-            <Skeleton className="h-[86px]" />
-            <Skeleton className="h-[86px]" />
-            <Skeleton className="h-[86px]" />
-            <Skeleton className="h-[86px]" />
+            <Skeleton className="h-[88px]" />
+            <Skeleton className="h-[88px]" />
+            <Skeleton className="h-[88px]" />
+            <Skeleton className="h-[88px]" />
           </>
         ) : (
           <>
-            <Card className="flex min-h-[86px] flex-col justify-between p-3">
-              <p className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">Device</p>
-              <p className="mt-1 truncate text-[13px]" title={hardware?.device || telemetry.data?.device.name}>
-                {hardware?.device || telemetry.data?.device.name || 'unknown'}
+            <div className="loom-kpi">
+              <p className="loom-kpi-label">{t('Device')}</p>
+              <p className="loom-kpi-value font-medium" title={deviceName}>
+                {deviceName}
               </p>
-              <p className="text-[10px] text-[var(--text-tertiary)]">
-                {hardware?.backend || telemetry.data?.backend || '—'}
-                {hardware?.unified_memory ? ' · unified' : ''}
+              <p className="loom-kpi-sub">
+                {backend}
+                {unified}
               </p>
-            </Card>
-            <Card className="flex min-h-[86px] flex-col justify-between p-3">
-              <p className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
-                Usable memory
-              </p>
-              <p className="tnum mt-1 text-[15px] leading-none text-[var(--text-primary)]">
+            </div>
+            <div className="loom-kpi">
+              <p className="loom-kpi-label">{t('Usable memory')}</p>
+              <p className="loom-kpi-value tnum">
                 {hardware ? fmtBytes(hardware.budget_bytes) : fmtBytes(telemetry.data?.memory?.usable_ram_bytes ?? 0)}
               </p>
-              <p className="text-[10px] text-[var(--text-tertiary)]">
-                nvme hot KV {hardware?.nvme_hot_kv ? 'on' : 'off'}
+              <p className="loom-kpi-sub">
+                {t(hardware?.nvme_hot_kv ? 'NVMe hot KV on' : 'NVMe hot KV off')}
               </p>
-            </Card>
-            <Card className="flex min-h-[86px] flex-col justify-between p-3">
-              <p className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
-                Device bandwidth
-              </p>
-              <p className="tnum mt-1 text-[15px] leading-none text-[var(--text-primary)]">
+            </div>
+            <div className="loom-kpi">
+              <p className="loom-kpi-label">{t('Device bandwidth')}</p>
+              <p className="loom-kpi-value tnum">
                 {fmtNum(hardware?.device_bw_gbps ?? telemetry.data?.device.bw_gbps ?? 0)} GB/s
               </p>
-              <p className="text-[10px] text-[var(--text-tertiary)]">
-                CPU {fmtNum(hardware?.cpu_bw_gbps ?? 0)} GB/s
-              </p>
-            </Card>
-            <Card className="flex min-h-[86px] flex-col justify-between p-3">
-              <p className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">
-                Host link
-              </p>
-              <p className="tnum mt-1 text-[15px] leading-none text-[var(--text-primary)]">
-                {fmtNum(hardware?.pcie_gbps ?? 0)} GB/s
-              </p>
-              <p className="text-[10px] text-[var(--text-tertiary)]">PCIe measured</p>
-            </Card>
+              <p className="loom-kpi-sub">CPU {fmtNum(hardware?.cpu_bw_gbps ?? 0)} GB/s</p>
+            </div>
+            <div className="loom-kpi">
+              <p className="loom-kpi-label">{t('Host link')}</p>
+              <p className="loom-kpi-value tnum">{fmtNum(hardware?.pcie_gbps ?? 0)} GB/s</p>
+              <p className="loom-kpi-sub">{t('PCIe measured')}</p>
+            </div>
           </>
         )}
       </div>
 
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
+      <Recommended />
+
+      <div className="loom-models-cols">
         <LocalModels />
         <AdvisorPanel />
       </div>
 
-      <p className="mt-4 flex items-center gap-1.5 text-[10px] text-[var(--text-tertiary)]">
-        <HardDrive size={11} strokeWidth={1.5} />
-        Table rows come from /v1/models/local (config.json + on-disk size). No estimates.
+      <p className="loom-soft-note flex items-start gap-1.5">
+        <HardDrive size={11} strokeWidth={1.5} className="mt-[2px] flex-none" />
+        <span>{t('Table rows come from /v1/models/local (config.json + on-disk size). No estimates.')}</span>
       </p>
     </div>
   )

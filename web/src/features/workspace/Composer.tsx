@@ -31,7 +31,7 @@ export function Composer() {
           <textarea
             value={text}
             rows={1}
-            aria-label="Message the model"
+            aria-label={t('Message the model')}
             placeholder={loaded ? t('Message, or drop images, PDFs and documents…') : t('No model loaded')}
             disabled={!loaded}
             onChange={(event) => setText(event.target.value)}
@@ -61,15 +61,15 @@ export function Composer() {
           )}
         </div>
         <div className="loom-dock-tools">
-          <span className="tnum min-w-0 flex-1 truncate px-1 text-[9px] text-[var(--text-tertiary)]">
-            {loaded ? model : 'engine idle'}
+          <span className="tnum min-w-0 flex-1 truncate px-1 text-[10px] text-[var(--text-tertiary)]">
+            {loaded ? model : t('engine idle')}
           </span>
           <span className="loom-dock-tool">
-            <span>priority</span>
-            <span className="tnum">{priority}</span>
+            <span>{t('priority')}</span>
+            <span className="tnum">{t(priority)}</span>
           </span>
           <span className="flex-1" />
-          <span className="hidden text-[9px] text-[var(--text-tertiary)] sm:block">{t('Enter to send · Shift+Enter for a newline')}</span>
+          <span className="hidden text-[10px] text-[var(--text-tertiary)] sm:block">{t('Enter to send · Shift+Enter for a newline')}</span>
         </div>
       </div>
     </div>

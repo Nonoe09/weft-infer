@@ -60,7 +60,7 @@ function ToolNode({ tool }: { tool: ToolView }) {
         <span className="loom-node-title">{key ? t(key) : tool.name}</span>
         <span className="loom-node-target">{tool.args_summary}</span>
         <Tone status={tool.status} />
-        <span className="tnum flex-none text-[9px] text-[var(--text-tertiary)]">
+        <span className="tnum flex-none text-[10px] text-[var(--text-tertiary)]">
           {duration(tool.duration_ms)}
         </span>
       </button>
