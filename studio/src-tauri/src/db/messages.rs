@@ -170,11 +170,45 @@ pub fn count(db: &Db, session_id: &str) -> rusqlite::Result<i64> {
     })
 }
 
-/// Messages that form the live context: everything after the newest compaction checkpoint.
+/// Store a compaction checkpoint plus the sequence cutoff it replaces. Keeping the cutoff
+/// in `stats_json` lets the transcript stay intact while `live()` returns summary + tail,
+/// even when newer rows (the current turn) were inserted after the summary.
+pub fn insert_summary(
+    db: &Db,
+    session_id: &str,
+    summary: &str,
+    cutoff_seq: i64,
+) -> rusqlite::Result<Message> {
+    let stats = serde_json::json!({ "cutoff_seq": cutoff_seq }).to_string();
+    insert(db, session_id, "", "summary", summary, "", &[], "", &stats)
+}
+
+/// Messages that form the live context: the newest compaction checkpoint followed by every
+/// row after its cutoff (or after the checkpoint itself for legacy rows without one).
 pub fn live(db: &Db, session_id: &str) -> rusqlite::Result<Vec<Message>> {
     let all = list(db, session_id)?;
-    let start = all.iter().rposition(|m| m.role == "summary").map(|i| i).unwrap_or(0);
-    Ok(all.into_iter().skip(start).collect())
+    let Some(idx) = all.iter().rposition(|m| m.role == "summary") else {
+        return Ok(all);
+    };
+    let cutoff = serde_json::from_str::<serde_json::Value>(&all[idx].stats_json)
+        .ok()
+        .and_then(|value| value.get("cutoff_seq").and_then(|v| v.as_i64()));
+    let summary_seq = all[idx].seq;
+    let mut out = Vec::with_capacity(all.len() - idx);
+    out.push(all[idx].clone());
+    for (i, m) in all.iter().enumerate() {
+        if i == idx || m.role == "summary" {
+            continue;
+        }
+        let keep = match cutoff {
+            Some(seq) => m.seq > seq,
+            None => m.seq > summary_seq || (m.seq == summary_seq && i > idx),
+        };
+        if keep {
+            out.push(m.clone());
+        }
+    }
+    Ok(out)
 }
 
 pub fn latest_summary(db: &Db, session_id: &str) -> rusqlite::Result<Option<Message>> {
@@ -248,6 +282,24 @@ mod tests {
         assert_eq!(live.first().unwrap().role, "summary");
         assert_eq!(live.len(), 2);
         assert_eq!(count(&db, &session.id).unwrap(), 4);
+    }
+
+    #[test]
+    fn summary_cutoff_keeps_newer_turns_even_when_inserted_later() {
+        let db = Db::memory().unwrap();
+        let session = crate::db::sessions::create(&db, "", "").unwrap();
+        let first = insert(&db, &session.id, "t1", "user", "old doc", "", &[], "", "{}").unwrap();
+        let kept = insert(&db, &session.id, "t1", "user", "kept", "", &[], "", "{}").unwrap();
+        insert(&db, &session.id, "t1", "assistant", "answer", "", &[], "", "{}").unwrap();
+        insert_summary(&db, &session.id, "summary", first.seq).unwrap();
+        // A newer turn is appended after the summary row (the production compaction order).
+        insert(&db, &session.id, "t2", "user", "new pdf turn", "", &[], "", "{}").unwrap();
+        let live = live(&db, &session.id).unwrap();
+        assert_eq!(live[0].role, "summary");
+        assert!(live.iter().any(|m| m.content == "kept"));
+        assert!(!live.iter().any(|m| m.content == "old doc"));
+        assert_eq!(live.last().unwrap().content, "new pdf turn");
+        let _ = kept;
     }
 
     #[test]

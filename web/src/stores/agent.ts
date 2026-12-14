@@ -161,17 +161,30 @@ async function retitle(prompt: string): Promise<void> {
   if (title) await updateActiveSession({ title })
 }
 
-export async function sendPrompt(prompt: string, attachments: Attachment[] = []): Promise<void> {
+let lastAttempt: {
+  sessionId: string
+  prompt: string
+  attachments: Attachment[]
+  skills: string[]
+} | null = null
+
+export async function sendPrompt(
+  prompt: string,
+  attachments: Attachment[] = [],
+  skillNames: string[] = [],
+): Promise<void> {
   const session = desktopStore.get().session
   if (!session) return
   if (agentStore.get().bySession[session.id]?.running) return
   const text = prompt.trim()
   if (!text) return
+  lastAttempt = { sessionId: session.id, prompt: text, attachments, skills: skillNames }
+  const localId = `local_${Date.now()}`
   setFor(session.id, () => ({ ...EMPTY, running: true, status: 'starting' }))
   setActiveMessages([
     ...desktopStore.get().messages,
     {
-      id: `local_${Date.now()}`,
+      id: localId,
       session_id: session.id,
       turn_id: '',
       seq: Number.MAX_SAFE_INTEGER,
@@ -191,10 +204,30 @@ export async function sendPrompt(prompt: string, attachments: Attachment[] = [])
       session.id,
       text,
       attachments.map((item) => item.id),
+      skillNames,
     )
   } catch (error) {
+    setActiveMessages(desktopStore.get().messages.filter((message) => message.id !== localId))
     setFor(session.id, (state) => ({ ...state, running: false, status: 'error', error: describe(error) }))
   }
+}
+
+/** Retry after a failed turn: regenerate when the error notice persisted, else resend. */
+export async function retryTurn(): Promise<void> {
+  const session = desktopStore.get().session
+  if (!session) return
+  if (agentStore.get().bySession[session.id]?.running) return
+  const messages = desktopStore.get().messages
+  const last = messages[messages.length - 1]
+  if (last?.role === 'assistant' && last.content.startsWith('[agent stopped]')) {
+    await regenerate()
+    return
+  }
+  if (lastAttempt?.sessionId === session.id) {
+    await sendPrompt(lastAttempt.prompt, lastAttempt.attachments, lastAttempt.skills)
+    return
+  }
+  await regenerate()
 }
 
 /** Re-run the previous prompt; the backend drops the old answer first. */

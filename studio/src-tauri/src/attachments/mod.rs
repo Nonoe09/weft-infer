@@ -72,6 +72,19 @@ impl Attachment {
     }
 }
 
+/// Tighten a file or directory permission (0700 dirs, 0600 files).
+pub fn harden_path(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
 pub fn parse_list(json: &str) -> Vec<Attachment> {
     if json.trim().is_empty() {
         return Vec::new();
@@ -86,19 +99,30 @@ pub fn list_json(list: &[Attachment]) -> String {
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    app_data: PathBuf,
 }
 
 impl Store {
     pub fn new(app_data: &Path) -> Self {
+        let _ = fs::create_dir_all(app_data);
+        let app_data = app_data
+            .canonicalize()
+            .map(|p| strip_verbatim(&p))
+            .unwrap_or_else(|_| app_data.to_path_buf());
         let raw = app_data.join("attachments");
         let _ = fs::create_dir_all(&raw);
         harden(&raw, 0o700);
         let root = raw.canonicalize().map(|p| strip_verbatim(&p)).unwrap_or(raw);
-        Self { root }
+        Self { root, app_data }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Application data root shared by attachments and global skills.
+    pub fn app_data(&self) -> &Path {
+        &self.app_data
     }
 
     fn session_dir(&self, session_id: &str) -> Result<PathBuf, String> {

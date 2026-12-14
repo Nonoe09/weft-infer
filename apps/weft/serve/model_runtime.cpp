@@ -304,10 +304,14 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         rt->model_id_ = opts.served_model_name.empty() ? dir.filename().string()
                                                        : opts.served_model_name;
         rt->chat_kind_ = loader.chat_template_kind();
+        rt->thinking_model_ = udf::core::detect_thinking_model(
+            cfg.model_name, rt->model_id_, {},
+            rt->tokenizer_->token_id("<think>") >= 0);
         read_text_file(opts.profile_path, rt->profile_json_);
         auto& h = rt->health_;
         h.backend = rt->session_->backend_name();
         h.model = rt->model_id_;
+        h.thinking = rt->thinking_model_;
         h.vram_used_mb = static_cast<double>(rt->session_->allocated_device_bytes() +
                                              (rt->vision_runtime_ ? rt->vision_runtime_->device_bytes() : 0ULL)) /
                          (1024.0 * 1024.0);
@@ -457,11 +461,15 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
                                                       : opts.served_model_name;
     rt->chat_kind_ =
         udf::core::detect_chat_template(loader.config().model_name, tok_cfg_json);
+    rt->thinking_model_ = udf::core::detect_thinking_model(
+        loader.config().model_name, rt->model_id_, tok_cfg_json,
+        rt->tokenizer_->token_id("<think>") >= 0);
     read_text_file(opts.profile_path, rt->profile_json_);
 
     auto& h = rt->health_;
     h.backend = rt->session_->backend_name();
     h.model = rt->model_id_;
+    h.thinking = rt->thinking_model_;
     h.vram_used_mb = static_cast<double>(rt->session_->allocated_device_bytes() +
                                          rt->draft_->reserved_device_bytes) /
                      (1024.0 * 1024.0);

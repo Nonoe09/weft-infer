@@ -305,7 +305,8 @@ std::string build_tools_preamble(udf::core::ChatTemplateKind chat_kind,
 }
 
 bool parse_openai_request(std::string_view body, bool is_chat,
-                          udf::core::ChatTemplateKind chat_kind, ParsedOpenAiRequest& out) {
+                          udf::core::ChatTemplateKind chat_kind, ParsedOpenAiRequest& out,
+                          bool thinking_model) {
     out.is_chat = is_chat;
     std::size_t p = skip_ws(body, 0);
     if (p >= body.size() || body[p] != '{') {
@@ -316,6 +317,7 @@ bool parse_openai_request(std::string_view body, bool is_chat,
 
     std::vector<ChatMsgIn> messages;
     std::string completion_prompt;
+    std::optional<bool> template_thinking;
 
     while (p < body.size()) {
         p = skip_ws(body, p);
@@ -339,6 +341,47 @@ bool parse_openai_request(std::string_view body, bool is_chat,
 
         if (key == "prompt" && p < body.size() && body[p] == '"') {
             (void)parse_json_string(body, p, completion_prompt);
+        } else if (key == "enable_thinking" && p < body.size()) {
+            if (body.substr(p, 4) == "true") {
+                out.enable_thinking = true;
+                p += 4;
+            } else if (body.substr(p, 5) == "false") {
+                out.enable_thinking = false;
+                p += 5;
+            } else {
+                p = skip_json_value(body, p);
+            }
+        } else if (key == "chat_template_kwargs" && p < body.size() && body[p] == '{') {
+            ++p;
+            while (p < body.size()) {
+                p = skip_ws(body, p);
+                if (p >= body.size()) break;
+                if (body[p] == '}') {
+                    ++p;
+                    break;
+                }
+                if (body[p] == ',') {
+                    ++p;
+                    continue;
+                }
+                std::string mk;
+                if (!parse_json_string(body, p, mk)) break;
+                p = skip_ws(body, p);
+                if (p < body.size() && body[p] == ':') p = skip_ws(body, p + 1);
+                if (mk == "enable_thinking" && p < body.size()) {
+                    if (body.substr(p, 4) == "true") {
+                        template_thinking = true;
+                        p += 4;
+                    } else if (body.substr(p, 5) == "false") {
+                        template_thinking = false;
+                        p += 5;
+                    } else {
+                        p = skip_json_value(body, p);
+                    }
+                } else {
+                    p = skip_json_value(body, p);
+                }
+            }
         } else if (key == "stream" && p < body.size()) {
             if (body.substr(p, 4) == "true") {
                 out.stream = true;
@@ -586,9 +629,13 @@ bool parse_openai_request(std::string_view body, bool is_chat,
         }
         rendered.push_back(std::move(converted));
     }
-    out.prompt_text = udf::core::render_chat_prompt(
+    if (!out.enable_thinking.has_value() && template_thinking.has_value()) {
+        out.enable_thinking = template_thinking;
+    }
+    out.prompt_text = udf::core::render_chat_prompt_thinking(
         chat_kind, rendered,
-        have_system ? std::string_view{} : std::string_view("You are a helpful assistant."));
+        have_system ? std::string_view{} : std::string_view("You are a helpful assistant."),
+        thinking_model, out.enable_thinking);
     return true;
 }
 

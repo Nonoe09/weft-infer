@@ -1,7 +1,7 @@
 // Attachment intake: images (paste/pick/drop), PDFs and UTF-8 text/code documents.
 // Validation is duplicated in Rust so the webview can never bypass a limit.
 
-import { useCallback, useState, type ClipboardEvent } from 'react'
+import { useCallback, useRef, useState, type ClipboardEvent } from 'react'
 
 import { desktop, type Attachment } from '../../api/desktop'
 import { caps } from '../../stores/desktop'
@@ -84,11 +84,12 @@ export function useAttachments(sessionId: string | undefined): AttachmentIntake 
   const [items, setItems] = useState<Attachment[]>([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const lock = useRef(false)
   const canAttach = caps.localMedia && Boolean(sessionId)
 
   const add = useCallback(
     async (files: File[]) => {
-      if (!sessionId) return
+      if (!sessionId || lock.current) return
       const supported = files.filter((file) => isImage(file) || isDocument(file))
       if (supported.length === 0) {
         setError('only images, PDFs and text/code documents can be attached')
@@ -99,26 +100,31 @@ export function useAttachments(sessionId: string | undefined): AttachmentIntake 
         setError(`up to ${MAX_ATTACHMENTS} attachments per message`)
         return
       }
+      lock.current = true
       setBusy(true)
       setError('')
       const accepted: Attachment[] = []
-      for (const file of supported.slice(0, room)) {
-        const image = isImage(file)
-        const limit = image ? MAX_IMAGE_BYTES : extOf(file.name) === 'pdf' ? MAX_PDF_BYTES : MAX_TEXT_BYTES
-        if (file.size > limit) {
-          setError(`${file.name} is larger than ${Math.round(limit / (1024 * 1024))} MB`)
-          continue
+      try {
+        for (const file of supported.slice(0, room)) {
+          const image = isImage(file)
+          const limit = image ? MAX_IMAGE_BYTES : extOf(file.name) === 'pdf' ? MAX_PDF_BYTES : MAX_TEXT_BYTES
+          if (file.size > limit) {
+            setError(`${file.name} is larger than ${Math.round(limit / (1024 * 1024))} MB`)
+            continue
+          }
+          try {
+            const payload = image ? await normaliseImage(file) : { data: await readAsDataUrl(file), name: file.name }
+            accepted.push(await desktop.attachments.saveFile(sessionId, payload.data, undefined, payload.name))
+          } catch (err) {
+            setError(describe(err))
+          }
         }
-        try {
-          const payload = image ? await normaliseImage(file) : { data: await readAsDataUrl(file), name: file.name }
-          accepted.push(await desktop.attachments.saveFile(sessionId, payload.data, undefined, payload.name))
-        } catch (err) {
-          setError(describe(err))
-        }
+        if (accepted.length > 0) setItems((current) => [...current, ...accepted])
+        if (supported.length > room) setError(`up to ${MAX_ATTACHMENTS} attachments per message`)
+      } finally {
+        lock.current = false
+        setBusy(false)
       }
-      if (accepted.length > 0) setItems((current) => [...current, ...accepted])
-      if (supported.length > room) setError(`up to ${MAX_ATTACHMENTS} attachments per message`)
-      setBusy(false)
     },
     [items.length, sessionId],
   )

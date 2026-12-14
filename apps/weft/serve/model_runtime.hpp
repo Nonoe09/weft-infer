@@ -79,6 +79,7 @@ public:
     [[nodiscard]] const std::string& model_dir() const { return model_dir_; }
     [[nodiscard]] const std::string& profile_json() const { return profile_json_; }
     [[nodiscard]] udf::core::ChatTemplateKind chat_kind() const { return chat_kind_; }
+    [[nodiscard]] bool has_thinking() const noexcept { return thinking_model_; }
     [[nodiscard]] const udf::core::BpeTokenizer& tokenizer() const { return *tokenizer_; }
     [[nodiscard]] const udf::core::FidelityState& fidelity() const { return fidelity_; }
     [[nodiscard]] HealthSnapshot& health() { return health_; }
@@ -104,6 +105,7 @@ private:
     std::string model_dir_;
     std::string profile_json_;
     udf::core::ChatTemplateKind chat_kind_ = udf::core::ChatTemplateKind::ChatML;
+    bool thinking_model_ = false;
     udf::core::FidelityState fidelity_;
 
     std::unique_ptr<udf::core::BpeTokenizer> tokenizer_;

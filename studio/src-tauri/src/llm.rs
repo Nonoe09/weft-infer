@@ -303,11 +303,11 @@ pub async fn models(base_url: &str, api_key: &str) -> Result<(Vec<String>, usize
         if let Some(id) = entry.get("id").and_then(Value::as_str) {
             ids.push(id.to_string());
         }
-        for key in ["context_length", "max_model_len", "max_seq_len"] {
-            if let Some(value) = entry.get(key).and_then(Value::as_u64) {
-                ctx = ctx.max(value as usize);
-            }
-        }
+        let advertised = ["context_length", "max_model_len", "max_seq_len"]
+            .iter()
+            .find_map(|key| entry.get(key).and_then(Value::as_u64))
+            .unwrap_or(0);
+        ctx = ctx.max(advertised as usize);
     }
     Ok((ids, if ctx == 0 { DEFAULT_CONTEXT } else { ctx }))
 }

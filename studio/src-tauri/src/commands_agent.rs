@@ -47,6 +47,7 @@ pub fn agent_send(
     session_id: String,
     prompt: String,
     attachment_ids: Option<Vec<String>>,
+    skill_names: Option<Vec<String>>,
 ) -> Result<String, String> {
     if prompt.trim().is_empty() {
         return Err("prompt is empty".into());
@@ -55,12 +56,18 @@ pub fn agent_send(
         return Err("a turn is already running for this session".into());
     }
     let attachments = resolve_attachments(&state, &session_id, attachment_ids)?;
+    let skills: Vec<String> = skill_names
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| crate::skills::valid_slug(name))
+        .take(8)
+        .collect();
     let turn_id = new_id("turn");
     let agent = build_agent(&app, &state);
     let sid = session_id.clone();
     let tid = turn_id.clone();
     tauri::async_runtime::spawn(async move {
-        agent.run(sid, prompt, tid, attachments).await;
+        agent.run_with_skills(sid, prompt, tid, attachments, skills).await;
     });
     Ok(turn_id)
 }
@@ -119,9 +126,15 @@ pub fn agent_regenerate(
     if state.runtime.is_running(&session_id) {
         return Err("a turn is already running for this session".into());
     }
-    let (prompt, _) = crate::db::messages::last_user_prompt(&state.db, &session_id)
-        .map_err(err)?
+    let rows = crate::db::messages::list(&state.db, &session_id).map_err(err)?;
+    let last_user = rows
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .cloned()
         .ok_or_else(|| "this session has no prompt to regenerate".to_string())?;
+    let prompt = last_user.content;
+    let attachments = last_user.attachments;
     // Mark the previous tail as superseded so the transcript shows one answer, not two.
     crate::db::messages::mark_tail_superseded(&state.db, &session_id).map_err(err)?;
     let turn_id = new_id("turn");
@@ -129,7 +142,7 @@ pub fn agent_regenerate(
     let sid = session_id.clone();
     let tid = turn_id.clone();
     tauri::async_runtime::spawn(async move {
-        agent.run(sid, prompt, tid, Vec::new()).await;
+        agent.run(sid, prompt, tid, attachments).await;
     });
     Ok(turn_id)
 }

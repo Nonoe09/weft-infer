@@ -146,6 +146,54 @@ void test_reasoning_stream() {
     expect(c == "plain answer" && r.empty(), "reasoning: zero-overhead pass-through");
 }
 
+void test_think_then_tool_call_across_chunks() {
+    using namespace udf::core;
+    const std::string stream =
+        "<think>two plus two <tool_call>not</think>Answer ready.<tool_call>\n"
+        "{\"name\":\"calc\",\"arguments\":{\"x\":4}}\n</tool_call>";
+    for (std::size_t chunk : {1U, 2U, 3U, 5U, 17U}) {
+        ReasoningStream r;
+        r.reset(ReasoningMarkers::ThinkTag);
+        ToolCallStream t;
+        t.reset(ToolMarkerKind::QwenToolCall);
+        std::string reasoning, prose, tool_args;
+        for (std::size_t i = 0; i < stream.size(); i += chunk) {
+            std::string content;
+            std::string part_reason;
+            r.push(std::string_view(stream).substr(i, chunk), content, part_reason);
+            expect(!has(content, "<think") && !has(content, "</think") &&
+                       !has(part_reason, "<think") && !has(part_reason, "</think"),
+                   "think+tool: partial markers never leak in a chunk");
+            reasoning += part_reason;
+            std::string visible;
+            std::string call_part;
+            t.push(content, visible, call_part);
+            prose += visible;
+            tool_args += call_part;
+        }
+        std::string tail_content, tail_reason;
+        r.finish(tail_content, tail_reason);
+        reasoning += tail_reason;
+        std::string visible, call_part;
+        t.push(tail_content, visible, call_part);
+        prose += visible;
+        tool_args += call_part;
+        t.finish(visible, call_part);
+        prose += visible;
+        tool_args += call_part;
+        expect(r.saw_reasoning(), "think+tool: reasoning detected across chunks");
+        expect(has(reasoning, "two plus two"), "think+tool: reasoning body captured");
+        expect(has(prose, "Answer ready."), "think+tool: content after </think> survives");
+        expect(!has(prose, "<think>") && !has(prose, "</think>"),
+               "think+tool: no think markers leak into content");
+        expect(!has(prose, "<think") && !has(prose, "</think") && !has(prose, "<tool_call>"),
+               "think+tool: no partial markers or tool tags leak");
+        expect(t.saw_call(), "think+tool: tool call after </think> detected");
+        expect(has(tool_args, "calc") && has(tool_args, "\"x\":4"),
+               "think+tool: tool call arguments captured");
+    }
+}
+
 void test_fidelity() {
     using namespace udf::core;
     FidelityState s;
@@ -202,6 +250,7 @@ int main() {
     test_tool_stream_llama();
     test_json_validator();
     test_reasoning_stream();
+    test_think_then_tool_call_across_chunks();
     test_fidelity();
     test_priority_policy();
     if (g_failures != 0) {

@@ -15,6 +15,8 @@ pub const SIDECAR_BIN: &str = "sidecar_binary";
 pub const SIDECAR_PORT: &str = "sidecar_port";
 /// Profile row maintained for the local engine.
 pub const SIDECAR_PROFILE: &str = "sidecar_profile_id";
+/// JSON array of skill slugs disabled by the user (survives restarts).
+pub const DISABLED_SKILLS: &str = "disabled_skills";
 
 pub fn get(db: &Db, key: &str) -> String {
     db.with(|conn| {

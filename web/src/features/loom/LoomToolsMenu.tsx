@@ -1,6 +1,6 @@
 // A single "Tools & extensions" shelf for the dock: active tools plus every panel that
 // used to live in the old workspace toolbar.
-import { FileStack, ImagePlus, Layers, SlidersHorizontal, Wrench } from 'lucide-react'
+import { BookOpen, FileStack, ImagePlus, Layers, SlidersHorizontal, Wrench } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import { desktop, type PermissionMode } from '../../api/desktop'
@@ -12,6 +12,7 @@ import { caps, desktopStore } from '../../stores/desktop'
 import { McpDialog } from '../desktop/McpDialog'
 import { MediaDialog } from '../desktop/MediaDialog'
 import { SessionParamsDialog } from '../desktop/SessionParamsDialog'
+import { SkillsDialog } from './SkillsDialog'
 
 export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: boolean }) {
   const { session, workspace } = useStore(desktopStore)
@@ -23,6 +24,7 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
   const [mcpOpen, setMcpOpen] = useState(false)
   const [mediaOpen, setMediaOpen] = useState(false)
   const [paramsOpen, setParamsOpen] = useState(false)
+  const [skillsOpen, setSkillsOpen] = useState(false)
   const [tools, setTools] = useState<string[]>([])
 
   useEffect(() => {
@@ -86,6 +88,10 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
             <Wrench size={13} />
             <span className="flex-1">{t('MCP servers')}</span>
           </button>
+          <button type="button" onClick={() => choose(() => setSkillsOpen(true))}>
+            <BookOpen size={13} />
+            <span className="flex-1">{t('Skills')}</span>
+          </button>
           {caps.localMedia ? (
             <button type="button" onClick={() => choose(() => setMediaOpen(true))}>
               <ImagePlus size={13} />
@@ -148,6 +154,7 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
       <SessionParamsDialog open={paramsOpen} onClose={() => setParamsOpen(false)} />
       <McpDialog open={mcpOpen} onClose={() => setMcpOpen(false)} />
       <MediaDialog open={mediaOpen} onClose={() => setMediaOpen(false)} />
+      <SkillsDialog open={skillsOpen} onClose={() => setSkillsOpen(false)} />
     </div>
   )
 }

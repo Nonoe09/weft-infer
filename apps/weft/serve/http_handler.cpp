@@ -153,14 +153,16 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
         std::uint32_t context_length = 0;
         std::uint32_t max_model_len = 0;
         bool vision = false;
+        bool thinking = false;
         if (auto rt = supervisor_.current()) {
             context_length = rt->context().max_seq_len;
             max_model_len = rt->context().model_max_context;
             vision = rt->has_vision();
+            thinking = rt->has_thinking();
         }
         send_json(req.conn_id, 200, "OK",
                   openai_models_json(supervisor_.current_model_id(), context_length,
-                                     max_model_len, vision),
+                                     max_model_len, vision, thinking),
                   req.keep_alive);
         return;
     }
@@ -200,16 +202,17 @@ void WeftServeHandler::handle_inference(const udf::pal::HttpRequest& req,
     const auto chat_kind = rt ? rt->chat_kind()
                               : (cluster ? cluster->chat_kind()
                                          : udf::core::ChatTemplateKind::ChatML);
+    const bool thinking_model = rt && rt->has_thinking();
     ServeProtocol proto = ServeProtocol::OpenAiChat;
     ParsedOpenAiRequest parsed;
     bool ok = false;
 
     if (path == "/v1/chat/completions") {
         proto = ServeProtocol::OpenAiChat;
-        ok = parse_openai_request(req.body, true, chat_kind, parsed);
+        ok = parse_openai_request(req.body, true, chat_kind, parsed, thinking_model);
     } else if (path == "/v1/completions") {
         proto = ServeProtocol::OpenAiCompletion;
-        ok = parse_openai_request(req.body, false, chat_kind, parsed);
+        ok = parse_openai_request(req.body, false, chat_kind, parsed, thinking_model);
     } else if (path == "/v1/messages") {
         proto = ServeProtocol::AnthropicMessages;
         ok = parse_anthropic_request(req.body, chat_kind, parsed);

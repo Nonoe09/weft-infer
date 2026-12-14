@@ -38,6 +38,7 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.kv_tier0_blocks = h.kv_tier0_blocks;
         t.radix_enabled = h.radix_enabled;
         t.vision = h.vision;
+        t.thinking = h.thinking;
         t.vision_model = h.vision_model;
         t.vision_backend = h.vision_backend;
         t.vision_encode_ms = h.vision_encode_ms;

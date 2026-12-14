@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,6 +29,13 @@ enum class ChatTemplateKind : std::uint8_t {
 /// `tokenizer_config.json` text, which is where the special-token spelling lives.
 [[nodiscard]] ChatTemplateKind detect_chat_template(std::string_view model_type,
                                                     std::string_view tokenizer_config_json);
+
+/// True for reasoning families (Qwen3 / DeepSeek-R1 / QwQ / any tokenizer that defines a
+/// `<think>` token). Qwen2.5 and Qwen2.5-VL are intentionally not thinking models.
+[[nodiscard]] bool detect_thinking_model(std::string_view model_type,
+                                         std::string_view model_name,
+                                         std::string_view tokenizer_config_json,
+                                         bool has_think_token) noexcept;
 
 /// One historical function call (assistant turn) or its result (tool turn).
 struct ChatToolCall {
@@ -63,6 +71,15 @@ struct ChatMessage {
 /// Convenience wrapper for a single user turn.
 [[nodiscard]] std::string render_chat_prompt(ChatTemplateKind kind, std::string_view user_prompt,
                                              std::string_view system_prompt);
+
+/// Template-level thinking control. On a thinking-capable model, an explicit
+/// `enable_thinking == false` appends the empty `<think>\\n</think>\\n` block right after
+/// the assistant prefix; `true` and `nullopt` stay unchanged. Non-thinking models ignore
+/// the flag entirely (zero prompt side effect).
+[[nodiscard]] std::string render_chat_prompt_thinking(
+    ChatTemplateKind kind, const std::vector<ChatMessage>& messages,
+    std::string_view default_system, bool thinking_model,
+    std::optional<bool> enable_thinking);
 
 /// Textual marker that closes an assistant turn; the CLI stops when the tokenizer
 /// maps it to a token id (empty for Raw).

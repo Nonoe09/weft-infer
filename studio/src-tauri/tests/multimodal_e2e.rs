@@ -137,6 +137,48 @@ fn text_pdf(line: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
+fn multipage_pdf(pages: &[String]) -> Vec<u8> {
+    let n = pages.len();
+    let mut objects = Vec::new();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i * 2)).collect();
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {n} >>",
+        kids.join(" ")
+    ));
+    let font_id = 3 + n * 2;
+    for (i, text) in pages.iter().enumerate() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {} 0 R >>",
+            4 + i * 2
+        ));
+        let content = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET\n");
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}endstream",
+            content.len()
+        ));
+    }
+    objects.push(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+    );
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{body}\nendobj\n", index + 1));
+    }
+    let xref = out.len();
+    out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+    for offset in &offsets {
+        out.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    out.into_bytes()
+}
+
 fn user_text(request: &serde_json::Value) -> String {
     let user = request["messages"]
         .as_array()
@@ -201,6 +243,89 @@ async fn image_and_pdf_can_be_sent_together() {
     assert!(parts[0]["text"].as_str().unwrap().contains("chart note 77"));
     assert_eq!(parts[1]["type"], "image_url");
     let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn long_history_with_17_page_pdf_keeps_document_and_followup_context() {
+    let _net = net_slot().await;
+    let mut harness = Harness::chat("mock-7b").await;
+    for i in 0..20 {
+        let long = "历史内容".repeat(80);
+        harness.insert_message("user", &format!("历史消息 {i}：请提供文件路径。{long}"));
+        harness.insert_message("assistant", "请提供文件路径和内容，我才能阅读。");
+    }
+    let pages: Vec<String> = (1..=17)
+        .map(|i| format!("PAGE_{i:02} UNIQUE_PDF_MARKER_{i:02} {}", "detail ".repeat(12)))
+        .collect();
+    let saved = harness
+        .store
+        .save_file(&harness.session_id, "long-paper.pdf", &multipage_pdf(&pages))
+        .expect("store multipage PDF");
+    assert_eq!(saved.pages, Some(17));
+    harness.engine.push(text_script("PDF summary."));
+    let events = harness
+        .run_with("阅读总结这篇文章", Auto::Manual, vec![saved])
+        .await;
+    assert_eq!(Harness::status(&events), "done", "{events:?}");
+    let request = harness.engine.last_request().expect("chat request");
+    let text = user_text(&request);
+    assert!(text.contains("PAGE_01 UNIQUE_PDF_MARKER_01"), "{text}");
+    assert!(text.contains("PAGE_17 UNIQUE_PDF_MARKER_17"), "{text}");
+    assert!(text.contains("DO NOT ask the user for a file path"), "{text}");
+    assert!(text.contains("阅读总结这篇文章"), "{text}");
+
+    harness.engine.push(text_script("Follow-up answer."));
+    let follow = harness.run("请继续总结核心方法", Auto::Manual).await;
+    assert_eq!(Harness::status(&follow), "done", "{follow:?}");
+    let request2 = harness.engine.last_request().expect("follow-up request");
+    let text2 = user_text(&request2);
+    assert!(text2.contains("UNIQUE_PDF_MARKER_01"), "{text2}");
+    assert!(text2.contains("retained from an earlier upload"), "{text2}");
+    assert!(text2.contains("请继续总结核心方法"), "{text2}");
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn failed_turn_reports_error_and_persists_notice() {
+    let _net = net_slot().await;
+    let mut harness = Harness::chat("mock-7b").await;
+    let session = weft_studio_lib::db::sessions::get(&harness.db, &harness.session_id)
+        .unwrap()
+        .unwrap();
+    weft_studio_lib::db::profiles::delete(&harness.db, &session.profile_id).unwrap();
+    let events = harness.run("hello", Auto::Manual).await;
+    assert_eq!(Harness::status(&events), "error", "{events:?}");
+    let end = events
+        .iter()
+        .rev()
+        .find(|(_, payload)| payload["type"] == "turn_end")
+        .unwrap();
+    assert!(end.1["error"].as_str().unwrap_or("").contains("no active profile"));
+    let rows = weft_studio_lib::db::messages::list(&harness.db, &harness.session_id).unwrap();
+    let last = rows.last().expect("an assistant notice row");
+    assert_eq!(last.role, "assistant");
+    assert!(last.content.contains("[agent stopped]"), "{}", last.content);
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn model_context_prefers_effective_context_length_over_ceiling() {
+    let _net = net_slot().await;
+    let mock = MediaMock::start(Arc::new(|_path, _body| {
+        Reply::json(json!({
+            "object": "list",
+            "data": [{
+                "id": "qwen-vl",
+                "context_length": 32768,
+                "max_model_len": 128000,
+                "max_seq_len": 32768
+            }]
+        }))
+    }))
+    .await;
+    let (ids, ctx) = llm::models(&mock.base_url, "sk-mock").await.unwrap();
+    assert_eq!(ids, vec!["qwen-vl".to_string()]);
+    assert_eq!(ctx, 32768);
 }
 
 #[tokio::test]

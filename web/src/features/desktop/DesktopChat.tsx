@@ -7,7 +7,7 @@ import { Markdown } from '../../components/Markdown'
 import { Modal } from '../../components/Modal'
 import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
-import { regenerate, revertTurn, useAgent } from '../../stores/agent'
+import { regenerate, retryTurn, revertTurn, useAgent } from '../../stores/agent'
 import { desktopStore } from '../../stores/desktop'
 import { refreshJobs, useSessionJobs } from '../../stores/media'
 import { TodoStrip } from '../agent/TodoStrip'
@@ -161,9 +161,12 @@ export function DesktopChat() {
           <RegenerateAction busy={false} onClick={() => void regenerate()} />
         ) : null}
         {agent.error ? (
-          <p className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--badge-error-bg)] px-3 py-2 text-[11px] text-[var(--error-text)]">
-            {agent.error}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--badge-error-bg)] px-3 py-2 text-[11px] text-[var(--error-text)]">
+            <span className="min-w-0 break-words">{agent.error}</span>
+            <Button variant="ghost" onClick={() => void retryTurn()}>
+              {t('retry')}
+            </Button>
+          </div>
         ) : null}
         {note ? <p className="text-[10px] text-[var(--text-tertiary)]">{note}</p> : null}
         {agent.compressed ? <p className="text-[10px] text-[var(--text-tertiary)]">{t('Context compacted to stay inside the window.')}</p> : null}

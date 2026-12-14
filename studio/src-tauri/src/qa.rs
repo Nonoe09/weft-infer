@@ -144,6 +144,46 @@ pub fn qa_log(payload: serde_json::Value) -> Result<(), String> {
     std::fs::write(PathBuf::from(&path), body).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Seed a long transcript of older turns for the 5E long-session PDF scenario.
+#[tauri::command]
+pub fn qa_seed_history(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    turns: usize,
+    prompt: Option<String>,
+) -> Result<usize, String> {
+    let text = prompt.unwrap_or_else(|| "历史消息：请提供文件路径。".into());
+    let mut inserted = 0usize;
+    for i in 0..turns.min(80) {
+        crate::db::messages::insert(
+            &state.db,
+            &session_id,
+            "qa_seed",
+            "user",
+            &format!("{text} (#{})", i + 1),
+            "",
+            &[],
+            "",
+            "{}",
+        )
+        .map_err(|e| e.to_string())?;
+        crate::db::messages::insert(
+            &state.db,
+            &session_id,
+            "qa_seed",
+            "assistant",
+            "请提供文件路径和内容，我才能阅读。",
+            "",
+            &[],
+            "",
+            "{}",
+        )
+        .map_err(|e| e.to_string())?;
+        inserted += 2;
+    }
+    Ok(inserted)
+}
+
 /// Reads a file inside the QA workspace so the harness can assert on real disk state.
 /// Disabled unless QA mode is on, and confined to `WEFT_QA_WORKSPACE`.
 #[tauri::command]

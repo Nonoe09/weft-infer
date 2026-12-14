@@ -100,7 +100,7 @@ std::string openai_usage_chunk(const StreamIds& ids, const UsageTotals& usage) {
 }
 
 std::string openai_models_json(std::string_view model_id, std::uint32_t context_length,
-                               std::uint32_t max_model_len, bool vision) {
+                               std::uint32_t max_model_len, bool vision, bool thinking) {
     if (model_id.empty()) return "{\"object\":\"list\",\"data\":[]}";
     // Clients such as Claude Code / Cline size their context planner from these two
     // fields, so report the *effective* window (context_length) and the model's own
@@ -109,7 +109,7 @@ std::string openai_models_json(std::string_view model_id, std::uint32_t context_
            "\",\"object\":\"model\",\"owned_by\":\"weft\",\"context_length\":" +
            std::to_string(context_length) + ",\"max_model_len\":" +
            std::to_string(max_model_len) + ",\"vision\":" + (vision ? "true" : "false") +
-           "}]}";
+           ",\"thinking\":" + (thinking ? "true" : "false") + "}]}";
 }
 
 bool extract_tool_call(std::string_view json, ToolCall& out) {

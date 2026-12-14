@@ -201,6 +201,16 @@ impl Harness {
         auto: Auto,
         attachments: Vec<weft_studio_lib::attachments::Attachment>,
     ) -> Vec<(String, Value)> {
+        self.run_with_skills(prompt, auto, attachments, Vec::new()).await
+    }
+
+    pub async fn run_with_skills(
+        &mut self,
+        prompt: &str,
+        auto: Auto,
+        attachments: Vec<weft_studio_lib::attachments::Attachment>,
+        skills: Vec<String>,
+    ) -> Vec<(String, Value)> {
         self.turn += 1;
         let turn_id = format!("turn_{}", self.turn);
         let agent = Agent {
@@ -215,7 +225,9 @@ impl Harness {
         let session_id = self.session_id.clone();
         let prompt = prompt.to_string();
         tokio::spawn(async move {
-            agent.run(session_id, prompt, turn_id, attachments).await;
+            agent
+                .run_with_skills(session_id, prompt, turn_id, attachments, skills)
+                .await;
         });
         let mut events = Vec::new();
         loop {

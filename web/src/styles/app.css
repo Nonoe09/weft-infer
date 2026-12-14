@@ -73,9 +73,6 @@
     border: 0;
     box-shadow: var(--shadow-card);
   }
-  .hairline {
-    border-color: var(--border-subtle);
-  }
   .scroll-y {
     overflow-y: auto;
     scrollbar-width: thin;
@@ -109,11 +106,6 @@
   }
   .scroll-x::-webkit-scrollbar-track {
     background: transparent;
-  }
-  .mono-wrap {
-    font-family: var(--font-mono);
-    overflow-wrap: anywhere;
-    word-break: break-word;
   }
 }
 
@@ -562,12 +554,6 @@
   top: 9px;
   left: 19px;
   color: var(--text-tertiary);
-}
-.loom-sessions {
-  min-height: 0;
-  flex: 1;
-  overflow-y: auto;
-  padding: 2px 8px 8px;
 }
 .loom-session {
   display: flex;
@@ -1110,11 +1096,6 @@ select {
   background: var(--accent);
   color: var(--text-inverse);
   opacity: 0.88;
-}
-.loom-badge-soft {
-  border: 0;
-  border-radius: 999px;
-  background: var(--bg-wash);
 }
 .loom-soft-note {
   font-size: 11px;

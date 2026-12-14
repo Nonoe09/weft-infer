@@ -60,6 +60,7 @@ struct SystemTelemetry {
     /// False when tiered KV forced the Radix prefix cache off.
     bool radix_enabled = false;
     bool vision = false;
+    bool thinking = false;
     std::string vision_model;
     std::string vision_backend;
     double vision_encode_ms = 0.0;

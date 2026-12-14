@@ -72,8 +72,26 @@ pub fn build_chat_with(
     build_chat_rich(messages, system, image_url, &|_| None, 0)
 }
 
-/// Full builder used by the agent: images plus structured document text blocks, capped by
-/// the per-user-message character budget derived from the model context window.
+/// Full builder used by the agent: images plus structured document text blocks. Recent
+/// document context is inherited across a pure-text follow-up and has top budget priority.
+pub fn build_chat_turn(
+    messages: &[Message],
+    system: &str,
+    image_url: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+    doc_text: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+    doc_budget_chars: usize,
+    context_len: usize,
+) -> Vec<Value> {
+    crate::context_docs::build_chat_with_docs(
+        messages,
+        system,
+        image_url,
+        doc_text,
+        doc_budget_chars,
+        context_len,
+    )
+}
+
 pub fn build_chat_rich(
     messages: &[Message],
     system: &str,
@@ -81,115 +99,47 @@ pub fn build_chat_rich(
     doc_text: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
     doc_budget_chars: usize,
 ) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    if !system.trim().is_empty() {
-        out.push(json!({ "role": "system", "content": system }));
+    build_chat_turn(messages, system, image_url, doc_text, doc_budget_chars, 0)
+}
+
+/// Append per-turn context (such as an explicitly invoked skill body) to the latest user
+/// wire message only; the persisted transcript keeps the clean task text.
+pub fn append_to_last_user(wire: &mut [Value], extra: &str) {
+    if extra.trim().is_empty() {
+        return;
     }
-    for m in messages {
-        match m.role.as_str() {
-            "summary" => out.push(json!({
-                "role": "system",
-                "content": format!("Compacted earlier work (authoritative):\n{}", m.content),
-            })),
-            "assistant" => {
-                let mut value = json!({ "role": "assistant", "content": m.content });
-                if !m.tool_calls.is_empty() {
-                    let calls: Vec<Value> = m
-                        .tool_calls
-                        .iter()
-                        .map(|c| {
-                            json!({
-                                "id": c.id,
-                                "type": "function",
-                                "function": { "name": c.name, "arguments": normalise_args(&c.arguments) }
-                            })
-                        })
-                        .collect();
-                    value["tool_calls"] = Value::Array(calls);
+    for message in wire.iter_mut().rev() {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        match message.get_mut("content") {
+            Some(Value::String(text)) => {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
                 }
-                out.push(value);
+                text.push_str(extra);
             }
-            "tool" => out.push(json!({
-                "role": "tool",
-                "tool_call_id": m.tool_call_id,
-                "content": m.content,
-            })),
-            _ => out.push(user_message(m, image_url, doc_text, doc_budget_chars)),
+            Some(Value::Array(parts)) => {
+                let mut added = false;
+                for part in parts.iter_mut() {
+                    if part.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(Value::String(text)) = part.get_mut("text") {
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(extra);
+                            added = true;
+                            break;
+                        }
+                    }
+                }
+                if !added {
+                    parts.push(json!({ "type": "text", "text": extra }));
+                }
+            }
+            _ => {}
         }
-    }
-    out
-}
-
-fn user_message(
-    m: &Message,
-    image_url: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
-    doc_text: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
-    doc_budget_chars: usize,
-) -> Value {
-    let images: Vec<String> = m
-        .attachments
-        .iter()
-        .filter(|a| a.is_image())
-        .filter_map(image_url)
-        .collect();
-    let docs: Vec<&crate::attachments::Attachment> = m
-        .attachments
-        .iter()
-        .filter(|a| a.is_document())
-        .collect();
-    let per_doc = if doc_budget_chars > 0 && !docs.is_empty() {
-        (doc_budget_chars / docs.len()).max(512)
-    } else {
-        0
-    };
-    let mut body = m.content.clone();
-    for attachment in docs {
-        let Some(text) = doc_text(attachment) else { continue };
-        let meta = match (attachment.pages, attachment.chars) {
-            (Some(pages), Some(chars)) => format!("{}, {pages} pages, {chars} chars", attachment.mime),
-            (Some(pages), None) => format!("{}, {pages} pages", attachment.mime),
-            (None, Some(chars)) => format!("{}, {chars} chars", attachment.mime),
-            (None, None) => attachment.mime.clone(),
-        };
-        let total = text.chars().count();
-        let (shown, cut) = if per_doc > 0 && total > per_doc {
-            let (trimmed, _) = truncate_middle(&text, per_doc);
-            (trimmed, true)
-        } else {
-            (text, false)
-        };
-        if !body.is_empty() {
-            body.push_str("\n\n");
-        }
-        body.push_str(&format!(
-            "[Attached document: {} ({})]\n<<<DOCUMENT {}>>>\n{}\n<<<END DOCUMENT>>>",
-            attachment.name, meta, attachment.name, shown.trim_end()
-        ));
-        if cut {
-            body.push_str(&format!(
-                "\n[document truncated to fit the context budget: showing ~{} of {total} chars]",
-                shown.chars().count()
-            ));
-        }
-    }
-    if images.is_empty() {
-        return json!({ "role": "user", "content": body });
-    }
-    let mut parts: Vec<Value> = Vec::new();
-    if !body.trim().is_empty() {
-        parts.push(json!({ "type": "text", "text": body }));
-    }
-    for url in images {
-        parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
-    }
-    json!({ "role": "user", "content": parts })
-}
-
-fn normalise_args(raw: &str) -> String {
-    if raw.trim().is_empty() {
-        "{}".to_string()
-    } else {
-        raw.to_string()
+        break;
     }
 }
 

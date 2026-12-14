@@ -402,6 +402,32 @@ void test_chat_templates() {
     expect(std::strcmp(udf::core::chat_turn_end_marker(ChatTemplateKind::Llama3),
                        "<|eot_id|>") == 0,
            "templates: llama3 stop marker");
+
+    // Template-level thinking control: thinking families honour enable_thinking=false,
+    // true/nullopt are unchanged, and non-thinking Qwen2.5 / VL models are a no-op.
+    expect(udf::core::detect_thinking_model("qwen3", "qwen3-8b", "", false),
+           "thinking: qwen3 detected");
+    expect(udf::core::detect_thinking_model("deepseek", "DeepSeek-R1-Distill", "", false),
+           "thinking: deepseek-r1 detected");
+    expect(udf::core::detect_thinking_model("qwq", "QwQ-32B", "", false),
+           "thinking: qwq detected");
+    expect(!udf::core::detect_thinking_model("qwen2.5", "Qwen2.5-7B-Instruct", "{}", false),
+           "thinking: qwen2.5 is non-thinking");
+    expect(!udf::core::detect_thinking_model("qwen2.5_vl", "Qwen2.5-VL-7B-Instruct", "{}", false),
+           "thinking: qwen2.5-vl is non-thinking");
+    const auto baseline = udf::core::render_chat_prompt(ChatTemplateKind::ChatML, convo, "SYS");
+    expect(udf::core::render_chat_prompt_thinking(ChatTemplateKind::ChatML, convo, "SYS", true, false) ==
+               baseline + "<think>\n</think>\n",
+           "thinking: false injects empty think block after assistant prefix");
+    expect(udf::core::render_chat_prompt_thinking(ChatTemplateKind::ChatML, convo, "SYS", true, true) ==
+               baseline,
+           "thinking: true leaves prompt unchanged");
+    expect(udf::core::render_chat_prompt_thinking(ChatTemplateKind::ChatML, convo, "SYS", true,
+                                                  std::nullopt) == baseline,
+           "thinking: auto leaves prompt unchanged");
+    expect(udf::core::render_chat_prompt_thinking(ChatTemplateKind::ChatML, convo, "SYS", false, false) ==
+               baseline,
+           "thinking: non-thinking model ignores false");
 }
 
 // ---------------------------------------------------------------------------

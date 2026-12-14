@@ -229,10 +229,11 @@ async fn pure_chat_sends_no_tools_and_persists_the_reply() {
     assert_eq!(roles, vec!["user", "assistant"]);
     assert_eq!(msgs[1].content, "pong");
 
-    // Pure chat must not advertise file or shell tools at all.
+    // Pure chat must not advertise file or shell tools; only the read-only skill loader.
     let request = h.engine.last_request().expect("the model was called");
     let tools = request["tools"].as_array().cloned().unwrap_or_default();
-    assert!(tools.is_empty(), "pure chat offered tools: {tools:?}");
+    assert_eq!(tools.len(), 1, "pure chat offered extra tools: {tools:?}");
+    assert_eq!(tools[0]["function"]["name"], "load_skill");
     let system = request["messages"][0]["content"].as_str().unwrap_or("");
     assert!(system.contains("pure chat"), "missing pure-chat system note: {system}");
 }

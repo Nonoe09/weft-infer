@@ -12,10 +12,10 @@ use crate::agent_sink::TurnReport;
 use crate::approval::Approvals;
 use crate::attachments::{Attachment, Store};
 use crate::context;
-use crate::db::{messages, profiles, sessions, Db};
+use crate::db::{messages, sessions, Db};
 use crate::llm::{self, ChatRequest};
 use crate::media::jobs::MediaJobs;
-use crate::models::{Profile, Session, TodoItem};
+use crate::models::TodoItem;
 use crate::runtime::SessionRuntime;
 use crate::sandbox::Workspace;
 use crate::tools::{self, ToolCtx};
@@ -66,10 +66,27 @@ impl Agent {
         turn_id: String,
         attachments: Vec<Attachment>,
     ) {
-        let report = self.drive(&session_id, &prompt, &turn_id, &attachments).await;
+        self.run_with_skills(session_id, prompt, turn_id, attachments, Vec::new())
+            .await;
+    }
+
+    pub async fn run_with_skills(
+        self,
+        session_id: String,
+        prompt: String,
+        turn_id: String,
+        attachments: Vec<Attachment>,
+        skill_names: Vec<String>,
+    ) {
+        let report = self
+            .drive(&session_id, &prompt, &turn_id, &attachments, &skill_names)
+            .await;
         let (status, steps, compressed, error) = match report {
             Ok(r) => (r.status, r.steps, r.compressed, r.error),
-            Err(e) => ("error", 0, false, e),
+            Err(e) => {
+                self.persist_stop_notice(&session_id, &turn_id, &e);
+                ("error", 0, false, e)
+            }
         };
         self.emit(json!({
             "type": "turn_end",
@@ -82,37 +99,19 @@ impl Agent {
         }));
     }
 
-    fn profile_for(&self, session: &Session) -> Result<Profile, String> {
-        if !session.profile_id.is_empty() {
-            if let Some(p) = profiles::get(&self.db, &session.profile_id).map_err(|e| e.to_string())? {
-                return Ok(p);
-            }
-        }
-        profiles::active(&self.db)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "no active profile: add one in the profile switcher".to_string())
-    }
-
-    async fn context_window(&self, profile: &Profile, model: &str) -> usize {
-        let key = format!("{}|{model}", profile.base_url);
-        if let Some(value) = self.runtime.cached_context(&key) {
-            return value;
-        }
-        let value = llm::context_length(&profile.base_url, &profile.api_key, model).await;
-        self.runtime.cache_context(&key, value);
-        value
-    }
-
     async fn drive(
         &self,
         session_id: &str,
         prompt: &str,
         turn_id: &str,
         attachments: &[Attachment],
+        skill_names: &[String],
     ) -> Result<TurnReport, String> {
         let mut session = sessions::get(&self.db, session_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("session {session_id} not found"))?;
+        let (slash_skill, clean_prompt) = crate::skills::parse_slash(prompt);
+        let prompt = clean_prompt.as_str();
         if prompt.trim().is_empty() {
             return Err("empty prompt".into());
         }
@@ -208,6 +207,11 @@ impl Agent {
                 }
             }
         }
+        system.push_str(&crate::skills::prompt_sections(
+            &self.db,
+            self.store.app_data(),
+            &session.workspace_root,
+        ));
 
         let steps_limit = max_steps(&session.params_json);
         let settings = tuning(&session.params_json);
@@ -227,6 +231,11 @@ impl Agent {
         } else {
             Vec::new()
         };
+        // Skills work without a folder, so pure chat still gets the read-only skill tool.
+        if ctx.is_none() {
+            tool_schemas.push(crate::skills::tool_spec());
+            tool_names.push(tools::LOAD_SKILL.to_string());
+        }
         // Media tools are injected only when a capable default provider is configured; a
         // plan-mode turn never sees them, so the model cannot even try.
         let (media_schemas, media_names) =
@@ -281,8 +290,23 @@ impl Agent {
                 let text = docs_store.text_for(attachment, &docs_root).ok()?;
                 if text.is_empty() { None } else { Some(text) }
             };
-            let doc_budget = (context_len / 8).saturating_mul(2).clamp(1_000, 24_000);
-            let wire = context::build_chat_rich(&live, &system, &load_image, &load_doc, doc_budget);
+            let doc_budget = (context_len / 4).saturating_mul(3).clamp(4_000, 32_000);
+            let mut wire = context::build_chat_turn(
+                &live,
+                &system,
+                &load_image,
+                &load_doc,
+                doc_budget,
+                context_len,
+            );
+            let explicit_skills = crate::skills::explicit_skill_text(
+                &self.db,
+                self.store.app_data(),
+                &session.workspace_root,
+                slash_skill.as_deref(),
+                skill_names,
+            );
+            context::append_to_last_user(&mut wire, &explicit_skills);
             let has_images = context::has_images(&live);
             // Leave room for the reply: a 75% history plus 4K output cannot fit an 8K model.
             let used = context::estimate_messages(&live) + context::estimate_tokens(&system);
@@ -312,9 +336,7 @@ impl Agent {
                     return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
                 }
                 Err(e) => {
-                    let notice = format!("[agent stopped] {e}");
-                    messages::insert(&self.db, session_id, turn_id, "assistant", &notice, "", &[], "", "{}")
-                        .map_err(|e| e.to_string())?;
+                    self.persist_stop_notice(session_id, turn_id, &e);
                     return Ok(TurnReport { status: "error", steps, compressed, error: e });
                 }
             };
@@ -365,32 +387,4 @@ impl Agent {
         Ok(TurnReport { status: "max_steps", steps, compressed, error: String::new() })
     }
 
-    fn sync_todos(&self, session_id: &str, todos: &Arc<Mutex<Vec<TodoItem>>>) {
-        let list = todos.lock().map(|guard| guard.clone()).unwrap_or_default();
-        if !list.is_empty() {
-            self.runtime.set_todos(session_id, list.clone());
-            // Persisted so a session switch or an app restart keeps the board.
-            let _ = crate::db::todos::set(&self.db, session_id, &list);
-            self.emit_todos(session_id, &list);
-        }
-    }
-
-    fn compact(&self, session_id: &str, system: &str, context_len: usize) -> Result<bool, String> {
-        let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
-        let used = context::estimate_messages(&live) + context::estimate_tokens(system);
-        if !context::needs_compaction(used, context_len) {
-            return Ok(false);
-        }
-        let split = context::compaction_split(&live);
-        if split == 0 {
-            return Ok(false);
-        }
-        let mut summary = context::deterministic_summary(&live[..split]);
-        if live.first().map(|m| m.role == "summary").unwrap_or(false) {
-            summary = format!("{}\n\n{}", live[0].content, summary);
-        }
-        messages::insert(&self.db, session_id, "", "summary", &summary, "", &[], "", "{}")
-            .map_err(|e| e.to_string())?;
-        Ok(true)
-    }
 }

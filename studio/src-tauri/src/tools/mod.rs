@@ -25,6 +25,7 @@ pub const EDIT_FILE: &str = "edit_file";
 pub const WRITE_FILE: &str = "write_file";
 pub const RUN_SHELL: &str = "run_shell";
 pub const TODO_WRITE: &str = "todo_write";
+pub const LOAD_SKILL: &str = "load_skill";
 
 pub struct ToolCtx {
     pub workspace: Workspace,
@@ -68,7 +69,7 @@ pub fn is_known(name: &str) -> bool {
     matches!(
         name,
         PROJECT_CONTEXT | LIST_DIR | READ_FILE | SEARCH_FILES | EDIT_FILE | WRITE_FILE | RUN_SHELL
-            | TODO_WRITE
+            | TODO_WRITE | LOAD_SKILL
     )
 }
 
@@ -162,6 +163,7 @@ pub fn specs(mode: PermissionMode) -> Vec<Value> {
                 "required": ["todos"]
             }),
         ),
+        crate::skills::tool_spec(),
     ];
 
     if mode.allows_writes() {
@@ -219,6 +221,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> ToolResult {
         READ_FILE => fs_tools::read_file(ctx, args),
         SEARCH_FILES => search::search_files(ctx, args),
         TODO_WRITE => fs_tools::todo_write(ctx, args),
+        LOAD_SKILL => Err("load_skill is resolved by the agent loop".into()),
         EDIT_FILE => edit::edit_file(ctx, args),
         WRITE_FILE => edit::write_file(ctx, args),
         RUN_SHELL => shell::run_shell(ctx, args).await,
@@ -240,6 +243,7 @@ pub fn args_summary(name: &str, args: &Value) -> String {
             }
         }
         SEARCH_FILES => args.get("query").and_then(Value::as_str).unwrap_or("").to_string(),
+        LOAD_SKILL => args.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
         LIST_DIR => {
             if path.is_empty() { ".".to_string() } else { path.to_string() }
         }
@@ -269,6 +273,6 @@ mod tests {
             .iter()
             .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
             .collect();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 9);
     }
 }

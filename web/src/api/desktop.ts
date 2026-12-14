@@ -404,6 +404,26 @@ export interface McpTestReport {
   error: string
 }
 
+export interface SkillView {
+  name: string
+  description: string
+  scope: 'global' | 'workspace'
+  path: string
+  enabled: boolean
+}
+
+export interface SkillDetail extends SkillView {
+  body: string
+}
+
+export interface SkillSaveInput {
+  scope: 'global' | 'workspace'
+  name: string
+  description: string
+  body: string
+  enabled?: boolean
+}
+
 export const desktop = {
   hostInfo: () => invokeHost<HostInfo>('host_info'),
 
@@ -437,11 +457,12 @@ export const desktop = {
   },
 
   agent: {
-    send: (sessionId: string, prompt: string, attachmentIds?: string[]) =>
+    send: (sessionId: string, prompt: string, attachmentIds?: string[], skillNames?: string[]) =>
       invokeHost<string>('agent_send', {
         sessionId,
         prompt,
         attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : null,
+        skillNames: skillNames && skillNames.length > 0 ? skillNames : null,
       }),
     abort: (sessionId: string) => invokeHost<void>('agent_abort', { sessionId }),
     approve: (approvalId: string, approved: boolean, trustPrefix?: string) =>
@@ -457,6 +478,26 @@ export const desktop = {
     save: (input: McpInput) => invokeHost<McpServer>('mcp_save', { input }),
     remove: (id: string) => invokeHost<void>('mcp_delete', { id }),
     test: (id: string) => invokeHost<McpTestReport>('mcp_test', { id }),
+  },
+
+  skills: {
+    list: (workspaceRoot?: string) =>
+      invokeHost<SkillView[]>('skill_list', { workspaceRoot: workspaceRoot || null }),
+    read: (name: string, workspaceRoot?: string) =>
+      invokeHost<SkillDetail>('skill_read', { workspaceRoot: workspaceRoot || null, name }),
+    save: (input: SkillSaveInput, workspaceRoot?: string) =>
+      invokeHost<SkillView>('skill_save', {
+        workspaceRoot: workspaceRoot || null,
+        scope: input.scope,
+        name: input.name,
+        description: input.description,
+        body: input.body,
+        enabled: input.enabled ?? null,
+      }),
+    remove: (scope: string, name: string, workspaceRoot?: string) =>
+      invokeHost<void>('skill_delete', { workspaceRoot: workspaceRoot || null, scope, name }),
+    toggle: (name: string, enabled: boolean, workspaceRoot?: string) =>
+      invokeHost<void>('skill_toggle', { workspaceRoot: workspaceRoot || null, name, enabled }),
   },
 
   attachments: {

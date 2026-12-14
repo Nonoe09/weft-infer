@@ -8,6 +8,15 @@ bool contains(std::string_view haystack, std::string_view needle) {
     return haystack.find(needle) != std::string_view::npos;
 }
 
+std::string lower_ascii(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+        out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c);
+    }
+    return out;
+}
+
 std::string_view trim_role(std::string_view role) {
     if (role == "system" || role == "user" || role == "assistant") return role;
     return "user";
@@ -45,6 +54,21 @@ ChatTemplateKind detect_chat_template(std::string_view model_type,
     if (contains(tokenizer_config_json, "<|im_start|>")) return ChatTemplateKind::ChatML;
     if (contains(tokenizer_config_json, "<|eot_id|>")) return ChatTemplateKind::Llama3;
     return ChatTemplateKind::Raw;
+}
+
+bool detect_thinking_model(std::string_view model_type, std::string_view model_name,
+                           std::string_view tokenizer_config_json,
+                           bool has_think_token) noexcept {
+    if (has_think_token) return true;
+    if (contains(tokenizer_config_json, "<think>")) return true;
+    const std::string haystack = lower_ascii(model_type) + " " + lower_ascii(model_name);
+    if (contains(haystack, "qwen3") || contains(haystack, "qwq")) return true;
+    if (contains(haystack, "deepseek-r1") || contains(haystack, "deepseek_r1") ||
+        contains(haystack, "deepseek-reasoner") || contains(haystack, "deepseek_reasoner") ||
+        contains(haystack, "reasoning")) {
+        return true;
+    }
+    return false;
 }
 
 std::string render_chat_prompt(ChatTemplateKind kind,
@@ -177,6 +201,17 @@ std::string render_chat_prompt(ChatTemplateKind kind, std::string_view user_prom
     std::vector<ChatMessage> messages;
     messages.push_back(ChatMessage{"user", std::string(user_prompt)});
     return render_chat_prompt(kind, messages, system_prompt);
+}
+
+std::string render_chat_prompt_thinking(ChatTemplateKind kind,
+                                        const std::vector<ChatMessage>& messages,
+                                        std::string_view default_system, bool thinking_model,
+                                        std::optional<bool> enable_thinking) {
+    std::string out = render_chat_prompt(kind, messages, default_system);
+    if (thinking_model && enable_thinking.has_value() && !enable_thinking.value()) {
+        out += "<think>\n</think>\n";
+    }
+    return out;
 }
 
 std::string render_chat_system_prefix(ChatTemplateKind kind, std::string_view system_prompt) {

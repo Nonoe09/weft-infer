@@ -5,8 +5,10 @@ pub mod agent;
 pub mod agent_mcp;
 pub mod agent_media;
 pub mod agent_policy;
+pub mod agent_skills;
 pub mod agent_sink;
 pub mod agent_tools;
+mod agent_turn;
 pub mod approval;
 pub mod attachments;
 pub mod catalog;
@@ -17,7 +19,9 @@ pub mod commands_host;
 pub mod commands_media;
 pub mod commands_models;
 pub mod commands_sidecar;
+pub mod commands_skills;
 pub mod context;
+pub mod context_docs;
 #[cfg(test)]
 mod contract_tests;
 pub mod advisor;
@@ -41,6 +45,7 @@ pub mod runtime;
 pub mod salvage;
 pub mod sandbox;
 pub mod sidecar;
+pub mod skills;
 pub mod tools;
 pub mod tray;
 pub mod util;
@@ -147,6 +152,11 @@ macro_rules! build_app {
                 commands_mcp::mcp_save,
                 commands_mcp::mcp_delete,
                 commands_mcp::mcp_test,
+                commands_skills::skill_list,
+                commands_skills::skill_read,
+                commands_skills::skill_save,
+                commands_skills::skill_delete,
+                commands_skills::skill_toggle,
                 commands_models::catalog_recommend,
                 commands_models::downloads_list,
                 commands_models::download_start,
@@ -166,7 +176,7 @@ macro_rules! build_app {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(feature = "qa-harness")]
-    let app = build_app!(qa::qa_log, qa::qa_read_file);
+    let app = build_app!(qa::qa_log, qa::qa_read_file, qa::qa_seed_history);
     #[cfg(not(feature = "qa-harness"))]
     let app = build_app!();
 

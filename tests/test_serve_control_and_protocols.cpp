@@ -749,6 +749,67 @@ int main() {
         }
     }
 
+    // 7b. Thinking protocol: enable_thinking parsing, template injection and reasoning split.
+    {
+        using udf::core::ChatTemplateKind;
+        auto parse = [](const std::string& body, bool thinking_model) {
+            weft::ParsedOpenAiRequest req;
+            const bool ok = weft::parse_openai_request(body, true, ChatTemplateKind::ChatML,
+                                                       req, thinking_model);
+            return std::make_pair(ok, req);
+        };
+        const std::string base =
+            R"({"messages":[{"role":"user","content":"hi"}])";
+        auto off = parse(base + R"(,"enable_thinking":false})", true);
+        expect(off.first && off.second.enable_thinking.has_value() &&
+                   !off.second.enable_thinking.value(),
+               "thinking: top-level enable_thinking=false parsed");
+        expect(has(off.second.prompt_text, "<|im_start|>assistant\n<think>\n</think>\n"),
+               "thinking: false injects empty think block after assistant prefix");
+        auto on = parse(base + R"(,"enable_thinking":true})", true);
+        expect(on.first && on.second.enable_thinking.value_or(false),
+               "thinking: enable_thinking=true parsed");
+        expect(!has(on.second.prompt_text, "<think>"),
+               "thinking: true leaves the prompt unchanged");
+        auto nested = parse(
+            base + R"(,"chat_template_kwargs":{"enable_thinking":false}})", true);
+        expect(nested.first && nested.second.enable_thinking.has_value() &&
+                   !nested.second.enable_thinking.value(),
+               "thinking: chat_template_kwargs.enable_thinking parsed");
+        expect(has(nested.second.prompt_text, "<think>\n</think>\n"),
+               "thinking: nested false injects empty think block");
+        auto non_thinking = parse(base + R"(,"enable_thinking":false})", false);
+        expect(non_thinking.first && !has(non_thinking.second.prompt_text, "<think>"),
+               "thinking: non-thinking model ignores enable_thinking=false");
+        auto both = parse(
+            base + R"(,"chat_template_kwargs":{"enable_thinking":false},"enable_thinking":true})",
+            true);
+        expect(both.first && both.second.enable_thinking.value_or(false) &&
+                   !has(both.second.prompt_text, "<think>"),
+               "thinking: top-level flag wins over nested kwargs");
+
+        weft::StreamIds ids;
+        ids.request_id = 9;
+        ids.created_ts = 12;
+        ids.model = "m";
+        const auto reasoning_chunk = weft::openai_reasoning_chunk(ids, "step 1");
+        expect(has(reasoning_chunk, "\"reasoning_content\":\"step 1\""),
+               "thinking: SSE chunk carries delta.reasoning_content");
+        const std::vector<weft::ToolCall> calls = {
+            weft::ToolCall{"", "calc", "{\"x\":4}"}};
+        weft::UsageTotals usage{3, 8, 0};
+        const auto body = weft::openai_completion_body_ex(
+            ids, "answer", "tool_calls", usage, "reason body", &calls);
+        expect(has(body, "\"content\":\"answer\""), "thinking: non-stream content body");
+        expect(has(body, "\"reasoning_content\":\"reason body\""),
+               "thinking: non-stream message.reasoning_content");
+        expect(has(body, "\"tool_calls\"") && has(body, "calc"),
+               "thinking: think + tool_call coexist in non-stream body");
+        const auto models = weft::openai_models_json("m", 4096, 8192, true, true);
+        expect(has(models, "\"thinking\":true") && has(models, "\"vision\":true"),
+               "thinking: /v1/models advertises thinking capability");
+    }
+
     // 8. API key enforcement on /v1/* only.
     {
         auto auth_server = udf::pal::create_http_server();

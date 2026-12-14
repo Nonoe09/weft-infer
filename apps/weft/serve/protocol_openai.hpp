@@ -6,6 +6,7 @@
 // Submission, streaming and cancellation belong to the handler.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,9 @@ struct ParsedOpenAiRequest {
     bool tools_requested = false;
     /// True when the request asked for thinking/reasoning output.
     bool reasoning_requested = false;
+    /// `enable_thinking` (top-level or `chat_template_kwargs.enable_thinking`).
+    /// `nullopt` = model default; true/false = explicit template-level switch.
+    std::optional<bool> enable_thinking;
     /// `stream_options.include_usage`: emit a final usage-only chunk.
     bool include_usage = false;
     /// Tool definitions from the request, and whether tool parsing should be active.
@@ -66,9 +70,11 @@ struct ParsedOpenAiRequest {
                                                const std::vector<ParsedToolDef>& tools);
 
 /// Renders chat `messages` through `chat_kind` (or takes `prompt` verbatim for the
-/// legacy completion endpoint). Returns false with `out.error_msg` set.
+/// legacy completion endpoint). Returns false with `out.error_msg` set. `thinking_model`
+/// enables template-level `enable_thinking == false` control for reasoning families.
 [[nodiscard]] bool parse_openai_request(std::string_view body, bool is_chat,
                                         udf::core::ChatTemplateKind chat_kind,
-                                        ParsedOpenAiRequest& out);
+                                        ParsedOpenAiRequest& out,
+                                        bool thinking_model = false);
 
 }  // namespace weft

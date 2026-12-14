@@ -39,6 +39,7 @@ fn fallback_args(name: &str, text: &str) -> Value {
         tools::EDIT_FILE | tools::WRITE_FILE | tools::READ_FILE | tools::LIST_DIR => {
             json!({ "path": text })
         }
+        tools::LOAD_SKILL => json!({ "name": text }),
         _ => json!({}),
     }
 }
@@ -87,6 +88,12 @@ impl Agent {
         // picture, and the job engine owns its own output sandbox.
         if crate::media::is_tool(&call.name) {
             self.execute_media(call, &args, mode, session_id, turn_id, started).await;
+            return;
+        }
+
+        // Skills are read-only prompt material and work without a folder, in every mode.
+        if call.name == tools::LOAD_SKILL {
+            self.execute_load_skill(call, &args, session_id, turn_id, started).await;
             return;
         }
 

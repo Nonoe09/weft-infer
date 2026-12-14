@@ -722,6 +722,9 @@ private:
             }
             if (!chunk.data.empty()) {
                 it->second.write_buf.append(chunk.data);
+                // Streaming responses and SSE keepalive pings count as activity; otherwise
+                // a long prefill/decode is misclassified as an idle connection at 120 s.
+                it->second.last_activity_ms = mono_ms();
             }
             if (chunk.close_after_flush) {
                 it->second.close_after_flush = true;

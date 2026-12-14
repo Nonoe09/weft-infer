@@ -91,6 +91,8 @@ std::string build_health_json(const SystemTelemetry& t) {
     out += ',';
     append_bool(out, "vision", t.vision);
     out += ',';
+    append_bool(out, "thinking", t.thinking);
+    out += ',';
     append_kv(out, "vision_backend", t.vision_backend);
     out += ',';
     append_num(out, "vision_encode_ms", t.vision_encode_ms, 1);
@@ -137,6 +139,8 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_bool(out, "auth_required", t.auth_required);
     out += ',';
     append_bool(out, "vision", t.vision);
+    out += ',';
+    append_bool(out, "thinking", t.thinking);
     out += ',';
     append_kv(out, "vision_backend", t.vision_backend);
     out += ',';

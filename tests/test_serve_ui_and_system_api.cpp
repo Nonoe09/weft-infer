@@ -86,6 +86,7 @@ weft::SystemTelemetry sample_telemetry() {
     t.last_tok_s = 113.29;
     t.last_achieved_bw_gbps = 48.52;
     t.last_eta_bw = 0.6333;
+    t.thinking = true;
     return t;
 }
 
@@ -175,6 +176,7 @@ void test_payloads() {
     const std::string health = weft::build_health_json(sample_telemetry());
     expect(json_balanced(health), "health json: balanced");
     expect(has(health, "\"status\":\"ok\""), "health json: status ok");
+    expect(has(health, "\"thinking\":true"), "health json: thinking capability");
     expect(has(health, "\"radix_tokens_reused\":512"), "health json: radix reuse");
 
     const std::string tel = weft::build_telemetry_json(sample_telemetry());
@@ -183,6 +185,7 @@ void test_payloads() {
         expect(has(tel, key), "telemetry json: section present");
     }
     expect(has(tel, "\"template\":\"chatml\""), "telemetry json: template name");
+    expect(has(tel, "\"thinking\":true"), "telemetry json: thinking flag");
     expect(has(tel, "\"eta_bw\":0.6333"), "telemetry json: bandwidth efficiency");
     expect(has(tel, "\"kind\":\"metal\""), "telemetry json: device kind");
 
