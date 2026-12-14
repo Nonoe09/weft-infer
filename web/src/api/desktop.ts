@@ -203,6 +203,9 @@ export interface ProfileInput {
 export const desktop = {
   hostInfo: () => invokeHost<HostInfo>('host_info'),
 
+  /** Tool names the next turn would advertise for a permission mode. */
+  tools: (mode: PermissionMode) => invokeHost<string[]>('tool_catalog', { mode }),
+
   profiles: {
     list: () => invokeHost<DesktopProfile[]>('profile_list'),
     save: (input: ProfileInput) => invokeHost<DesktopProfile>('profile_save', { input }),

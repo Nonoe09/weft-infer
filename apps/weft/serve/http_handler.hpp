@@ -22,6 +22,7 @@
 #include "serve/json_util.hpp"
 #include "serve/model_supervisor.hpp"
 #include "serve/protocol_openai.hpp"
+#include "serve/text_tool_salvage.hpp"
 #include "serve/serve_types.hpp"
 #include "serve/sse_codec.hpp"
 #include "serve/stream_types.hpp"
@@ -74,11 +75,14 @@ private:
         bool tools_enabled = false;
         udf::core::ReasoningStream reasoner;
         udf::core::ToolCallStream tool_splitter;
+        // Promotes a fenced / bare JSON call that a checkpoint printed as prose.
+        TextToolSalvage salvage;
         std::string reasoning_text;
         std::string tool_args;
         std::string scratch_a;
         std::string scratch_b;
         std::string scratch_c;
+        std::string scratch_d;
         // Cluster mode identity: the runtime may be remote, so the stream cannot ask it
         // for these after the fact.
         std::string model_id_text;

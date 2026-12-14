@@ -9,6 +9,8 @@
 
 #include "serve/http_handler.hpp"
 
+#include <vector>
+
 namespace weft {
 
 namespace {
@@ -96,6 +98,11 @@ void WeftServeHandler::submit_cluster(const udf::pal::HttpRequest& req,
                     ar.tool_splitter.reset(udf::core::ToolMarkerKind::QwenToolCall);
                     break;
             }
+            std::vector<std::string> names;
+            for (const auto& def : parsed.tools) {
+                if (!def.name.empty()) names.push_back(def.name);
+            }
+            ar.salvage.reset(std::move(names));
         }
     }
     ar.message_id = (proto == ServeProtocol::AnthropicMessages ? "msg_" : "resp_") +

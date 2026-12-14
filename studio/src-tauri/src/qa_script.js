@@ -1,15 +1,16 @@
-// Real-webview end-to-end driver for the desktop send chain.
+// Real-webview end-to-end driver for the Chinese tool-calling path.
 //
-// Injected by `qa.rs` after the app boots. It talks to the Rust side through the exact
-// same `window.__TAURI__` bridge the product uses (no hand-written IPC mock), types into
-// the real composer, presses Enter, and then reads the transcript back from SQLite.
+// Injected by `qa.rs` after the app boots. It talks to Rust through the same
+// `window.__TAURI__` bridge the product uses, types natural Chinese instructions into the
+// real composer (no English tool names, no guided wording), presses Enter, and asserts on
+// the transcript, the event stream and the file on disk.
 
 (async () => {
   const tauri = window.__TAURI__;
-  const report = { ok: false, steps: [], events: [], errors: [] };
+  const report = { ok: false, turns: [], errors: [], events: [] };
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const note = (step, data) => report.steps.push(Object.assign({ step }, data || {}));
   const record = (error) => report.errors.push(String((error && error.message) || error));
+  const note = (step, data) => report.turns.push(Object.assign({ step }, data || {}));
   const waitFor = async (fn, timeoutMs) => {
     const started = Date.now();
     while (Date.now() - started < timeoutMs) {
@@ -19,7 +20,7 @@
       } catch (error) {
         record(error);
       }
-      await sleep(100);
+      await sleep(150);
     }
     return null;
   };
@@ -28,33 +29,35 @@
     setter.call(element, value);
     element.dispatchEvent(new Event('input', { bubbles: true }));
   };
-  const composer = () =>
-    document.querySelector('textarea[aria-label="Message the agent"]') ||
-    document.querySelector('textarea[aria-label="Message the AI"]');
-  const sendButton = () => document.querySelector('button[aria-label="Send prompt"]');
+  const composer = () => document.querySelector('textarea[aria-label="Message the agent"]');
+  const buttonByText = (text) =>
+    Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text) || null;
 
   window.addEventListener('error', (event) => record(event.error || event.message));
   window.addEventListener('unhandledrejection', (event) => record(event.reason));
 
-  try {
-    if (!tauri || !tauri.core || typeof tauri.core.invoke !== 'function') {
-      throw new Error('window.__TAURI__.core.invoke is missing');
-    }
-    if (!tauri.event || typeof tauri.event.listen !== 'function') {
-      throw new Error('window.__TAURI__.event.listen is missing');
-    }
-    note('bridge', { invoke: true, listen: true, internals: Boolean(window.__TAURI_INTERNALS__) });
-    report.doc = {
-      href: location.href,
-      ready: document.readyState,
-      htmlLength: document.documentElement.outerHTML.length,
-      elements: document.querySelectorAll('*').length,
-      head: document.documentElement.outerHTML.slice(0, 400),
-      bootErrors: (window.__weftBootErrors || []).slice(-8),
-    };
+  const send = async (sessionId, prompt, events, index, timeoutMs) => {
+    const field = await waitFor(composer, 20000);
+    if (!field) throw new Error('the composer never rendered');
+    type(field, prompt);
+    await sleep(150);
+    field.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }),
+    );
+    const endings = () =>
+      events.filter((e) => e && e.type === 'turn_end' && e.session_id === sessionId);
+    const end = await waitFor(() => (endings().length > index ? endings()[index] : null), timeoutMs);
+    return end;
+  };
 
+  const toolEvents = (events, sessionId, type) =>
+    events.filter((e) => e && e.type === type && e.session_id === sessionId);
+
+  try {
+    if (!tauri || !tauri.core || !tauri.event) throw new Error('the Tauri bridge is missing');
     const events = [];
     await tauri.event.listen('agent:event', (frame) => events.push(frame && frame.payload));
+
     report.host = await tauri.core.invoke('host_info');
     report.profiles = (await tauri.core.invoke('profile_list')).map((p) => ({
       name: p.name,
@@ -62,105 +65,99 @@
       has_key: p.has_key,
       is_active: p.is_active,
     }));
-    note('profile', { active: report.profiles.find((p) => p.is_active) || null });
-
-    const field = await waitFor(composer, 25000);
-    if (!field) {
-      report.dom = {
-        text: (document.body && document.body.innerText || '').slice(0, 900),
-        textareas: document.querySelectorAll('textarea').length,
-        buttons: document.querySelectorAll('button').length,
-        elements: document.querySelectorAll('*').length,
-        htmlLength: document.documentElement.outerHTML.length,
-        rootHtml: (document.getElementById('root') || {}).innerHTML ? String(document.getElementById('root').innerHTML).slice(0, 300) : null,
-      };
-      throw new Error('the composer never rendered');
-    }
-    note('composer', { disabled: Boolean(field.disabled), placeholder: field.placeholder });
 
     const sessions = await tauri.core.invoke('session_list', { query: null });
     const session = sessions[0];
     if (!session) throw new Error('no session was created at boot');
-    report.session_before = {
-      model: session.model,
-      workspace_root: session.workspace_root,
-      title: session.title,
-    };
-    const ends = () => events.filter((e) => e && e.type === 'turn_end' && e.session_id === session.id);
-    const deltas = () =>
-      events
-        .filter((e) => e && e.type === 'delta' && e.session_id === session.id)
-        .map((e) => e.text)
-        .join('');
+    const sessionId = session.id;
+    report.session = { id: sessionId, title: session.title };
 
-    // ---- turn 1: pure chat, through the real textarea and a real Enter keydown
-    type(field, 'Reply with exactly one word: pong');
-    await sleep(120);
-    const firstButton = sendButton();
-    note('send-1', { present: Boolean(firstButton), disabled: firstButton ? firstButton.disabled : null });
-    field.dispatchEvent(
-      new KeyboardEvent('keydown', {
-        key: 'Enter',
-        code: 'Enter',
-        keyCode: 13,
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
-    await sleep(120);
-    note('enter', { cleared: field.value.length === 0 });
-
-    const firstEnd = await waitFor(() => ends()[0], 180000);
-    note('turn-1', firstEnd ? { status: firstEnd.status, error: firstEnd.error } : { timeout: true });
-    report.stream_1 = deltas();
-    const after1 = await tauri.core.invoke('session_get', { id: session.id });
-    report.turn_1_messages = after1.messages.map((m) => ({
-      role: m.role,
-      content: m.content.slice(0, 240),
-      tool_calls: m.tool_calls.length,
-    }));
-    report.session_after_1 = {
-      model: after1.session.model,
-      workspace_root: after1.session.workspace_root,
-    };
-
+    // Bind the empty folder, auto-edit: writes must apply without any confirmation.
     await tauri.core.invoke('session_update', {
-      id: session.id,
-      patch: { workspace_root: __WORKSPACE__ },
+      id: sessionId,
+      patch: { workspace_root: __WORKSPACE__, permission_mode: 'auto_edit', model: '' },
     });
-    await sleep(400);
-    note('bind', { workspace_root: __WORKSPACE__ });
+    await sleep(600);
+    report.tools = await tauri.core.invoke('tool_catalog', { mode: 'auto_edit' });
 
-    const boundField = await waitFor(composer, 5000);
-    type(boundField, 'Read hello.txt with the read_file tool, then tell me its contents.');
-    await sleep(120);
-    const secondButton = sendButton();
-    if (!secondButton) throw new Error('the send button is missing after binding a folder');
-    note('send-2', { disabled: secondButton.disabled });
-    secondButton.click();
-
-    const secondEnd = await waitFor(() => (ends().length >= 2 ? ends()[1] : null), 240000);
-    note('turn-2', secondEnd ? { status: secondEnd.status, error: secondEnd.error } : { timeout: true });
-    report.stream_2 = deltas().slice(-1200);
-    const after2 = await tauri.core.invoke('session_get', { id: session.id });
-    report.turn_2_messages = after2.messages.map((m) => ({
-      role: m.role,
-      content: m.content.slice(0, 400),
-      tool_calls: m.tool_calls.length,
+    // ---- turn 1: create a file with three lines, one instruction, no confirmation
+    const end1 = await send(sessionId, '在当前目录创建 hello.txt 并写入三行内容', events, 0, 240000);
+    report.events_1 = events.filter((e) => e && e.type && e.type !== 'delta').length;
+    report.tool_1 = toolEvents(events, sessionId, 'tool').map((e) => ({
+      name: e.tool.name,
+      status: e.tool.status,
+      decision: e.tool.decision,
+      duration_ms: e.tool.duration_ms,
+      has_diff: Boolean(e.tool.diff),
     }));
-    report.tool_events = events
-      .filter((e) => e && e.type === 'tool')
-      .map((e) => ({ name: e.tool.name, status: e.tool.status, decision: e.tool.decision }));
+    const detail1 = await tauri.core.invoke('session_get', { id: sessionId });
+    report.assistant_1 = detail1.messages
+      .filter((m) => m.role === 'assistant')
+      .map((m) => m.content)
+      .join('\n');
+    report.turn_1 = end1 ? { status: end1.status, error: end1.error, steps: end1.steps } : { timeout: true };
+    await sleep(500);
+    report.ui_1 = {
+      tool_card: (document.body.innerText || '').includes('write_file'),
+      revert: Boolean(buttonByText('Revert turn')),
+      raw_json_leak: /"name"\s*:\s*"write_file"/.test(report.assistant_1),
+    };
+    try {
+      report.disk_1 = await tauri.core.invoke('qa_read_file', { path: 'hello.txt' });
+    } catch (error) {
+      report.disk_1 = `ERROR ${String(error)}`;
+    }
 
-    report.session_final = { model: after2.session.model, workspace_root: after2.session.workspace_root };
-    report.event_counts = events.reduce((acc, e) => {
-      if (!e || !e.type) return acc;
-      acc[e.type] = (acc[e.type] || 0) + 1;
-      return acc;
-    }, {});
-    report.ok = report.errors.length === 0 && Boolean(firstEnd) && Boolean(secondEnd);
+    // ---- turn 2: change the second line
+    const end2 = await send(sessionId, '把 hello.txt 的第二行改成 Hello Weft', events, 1, 240000);
+    report.tool_2 = toolEvents(events, sessionId, 'tool')
+      .slice(report.tool_1.length)
+      .map((e) => ({ name: e.tool.name, status: e.tool.status, decision: e.tool.decision }));
+    const detail2 = await tauri.core.invoke('session_get', { id: sessionId });
+    report.assistant_2 = detail2.messages
+      .filter((m) => m.role === 'assistant')
+      .map((m) => m.content)
+      .join('\n');
+    report.turn_2 = end2 ? { status: end2.status, error: end2.error } : { timeout: true };
+    try {
+      report.disk_2 = await tauri.core.invoke('qa_read_file', { path: 'hello.txt' });
+    } catch (error) {
+      report.disk_2 = `ERROR ${String(error)}`;
+    }
+
+    // ---- turn 3: ask mode, a shell command must raise the approval modal
+    await tauri.core.invoke('session_update', { id: sessionId, patch: { permission_mode: 'ask' } });
+    await sleep(400);
+
+    const field = await waitFor(composer, 20000);
+    type(field, '用命令行统计一下当前目录有几个文件');
+    await sleep(150);
+    field.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }),
+    );
+
+    const approve = await waitFor(() => buttonByText('Approve'), 180000);
+    report.approval_modal = Boolean(approve);
+    if (approve) {
+      const modalText = (document.querySelector('[role="dialog"]') || document.body).innerText || '';
+      report.approval_text = modalText.slice(0, 400);
+      approve.click();
+    }
+    const endings = () => events.filter((e) => e && e.type === 'turn_end' && e.session_id === sessionId);
+    const end3 = await waitFor(() => (endings().length > 2 ? endings()[2] : null), 240000);
+    report.tool_3 = toolEvents(events, sessionId, 'tool')
+      .slice(report.tool_1.length + report.tool_2.length)
+      .map((e) => ({
+        name: e.tool.name,
+        status: e.tool.status,
+        decision: e.tool.decision,
+        output: (e.tool.output || '').slice(0, 400),
+      }));
+    report.turn_3 = end3 ? { status: end3.status, error: end3.error } : { timeout: true };
+
+    report.ok = report.errors.length === 0 && report.ui_1.tool_card && !report.ui_1.raw_json_leak;
   } catch (error) {
-    report.fatal = String((error && error.message) || error) + ' | ' + String((error && error.stack) || '');
+    report.fatal = String((error && error.stack) || error);
   }
 
   try {

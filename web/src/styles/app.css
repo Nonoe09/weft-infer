@@ -132,6 +132,18 @@
 .md p {
   margin: 0 0 10px;
 }
+/* A long single-line payload (a JSON argument object, a URL) must scroll or wrap inside
+   the bubble instead of being clipped by the transcript's min-width. */
+.md pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.md code {
+  overflow-wrap: anywhere;
+}
+.md pre code {
+  white-space: pre;
+}
 .md h1,
 .md h2,
 .md h3,

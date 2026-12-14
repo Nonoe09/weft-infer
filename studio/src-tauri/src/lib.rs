@@ -15,6 +15,7 @@ pub mod models;
 pub mod proxy;
 pub mod qa;
 pub mod runtime;
+pub mod salvage;
 pub mod sandbox;
 pub mod tools;
 pub mod util;
@@ -52,6 +53,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::host_info,
+            commands::tool_catalog,
             commands::profile_http_request,
             commands::profile_list,
             commands::profile_save,
@@ -76,6 +78,7 @@ pub fn run() {
             commands::agent_revert_turn,
             commands::agent_pending_approvals,
             qa::qa_log,
+            qa::qa_read_file,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Weft Studio");

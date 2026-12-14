@@ -67,13 +67,20 @@ void WeftServeHandler::route_piece(ActiveRequest& ar, std::string_view piece) {
         emit_fragment(ar, ar.scratch_a);
         return;
     }
-    ar.scratch_c.clear();
     ar.tool_args.reserve(ar.tool_args.size() + ar.scratch_a.size());
     ar.scratch_b.clear();
     ar.scratch_c.clear();
     ar.tool_splitter.push(ar.scratch_a, ar.scratch_b, ar.scratch_c);
+
+    // A checkpoint that printed the call as prose still gets it executed: the salvage
+    // stage holds back a fenced/bare JSON candidate and either promotes it to a call or
+    // replays it verbatim, so nothing leaks into the visible answer.
+    ar.scratch_d.clear();
+    ar.scratch_a.clear();  // held back by the salvage stage, so nothing may survive here
+    ar.salvage.push(ar.scratch_b, ar.scratch_a, ar.scratch_d);
     ar.tool_args.append(ar.scratch_c);
-    emit_fragment(ar, ar.scratch_b);
+    ar.tool_args.append(ar.scratch_d);
+    emit_fragment(ar, ar.scratch_a);
 }
 
 }  // namespace weft

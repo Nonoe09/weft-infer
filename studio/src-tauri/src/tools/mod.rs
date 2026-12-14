@@ -80,6 +80,17 @@ fn spec(name: &str, description: &str, parameters: Value) -> Value {
     })
 }
 
+/// Names of the tools `specs` would offer for this mode. The salvage stage promotes a
+/// textual call only when its name appears here, so a stray JSON object in a code answer
+/// can never become a tool call.
+pub fn names(mode: PermissionMode) -> Vec<String> {
+    specs(mode)
+        .iter()
+        .filter_map(|spec| spec.pointer("/function/name").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn specs(mode: PermissionMode) -> Vec<Value> {
     let mut out = vec![
         spec(

@@ -194,23 +194,51 @@ void parse_tool_def(std::string_view body, std::size_t& p, ParsedToolDef& out) {
 std::string tools_preamble(udf::core::ChatTemplateKind kind,
                            const std::vector<ParsedToolDef>& tools) {
     std::ostringstream oss;
-    oss << "# Tools\n\nYou have access to the following functions:\n";
+    // These blocks are copied from each family's shipped chat template. A Qwen2.5
+    // checkpoint is trained to answer only when the contract reads exactly like this:
+    // the opening sentence, the <tools> block, then the call-shape instruction *after*
+    // it. Earlier revisions put the shape first and dropped the trailing block, and a 7B
+    // model answered in prose ("shall I proceed?") or in a fenced code block instead of
+    // emitting <tool_call>.
     if (kind == udf::core::ChatTemplateKind::Mistral) {
-        oss << "To call a function reply with exactly [TOOL_CALLS] [{\"name\": ..., "
-               "\"arguments\": {...}}] and nothing else.\n";
-    } else {
-        oss << "When you call a function, reply with EXACTLY this shape and no other text:\n"
-               "<tool_call>\n"
-               "{\"name\": <function-name>, \"arguments\": <arguments-json-object>}\n"
-               "</tool_call>\n";
+        oss << "[AVAILABLE_TOOLS] [";
+        for (std::size_t i = 0; i < tools.size(); ++i) {
+            if (i != 0) oss << ", ";
+            oss << "{\"type\": \"function\", \"function\": {\"name\": \"" << tools[i].name
+                << "\", \"description\": \"" << tools[i].description << "\", \"parameters\": "
+                << (tools[i].input_schema.empty() ? "{}" : tools[i].input_schema) << "}}";
+        }
+        oss << "] [/AVAILABLE_TOOLS][INST]";
+        return oss.str();
     }
-    oss << "<tools>\n";
+    if (kind == udf::core::ChatTemplateKind::Llama3) {
+        oss << "Given the following functions, please respond with a JSON for a function call "
+               "with its proper arguments that best answers the given prompt.\n\n"
+               "Respond in the format {\"name\": function name, \"parameters\": dictionary of "
+               "argument name and its value}. Do not use variables.\n\n<tools>\n";
+        for (const auto& tool : tools) {
+            oss << "{\"type\": \"function\", \"function\": {\"name\": \"" << tool.name
+                << "\", \"description\": \"" << tool.description << "\", \"parameters\": "
+                << (tool.input_schema.empty() ? "{}" : tool.input_schema) << "}}\n";
+        }
+        oss << "</tools>";
+        return oss.str();
+    }
+    oss << "# Tools\n\n"
+           "You may call one or more functions to assist with the user query.\n\n"
+           "You are provided with function signatures within <tools></tools> XML tags:\n"
+           "<tools>\n";
     for (const auto& tool : tools) {
-        oss << "{\"name\":\"" << tool.name << "\",\"description\":\"" << tool.description
-            << "\",\"parameters\":" << (tool.input_schema.empty() ? "{}" : tool.input_schema)
-            << "}\n";
+        oss << "{\"type\": \"function\", \"function\": {\"name\": \"" << tool.name
+            << "\", \"description\": \"" << tool.description << "\", \"parameters\": "
+            << (tool.input_schema.empty() ? "{}" : tool.input_schema) << "}}\n";
     }
-    oss << "</tools>";
+    oss << "</tools>\n\n"
+           "For each function call, return a json object with function name and arguments "
+           "within <tool_call></tool_call> XML tags:\n"
+           "<tool_call>\n"
+           "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+           "</tool_call>";
     return oss.str();
 }
 

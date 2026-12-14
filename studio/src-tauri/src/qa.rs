@@ -70,3 +70,16 @@ pub fn qa_log(payload: serde_json::Value) -> Result<(), String> {
     let body = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
     std::fs::write(PathBuf::from(&path), body).map_err(|e| format!("{path}: {e}"))
 }
+
+/// Reads a file inside the QA workspace so the harness can assert on real disk state.
+/// Disabled unless QA mode is on, and confined to `WEFT_QA_WORKSPACE`.
+#[tauri::command]
+pub fn qa_read_file(path: String) -> Result<String, String> {
+    let root = env("WEFT_QA_WORKSPACE").ok_or_else(|| "QA file reads are disabled".to_string())?;
+    let root = std::fs::canonicalize(&root).map_err(|e| format!("{root}: {e}"))?;
+    let target = std::fs::canonicalize(root.join(&path)).map_err(|e| format!("{path}: {e}"))?;
+    if !target.starts_with(&root) {
+        return Err(format!("{path} escapes the QA workspace"));
+    }
+    std::fs::read_to_string(&target).map_err(|e| format!("{path}: {e}"))
+}

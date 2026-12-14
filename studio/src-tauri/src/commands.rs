@@ -334,6 +334,13 @@ pub fn session_snapshots(
     Ok(paths)
 }
 
+/// Tool names the next turn would advertise for a permission mode. The workspace bar
+/// shows the count so "0 tools" versus "8 tools" is visible before the first message.
+#[tauri::command]
+pub fn tool_catalog(mode: String) -> Vec<String> {
+    crate::tools::names(crate::models::PermissionMode::parse(&mode))
+}
+
 /// Small identity payload so the UI can show the app/db location in diagnostics.
 #[tauri::command]
 pub fn host_info(app: AppHandle) -> serde_json::Value {

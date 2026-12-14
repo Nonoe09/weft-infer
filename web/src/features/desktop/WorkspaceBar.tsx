@@ -1,10 +1,14 @@
 // Workspace header: bind a folder, choose one of the three permission modes, and inspect
 // the stack summary (git state, build markers, docs) without leaving the chat.
+//
+// Without a folder the session is pure chat and every tool is off, so the mode capsule is
+// dimmed and clicking it opens the folder picker: a silent "Ask" pill would suggest file
+// access that does not exist. The tool badge makes the active tool count explicit.
 
-import { FolderOpen, Layers, SlidersHorizontal, X } from 'lucide-react'
-import { useState } from 'react'
+import { FolderOpen, Layers, SlidersHorizontal, Wrench, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
 
-import type { PermissionMode } from '../../api/desktop'
+import { desktop, type PermissionMode } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
@@ -26,8 +30,41 @@ export function WorkspaceBar() {
   const { session, workspace } = useStore(desktopStore)
   const [summaryOpen, setSummaryOpen] = useState(false)
   const [paramsOpen, setParamsOpen] = useState(false)
+  const [toolsOpen, setToolsOpen] = useState(false)
+  const [tools, setTools] = useState<string[]>([])
+  const bound = Boolean(session?.workspace_root)
+  const mode = session?.permission_mode ?? 'ask'
+
+  useEffect(() => {
+    let cancelled = false
+    if (!session) {
+      setTools([])
+      return
+    }
+    // The list is a pure function of the mode, and it is the same list the engine gets.
+    void desktop.tools(mode).then(
+      (names) => {
+        if (!cancelled) setTools(names)
+      },
+      () => {
+        if (!cancelled) setTools([])
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [session, mode])
+
   if (!session) return null
-  const mode = session.permission_mode
+
+  const choose = (next: PermissionMode): void => {
+    if (!bound) {
+      // Nothing to permit yet: the picker is the useful action here.
+      void bindWorkspace()
+      return
+    }
+    void setPermission(next)
+  }
 
   return (
     <div className="flex h-9 flex-none items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2">
@@ -42,7 +79,7 @@ export function WorkspaceBar() {
         </span>
       </Button>
 
-      {session.workspace_root ? (
+      {bound ? (
         <button
           type="button"
           onClick={() => void unbindWorkspace()}
@@ -59,20 +96,24 @@ export function WorkspaceBar() {
       <div
         role="group"
         aria-label="Permission mode"
-        className="flex flex-none items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+        title={bound ? undefined : 'Bind a workspace folder first: tools stay off in pure chat'}
+        className={`flex flex-none items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 ${
+          bound ? '' : 'opacity-45'
+        }`}
       >
         {MODES.map((entry) => (
           <button
             key={entry.id}
             type="button"
-            title={entry.hint}
+            title={bound ? entry.hint : 'Bind a workspace folder first'}
             aria-pressed={mode === entry.id}
-            onClick={() => void setPermission(entry.id)}
+            aria-disabled={!bound}
+            onClick={() => choose(entry.id)}
             className={`h-5 rounded-full px-2 text-[10px] font-medium transition-colors ${
               mode === entry.id
                 ? 'bg-[var(--accent)] text-[var(--text-inverse)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
+            } ${bound ? '' : 'cursor-pointer'}`}
           >
             {entry.label}
           </button>
@@ -85,6 +126,15 @@ export function WorkspaceBar() {
           {workspace.entries} entries
         </Badge>
       ) : null}
+      <button
+        type="button"
+        onClick={() => setToolsOpen(true)}
+        title={tools.length > 0 ? tools.join('\n') : 'No tools: bind a folder to enable them'}
+        className="inline-flex flex-none items-center gap-1 rounded-full border border-[var(--border-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+      >
+        <Wrench size={10} strokeWidth={1.5} />
+        {tools.length} tools
+      </button>
       <Button
         variant="ghost"
         onClick={() => setParamsOpen(true)}
@@ -104,6 +154,22 @@ export function WorkspaceBar() {
       </Button>
 
       <SessionParamsDialog open={paramsOpen} onClose={() => setParamsOpen(false)} />
+
+      <Modal open={toolsOpen} title="Tools in this mode" onClose={() => setToolsOpen(false)} width={420}>
+        {tools.length === 0 ? (
+          <p className="text-[11px] text-[var(--text-tertiary)]">
+            No tools are advertised: this session is pure chat. Bind a folder to enable them.
+          </p>
+        ) : (
+          <ul className="space-y-1 font-mono text-[11px] text-[var(--text-secondary)]">
+            {tools.map((name) => (
+              <li key={name} className="break-all">
+                {name}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Modal>
 
       <Modal open={summaryOpen} title="Workspace summary" onClose={() => setSummaryOpen(false)} width={560}>
         <div className="space-y-2 text-[11px]">

@@ -21,11 +21,13 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "serve/api_anthropic.hpp"
 #include "serve/api_openai.hpp"
 #include "serve/protocol_openai.hpp"
+#include "serve/text_tool_salvage.hpp"
 #include "serve/http_handler.hpp"
 #include "serve/model_supervisor.hpp"
 #include "udf/core/scheduler.hpp"
@@ -604,6 +606,130 @@ int main() {
         expect(has(tool_tail, "\"type\":\"tool_use\""), "anthropic tool_use block");
         expect(has(tool_tail, "input_json_delta"), "anthropic input_json_delta");
         expect(has(tool_tail, "\"stop_reason\":\"tool_use\""), "anthropic stop_reason tool_use");
+    }
+
+    // 7b. Qwen2.5 tool protocol: the studio's seven tools must reach the model in the
+    // official Hermes shape, otherwise a 7B checkpoint answers in prose instead of
+    // emitting <tool_call>. The rendered prompt is printed so the contract stays inspectable.
+    {
+        const char* tool_names[] = {"project_context", "list_dir",  "read_file", "search_files",
+                                    "todo_write",      "edit_file", "write_file"};
+        std::string studio_tools;
+        for (const char* name : tool_names) {
+            if (!studio_tools.empty()) studio_tools += ",";
+            studio_tools += "{\"type\":\"function\",\"function\":{\"name\":\"";
+            studio_tools += name;
+            studio_tools +=
+                "\",\"description\":\"tool\",\"parameters\":{\"type\":\"object\","
+                "\"properties\":{\"path\":{\"type\":\"string\"}}}}";
+        }
+        const std::string cn = "在当前目录创建 hello.txt 并写入三行内容";
+        const std::string body =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"SYS-RULES\"},"
+            "{\"role\":\"user\",\"content\":\"" + cn + "\"}],\"tools\":[" + studio_tools + "]}";
+
+        weft::ParsedOpenAiRequest parsed;
+        expect(weft::parse_openai_request(body, true, udf::core::ChatTemplateKind::ChatML, parsed),
+               "studio tool request parses");
+        const std::string& p = parsed.prompt_text;
+        if (std::getenv("WEFT_DUMP_PROMPT") != nullptr) {
+            std::printf("[qwen-tool-prompt] %zu bytes\n%s\n---\n", p.size(), p.c_str());
+        }
+        expect(has(p, "# Tools\n\nYou may call one or more functions to assist with the user query."),
+               "qwen prompt opens the official Tools section");
+        expect(has(p, "</tools>\n\nFor each function call, return a json object"),
+               "qwen prompt closes tools with the official instruction");
+        expect(has(p, "{\"name\": <function-name>, \"arguments\": <args-json-object>}"),
+               "qwen prompt shows the official call shape");
+        expect(has(p, "{\"type\": \"function\", \"function\": {\"name\": \"write_file\""),
+               "qwen tools keep the OpenAI function object shape");
+        expect(has(p, "<|im_start|>system\nSYS-RULES"), "system text stays in the first turn");
+        expect(has(p, "当前目录创建"), "the Chinese instruction is not mangled");
+    }
+
+    // 7c. Devolved calls: a checkpoint that prints the call as a fenced block or a bare
+    // object still gets executed, and an ordinary code answer is never eaten.
+    {
+        auto run = [](const std::vector<std::string>& allowed, const std::string& text) {
+            weft::TextToolSalvage salvage;
+            salvage.reset(allowed);
+            std::string content;
+            std::string calls;
+            salvage.push(text, content, calls);
+            salvage.finish(content, calls);
+            return std::make_tuple(content, calls, salvage.saw_call());
+        };
+        const std::vector<std::string> studio = {"project_context", "list_dir", "read_file",
+                                                 "search_files",    "todo_write", "edit_file",
+                                                 "write_file"};
+
+        // The exact failure the desktop app reported: a ```python block holding the call.
+        const std::string python_call =
+            "我来创建文件。\n```python\n"
+            "{\"name\":\"write_file\",\"arguments\":{\"path\":\"hello.txt\",\"content\":\"a\\nb\\nc\"}}\n"
+            "```\n";
+        auto [content, calls, saw] = run(studio, python_call);
+        expect(saw, "salvage: fenced python call is detected");
+        expect(has(calls, "\"write_file\""), "salvage: fenced python call keeps its name");
+        expect(has(calls, "hello.txt"), "salvage: fenced python call keeps its arguments");
+        expect(!has(content, "write_file"), "salvage: the raw call never reaches the prose");
+        expect(!has(content, "```"), "salvage: the fence is stripped with the call");
+        expect(has(content, "我来创建文件。"), "salvage: the surrounding prose survives");
+
+        // A ```json block and a bare leading object take the same path.
+        auto [json_content, json_calls, json_saw] =
+            run(studio, "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n```");
+        expect(json_saw && has(json_calls, "read_file") && json_content.find("```") == std::string::npos,
+               "salvage: fenced json call is promoted and stripped");
+        auto [bare_content, bare_calls, bare_saw] =
+            run(studio, "  {\"name\":\"list_dir\",\"arguments\":{\"path\":\".\"}}");
+        expect(bare_saw && has(bare_calls, "list_dir") && bare_content.find("list_dir") == std::string::npos,
+               "salvage: bare leading object is promoted");
+
+        // Anti-collision: the same shapes with a name the request never declared, or with
+        // no arguments object, must stay visible prose.
+        auto [unknown_content, unknown_calls, unknown_saw] =
+            run(studio, "```python\n{\"name\":\"delete_everything\",\"arguments\":{\"path\":\"/\"}}\n```");
+        expect(!unknown_saw && unknown_calls.empty(),
+               "salvage: an undeclared tool name is never promoted");
+        expect(has(unknown_content, "delete_everything") && has(unknown_content, "```"),
+               "salvage: the rejected block is replayed verbatim");
+
+        auto [data_content, data_calls, data_saw] =
+            run(studio, "```json\n{\"name\": \"hello.txt\", \"lines\": 3}\n```");
+        expect(!data_saw && data_calls.empty(), "salvage: a JSON data block is not a call");
+        expect(has(data_content, "hello.txt"), "salvage: a JSON data block stays visible");
+
+        auto [code_content, code_calls, code_saw] =
+            run(studio, "```python\nprint('hello')\n```");
+        expect(!code_saw && code_calls.empty() && has(code_content, "print('hello')"),
+               "salvage: an ordinary code block streams through untouched");
+
+        // Streaming reality: the fence markers arrive split across token pieces.
+        {
+            weft::TextToolSalvage salvage;
+            salvage.reset(studio);
+            std::string content;
+            std::string calls;
+            for (const std::string_view piece : {"``", "`python\n{\"name\":\"write_", "file\",\"arguments\":{\"path\":\"x\"}}\n``", "`"}) {
+                salvage.push(piece, content, calls);
+            }
+            salvage.finish(content, calls);
+            expect(salvage.saw_call(), "salvage: a call split across pieces is still captured");
+            expect(has(calls, "write_file"), "salvage: split pieces reassemble the name");
+            expect(content.find("```") == std::string::npos, "salvage: split fence leaves no residue");
+        }
+
+        // A truncated block must stay visible rather than disappear.
+        {
+            weft::TextToolSalvage salvage;
+            salvage.reset(studio);
+            std::string content;
+            std::string calls;
+            salvage.push("```json\n{\"name\":\"write_file\"", content, calls);
+            salvage.finish(content, calls);
+            expect(has(content, "write_file"), "salvage: an unterminated block is flushed as prose");
+        }
     }
 
     // 8. API key enforcement on /v1/* only.

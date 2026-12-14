@@ -8,6 +8,20 @@ namespace weft {
 
 namespace {
 
+/// Names the request declared; the salvage stage promotes nothing outside this list.
+std::vector<std::string> tool_whitelist(const ParsedOpenAiRequest& parsed) {
+    std::vector<std::string> names;
+    names.reserve(parsed.tools.size());
+    for (const auto& def : parsed.tools) {
+        if (!def.name.empty()) names.push_back(def.name);
+    }
+    return names;
+}
+
+}  // namespace
+
+namespace {
+
 const char* priority_name(udf::core::RequestPriority p) {
     switch (p) {
         case udf::core::RequestPriority::Interactive: return "interactive";
@@ -289,6 +303,8 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
                     ar.tool_splitter.reset(udf::core::ToolMarkerKind::QwenToolCall);
                     break;
             }
+            // Fenced / bare JSON is only promoted when its name is declared here.
+            ar.salvage.reset(tool_whitelist(parsed));
         }
     }
     ar.message_id = (proto == ServeProtocol::AnthropicMessages ? "msg_" : "resp_") +

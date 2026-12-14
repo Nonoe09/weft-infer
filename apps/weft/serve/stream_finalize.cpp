@@ -61,8 +61,13 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
         ar.scratch_c.clear();
         ar.tool_splitter.finish(ar.scratch_a, ar.scratch_c);
         ar.tool_args += ar.scratch_c;
+        ar.scratch_d.clear();
+        ar.scratch_b.clear();
+        ar.salvage.finish(ar.scratch_b, ar.scratch_d);
+        ar.tool_args += ar.scratch_d;
+        ar.scratch_a += ar.scratch_b;
         if (!ar.scratch_a.empty()) emit_fragment(ar, ar.scratch_a);
-        if (ar.tool_splitter.saw_call()) {
+        if (ar.tool_splitter.saw_call() || ar.salvage.saw_call()) {
             (void)extract_tool_calls(ar.tool_args, calls);
         }
         // Fallback for checkpoints that answer with the bare JSON object instead of the

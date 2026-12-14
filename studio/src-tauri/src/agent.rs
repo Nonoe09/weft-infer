@@ -183,6 +183,12 @@ impl Agent {
         } else {
             Vec::new()
         };
+        // Only these names may be recovered from prose (see `salvage`).
+        let tool_names: Vec<String> = if ctx.is_some() {
+            tools::names(session.permission_mode)
+        } else {
+            Vec::new()
+        };
 
         while steps < steps_limit {
             if abort.load(Ordering::SeqCst) {
@@ -235,7 +241,7 @@ impl Agent {
             steps += 1;
             // Templates that leak the textual tool protocol still get their calls executed.
             if outcome.tool_calls.is_empty() {
-                let (clean, salvaged) = crate::agent_policy::salvage_tool_calls(&outcome.content);
+                let (clean, salvaged) = crate::salvage::salvage(&outcome.content, &tool_names);
                 if !salvaged.is_empty() {
                     outcome.content = clean;
                     outcome.tool_calls = salvaged;

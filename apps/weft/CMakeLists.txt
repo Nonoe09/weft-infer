@@ -17,6 +17,7 @@ add_library(weft_cli STATIC
     serve/http_wire.cpp
     serve/sse_codec.cpp
     serve/protocol_openai.cpp
+    serve/text_tool_salvage.cpp
     serve/serve_options.cpp
     serve/server_app.cpp
     serve/model_runtime.cpp
