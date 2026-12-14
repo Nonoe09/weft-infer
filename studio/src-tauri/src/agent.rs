@@ -45,11 +45,26 @@ pub struct Agent {
     pub runtime: Arc<SessionRuntime>,
     pub approvals: Arc<Approvals>,
     pub sink: Arc<dyn AgentSink>,
+    /// External MCP tools, available even in a session with no folder bound.
+    pub mcp: Arc<crate::mcp::McpManager>,
 }
 
 impl Agent {
     pub(crate) fn emit(&self, payload: Value) {
         self.sink.emit("agent:event", payload);
+    }
+
+    /// The approval card is announced twice: as a typed event for the modal and as the
+    /// raw request for diagnostics.
+    pub(crate) fn announce(&self, request: &crate::models::ApprovalRequest) {
+        self.emit(json!({
+            "type": "approval",
+            "session_id": request.session_id,
+            "request": request,
+        }));
+        if let Ok(value) = serde_json::to_value(request) {
+            self.sink.emit("agent:approval", value);
+        }
     }
 
     pub(crate) fn emit_todos(&self, session_id: &str, todos: &[TodoItem]) {
@@ -107,8 +122,15 @@ impl Agent {
         // Resolve the model before anything workspace-dependent: an empty `session.model`
         // is the normal state after `session_create`, and pure chat must still work.
         if session.model.trim().is_empty() {
-            let (ids, _) = llm::models(&profile.base_url, &profile.api_key).await?;
-            session.model = ids.first().cloned().unwrap_or_default();
+            // Priority: the session's own choice, then the profile default, then whatever
+            // the endpoint lists first. A compat profile usually pins `default_model`.
+            let preferred = profile.default_model.trim().to_string();
+            session.model = if !preferred.is_empty() {
+                preferred
+            } else {
+                let (ids, _) = llm::models(&profile.base_url, &profile.api_key).await?;
+                ids.first().cloned().unwrap_or_default()
+            };
             if session.model.is_empty() {
                 return Err("the profile exposes no model; load one first".into());
             }
@@ -176,19 +198,35 @@ impl Agent {
         let configured_max = settings.max_tokens.unwrap_or(4096).clamp(64, 32_768);
         let mut compressed = false;
         let mut steps = 0usize;
-        // Pure chat sends an empty tool list: the model cannot ask for a tool it was not
-        // offered, and a stray call is refused in `execute_call` anyway.
-        let tool_schemas = if ctx.is_some() {
+        // A bound folder offers the local tools; MCP tools are independent of it, so a
+        // pure-chat session can still call an enabled server.
+        let mut tool_schemas = if ctx.is_some() {
             tools::specs(session.permission_mode)
         } else {
             Vec::new()
         };
-        // Only these names may be recovered from prose (see `salvage`).
-        let tool_names: Vec<String> = if ctx.is_some() {
+        let mut tool_names: Vec<String> = if ctx.is_some() {
             tools::names(session.permission_mode)
         } else {
             Vec::new()
         };
+        let mcp_catalog = self.mcp.catalog(&self.db, session.permission_mode).await;
+        if !mcp_catalog.errors.is_empty() {
+            for error in &mcp_catalog.errors {
+                self.emit(json!({ "type": "notice", "session_id": session_id, "text": error }));
+            }
+        }
+        if !mcp_catalog.specs.is_empty() {
+            tool_schemas.extend(mcp_catalog.specs);
+            tool_names.extend(mcp_catalog.names);
+            // The pure-chat prompt says no tools exist; correct it when MCP is in play.
+            if ctx.is_none() {
+                system.push_str(
+                    "\n- MCP tools listed in this request are available even though no folder is \
+                     bound: call them normally.\n",
+                );
+            }
+        }
 
         while steps < steps_limit {
             if abort.load(Ordering::SeqCst) {
@@ -288,6 +326,8 @@ impl Agent {
         let list = todos.lock().map(|guard| guard.clone()).unwrap_or_default();
         if !list.is_empty() {
             self.runtime.set_todos(session_id, list.clone());
+            // Persisted so a session switch or an app restart keeps the board.
+            let _ = crate::db::todos::set(&self.db, session_id, &list);
             self.emit_todos(session_id, &list);
         }
     }

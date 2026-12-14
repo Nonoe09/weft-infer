@@ -4,6 +4,7 @@
 import { invokeHost } from './hostBridge'
 
 export type PermissionMode = 'plan' | 'ask' | 'auto_edit'
+export type ProfileKind = 'weft' | 'openai_compat'
 
 export interface DesktopProfile {
   id: string
@@ -11,6 +12,8 @@ export interface DesktopProfile {
   base_url: string
   has_key: boolean
   is_active: boolean
+  kind: ProfileKind
+  default_model: string
   created_at: number
   updated_at: number
 }
@@ -198,6 +201,44 @@ export interface ProfileInput {
   name: string
   base_url: string
   api_key?: string
+  kind?: ProfileKind
+  default_model?: string
+}
+
+export interface McpServer {
+  id: string
+  name: string
+  transport: 'stdio' | 'http'
+  command: string
+  args: string[]
+  url: string
+  env_keys: string[]
+  header_keys: string[]
+  has_secrets: boolean
+  enabled: boolean
+  created_at: number
+  updated_at: number
+}
+
+export interface McpInput {
+  id?: string
+  name: string
+  transport: 'stdio' | 'http'
+  command?: string
+  args?: string[]
+  url?: string
+  env?: Record<string, string>
+  headers?: Record<string, string>
+  enabled?: boolean
+}
+
+export interface McpTestReport {
+  ok: boolean
+  server: string
+  protocol: string
+  tools: string[]
+  latency_ms: number
+  error: string
 }
 
 export const desktop = {
@@ -238,8 +279,16 @@ export const desktop = {
     approve: (approvalId: string, approved: boolean, trustPrefix?: string) =>
       invokeHost<boolean>('agent_approve', { approvalId, approved, trustPrefix: trustPrefix ?? null }),
     todos: (sessionId: string) => invokeHost<TodoItem[]>('agent_todos', { sessionId }),
+    regenerate: (sessionId: string) => invokeHost<string>('agent_regenerate', { sessionId }),
     revert: (sessionId: string, turnId: string, force = false) =>
       invokeHost<RevertReport>('agent_revert_turn', { sessionId, turnId, force }),
+  },
+
+  mcp: {
+    list: () => invokeHost<McpServer[]>('mcp_list'),
+    save: (input: McpInput) => invokeHost<McpServer>('mcp_save', { input }),
+    remove: (id: string) => invokeHost<void>('mcp_delete', { id }),
+    test: (id: string) => invokeHost<McpTestReport>('mcp_test', { id }),
   },
 
   proxy: {

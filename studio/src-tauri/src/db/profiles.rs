@@ -4,8 +4,10 @@
 use rusqlite::{params, OptionalExtension};
 
 use super::{bool_of, Db};
-use crate::models::{Profile, ProfileInput};
+use crate::models::{Profile, ProfileInput, ProfileKind};
 use crate::util::{new_id, now_ms};
+
+const COLUMNS: &str = "id,name,base_url,api_key,is_active,kind,default_model,created_at,updated_at";
 
 fn map(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     Ok(Profile {
@@ -14,16 +16,17 @@ fn map(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
         base_url: row.get(2)?,
         api_key: row.get(3)?,
         is_active: bool_of(row.get::<_, i64>(4)?),
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
+        kind: ProfileKind::parse(&row.get::<_, String>(5)?),
+        default_model: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
     })
 }
 
 pub fn list(db: &Db) -> rusqlite::Result<Vec<Profile>> {
     db.with(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id,name,base_url,api_key,is_active,created_at,updated_at
-             FROM profiles ORDER BY is_active DESC, updated_at DESC",
+            &format!("SELECT {COLUMNS} FROM profiles ORDER BY is_active DESC, updated_at DESC"),
         )?;
         let rows = stmt.query_map([], map)?;
         rows.collect()
@@ -33,8 +36,7 @@ pub fn list(db: &Db) -> rusqlite::Result<Vec<Profile>> {
 pub fn get(db: &Db, id: &str) -> rusqlite::Result<Option<Profile>> {
     db.with(|conn| {
         conn.query_row(
-            "SELECT id,name,base_url,api_key,is_active,created_at,updated_at
-             FROM profiles WHERE id = ?1",
+            &format!("SELECT {COLUMNS} FROM profiles WHERE id = ?1"),
             params![id],
             map,
         )
@@ -45,8 +47,7 @@ pub fn get(db: &Db, id: &str) -> rusqlite::Result<Option<Profile>> {
 pub fn active(db: &Db) -> rusqlite::Result<Option<Profile>> {
     db.with(|conn| {
         conn.query_row(
-            "SELECT id,name,base_url,api_key,is_active,created_at,updated_at
-             FROM profiles WHERE is_active = 1 LIMIT 1",
+            &format!("SELECT {COLUMNS} FROM profiles WHERE is_active = 1 LIMIT 1"),
             [],
             map,
         )
@@ -81,13 +82,16 @@ pub fn upsert(db: &Db, input: &ProfileInput) -> rusqlite::Result<Profile> {
             old_key
         };
         let id = input.id.clone().unwrap_or_else(|| new_id("prof"));
+        let kind = input.kind.unwrap_or_default();
+        let default_model = input.default_model.as_deref().unwrap_or("").trim().to_string();
         conn.execute(
-            "INSERT INTO profiles (id,name,base_url,api_key,is_active,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,0,?5,?5)
+            "INSERT INTO profiles (id,name,base_url,api_key,is_active,kind,default_model,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,0,?5,?6,?7,?7)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, base_url = excluded.base_url,
-                api_key = excluded.api_key, updated_at = excluded.updated_at",
-            params![id, input.name.trim(), base, key.trim(), now],
+                api_key = excluded.api_key, kind = excluded.kind,
+                default_model = excluded.default_model, updated_at = excluded.updated_at",
+            params![id, input.name.trim(), base, key.trim(), kind.as_str(), default_model, now],
         )?;
         // The first profile becomes active so the console has something to talk to.
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM profiles WHERE is_active = 1", [], |r| r.get(0))?;
@@ -95,7 +99,7 @@ pub fn upsert(db: &Db, input: &ProfileInput) -> rusqlite::Result<Profile> {
             conn.execute("UPDATE profiles SET is_active = 1 WHERE id = ?1", params![id])?;
         }
         conn.query_row(
-            "SELECT id,name,base_url,api_key,is_active,created_at,updated_at FROM profiles WHERE id = ?1",
+            &format!("SELECT {COLUMNS} FROM profiles WHERE id = ?1"),
             params![id],
             map,
         )
@@ -112,7 +116,7 @@ pub fn activate(db: &Db, id: &str) -> rusqlite::Result<Profile> {
         )?;
         tx.commit()?;
         conn.query_row(
-            "SELECT id,name,base_url,api_key,is_active,created_at,updated_at FROM profiles WHERE id = ?1",
+            &format!("SELECT {COLUMNS} FROM profiles WHERE id = ?1"),
             params![id],
             map,
         )
@@ -148,6 +152,8 @@ pub fn seed_default(db: &Db) -> rusqlite::Result<()> {
             name: "Local weft".to_string(),
             base_url: "http://127.0.0.1:8080".to_string(),
             api_key: None,
+            kind: None,
+            default_model: None,
         },
     )?;
     Ok(())
@@ -174,6 +180,8 @@ mod tests {
             name: name.into(),
             base_url: url.into(),
             api_key: Some("sk-test".into()),
+            kind: None,
+            default_model: None,
         }
     }
 
@@ -206,6 +214,7 @@ mod tests {
                 name: "a2".into(),
                 base_url: "http://x".into(),
                 api_key: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -224,6 +233,7 @@ mod tests {
                 name: "a".into(),
                 base_url: "http://y".into(),
                 api_key: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -237,6 +247,7 @@ mod tests {
                 name: "a".into(),
                 base_url: "http://y".into(),
                 api_key: Some("sk-new".into()),
+                ..Default::default()
             },
         )
         .unwrap();

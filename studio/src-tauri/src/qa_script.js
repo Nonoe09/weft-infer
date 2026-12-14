@@ -1,168 +1,271 @@
-// Real-webview end-to-end driver for the Chinese tool-calling path.
+// Real-webview end-to-end driver for Checkpoint 4B-1.
 //
-// Injected by `qa.rs` after the app boots. It talks to Rust through the same
-// `window.__TAURI__` bridge the product uses, types natural Chinese instructions into the
-// real composer (no English tool names, no guided wording), presses Enter, and asserts on
-// the transcript, the event stream and the file on disk.
+// Everything here goes through the shipped bridge (`window.__TAURI__.core.invoke` and
+// `event.listen`) and the real UI: no stubbed IPC, no injected fake state.
 
 (async () => {
-  const tauri = window.__TAURI__;
-  const report = { ok: false, turns: [], errors: [], events: [] };
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const record = (error) => report.errors.push(String((error && error.message) || error));
-  const note = (step, data) => report.turns.push(Object.assign({ step }, data || {}));
+  const tauri = window.__TAURI__
+  const report = { ok: false, phases: {}, errors: [] }
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const record = (error) => report.errors.push(String((error && error.message) || error))
   const waitFor = async (fn, timeoutMs) => {
-    const started = Date.now();
+    const started = Date.now()
     while (Date.now() - started < timeoutMs) {
       try {
-        const value = fn();
-        if (value) return value;
+        const value = fn()
+        if (value) return value
       } catch (error) {
-        record(error);
+        record(error)
       }
-      await sleep(150);
+      await sleep(150)
     }
-    return null;
-  };
-  const type = (element, value) => {
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-    setter.call(element, value);
-    element.dispatchEvent(new Event('input', { bubbles: true }));
-  };
-  const composer = () => document.querySelector('textarea[aria-label="Message the agent"]');
+    return null
+  }
+  const typeInto = (element, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set
+    setter.call(element, value)
+    element.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const composer = () => document.querySelector('textarea[aria-label="Message the agent"]')
   const buttonByText = (text) =>
-    Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text) || null;
-
-  window.addEventListener('error', (event) => record(event.error || event.message));
-  window.addEventListener('unhandledrejection', (event) => record(event.reason));
-
-  const send = async (sessionId, prompt, events, index, timeoutMs) => {
-    const field = await waitFor(composer, 20000);
-    if (!field) throw new Error('the composer never rendered');
-    type(field, prompt);
-    await sleep(150);
+    Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text) || null
+  const buttonsText = () => Array.from(document.querySelectorAll('button')).map((b) => (b.textContent || '').trim())
+  const send = async (events, sessionId, prompt, index, timeoutMs) => {
+    const field = await waitFor(composer, 20000)
+    if (!field) throw new Error('composer missing')
+    typeInto(field, prompt)
+    await sleep(150)
     field.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }),
-    );
-    const endings = () =>
-      events.filter((e) => e && e.type === 'turn_end' && e.session_id === sessionId);
-    const end = await waitFor(() => (endings().length > index ? endings()[index] : null), timeoutMs);
-    return end;
-  };
-
-  const toolEvents = (events, sessionId, type) =>
-    events.filter((e) => e && e.type === type && e.session_id === sessionId);
-
-  try {
-    if (!tauri || !tauri.core || !tauri.event) throw new Error('the Tauri bridge is missing');
-    const events = [];
-    await tauri.event.listen('agent:event', (frame) => events.push(frame && frame.payload));
-
-    report.host = await tauri.core.invoke('host_info');
-    report.profiles = (await tauri.core.invoke('profile_list')).map((p) => ({
-      name: p.name,
-      base_url: p.base_url,
-      has_key: p.has_key,
-      is_active: p.is_active,
-    }));
-
-    const sessions = await tauri.core.invoke('session_list', { query: null });
-    const session = sessions[0];
-    if (!session) throw new Error('no session was created at boot');
-    const sessionId = session.id;
-    report.session = { id: sessionId, title: session.title };
-
-    // Bind the empty folder, auto-edit: writes must apply without any confirmation.
-    await tauri.core.invoke('session_update', {
-      id: sessionId,
-      patch: { workspace_root: __WORKSPACE__, permission_mode: 'auto_edit', model: '' },
-    });
-    await sleep(600);
-    report.tools = await tauri.core.invoke('tool_catalog', { mode: 'auto_edit' });
-
-    // ---- turn 1: create a file with three lines, one instruction, no confirmation
-    const end1 = await send(sessionId, '在当前目录创建 hello.txt 并写入三行内容', events, 0, 240000);
-    report.events_1 = events.filter((e) => e && e.type && e.type !== 'delta').length;
-    report.tool_1 = toolEvents(events, sessionId, 'tool').map((e) => ({
+    )
+    const ends = () => events.filter((e) => e && e.type === 'turn_end' && e.session_id === sessionId)
+    return await waitFor(() => (ends().length > index ? ends()[index] : null), timeoutMs)
+  }
+  const toolEvents = (events, sessionId) =>
+    events.filter((e) => e && e.type === 'tool' && e.session_id === sessionId).map((e) => ({
       name: e.tool.name,
       status: e.tool.status,
       decision: e.tool.decision,
-      duration_ms: e.tool.duration_ms,
-      has_diff: Boolean(e.tool.diff),
-    }));
-    const detail1 = await tauri.core.invoke('session_get', { id: sessionId });
-    report.assistant_1 = detail1.messages
-      .filter((m) => m.role === 'assistant')
-      .map((m) => m.content)
-      .join('\n');
-    report.turn_1 = end1 ? { status: end1.status, error: end1.error, steps: end1.steps } : { timeout: true };
-    await sleep(500);
-    report.ui_1 = {
-      tool_card: (document.body.innerText || '').includes('write_file'),
-      revert: Boolean(buttonByText('Revert turn')),
-      raw_json_leak: /"name"\s*:\s*"write_file"/.test(report.assistant_1),
-    };
-    try {
-      report.disk_1 = await tauri.core.invoke('qa_read_file', { path: 'hello.txt' });
-    } catch (error) {
-      report.disk_1 = `ERROR ${String(error)}`;
+      output: (e.tool.output || '').slice(0, 240),
+    }))
+  const approveIfAsked = async (events, sessionId) => {
+    const approval = await waitFor(() => buttonByText('Approve'), 120000)
+    report.phases.mcp_approval_modal = Boolean(approval)
+    if (approval) {
+      const dialog = document.querySelector('[role="dialog"]')
+      report.phases.mcp_approval_text = ((dialog && dialog.innerText) || '').slice(0, 300)
+      approval.click()
     }
-
-    // ---- turn 2: change the second line
-    const end2 = await send(sessionId, '把 hello.txt 的第二行改成 Hello Weft', events, 1, 240000);
-    report.tool_2 = toolEvents(events, sessionId, 'tool')
-      .slice(report.tool_1.length)
-      .map((e) => ({ name: e.tool.name, status: e.tool.status, decision: e.tool.decision }));
-    const detail2 = await tauri.core.invoke('session_get', { id: sessionId });
-    report.assistant_2 = detail2.messages
-      .filter((m) => m.role === 'assistant')
-      .map((m) => m.content)
-      .join('\n');
-    report.turn_2 = end2 ? { status: end2.status, error: end2.error } : { timeout: true };
-    try {
-      report.disk_2 = await tauri.core.invoke('qa_read_file', { path: 'hello.txt' });
-    } catch (error) {
-      report.disk_2 = `ERROR ${String(error)}`;
+  }
+  const activateViaUi = async (name) => {
+    const pill = Array.from(document.querySelectorAll('button')).find(
+      (b) => typeof b.title === 'string' && b.title.includes(' · '),
+    )
+    if (!pill) throw new Error('profile pill missing')
+    pill.click()
+    await sleep(400)
+    const rows = Array.from(document.querySelectorAll('button')).filter((b) =>
+      (b.textContent || '').includes('http'),
+    )
+    const row = rows.find((b) => (b.textContent || '').includes(name))
+    if (!row) {
+      report.phases.pill_rows = rows.map((b) => (b.textContent || '').trim().slice(0, 60))
+      pill.click()
+      throw new Error(`profile row "${name}" missing`)
     }
+    row.click()
+    await sleep(1800)
+  }
 
-    // ---- turn 3: ask mode, a shell command must raise the approval modal
-    await tauri.core.invoke('session_update', { id: sessionId, patch: { permission_mode: 'ask' } });
-    await sleep(400);
+  const overflowCheck = () => {
+    const scroller = document.querySelector('.scroll-y.min-h-0.flex-1')
+    const bubbles = Array.from(document.querySelectorAll('.md'))
+    const widest = bubbles.reduce((max, node) => Math.max(max, node.getBoundingClientRect().right), 0)
+    return {
+      page_overflows: document.body.scrollWidth > window.innerWidth + 1,
+      bubble_right: Math.round(widest),
+      viewport: window.innerWidth,
+      pre_scrollable: Array.from(document.querySelectorAll('.md pre')).every(
+        (pre) => pre.scrollWidth <= pre.clientWidth + 1 || getComputedStyle(pre).overflowX === 'auto',
+      ),
+      scroller_ok: Boolean(scroller),
+    }
+  }
 
-    const field = await waitFor(composer, 20000);
-    type(field, '用命令行统计一下当前目录有几个文件');
-    await sleep(150);
+  window.addEventListener('error', (event) => record(event.error || event.message))
+  window.addEventListener('unhandledrejection', (event) => record(event.reason))
+
+  try {
+    if (!tauri || !tauri.core || !tauri.event) throw new Error('Tauri bridge missing')
+    const events = []
+    await tauri.event.listen('agent:event', (frame) => events.push(frame && frame.payload))
+
+    report.host = await tauri.core.invoke('host_info')
+    const profiles = await tauri.core.invoke('profile_list')
+    report.phases.profiles = profiles.map((p) => ({ name: p.name, kind: p.kind, active: p.is_active }))
+
+    const sessions = await tauri.core.invoke('session_list', { query: null })
+    const session = sessions[0]
+    if (!session) throw new Error('no session at boot')
+    const sessionId = session.id
+    await tauri.core.invoke('session_update', {
+      id: sessionId,
+      patch: {
+        workspace_root: __WORKSPACE__,
+        permission_mode: 'auto_edit',
+        model: '',
+        system_prompt:
+          'You are a tool-using engineer. When the user names a tool or asks for an action, call the tool immediately; never ask for confirmation and never print a call as text.',
+      },
+    })
+    await sleep(600)
+
+    // ---- phase 1: absolute path inside the workspace, no false escape
+    const absTarget = __WORKSPACE__ + '/abs.txt'
+    const end1 = await send(
+      events,
+      sessionId,
+      `请用绝对路径 ${absTarget} 在当前目录创建 abs.txt，写入三行内容`,
+      0,
+      240000,
+    )
+    report.phases.abs_turn = end1 ? { status: end1.status, error: end1.error } : { timeout: true }
+    report.phases.abs_tools = toolEvents(events, sessionId)
+    try {
+      report.phases.abs_file = await tauri.core.invoke('qa_read_file', { path: 'abs.txt' })
+    } catch (error) {
+      report.phases.abs_file = `ERROR ${String(error)}`
+    }
+    report.phases.overflow = overflowCheck()
+
+    // ---- phase 2: real stdio MCP server
+    const mcp = await tauri.core.invoke('mcp_save', {
+      input: {
+        name: 'qa mcp',
+        transport: 'stdio',
+        command: 'python3',
+        args: [__MCP_SERVER__],
+        env: { WEFT_QA_WORKSPACE: __WORKSPACE__ },
+        enabled: true,
+      },
+    })
+    report.phases.mcp_saved = { id: mcp.id, name: mcp.name }
+    report.phases.mcp_test = await tauri.core.invoke('mcp_test', { id: mcp.id })
+
+    // The manager dialog must list it and expose a working "Test".
+    const mcpButton = await waitFor(() => buttonByText('MCP'), 5000)
+    mcpButton?.click()
+    const dialog = await waitFor(() => document.querySelector('[role="dialog"]'), 5000)
+    report.phases.mcp_dialog_text = ((dialog && dialog.innerText) || '').slice(0, 320)
+    const testButton = dialog ? Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Test') : null
+    testButton?.click()
+    report.phases.mcp_dialog_after_test = await waitFor(
+      () => {
+        const text = (document.querySelector('[role="dialog"]') || {}).innerText || ''
+        return text.includes('tools') || text.includes('connected') ? text.slice(0, 320) : null
+      },
+      30000,
+    )
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await sleep(400)
+
+    // A read-only MCP tool runs without a dialog.
+    const end2 = await send(events, sessionId, '用 echo 工具复述这句话：你好 MCP', 1, 240000)
+    report.phases.mcp_readonly_turn = end2 ? { status: end2.status, error: end2.error } : { timeout: true }
+
+    // A writing MCP tool must raise the approval card.
+    const end3Promise = send(events, sessionId, '用 bump 工具把一行 bump 追加到当前目录的 bumped.txt（path 传 bumped.txt）', 2, 240000)
+    await approveIfAsked(events, sessionId)
+    const end3 = await end3Promise
+    report.phases.mcp_write_turn = end3 ? { status: end3.status, error: end3.error } : { timeout: true }
+    report.phases.mcp_tools = toolEvents(events, sessionId).filter((t) => t.name.startsWith('mcp__'))
+    try {
+      report.phases.mcp_bumped = await tauri.core.invoke('qa_read_file', { path: 'bumped.txt' })
+    } catch (error) {
+      report.phases.mcp_bumped = `ERROR ${String(error)}`
+    }
+    report.phases.audit = (await tauri.core.invoke('audit_list', { sessionId, limit: 25 })).map((row) => ({
+      tool: row.tool_name,
+      decision: row.decision,
+    }))
+
+    // ---- phase 3: openai_compat profile, then back
+    try {
+    await tauri.core.invoke('profile_save', {
+      input: {
+        name: 'QA compat',
+        base_url: 'http://127.0.0.1:8778',
+        kind: 'openai_compat',
+        default_model: 'mock-7b',
+      },
+    })
+    // Saving through IPC is what an external editor would do; the store refreshes on the
+    // documented event, and the actual activation goes through the real profile pill.
+    window.dispatchEvent(new CustomEvent('weft:profiles-changed'))
+    await sleep(1200)
+    report.phases.profiles_after_save = (await tauri.core.invoke('profile_list')).map((p) => ({
+      name: p.name,
+      kind: p.kind,
+      base: p.base_url,
+    }))
+    // The manager dialog is opened by a documented window event; it also proves the
+    // refreshed profile list reached the shell.
+    window.dispatchEvent(new Event('weft:open-profiles'))
+    const manager = await waitFor(() => document.querySelector('[role="dialog"]'), 6000)
+    report.phases.manager_from_event = Boolean(manager)
+    report.phases.manager_has_compat = Boolean(
+      manager && (manager.innerText || '').includes('QA compat'),
+    )
+    if (manager) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await sleep(500)
+    }
+    await activateViaUi('QA compat')
+    report.phases.compat_nav = buttonsText().filter((text) =>
+      ['Models', 'Cluster', 'Monitor', 'Workspace', 'Connect'].includes(text),
+    )
+    report.phases.compat_topbar = (document.querySelector('header') || {}).innerText || ''
+    report.phases.compat_has_offline = /offline/.test(report.phases.compat_topbar)
+    report.phases.compat_model_label = await tauri.core.invoke('session_list', { query: null }).then(
+      (rows) => rows.find((row) => row.id === sessionId)?.profile_id || '',
+    )
+
+    const before = events.filter((e) => e && e.type === 'turn_end' && e.session_id === sessionId).length
+    const field = await waitFor(composer, 8000)
+    typeInto(field, '你好')
+    await sleep(150)
     field.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }),
-    );
+    )
+    const compatEnd = await waitFor(
+      () => {
+        const endings = events.filter((e) => e && e.type === 'turn_end' && e.session_id === sessionId)
+        return endings.length > before ? endings[endings.length - 1] : null
+      },
+      120000,
+    )
+    report.phases.compat_turn = compatEnd ? { status: compatEnd.status, error: compatEnd.error } : { timeout: true }
+    const compatDetail = await tauri.core.invoke('session_get', { id: sessionId })
+    report.phases.compat_reply = (compatDetail.messages.filter((m) => m.role === 'assistant').slice(-1)[0] || {}).content || ''
 
-    const approve = await waitFor(() => buttonByText('Approve'), 180000);
-    report.approval_modal = Boolean(approve);
-    if (approve) {
-      const modalText = (document.querySelector('[role="dialog"]') || document.body).innerText || '';
-      report.approval_text = modalText.slice(0, 400);
-      approve.click();
+    // Back to the Weft engine: the console must come back in full.
+    const weftName = (report.phases.profiles.find((p) => p.kind === 'weft') || {}).name
+    if (weftName) await activateViaUi(weftName)
+    report.phases.restored_nav = buttonsText().filter((text) =>
+      ['Models', 'Cluster', 'Monitor', 'Workspace', 'Connect'].includes(text),
+    )
+    } catch (error) {
+      report.phases.compat_error = String((error && error.message) || error)
     }
-    const endings = () => events.filter((e) => e && e.type === 'turn_end' && e.session_id === sessionId);
-    const end3 = await waitFor(() => (endings().length > 2 ? endings()[2] : null), 240000);
-    report.tool_3 = toolEvents(events, sessionId, 'tool')
-      .slice(report.tool_1.length + report.tool_2.length)
-      .map((e) => ({
-        name: e.tool.name,
-        status: e.tool.status,
-        decision: e.tool.decision,
-        output: (e.tool.output || '').slice(0, 400),
-      }));
-    report.turn_3 = end3 ? { status: end3.status, error: end3.error } : { timeout: true };
 
-    report.ok = report.errors.length === 0 && report.ui_1.tool_card && !report.ui_1.raw_json_leak;
+    report.ok = report.errors.length === 0 && report.phases.compat_nav.length <= 2
   } catch (error) {
-    report.fatal = String((error && error.stack) || error);
+    report.fatal = String((error && error.stack) || error)
   }
 
   try {
-    await tauri.core.invoke('qa_log', { payload: report });
+    await tauri.core.invoke('qa_log', { payload: report })
   } catch (error) {
-    report.fatal = (report.fatal || '') + ' | qa_log failed: ' + String(error);
+    report.fatal = (report.fatal || '') + ' | qa_log failed: ' + String(error)
   }
-})();
+})()

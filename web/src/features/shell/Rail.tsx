@@ -12,6 +12,7 @@ import {
 
 import { absoluteUrl } from '../../api/hostBridge'
 import { useStore } from '../../stores/createStore'
+import { caps, desktopStore } from '../../stores/desktop'
 import { ui, uiStore, type ViewId } from '../../stores/ui'
 
 const ITEMS: Array<{ id: ViewId; label: string; icon: typeof Cpu; domId?: string }> = [
@@ -24,6 +25,11 @@ const ITEMS: Array<{ id: ViewId; label: string; icon: typeof Cpu; domId?: string
 
 export function Rail() {
   const { view, railCollapsed, railNarrow, theme } = useStore(uiStore)
+  const { profiles } = useStore(desktopStore)
+  const active = profiles.find((profile) => profile.is_active) ?? profiles[0] ?? null
+  // Only a Weft engine has Models / Cluster / Monitor; a compat profile keeps chat + connect.
+  const consoleMode = !caps.isDesktop || (active?.kind ?? 'weft') === 'weft'
+  const items = consoleMode ? ITEMS : ITEMS.filter((item) => item.id === 'workspace' || item.id === 'connect')
   // Under 1024 px the rail is an icon strip; the explicit toggle only applies above it.
   const collapsed = railCollapsed || railNarrow
   const width = collapsed ? 'var(--rail-w-collapsed)' : 'var(--rail-w)'
@@ -52,7 +58,7 @@ export function Rail() {
       </div>
 
       <nav className="flex flex-1 flex-col gap-0.5 p-2" aria-label="Views">
-        {ITEMS.map((item) => {
+        {items.map((item) => {
           const Icon = item.icon
           const active = view === item.id
           return (

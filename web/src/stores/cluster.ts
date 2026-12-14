@@ -3,6 +3,7 @@
 // which the single telemetry timer refreshes once per second.
 
 import { ApiError, api } from '../api/client'
+import { weftConsole } from '../api/hostBridge'
 import type { ClusterConnectRequest, ClusterInfo } from '../api/types'
 import { createStore } from './createStore'
 import { ui } from './ui'
@@ -64,6 +65,11 @@ function messageOf(err: unknown, fallback: string): string {
 }
 
 export async function refreshCluster(): Promise<void> {
+  // Only a Weft engine exposes the mesh; a compat endpoint must not be probed for it.
+  if (!weftConsole()) {
+    clusterStore.set((s) => ({ ...s, data: null, error: '', lastAt: 0 }))
+    return
+  }
   try {
     const data = await api.cluster()
     clusterStore.set((s) => ({ ...s, data, error: '', lastAt: Date.now() }))

@@ -51,6 +51,15 @@ pub fn needs_approval(mode: PermissionMode, tool: &str) -> bool {
     }
 }
 
+/// MCP tools carry their own risk metadata: a server that explicitly marks a tool
+/// `readOnlyHint` never needs a human, everything else follows the mode.
+pub fn needs_approval_mcp(mode: PermissionMode, read_only: bool) -> bool {
+    if read_only {
+        return false;
+    }
+    !matches!(mode, PermissionMode::Plan)
+}
+
 /// `params_json.max_steps`, clamped so a bad value cannot spin forever.
 pub fn max_steps(params_json: &str) -> usize {
     tuning(params_json)
@@ -82,6 +91,13 @@ pub fn build_system(session: &Session, profile: &Profile, context_len: usize) ->
         return system;
     }
     system.push_str(mode_directive(session.permission_mode));
+    // A session can start as pure chat and gain a folder later. Earlier turns then say
+    // "I cannot read files", and the model loves to keep honouring that stale claim.
+    system.push_str(
+        "- A workspace is bound right now and every tool listed above is available in this \
+         turn. If an earlier assistant message said files or commands were unavailable, that \
+         statement is outdated: ignore it and use the tools.\n",
+    );
     system
 }
 
@@ -167,6 +183,8 @@ mod tests {
             base_url: "http://127.0.0.1:8080".into(),
             api_key: "k".into(),
             is_active: true,
+            kind: crate::models::ProfileKind::Weft,
+            default_model: String::new(),
             created_at: 0,
             updated_at: 0,
         };

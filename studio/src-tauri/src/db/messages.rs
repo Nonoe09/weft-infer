@@ -128,6 +128,43 @@ pub fn latest_summary(db: &Db, session_id: &str) -> rusqlite::Result<Option<Mess
     })
 }
 
+/// The most recent user prompt in a session: what "regenerate" re-runs.
+pub fn last_user_prompt(db: &Db, session_id: &str) -> rusqlite::Result<Option<(String, String)>> {
+    db.with(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT content, turn_id FROM messages
+             WHERE session_id = ?1 AND role = 'user' ORDER BY seq DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![session_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some((row.get(0)?, row.get(1)?))),
+            None => Ok(None),
+        }
+    })
+}
+
+/// Drop the previous answer (assistant + tool rows) of the newest turn so a regenerate
+/// leaves exactly one reply in the transcript. Snapshots are kept: revert is still valid
+/// for files that really changed.
+pub fn mark_tail_superseded(db: &Db, session_id: &str) -> rusqlite::Result<usize> {
+    db.with(|conn| {
+        let turn: Option<String> = conn
+            .query_row(
+                "SELECT turn_id FROM messages
+                 WHERE session_id = ?1 AND role = 'user' ORDER BY seq DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(turn) = turn else { return Ok(0) };
+        conn.execute(
+            "DELETE FROM messages
+             WHERE session_id = ?1 AND turn_id = ?2 AND role IN ('assistant','tool')",
+            params![session_id, turn],
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +185,25 @@ mod tests {
         assert_eq!(live.first().unwrap().role, "summary");
         assert_eq!(live.len(), 2);
         assert_eq!(count(&db, &session.id).unwrap(), 4);
+    }
+
+    #[test]
+    fn regenerate_finds_the_prompt_and_drops_only_the_answer() {
+        let db = Db::memory().unwrap();
+        let session = crate::db::sessions::create(&db, "", "").unwrap();
+        insert(&db, &session.id, "t1", "user", "first prompt", "", &[], "", "{}").unwrap();
+        let call = ToolCall { id: "c1".into(), name: "read_file".into(), arguments: "{}".into() };
+        insert(&db, &session.id, "t1", "assistant", "", "", &[call], "", "{}").unwrap();
+        insert(&db, &session.id, "t1", "tool", "contents", "", &[], "c1", "{}").unwrap();
+        insert(&db, &session.id, "t1", "assistant", "answer", "", &[], "", "{}").unwrap();
+
+        let (prompt, turn) = last_user_prompt(&db, &session.id).unwrap().unwrap();
+        assert_eq!(prompt, "first prompt");
+        assert_eq!(turn, "t1");
+        let removed = mark_tail_superseded(&db, &session.id).unwrap();
+        assert_eq!(removed, 3);
+        let left = list(&db, &session.id).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].role, "user", "the prompt stays for the new turn");
     }
 }

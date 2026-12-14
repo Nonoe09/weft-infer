@@ -203,6 +203,12 @@ export const api = {
       body: '{}',
     }),
 
+  /** Plain `/v1/models`: the only model route a non-Weft endpoint is guaranteed to have. */
+  models: async (signal?: AbortSignal): Promise<string[]> => {
+    const body = await request<{ data?: Array<{ id?: string }> }>('/v1/models', { signal })
+    return (body.data ?? []).map((entry) => entry.id ?? '').filter((id) => id.length > 0)
+  },
+
   localModels: (signal?: AbortSignal): Promise<LocalModelsResponse> =>
     request<LocalModelsResponse>('/v1/models/local', { signal }),
 

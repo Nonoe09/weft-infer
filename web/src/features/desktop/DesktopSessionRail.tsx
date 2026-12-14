@@ -1,14 +1,21 @@
 // SQLite-backed session rail with keyword search. Mirrors the browser rail visually, but
 // every row is a real database session and the search hits message bodies too.
 
-import { MessageSquarePlus, Search, Trash2, X } from 'lucide-react'
+import { MessageSquarePlus, Pencil, Search, Trash2, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import { Badge, Button, TextInput } from '../../components/controls'
 import { fmtRelative } from '../../lib/format'
 import { useStore } from '../../stores/createStore'
 import { abortSession } from '../../stores/agent'
-import { deleteSession, desktopStore, newSession, refreshSessions, selectSession } from '../../stores/desktop'
+import {
+  deleteSession,
+  desktopStore,
+  newSession,
+  refreshSessions,
+  renameSession,
+  selectSession,
+} from '../../stores/desktop'
 
 export function DesktopSessionRail({
   drawer = false,
@@ -19,6 +26,9 @@ export function DesktopSessionRail({
 }) {
   const { sessions, activeSessionId } = useStore(desktopStore)
   const [query, setQuery] = useState('')
+  const [renaming, setRenaming] = useState('')
+  const [draft, setDraft] = useState('')
+  const [confirmId, setConfirmId] = useState('')
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -79,33 +89,85 @@ export function DesktopSessionRail({
                   active ? 'bg-[var(--bg-elevated)]' : 'hover:bg-[var(--bg-hover)]'
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => void selectSession(session.id)}
-                  title={session.title}
-                  className="min-w-0 flex-1 text-left"
-                >
-                  <span className="block truncate text-[12px] text-[var(--text-primary)]">{session.title}</span>
-                  <span className="flex items-center gap-1.5 text-[10px] text-[var(--text-tertiary)]">
-                    <span>{fmtRelative(session.updated_at)}</span>
-                    <span>·</span>
-                    <span className="tnum">{session.message_count} msg</span>
-                    <Badge tone={session.permission_mode === 'plan' ? 'neutral' : 'accent'}>
-                      {session.permission_mode.replace('_', '-')}
-                    </Badge>
-                  </span>
-                </button>
+                {renaming === session.id ? (
+                  <input
+                    autoFocus
+                    aria-label="Session title"
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                    onBlur={() => setRenaming('')}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        void renameSession(session.id, draft)
+                        setRenaming('')
+                      } else if (event.key === 'Escape') {
+                        setRenaming('')
+                      }
+                    }}
+                    className="min-w-0 flex-1 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-1 py-0.5 text-[12px] outline-none"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void selectSession(session.id)}
+                    onDoubleClick={() => {
+                      setDraft(session.title)
+                      setRenaming(session.id)
+                    }}
+                    title={`${session.title} · double-click to rename`}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <span className="block truncate text-[12px] text-[var(--text-primary)]">
+                      {session.title}
+                    </span>
+                    <span className="flex items-center gap-1.5 text-[10px] text-[var(--text-tertiary)]">
+                      <span>{fmtRelative(session.updated_at)}</span>
+                      <span>·</span>
+                      <span className="tnum">{session.message_count} msg</span>
+                      <Badge tone={session.permission_mode === 'plan' ? 'neutral' : 'accent'}>
+                        {session.permission_mode.replace('_', '-')}
+                      </Badge>
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
-                    void abortSession(session.id).then(() => deleteSession(session.id))
+                    setDraft(session.title)
+                    setRenaming(session.id)
                   }}
-                  title="Delete session"
-                  aria-label={`Delete ${session.title}`}
-                  className="flex-none rounded-[4px] p-1 text-[var(--text-tertiary)] opacity-0 group-hover:opacity-100 hover:text-[var(--error-text)]"
+                  title="Rename session"
+                  aria-label={`Rename ${session.title}`}
+                  className="flex-none rounded-[4px] p-1 text-[var(--text-tertiary)] opacity-0 group-hover:opacity-100 hover:text-[var(--text-primary)]"
                 >
-                  <Trash2 size={12} strokeWidth={1.5} />
+                  <Pencil size={12} strokeWidth={1.5} />
                 </button>
+                {confirmId === session.id ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void abortSession(session.id).then(() => deleteSession(session.id))
+                      setConfirmId('')
+                    }}
+                    title="Delete this session and its transcript"
+                    className="flex-none rounded-[4px] bg-[var(--error)] px-1.5 py-0.5 text-[10px] text-[var(--text-inverse)]"
+                  >
+                    Sure?
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmId(session.id)
+                      window.setTimeout(() => setConfirmId(''), 4000)
+                    }}
+                    title="Delete session (asks once)"
+                    aria-label={`Delete ${session.title}`}
+                    className="flex-none rounded-[4px] p-1 text-[var(--text-tertiary)] opacity-0 group-hover:opacity-100 hover:text-[var(--error-text)]"
+                  >
+                    <Trash2 size={12} strokeWidth={1.5} />
+                  </button>
+                )}
               </div>
             </li>
           )

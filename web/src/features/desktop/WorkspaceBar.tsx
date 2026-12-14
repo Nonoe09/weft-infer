@@ -13,6 +13,7 @@ import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
 import { bindWorkspace, desktopStore, setPermission, unbindWorkspace } from '../../stores/desktop'
+import { McpDialog } from './McpDialog'
 import { SessionParamsDialog } from './SessionParamsDialog'
 
 const MODES: { id: PermissionMode; label: string; hint: string }[] = [
@@ -31,6 +32,7 @@ export function WorkspaceBar() {
   const [summaryOpen, setSummaryOpen] = useState(false)
   const [paramsOpen, setParamsOpen] = useState(false)
   const [toolsOpen, setToolsOpen] = useState(false)
+  const [mcpOpen, setMcpOpen] = useState(false)
   const [tools, setTools] = useState<string[]>([])
   const bound = Boolean(session?.workspace_root)
   const mode = session?.permission_mode ?? 'ask'
@@ -137,6 +139,14 @@ export function WorkspaceBar() {
       </button>
       <Button
         variant="ghost"
+        onClick={() => setMcpOpen(true)}
+        icon={<Wrench size={13} strokeWidth={1.5} />}
+        title="MCP servers: external tools the agent may call"
+      >
+        MCP
+      </Button>
+      <Button
+        variant="ghost"
         onClick={() => setParamsOpen(true)}
         icon={<SlidersHorizontal size={13} strokeWidth={1.5} />}
         title="Session model, system prompt and sampling parameters"
@@ -154,6 +164,7 @@ export function WorkspaceBar() {
       </Button>
 
       <SessionParamsDialog open={paramsOpen} onClose={() => setParamsOpen(false)} />
+      <McpDialog open={mcpOpen} onClose={() => setMcpOpen(false)} />
 
       <Modal open={toolsOpen} title="Tools in this mode" onClose={() => setToolsOpen(false)} width={420}>
         {tools.length === 0 ? (

@@ -14,16 +14,25 @@ import {
   type TurnState,
   type WorkspaceSummary,
 } from '../api/desktop'
-import { hostCapabilities, setDesktopOrigin } from '../api/hostBridge'
+import {
+  hostCapabilities,
+  setActiveProfileKind,
+  setDesktopOrigin,
+  weftConsole,
+} from '../api/hostBridge'
 import { createStore } from './createStore'
-import { refreshAll, resetCatalog } from './catalog'
+import { refreshAll, refreshRemoteModels, resetCatalog } from './catalog'
 import { refreshCluster, resetCluster } from './cluster'
-import { restartTelemetry } from './telemetry'
+import { restartTelemetry, stopTelemetry } from './telemetry'
+import { ui, uiStore } from './ui'
+import { seedTodos } from './agent'
 
 export const caps = hostCapabilities()
 
 export interface DesktopState {
   booted: boolean
+  /** Did the active profile answer its probe at boot? Drives the cold-start card. */
+  reachable: boolean
   busy: boolean
   error: string
   profiles: DesktopProfile[]
@@ -38,6 +47,7 @@ export interface DesktopState {
 
 export const desktopStore = createStore<DesktopState>({
   booted: false,
+  reachable: true,
   busy: false,
   error: '',
   profiles: [],
@@ -58,6 +68,11 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function activeProfileForProbe(): DesktopProfile | null {
+  const { profiles, activeProfileId } = desktopStore.get()
+  return profiles.find((p) => p.id === activeProfileId) ?? profiles.find((p) => p.is_active) ?? null
+}
+
 export function activeProfile(): DesktopProfile | null {
   const { profiles, activeProfileId } = desktopStore.get()
   return profiles.find((p) => p.id === activeProfileId) ?? null
@@ -67,7 +82,16 @@ export async function refreshProfiles(): Promise<void> {
   const profiles = await desktop.profiles.list()
   const active = profiles.find((p) => p.is_active) ?? profiles[0] ?? null
   setDesktopOrigin(active?.base_url ?? '')
+  setActiveProfileKind(active?.kind ?? 'weft')
   patch({ profiles, activeProfileId: active?.id ?? '' })
+  keepViewForKind()
+}
+
+/** A compat profile has no Models/Cluster/Monitor pages, so a stale view must move. */
+function keepViewForKind(): void {
+  if (weftConsole()) return
+  const current = uiStore.get().view
+  if (current !== 'workspace' && current !== 'connect') ui.setView('workspace')
 }
 
 export async function refreshSessions(query = ''): Promise<void> {
@@ -92,6 +116,12 @@ export async function selectSession(id: string): Promise<void> {
     } catch {
       patch({ workspace: null })
     }
+  }
+  // The plan board is stored next to the session; show it before the next turn starts.
+  try {
+    seedTodos(id, await desktop.agent.todos(id))
+  } catch {
+    // A dead runtime still renders the transcript; the board simply stays empty.
   }
 }
 
@@ -123,6 +153,14 @@ export async function refreshTurnStates(): Promise<void> {
   }
 }
 
+// Profiles may also change outside this store (another window, a CLI). Refreshing on the
+// documented event keeps the shell honest without exporting the store itself.
+if (typeof window !== 'undefined') {
+  window.addEventListener('weft:profiles-changed', () => {
+    void refreshProfiles().then(() => refreshBackendViews())
+  })
+}
+
 export async function bootDesktop(): Promise<void> {
   if (!caps.isDesktop || desktopStore.get().booted) return
   patch({ busy: true })
@@ -133,7 +171,10 @@ export async function bootDesktop(): Promise<void> {
       await desktop.sessions.create()
       sessions = await desktop.sessions.list()
     }
-    patch({ booted: true, sessions })
+    // One probe decides whether the empty state is "start typing" or "fix the profile".
+    const active = activeProfileForProbe()
+    const probe = active ? await desktop.profiles.probe(active.id).catch(() => null) : null
+    patch({ booted: true, sessions, reachable: probe?.ok ?? false })
     if (sessions[0]) await selectSession(sessions[0].id)
   } catch (error) {
     patch({ error: describe(error) })
@@ -163,6 +204,19 @@ export async function deleteSession(id: string): Promise<void> {
       if (remaining[0]) await selectSession(remaining[0].id)
       else await newSession()
     }
+  } catch (error) {
+    patch({ error: describe(error) })
+  }
+}
+
+/** Rename any session from the rail, not only the open one. */
+export async function renameSession(id: string, title: string): Promise<void> {
+  const clean = title.trim()
+  if (clean.length === 0) return
+  try {
+    const next = await desktop.sessions.update(id, { title: clean })
+    if (desktopStore.get().activeSessionId === id) patch({ session: next })
+    await refreshSessions()
   } catch (error) {
     patch({ error: describe(error) })
   }
@@ -224,10 +278,21 @@ export async function saveProfile(input: ProfileInput): Promise<DesktopProfile |
 async function refreshBackendViews(): Promise<void> {
   // The console may be pointed at a different host now: drop every cached view before
   // asking the new profile for its data.
+  if (!weftConsole()) {
+    // A generic /v1 endpoint has no telemetry, cluster or model manager. Polling them
+    // would only paint a false "offline"; fetch the model list and stop there.
+    stopTelemetry()
+    resetCatalog()
+    resetCluster()
+    await refreshRemoteModels()
+    keepViewForKind()
+    return
+  }
   restartTelemetry()
   resetCatalog()
   resetCluster()
   await Promise.all([refreshAll(), refreshCluster()])
+  keepViewForKind()
 }
 
 export async function activateProfile(id: string): Promise<void> {

@@ -55,6 +55,27 @@ fn snapshot(
     .map_err(|e| format!("snapshot failed: {e}"))
 }
 
+/// Line endings belong to the file, not to the model. A Windows checkout is CRLF while a
+/// model almost always emits LF; matching the raw bytes would report "old_string not
+/// found" for every edit in that repository.
+fn detect_eol(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// Rewrite every line break to the file's own convention.
+fn normalize_eol(text: &str, eol: &str) -> String {
+    let lf = text.replace("\r\n", "\n");
+    if eol == "\n" {
+        lf
+    } else {
+        lf.replace('\n', eol)
+    }
+}
+
 fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -150,6 +171,10 @@ pub fn edit_file(ctx: &ToolCtx, args: &Value) -> ToolResult {
         return Err(format!("{rel} is larger than 2 MB; refusing to rewrite it"));
     }
     let canonical_rel = ctx.workspace.rel(&path);
+    // The anchors keep the file's line endings so a CRLF checkout matches LF input.
+    let eol = detect_eol(&before);
+    let old = normalize_eol(&old, eol);
+    let new = normalize_eol(&new, eol);
     let hits = unique_range(&before, &old, replace_all)?;
     let after = if replace_all {
         before.replace(&old, &new)
@@ -204,6 +229,14 @@ pub fn write_file(ctx: &ToolCtx, args: &Value) -> ToolResult {
         return Err(format!("{rel} already has exactly that content"));
     }
     let before = previous.clone().unwrap_or_default();
+    // Overwriting an existing file keeps its line-ending convention; a brand-new file is
+    // written exactly as asked.
+    let content_owned = if previous.is_some() {
+        normalize_eol(content, detect_eol(&before))
+    } else {
+        content.to_string()
+    };
+    let content = content_owned.as_str();
     let (diff, added, removed) = unified_diff(&canonical_rel, &before, content);
     snapshot(ctx, &canonical_rel, previous.is_some(), previous.as_deref(), content)?;
     atomic_write(&path, content.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
@@ -325,6 +358,33 @@ mod tests {
     }
 
     #[test]
+    fn crlf_file_accepts_lf_anchors_and_keeps_its_line_endings() {
+        let (dir, c) = setup("crlf", "one\r\ntwo\r\nthree\r\n");
+        let out = edit_file(
+            &c,
+            &serde_json::json!({"path": "code.txt", "old_string": "two\n", "new_string": "TWO\n"}),
+        )
+        .unwrap();
+        assert!(out.summary.contains("code.txt"));
+        let written = fs::read_to_string(dir.join("code.txt")).unwrap();
+        assert_eq!(written, "one\r\nTWO\r\nthree\r\n");
+        assert!(!written.contains("\n\n"), "no mixed endings: {written:?}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_file_preserves_an_existing_crlf_file() {
+        let (dir, c) = setup("crlf-write", "old\r\n");
+        write_file(
+            &c,
+            &serde_json::json!({"path": "code.txt", "content": "a\nb\n"}),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(dir.join("code.txt")).unwrap(), "a\r\nb\r\n");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn traversal_is_blocked_before_touching_disk() {
         let (dir, c) = setup("traversal", "x\n");
         let err = edit_file(
@@ -332,7 +392,7 @@ mod tests {
             &serde_json::json!({"path": "../escape.txt", "old_string": "x", "new_string": "y"}),
         )
         .unwrap_err();
-        assert!(err.contains("escapes the workspace"));
+        assert!(err.contains("outside the bound workspace"));
         fs::remove_dir_all(&dir).ok();
     }
 }

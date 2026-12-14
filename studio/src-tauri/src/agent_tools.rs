@@ -1,5 +1,8 @@
 // Tool execution inside a turn: permission gate, preview, snapshot-backed run, event and
 // audit. Kept separate from the loop so the loop stays readable.
+//
+// MCP tools take a parallel path: they need no workspace (so pure chat can call them) and
+// their risk comes from the server's `readOnlyHint`, not from a local tool name.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -41,7 +44,8 @@ fn fallback_args(name: &str, text: &str) -> Value {
 }
 
 impl Agent {
-    pub(crate) async fn execute_call(        &self,
+    pub(crate) async fn execute_call(
+        &self,
         ctx: Option<&ToolCtx>,
         call: &ToolCall,
         mode: PermissionMode,
@@ -53,7 +57,34 @@ impl Agent {
         let args = parse_args(&call.name, &call.arguments);
         let summary = tools::args_summary(&call.name, &args);
 
-        // Pure chat has no workspace: refuse a model-emitted call instead of inventing one.
+        // A turn can outlive its session (the user deleted it). Never act on behalf of a
+        // session row that no longer exists, for local or MCP tools alike.
+        match sessions::get(&self.db, session_id) {
+            Ok(Some(_)) => {}
+            _ => {
+                self.finish_call(
+                    session_id,
+                    turn_id,
+                    call,
+                    "error",
+                    "refused",
+                    "the session no longer exists; refusing to run the tool".to_string(),
+                    None,
+                    started,
+                )
+                .await;
+                return;
+            }
+        }
+
+        if call.name.starts_with("mcp__") {
+            self.execute_mcp(call, &args, mode, session_id, turn_id, started, summary, abort)
+                .await;
+            return;
+        }
+
+        // Pure chat has no workspace: refuse a model-emitted local call instead of
+        // inventing one. MCP calls were handled above and do not need a folder.
         let Some(ctx) = ctx else {
             let message = format!(
                 "no folder is bound, so `{}` cannot run. File and shell tools are disabled in this chat; answer without tools or bind a folder in the workspace bar.",
@@ -72,26 +103,6 @@ impl Agent {
             .await;
             return;
         };
-
-        // A turn can outlive its session (the user deleted it). Never touch the workspace
-        // on behalf of a session row that no longer exists.
-        match sessions::get(&self.db, session_id) {
-            Ok(Some(_)) => {}
-            _ => {
-                self.finish_call(
-                    session_id,
-                    turn_id,
-                    call,
-                    "error",
-                    "refused",
-                    "the session no longer exists; refusing to change the workspace".to_string(),
-                    None,
-                    started,
-                )
-                .await;
-                return;
-            }
-        }
 
         if !tools::is_known(&call.name) {
             self.finish_call(
@@ -134,7 +145,8 @@ impl Agent {
                 let diff = match preview {
                     Ok(diff) => diff,
                     Err(e) => {
-                        self.finish_call(session_id, turn_id, call, "error", "refused", e, None, started).await;
+                        self.finish_call(session_id, turn_id, call, "error", "refused", e, None, started)
+                            .await;
                         return;
                     }
                 };
@@ -152,16 +164,7 @@ impl Agent {
                     trustable: call.name == tools::RUN_SHELL
                         && crate::runtime::command_is_trustable(&command),
                 };
-                let announce = |req: &ApprovalRequest| {
-                    self.sink.emit(
-                        "agent:event",
-                        json!({ "type": "approval", "session_id": req.session_id, "request": req }),
-                    );
-                    if let Ok(value) = serde_json::to_value(req) {
-                        self.sink.emit("agent:approval", value);
-                    }
-                };
-                match self.approvals.ask(request, abort.clone(), announce).await {
+                match self.approvals.ask(request, abort.clone(), |req| self.announce(req)).await {
                     Decision::Approved { trust_prefix } => {
                         if let Some(prefix) = trust_prefix {
                             self.runtime.trust_prefix(session_id, &prefix);
@@ -199,7 +202,18 @@ impl Agent {
                 let diff = outcome.diff.as_ref().map(|d| {
                     json!({ "path": d.path, "diff": d.diff, "added": d.added, "removed": d.removed })
                 });
-                self.record(session_id, turn_id, call, &args, decision, &outcome.summary, duration, &text, diff, "ok");
+                self.record(
+                    session_id,
+                    turn_id,
+                    call,
+                    &args,
+                    decision,
+                    &outcome.summary,
+                    duration,
+                    &text,
+                    diff,
+                    "ok",
+                );
             }
             Err(e) => {
                 self.record(
@@ -219,7 +233,7 @@ impl Agent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record(
+    pub(crate) fn record(
         &self,
         session_id: &str,
         turn_id: &str,
@@ -290,7 +304,7 @@ impl Agent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn finish_call(
+    pub(crate) async fn finish_call(
         &self,
         session_id: &str,
         turn_id: &str,
@@ -302,7 +316,18 @@ impl Agent {
         started: Instant,
     ) {
         let duration = started.elapsed().as_millis() as u64;
-        self.record(session_id, turn_id, call, &json!({}), decision, &message, duration, &message, diff, status);
+        self.record(
+            session_id,
+            turn_id,
+            call,
+            &json!({}),
+            decision,
+            &message,
+            duration,
+            &message,
+            diff,
+            status,
+        );
     }
 }
 

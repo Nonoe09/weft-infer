@@ -1,19 +1,18 @@
-import { ChevronDown, KeyRound, Power, Zap } from 'lucide-react'
+import { ChevronDown, KeyRound, Power } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 
 import type { Telemetry } from '../../api/types'
-import { Sparkline } from '../../components/charts'
 import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
 import { authStore, openAuth } from '../../stores/auth'
-import { caps } from '../../stores/desktop'
+import { caps, desktopStore } from '../../stores/desktop'
 import { unloadModel } from '../../stores/catalog'
 import { clusterStore } from '../../stores/cluster'
 import { telemetryStore } from '../../stores/telemetry'
 import { ui, uiStore } from '../../stores/ui'
-import { fmtMb, fmtNum } from '../../lib/format'
 import { ModelSwitcher } from './ModelSwitcher'
+import { Meters } from './Meters'
 import { ProfileSwitcher } from '../desktop/ProfileSwitcher'
 
 function stateDot(data: Telemetry | null): string {
@@ -26,6 +25,11 @@ export function Topbar() {
   const cluster = useStore(clusterStore).data
   const auth = useStore(authStore)
   const { switcherOpen } = useStore(uiStore)
+  const { profiles, session } = useStore(desktopStore)
+  const active = profiles.find((profile) => profile.is_active) ?? profiles[0] ?? null
+  // A compat profile has no telemetry, mesh or model manager: hide those controls instead
+  // of rendering zeros and a permanent "offline" badge.
+  const consoleMode = !caps.isDesktop || (active?.kind ?? 'weft') === 'weft'
   const [confirmUnload, setConfirmUnload] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -41,10 +45,6 @@ export function Topbar() {
   }, [])
 
   const history = useMemo(() => (data?.perf_history ?? []).slice(-32).map((p) => p.tok_s), [data])
-  const used = data?.memory?.vram_used_mb ?? 0
-  const budget = data?.memory?.vram_budget_mb ?? 0
-  const ratio = budget > 0 ? Math.min(1, used / budget) : 0
-  const approximate = data?.fidelity?.mode === 'approx'
   const keyTone = !auth.required ? 'neutral' : auth.hasKey && !auth.rejected ? 'exact' : 'approx'
   const keyTitle = !auth.required
     ? 'No API key required — click to store one anyway'
@@ -99,80 +99,37 @@ export function Topbar() {
         aria-label="Switch model"
         aria-haspopup="dialog"
       >
-        <span className={`h-1.5 w-1.5 flex-none rounded-full ${stateDot(data)}`} />
-        <span className="truncate">{data?.model || 'No model loaded'}</span>
+        <span
+          className={`h-1.5 w-1.5 flex-none rounded-full ${
+            consoleMode ? stateDot(data) : 'bg-[var(--exact)]'
+          }`}
+        />
+        <span className="truncate">
+          {consoleMode ? data?.model || 'No model loaded' : session?.model || 'Pick a model'}
+        </span>
         <span className="hidden flex-none text-[10px] text-[var(--text-tertiary)] sm:inline">⌘K</span>
         <ChevronDown size={12} strokeWidth={1.5} className="flex-none text-[var(--text-tertiary)]" />
       </button>
 
       <ProfileSwitcher />
 
-      {!connected ? (
+      {consoleMode && !connected ? (
         <Badge tone="error" title={data ? 'engine unreachable' : undefined}>
           offline
         </Badge>
       ) : null}
 
-      {meshBadge ? <div className="hidden flex-none sm:block">{meshBadge}</div> : null}
-      {ctxBadge ? <div className="hidden flex-none sm:block">{ctxBadge}</div> : null}
+      {consoleMode && meshBadge ? <div className="hidden flex-none sm:block">{meshBadge}</div> : null}
+      {consoleMode && ctxBadge ? <div className="hidden flex-none sm:block">{ctxBadge}</div> : null}
       <div className="flex-1" />
 
-      {/* Narrow/medium widths keep a compact VRAM + tok/s capsule instead of a
-          large empty gap; the full block takes over at lg. */}
-      <div
-        className="flex flex-none items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 sm:hidden"
-        title="VRAM used / budget and current decode speed"
-      >
-        <span className="tnum text-[10px] text-[var(--text-secondary)]">{fmtMb(used)}</span>
-        <span className="text-[9px] text-[var(--text-tertiary)]">·</span>
-        <span className="tnum text-[10px] text-[var(--text-secondary)]">
-          {data && data.perf.tok_s > 0 ? `${fmtNum(data.perf.tok_s)} tok/s` : '—'}
-        </span>
-      </div>
-      <div
-        className="hidden flex-none items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 sm:flex lg:hidden"
-        title="VRAM used / budget and current decode speed"
-      >
-        <span className="tnum text-[10px] text-[var(--text-secondary)]">
-          {fmtMb(used)} / {fmtMb(budget)}
-        </span>
-        <span className="text-[9px] text-[var(--text-tertiary)]">·</span>
-        <span className="tnum text-[10px] text-[var(--text-secondary)]">
-          {data && data.perf.tok_s > 0 ? `${fmtNum(data.perf.tok_s)} tok/s` : '—'}
-        </span>
-      </div>
-
-      <div className="hidden items-center gap-2 lg:flex" title="Unified VRAM arena">
-        <span className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)]">VRAM</span>
-        <span className="tnum text-[11px] text-[var(--text-secondary)]">
-          {fmtMb(used)} / {fmtMb(budget)}
-        </span>
-        <span className="h-1 w-24 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-          <span
-            className="block h-full rounded-full"
-            style={{
-              width: `${ratio * 100}%`,
-              background: ratio > 0.92 ? 'var(--approx)' : 'var(--chart-1)',
-              transition: 'width var(--dur) var(--ease)',
-            }}
-          />
-        </span>
-      </div>
-
-      <Badge
-        tone={approximate ? 'approx' : 'exact'}
-        title={approximate ? data?.fidelity.reasons || 'lossy path enabled' : 'bit-exact path'}
-      >
-        {approximate ? 'approx' : 'exact'}
-      </Badge>
-
-      <div className="hidden items-center gap-1.5 xl:flex" title="decode speed">
-        <Zap size={14} strokeWidth={1.5} className="text-[var(--text-tertiary)]" />
-        <span className="tnum text-[11px] text-[var(--text-secondary)]">
-          {data && data.perf.tok_s > 0 ? `${fmtNum(data.perf.tok_s)} tok/s` : '—'}
-        </span>
-        <Sparkline values={history} width={64} height={16} stroke="var(--chart-2)" />
-      </div>
+      {consoleMode ? (
+        <Meters data={data} history={history} />
+      ) : (
+        <Badge tone="neutral" title={active?.base_url}>
+          openai-compatible
+        </Badge>
+      )}
 
       {!caps.isDesktop ? (
         <Button
@@ -186,16 +143,18 @@ export function Topbar() {
         </Button>
       ) : null}
 
-      <Button
-        variant="ghost"
-        onClick={() => setConfirmUnload(true)}
-        disabled={!data?.state.loaded}
-        title="Unload model"
-        aria-label="Unload model"
-        icon={<Power size={14} strokeWidth={1.5} />}
-      >
-        <span className="hidden lg:inline">Unload</span>
-      </Button>
+      {consoleMode ? (
+        <Button
+          variant="ghost"
+          onClick={() => setConfirmUnload(true)}
+          disabled={!data?.state.loaded}
+          title="Unload model"
+          aria-label="Unload model"
+          icon={<Power size={14} strokeWidth={1.5} />}
+        >
+          <span className="hidden lg:inline">Unload</span>
+        </Button>
+      ) : null}
 
       <Modal
         open={confirmUnload}

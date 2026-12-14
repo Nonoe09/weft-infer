@@ -243,7 +243,7 @@ pub async fn models(base_url: &str, api_key: &str) -> Result<(Vec<String>, usize
     Ok((ids, if ctx == 0 { DEFAULT_CONTEXT } else { ctx }))
 }
 
-pub async fn probe(base_url: &str, api_key: &str) -> ProfileProbe {
+pub async fn probe(base_url: &str, api_key: &str, has_console: bool) -> ProfileProbe {
     let started = Instant::now();
     let mut probe = ProfileProbe {
         ok: false,
@@ -255,6 +255,22 @@ pub async fn probe(base_url: &str, api_key: &str) -> ProfileProbe {
         error: String::new(),
     };
     let health_url = format!("{}/health", base_url.trim_end_matches('/'));
+    // A generic /v1 endpoint (Ollama, vLLM, a hosted API) has no Weft `/health`; probing it
+    // would report a healthy server as broken. Only the Weft console answers that route.
+    if !has_console {
+        match models(base_url, api_key).await {
+            Ok((ids, ctx)) => {
+                probe.models = ids;
+                probe.context_length = ctx;
+                probe.status = 200;
+                probe.health = format!("v1/models · {} available", probe.models.len());
+                probe.ok = true;
+            }
+            Err(e) => probe.error = e,
+        }
+        probe.latency_ms = started.elapsed().as_millis() as u64;
+        return probe;
+    }
     match client().get(&health_url).send().await {
         Ok(response) => {
             probe.status = response.status().as_u16();

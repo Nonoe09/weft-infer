@@ -21,7 +21,7 @@ fn env(name: &str) -> Option<String> {
 /// Seeds the target profile (key stays in Rust), then injects the QA script into the live
 /// webview after it has booted. The script drives the real UI and the real IPC bridge.
 pub fn maybe_start(app: AppHandle) {
-    let (Some(_enabled), Some(_report)) = (env("WEFT_QA_SCRIPT"), env("WEFT_QA_REPORT")) else {
+    let (Some(script_path), Some(_report)) = (env("WEFT_QA_SCRIPT"), env("WEFT_QA_REPORT")) else {
         return;
     };
     if let (Some(base), Some(key)) = (env("WEFT_QA_BASE"), env("WEFT_QA_KEY")) {
@@ -31,6 +31,8 @@ pub fn maybe_start(app: AppHandle) {
             name: format!("QA {}", new_id("target")),
             base_url: base,
             api_key: Some(key),
+            kind: None,
+            default_model: None,
         };
         match profiles::upsert(&state.db, &input) {
             Ok(profile) => {
@@ -42,16 +44,23 @@ pub fn maybe_start(app: AppHandle) {
         }
     }
     let workspace = env("WEFT_QA_WORKSPACE").unwrap_or_default();
+    let mcp_script = env("WEFT_QA_MCP").unwrap_or_default();
     let delay = env("WEFT_QA_DELAY_MS")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(3_000);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        let script = include_str!("qa_script.js").to_string();
+        // An explicit file wins (handy when iterating on the harness); otherwise the
+        // embedded scenario runs.
+        let script = std::fs::read_to_string(&script_path)
+            .unwrap_or_else(|_| include_str!("qa_script.js").to_string());
         // Only the workspace path is substituted; it is JSON-quoted so a path with quotes
         // or backslashes cannot break out of the string literal.
         let quoted = serde_json::to_string(&workspace).unwrap_or_else(|_| "\"\"".to_string());
-        let script = script.replace("__WORKSPACE__", &quoted);
+        let mcp_quoted = serde_json::to_string(&mcp_script).unwrap_or_else(|_| "\"\"".to_string());
+        let script = script
+            .replace("__WORKSPACE__", &quoted)
+            .replace("__MCP_SERVER__", &mcp_quoted);
         let Some(window) = app.get_webview_window("main") else {
             eprintln!("[qa] no main window");
             return;

@@ -190,6 +190,8 @@ mod tests {
             base_url: base_url.to_string(),
             api_key: "sk-test".into(),
             is_active: true,
+            kind: crate::models::ProfileKind::Weft,
+            default_model: String::new(),
             created_at: 0,
             updated_at: 0,
         }

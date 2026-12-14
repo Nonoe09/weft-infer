@@ -3,6 +3,7 @@
 // and a load anywhere updates the whole console.
 
 import { ApiError, api } from '../api/client'
+import { weftConsole } from '../api/hostBridge'
 import type { AdvisorReport, AdvisorReport as Report, LoadRequest, LocalModel } from '../api/types'
 import { createStore } from './createStore'
 import { refreshTelemetry } from './telemetry'
@@ -10,6 +11,8 @@ import { ui } from './ui'
 
 export interface CatalogState {
   models: LocalModel[]
+  /** Model ids from a plain `/v1/models`, used when the profile is not a Weft engine. */
+  remote: string[]
   root: string
   report: Report | null
   loading: boolean
@@ -20,6 +23,7 @@ export interface CatalogState {
 
 export const catalogStore = createStore<CatalogState>({
   models: [],
+  remote: [],
   root: '',
   report: null,
   loading: false,
@@ -32,6 +36,7 @@ export const catalogStore = createStore<CatalogState>({
 export function resetCatalog(): void {
   catalogStore.set(() => ({
     models: [],
+    remote: [],
     root: '',
     report: null,
     loading: false,
@@ -41,7 +46,25 @@ export function resetCatalog(): void {
   }))
 }
 
+/**
+ * A generic endpoint only answers `/v1/models`: a flat id list, no paths or quantisation.
+ * They are shaped like catalogue rows so the existing switcher can render them.
+ */
+export async function refreshRemoteModels(): Promise<void> {
+  try {
+    const ids = await api.models()
+    catalogStore.set((s) => ({ ...s, remote: ids, models: [], loading: false, error: '' }))
+  } catch (err) {
+    const message = err instanceof ApiError ? err.message : 'cannot list models'
+    catalogStore.set((s) => ({ ...s, remote: [], models: [], loading: false, error: message }))
+  }
+}
+
 export async function refreshCatalog(): Promise<void> {
+  if (!weftConsole()) {
+    await refreshRemoteModels()
+    return
+  }
   catalogStore.set((s) => ({ ...s, loading: true, error: '' }))
   try {
     const response = await api.localModels()
@@ -68,6 +91,10 @@ export async function refreshHardware(): Promise<void> {
 }
 
 export async function refreshAll(): Promise<void> {
+  if (!weftConsole()) {
+    await refreshRemoteModels()
+    return
+  }
   await Promise.all([refreshCatalog(), refreshHardware()])
 }
 
@@ -75,6 +102,10 @@ export async function loadModel(
   modelDir: string,
   knobs: Omit<LoadRequest, 'model_dir'> = {},
 ): Promise<boolean> {
+  if (!weftConsole()) {
+    ui.toast('this profile has no model manager; pick a model id instead', 'error')
+    return false
+  }
   catalogStore.set((s) => ({ ...s, busyModel: modelDir }))
   try {
     const result = await api.loadModel({ model_dir: modelDir, ...knobs })

@@ -4,13 +4,16 @@ import { useEffect, useMemo, useState } from 'react'
 import { Badge, Button, TextInput } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
-import { caps, updateActiveSession } from '../../stores/desktop'
+import { weftConsole } from '../../api/hostBridge'
+import { caps, desktopStore, updateActiveSession } from '../../stores/desktop'
 import { catalogStore, loadModel, refreshCatalog } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
 import { fmtBytes } from '../../lib/format'
 
 export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { models, loading, busyModel } = useStore(catalogStore)
+  const { models, remote, loading, busyModel } = useStore(catalogStore)
+  const { session } = useStore(desktopStore)
+  const [manual, setManual] = useState('')
   const telemetry = useStore(telemetryStore)
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
@@ -42,6 +45,67 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
         onClose()
       }
     })
+  }
+
+  // A plain /v1 endpoint lists model ids but cannot load or unload anything, and it has
+  // no paths, quantisation or file sizes to show.
+  if (!weftConsole()) {
+    const needle = query.trim().toLowerCase()
+    const ids = remote.filter((id) => id.toLowerCase().includes(needle))
+    const use = (id: string): void => {
+      const value = id.trim()
+      if (value.length === 0) return
+      if (caps.isDesktop) void updateActiveSession({ model: value })
+      onClose()
+    }
+    return (
+      <Modal open={open} title="Pick a model" onClose={onClose} width={520}>
+        <div className="mb-2 flex items-center gap-2">
+          <Search size={13} strokeWidth={1.5} className="text-[var(--text-tertiary)]" />
+          <TextInput
+            autoFocus
+            aria-label="Filter models"
+            placeholder="Filter model ids…"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </div>
+        {ids.length === 0 ? (
+          <p className="px-1 py-2 text-[11px] text-[var(--text-tertiary)]">
+            {loading ? 'Asking /v1/models…' : 'No model ids reported; type one below.'}
+          </p>
+        ) : (
+          <ul className="scroll-y -mx-1 max-h-[260px]">
+            {ids.map((id) => (
+              <li key={id} className="flex items-center gap-2 px-1.5 py-1.5">
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{id}</span>
+                {session?.model === id ? (
+                  <Badge tone="exact">current</Badge>
+                ) : (
+                  <Button variant="primary" onClick={() => use(id)} aria-label={`Use ${id}`}>
+                    Use
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="mt-2 flex items-center gap-2 border-t border-[var(--border-subtle)] pt-2">
+          <TextInput
+            aria-label="Model id"
+            placeholder="or type a model id…"
+            value={manual}
+            onChange={(event) => setManual(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') use(manual)
+            }}
+          />
+          <Button variant="secondary" onClick={() => use(manual)} disabled={manual.trim().length === 0}>
+            Use id
+          </Button>
+        </div>
+      </Modal>
+    )
   }
 
   return (

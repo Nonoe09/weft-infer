@@ -63,8 +63,30 @@ export function hostCapabilities(): HostCapabilities {
     nativeProfiles: desktop,
     localWorkspace: desktop,
     localShell: desktop,
-    localMcp: false,
+    localMcp: desktop,
   }
+}
+
+/**
+ * Which product the active profile points at. A `weft` profile gets the full console; an
+ * `openai_compat` one only speaks `/v1`, so every Weft-only poll and page must stand down.
+ * Kept here (a dependency-free module) so the stores can read it without an import cycle.
+ */
+export type ProfileKindWire = 'weft' | 'openai_compat'
+
+let activeKind: ProfileKindWire = 'weft'
+
+export function setActiveProfileKind(kind: string): void {
+  activeKind = kind === 'openai_compat' ? 'openai_compat' : 'weft'
+}
+
+export function activeProfileKind(): ProfileKindWire {
+  return activeKind
+}
+
+/** True when the active profile is a Weft engine (telemetry, cluster, model manager). */
+export function weftConsole(): boolean {
+  return activeKind === 'weft'
 }
 
 /** Absolute origin (no trailing slash) that HTTP requests and SSE streams target. */

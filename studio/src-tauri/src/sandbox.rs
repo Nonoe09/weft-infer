@@ -17,7 +17,7 @@ use crate::util::truncate_middle;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
-    #[error("path escapes the workspace: {0}")]
+    #[error("Path '{0}' is outside the bound workspace. Use a relative path inside the workspace (e.g., 'example.txt') and retry.")]
     Escape(String),
     #[error("invalid path: {0}")]
     Invalid(String),
@@ -92,44 +92,73 @@ pub fn resolve_in(root: &Path, rel: &str) -> Result<PathBuf, SandboxError> {
     if cleaned.contains('\0') {
         return Err(SandboxError::Invalid("NUL byte in path".into()));
     }
-    if is_absolute_like(cleaned) {
-        return Err(SandboxError::Escape(cleaned.to_string()));
-    }
-    let mut out = root.to_path_buf();
-    for part in cleaned.split(['/', '\\']) {
-        match part {
-            "" | "." => continue,
-            ".." => {
-                out.pop();
-                if !path_starts_with(&out, root) {
-                    return Err(SandboxError::Escape(rel.to_string()));
+
+    // A model that already knows the folder often echoes the full path. That is not an
+    // escape attempt: accept it as long as it really lands inside the workspace, and hand
+    // the caller the normalised path (callers display `Workspace::rel`).
+    let candidate = if is_absolute_like(cleaned) {
+        lexical_normalize(&strip_verbatim(Path::new(cleaned)))
+    } else {
+        let mut out = root.to_path_buf();
+        for part in cleaned.split(['/', '\\']) {
+            match part {
+                "" | "." => continue,
+                ".." => {
+                    out.pop();
+                    if !path_starts_with(&out, root) {
+                        return Err(SandboxError::Escape(rel.to_string()));
+                    }
                 }
+                _ => out.push(part),
             }
-            _ => out.push(part),
         }
-    }
-    if !path_starts_with(&out, root) {
+        out
+    };
+
+    // Compare real locations, not spellings: `/tmp/ws` and `/private/tmp/ws` are the same
+    // folder on macOS, and a symlinked ancestor must be followed before the verdict.
+    let real = canonicalize_lenient(&candidate).unwrap_or(candidate);
+    if !path_starts_with(&real, root) {
         return Err(SandboxError::Escape(rel.to_string()));
     }
-    ensure_real_target_inside(root, &out)?;
-    Ok(out)
+    Ok(real)
 }
 
-/// Follow symlinks of the nearest existing ancestor: `link/created-later.txt` must
-/// still be refused when `link` points outside the workspace.
-fn ensure_real_target_inside(root: &Path, candidate: &Path) -> Result<(), SandboxError> {
-    let mut probe = Some(candidate);
-    while let Some(path) = probe {
-        if path.exists() {
-            let real = strip_verbatim(&path.canonicalize()?);
-            if !path_starts_with(&real, &strip_verbatim(root)) {
-                return Err(SandboxError::Escape(candidate.display().to_string()));
+/// Remove `.` / `..` without touching the filesystem, keeping the path absolute.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
             }
-            return Ok(());
+            other => out.push(other.as_os_str()),
         }
-        probe = path.parent();
     }
-    Err(SandboxError::Invalid("no existing ancestor".into()))
+    out
+}
+
+/// Canonicalise the nearest existing ancestor and re-append the not-yet-created tail, so a
+/// symlinked parent is resolved even when the leaf file does not exist yet.
+fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if current.exists() {
+            let real = strip_verbatim(&current.canonicalize().ok()?);
+            let mut out = real;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+        }
+        cursor = current.parent();
+    }
+    None
 }
 
 fn path_starts_with(path: &Path, base: &Path) -> bool {
@@ -164,7 +193,13 @@ fn shell_command(line: &str) -> Command {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", line]);
+        // Windows PowerShell writes the console code page by default, which mangles any
+        // non-ASCII path or output. Force UTF-8 and hand the line through unchanged.
+        let wrapped = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {line}"
+        );
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
+        cmd.env("PYTHONIOENCODING", "utf-8");
         cmd
     }
     #[cfg(not(windows))]
@@ -266,80 +301,5 @@ pub async fn run_shell(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn temp_workspace(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "weft-sandbox-{tag}-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn rejects_traversal_and_absolute_paths() {
-        let dir = temp_workspace("escape");
-        let ws = Workspace::open(&dir).unwrap();
-        assert!(matches!(ws.resolve("../secret"), Err(SandboxError::Escape(_))));
-        assert!(matches!(ws.resolve("a/../../b"), Err(SandboxError::Escape(_))));
-        assert!(matches!(ws.resolve("/etc/passwd"), Err(SandboxError::Escape(_))));
-        assert!(matches!(ws.resolve("C:\\Windows"), Err(SandboxError::Escape(_))));
-        assert!(ws.resolve("src/main.rs").unwrap().ends_with("src/main.rs"));
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_symlink_escape() {
-        let dir = temp_workspace("link");
-        let outside = temp_workspace("outside");
-        fs::write(outside.join("secret.txt"), "top secret").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
-        let ws = Workspace::open(&dir).unwrap();
-        assert!(matches!(ws.resolve("link/secret.txt"), Err(SandboxError::Escape(_))));
-        assert!(matches!(ws.resolve("link/new-file.txt"), Err(SandboxError::Escape(_))));
-        fs::remove_dir_all(&dir).ok();
-        fs::remove_dir_all(&outside).ok();
-    }
-
-    #[test]
-    fn strips_windows_verbatim_prefixes() {
-        assert_eq!(strip_verbatim_string(r"\\?\C:\ws\a.txt"), r"C:\ws\a.txt");
-        assert_eq!(strip_verbatim_string(r"\\?\UNC\host\share\a"), r"\\host\share\a");
-        assert_eq!(strip_verbatim_string("/tmp/a"), "/tmp/a");
-    }
-
-    #[tokio::test]
-    async fn captures_exit_code_and_output() {
-        let dir = temp_workspace("shell");
-        let ws = Workspace::open(&dir).unwrap();
-        let abort = Arc::new(AtomicBool::new(false));
-        let ok = run_shell(&ws, "echo hello", Duration::from_secs(10), abort.clone())
-            .await
-            .unwrap();
-        assert_eq!(ok.exit_code, 0);
-        assert!(ok.stdout.contains("hello"));
-
-        let bad = run_shell(&ws, "exit 3", Duration::from_secs(10), abort)
-            .await
-            .unwrap();
-        assert_eq!(bad.exit_code, 3);
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn enforces_the_timeout() {
-        let dir = temp_workspace("timeout");
-        let ws = Workspace::open(&dir).unwrap();
-        let abort = Arc::new(AtomicBool::new(false));
-        let out = run_shell(&ws, "sleep 5", Duration::from_millis(300), abort)
-            .await
-            .unwrap();
-        assert!(out.timed_out);
-        assert!(out.duration_ms < 3_000);
-        fs::remove_dir_all(&dir).ok();
-    }
-}
+#[path = "sandbox_tests.rs"]
+mod tests;

@@ -17,6 +17,8 @@ fn live_profile(key: &str) -> Profile {
         base_url: base,
         api_key: key.to_string(),
         is_active: true,
+        kind: weft_studio_lib::models::ProfileKind::Weft,
+        default_model: String::new(),
         created_at: 0,
         updated_at: 0,
     }

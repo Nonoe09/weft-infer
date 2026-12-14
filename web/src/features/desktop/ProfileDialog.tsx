@@ -3,13 +3,13 @@
 
 import { useMemo, useState } from 'react'
 
-import type { ProfileProbe } from '../../api/desktop'
+import type { ProfileKind, ProfileProbe } from '../../api/desktop'
 import { Badge, Button, Field, TextInput } from '../../components/controls'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
 import { activateProfile, deleteProfile, desktopStore, probeProfile, saveProfile } from '../../stores/desktop'
 
-const EMPTY = { name: '', baseUrl: '', apiKey: '' }
+const EMPTY = { name: '', baseUrl: '', apiKey: '', kind: 'weft' as ProfileKind, model: '' }
 
 export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { profiles, activeProfileId } = useStore(desktopStore)
@@ -35,7 +35,13 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
     const profile = profiles.find((p) => p.id === id)
     if (!profile) return
     setEditing(id)
-    setForm({ name: profile.name, baseUrl: profile.base_url, apiKey: '' })
+    setForm({
+      name: profile.name,
+      baseUrl: profile.base_url,
+      apiKey: '',
+      kind: profile.kind,
+      model: profile.default_model,
+    })
     setProbe(null)
   }
 
@@ -53,11 +59,19 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
       name: form.name.trim(),
       base_url: form.baseUrl.trim(),
       api_key: form.apiKey.length > 0 ? form.apiKey : undefined,
+      kind: form.kind,
+      default_model: form.model.trim(),
     })
     setBusy(false)
     if (saved) {
       setEditing(saved.id)
-      setForm({ name: saved.name, baseUrl: saved.base_url, apiKey: '' })
+      setForm({
+        name: saved.name,
+        baseUrl: saved.base_url,
+        apiKey: '',
+        kind: saved.kind,
+        model: saved.default_model,
+      })
       void runProbe(saved.id)
     }
   }
@@ -102,6 +116,9 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
                 <span className="flex items-center gap-1.5">
                   <span className="truncate text-[12px] text-[var(--text-primary)]">{profile.name}</span>
                   {profile.is_active ? <Badge tone="exact">active</Badge> : null}
+                  <Badge tone={profile.kind === 'weft' ? 'accent' : 'neutral'}>
+                    {profile.kind === 'weft' ? 'weft' : 'openai'}
+                  </Badge>
                   {profile.has_key ? <Badge tone="neutral">key</Badge> : <Badge tone="approx">no key</Badge>}
                 </span>
                 <span className="block truncate font-mono text-[10px] text-[var(--text-tertiary)]">
@@ -147,11 +164,29 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
               onChange={(event) => setForm({ ...form, name: event.target.value })}
             />
           </Field>
+          <Field label="Service type" hint="console or plain /v1">
+            <select
+              aria-label="Service type"
+              value={form.kind}
+              onChange={(event) => setForm({ ...form, kind: event.target.value as ProfileKind })}
+              className="h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+            >
+              <option value="weft">Weft Engine</option>
+              <option value="openai_compat">OpenAI Compatible</option>
+            </select>
+          </Field>
           <Field label="Base URL" hint="http(s)://host:port">
             <TextInput
               value={form.baseUrl}
               placeholder="http://192.168.1.102:8080"
               onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
+            />
+          </Field>
+          <Field label="Default model" hint="optional; first listed model otherwise">
+            <TextInput
+              value={form.model}
+              placeholder={form.kind === 'weft' ? 'leave blank' : 'qwen2.5:7b'}
+              onChange={(event) => setForm({ ...form, model: event.target.value })}
             />
           </Field>
           <div className="sm:col-span-2">

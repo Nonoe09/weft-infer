@@ -10,10 +10,12 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::agent::Agent;
 use crate::approval::Decision;
+use crate::mcp::McpManager;
 use crate::db::{audit, messages, profiles, sessions, snapshots, Db};
 use crate::models::{
-    ProfileInput, ProfileProbe, ProfileView, ProxyResponse, RevertReport, SearchHit, Session,
-    SessionDetail, SessionSummary, TodoItem, TurnState, WorkspaceSummary,
+    ProfileInput, ProfileProbe, ProfileView,
+    ProxyResponse, RevertReport, SearchHit, Session, SessionDetail, SessionSummary, TodoItem,
+    TurnState, WorkspaceSummary,
 };
 use crate::runtime::SessionRuntime;
 use crate::sandbox::Workspace;
@@ -24,6 +26,7 @@ pub struct AppState {
     pub runtime: Arc<SessionRuntime>,
     pub approvals: Arc<crate::approval::Approvals>,
     pub http: reqwest::Client,
+    pub mcp: Arc<McpManager>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -63,7 +66,7 @@ pub async fn profile_probe(state: State<'_, AppState>, id: String) -> Result<Pro
     let profile = profiles::get(&state.db, &id)
         .map_err(err)?
         .ok_or_else(|| format!("profile {id} not found"))?;
-    Ok(crate::llm::probe(&profile.base_url, &profile.api_key).await)
+    Ok(crate::llm::probe(&profile.base_url, &profile.api_key, profile.kind.has_console()).await)
 }
 
 // ------------------------------------------------------------------ sessions
@@ -194,6 +197,7 @@ pub fn agent_send(
         runtime: state.runtime.clone(),
         approvals: state.approvals.clone(),
         sink: Arc::new(crate::agent::TauriSink(app.clone())),
+        mcp: state.mcp.clone(),
     };
     let sid = session_id.clone();
     let tid = turn_id.clone();
@@ -205,6 +209,9 @@ pub fn agent_send(
 
 #[tauri::command]
 pub fn agent_abort(state: State<'_, AppState>, session_id: String) {
+    // Stop must also release a parked approval: otherwise the loop keeps waiting on the
+    // oneshot and the modal stays on screen while the turn is already cancelled.
+    state.approvals.cancel_session(&session_id);
     state.runtime.abort(&session_id);
 }
 
@@ -225,7 +232,48 @@ pub fn agent_approve(
 
 #[tauri::command]
 pub fn agent_todos(state: State<'_, AppState>, session_id: String) -> Vec<TodoItem> {
-    state.runtime.todos(&session_id)
+    // Live board first, then the persisted copy: a fresh app still shows the last plan.
+    let live = state.runtime.todos(&session_id);
+    if !live.is_empty() {
+        return live;
+    }
+    crate::db::todos::get(&state.db, &session_id).unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn session_todos(state: State<'_, AppState>, session_id: String) -> Vec<TodoItem> {
+    crate::db::todos::get(&state.db, &session_id).unwrap_or_default()
+}
+
+/// Regenerate the last answer: hide the final assistant turn, then re-run the same prompt.
+#[tauri::command]
+pub fn agent_regenerate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    if state.runtime.is_running(&session_id) {
+        return Err("a turn is already running for this session".into());
+    }
+    let (prompt, _) = crate::db::messages::last_user_prompt(&state.db, &session_id)
+        .map_err(err)?
+        .ok_or_else(|| "this session has no prompt to regenerate".to_string())?;
+    // Mark the previous tail as superseded so the transcript shows one answer, not two.
+    crate::db::messages::mark_tail_superseded(&state.db, &session_id).map_err(err)?;
+    let turn_id = new_id("turn");
+    let agent = Agent {
+        db: state.db.clone(),
+        runtime: state.runtime.clone(),
+        approvals: state.approvals.clone(),
+        sink: Arc::new(crate::agent::TauriSink(app)),
+        mcp: state.mcp.clone(),
+    };
+    let sid = session_id.clone();
+    let tid = turn_id.clone();
+    tauri::async_runtime::spawn(async move {
+        agent.run(sid, prompt, tid).await;
+    });
+    Ok(turn_id)
 }
 
 #[tauri::command]
@@ -332,13 +380,6 @@ pub fn session_snapshots(
         }
     }
     Ok(paths)
-}
-
-/// Tool names the next turn would advertise for a permission mode. The workspace bar
-/// shows the count so "0 tools" versus "8 tools" is visible before the first message.
-#[tauri::command]
-pub fn tool_catalog(mode: String) -> Vec<String> {
-    crate::tools::names(crate::models::PermissionMode::parse(&mode))
 }
 
 /// Small identity payload so the UI can show the app/db location in diagnostics.

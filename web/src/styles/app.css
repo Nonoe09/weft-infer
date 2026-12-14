@@ -122,6 +122,9 @@
   font-size: var(--fs-md);
   line-height: 1.6;
   overflow-wrap: anywhere;
+  /* A flex child defaults to min-width:auto, which lets a long unbroken payload push the
+     bubble past the transcript and clip it at the right edge. */
+  min-width: 0;
 }
 .md > *:first-child {
   margin-top: 0;

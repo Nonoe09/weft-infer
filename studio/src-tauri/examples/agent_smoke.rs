@@ -151,6 +151,8 @@ async fn main() {
             name: "smoke".into(),
             base_url: base.clone(),
             api_key: Some(key.clone()),
+            kind: None,
+            default_model: None,
         },
     )
     .unwrap();
@@ -204,6 +206,7 @@ async fn main() {
             runtime: runtime.clone(),
             approvals: approvals.clone(),
             sink: Arc::new(ConsoleSink),
+            mcp: Arc::new(weft_studio_lib::mcp::McpManager::new()),
         };
         let handle = tokio::spawn(agent.run(session.id.clone(), (*prompt).to_string(), turn));
         let waited = tokio::time::timeout(Duration::from_secs(240), handle).await;

@@ -178,6 +178,24 @@ export async function sendPrompt(prompt: string): Promise<void> {
   }
 }
 
+/** Re-run the previous prompt; the backend drops the old answer first. */
+export async function regenerate(): Promise<void> {
+  const session = desktopStore.get().session
+  if (!session) return
+  if (agentStore.get().bySession[session.id]?.running) return
+  setFor(session.id, () => ({ ...EMPTY, running: true, status: 'starting' }))
+  try {
+    await desktop.agent.regenerate(session.id)
+  } catch (error) {
+    setFor(session.id, (state) => ({
+      ...state,
+      running: false,
+      status: 'error',
+      error: describe(error),
+    }))
+  }
+}
+
 export async function abortTurn(): Promise<void> {
   const session = desktopStore.get().session
   if (!session) return
@@ -226,6 +244,12 @@ export async function revertTurn(turnId: string, force = false): Promise<RevertR
     setFor(session.id, (state) => ({ ...state, error: describe(error) }))
     return null
   }
+}
+
+/** Show a persisted plan board when a session is opened (before any new turn). */
+export function seedTodos(sessionId: string, todos: TodoItem[]): void {
+  if (todos.length === 0) return
+  setFor(sessionId, (state) => ({ ...state, todos }))
 }
 
 export function resetAgentView(sessionId: string): void {

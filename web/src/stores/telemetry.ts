@@ -7,6 +7,7 @@
 // key: a 401 must open the key prompt, never a request storm at 1 Hz.
 
 import { ApiError, api } from '../api/client'
+import { weftConsole } from '../api/hostBridge'
 import type { Telemetry } from '../api/types'
 import { refreshCluster } from './cluster'
 import { createStore } from './createStore'
@@ -46,6 +47,9 @@ function schedule(delay: number): void {
 
 async function tick(): Promise<void> {
   if (!started || paused) return
+  // A generic /v1 endpoint has no `/v1/system/telemetry`; polling it would paint a false
+  // "offline" badge and burn a 401 storm.
+  if (!weftConsole()) return
   if (document.hidden) {
     schedule(FAST_MS)
     return
@@ -74,6 +78,10 @@ async function tick(): Promise<void> {
 }
 
 export function startTelemetry(): void {
+  if (!weftConsole()) {
+    telemetryStore.set(() => ({ data: null, error: '', connected: false, lastAt: 0 }))
+    return
+  }
   if (started) return
   started = true
   void tick()

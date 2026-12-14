@@ -7,12 +7,14 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 
 pub mod audit;
+pub mod mcp;
 pub mod messages;
 pub mod profiles;
 pub mod sessions;
 pub mod snapshots;
+pub mod todos;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS profiles (
@@ -21,6 +23,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     base_url    TEXT NOT NULL,
     api_key     TEXT NOT NULL DEFAULT '',
     is_active   INTEGER NOT NULL DEFAULT 0,
+    kind        TEXT NOT NULL DEFAULT 'weft',
+    default_model TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL
 );
@@ -83,6 +87,29 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS audit_session ON audit_logs(session_id, created_at DESC);
+
+-- MCP servers the agent may call. Secrets stay in env_json/headers_json, which the
+-- webview never receives in clear text.
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    transport    TEXT NOT NULL,
+    command      TEXT NOT NULL DEFAULT '',
+    args_json    TEXT NOT NULL DEFAULT '[]',
+    env_json     TEXT NOT NULL DEFAULT '{}',
+    url          TEXT NOT NULL DEFAULT '',
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+
+-- The plan board survives a restart and a session switch.
+CREATE TABLE IF NOT EXISTS session_todos (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    todos_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 pub struct Db {
@@ -138,15 +165,26 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
-    let columns = columns(conn, "file_snapshots")?;
-    if !columns.iter().any(|name| name == "workspace_root") {
-        conn.execute_batch("ALTER TABLE file_snapshots ADD COLUMN workspace_root TEXT NOT NULL DEFAULT '';")?;
+    // Additive column upgrades, each guarded by its own check so a partially migrated file
+    // (or a v1 file) converges in one open. No row is ever dropped.
+    let snapshot_columns = columns(conn, "file_snapshots")?;
+    for (name, ddl) in [
+        ("workspace_root", "ALTER TABLE file_snapshots ADD COLUMN workspace_root TEXT NOT NULL DEFAULT '';"),
+        ("post_hash", "ALTER TABLE file_snapshots ADD COLUMN post_hash TEXT NOT NULL DEFAULT '';"),
+        ("reverted_at", "ALTER TABLE file_snapshots ADD COLUMN reverted_at INTEGER;"),
+    ] {
+        if !snapshot_columns.iter().any(|column| column == name) {
+            conn.execute_batch(ddl)?;
+        }
     }
-    if !columns.iter().any(|name| name == "post_hash") {
-        conn.execute_batch("ALTER TABLE file_snapshots ADD COLUMN post_hash TEXT NOT NULL DEFAULT '';")?;
-    }
-    if !columns.iter().any(|name| name == "reverted_at") {
-        conn.execute_batch("ALTER TABLE file_snapshots ADD COLUMN reverted_at INTEGER;")?;
+    let profile_columns = columns(conn, "profiles")?;
+    for (name, ddl) in [
+        ("kind", "ALTER TABLE profiles ADD COLUMN kind TEXT NOT NULL DEFAULT 'weft';"),
+        ("default_model", "ALTER TABLE profiles ADD COLUMN default_model TEXT NOT NULL DEFAULT '';"),
+    ] {
+        if !profile_columns.iter().any(|column| column == name) {
+            conn.execute_batch(ddl)?;
+        }
     }
     conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
     Ok(())
@@ -205,7 +243,7 @@ mod tests {
                     )
                 })
                 .unwrap();
-            assert_eq!(tables, 5, "profiles, sessions, messages, file_snapshots, audit_logs");
+            assert_eq!(tables, 7, "profiles, sessions, messages, snapshots, audit, mcp_servers, session_todos");
             assert_eq!(profiles::list(&db).unwrap().len(), 1);
             assert!(profiles::active(&db).unwrap().is_some());
         }
@@ -269,6 +307,63 @@ INSERT INTO file_snapshots VALUES ('f1','s1','t1','a.txt',1,'old',1);
         let count: i64 = db.with(|c| c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))).unwrap();
         assert_eq!(count, 1);
         // Re-opening must not try to add the columns twice.
+        drop(db);
+        Db::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            if let Some(sidecar) = sibling(&path, suffix) {
+                let _ = std::fs::remove_file(sidecar);
+            }
+        }
+    }
+
+    #[test]
+    fn migrates_a_v2_database_and_adds_kind_default_model_and_mcp_tables() {
+        let path = std::env::temp_dir().join(format!("weft-db-v2-{}.db", uuid::Uuid::new_v4().simple()));
+        {
+            // A v2 file: profiles without `kind`, no MCP or todos tables.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
+  api_key TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, profile_id TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '',
+  params_json TEXT NOT NULL DEFAULT '{}', workspace_root TEXT NOT NULL DEFAULT '',
+  permission_mode TEXT NOT NULL DEFAULT 'ask', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE file_snapshots (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+  rel_path TEXT NOT NULL, workspace_root TEXT NOT NULL DEFAULT '',
+  existed INTEGER NOT NULL, prev_content TEXT, post_hash TEXT NOT NULL DEFAULT '',
+  reverted_at INTEGER, created_at INTEGER NOT NULL);
+PRAGMA user_version=2;
+INSERT INTO profiles VALUES ('p1','legacy','http://127.0.0.1:8080','k',1,1,1);
+INSERT INTO sessions VALUES ('s1','legacy session','p1','m','','{}','/tmp/ws','ask',1,1);
+"#,
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db.with(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0))).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let cols = db.with(|c| columns(c, "profiles")).unwrap();
+        assert!(cols.iter().any(|c| c == "kind"), "{cols:?}");
+        assert!(cols.iter().any(|c| c == "default_model"), "{cols:?}");
+        let profile = profiles::get(&db, "p1").unwrap().expect("row kept");
+        assert_eq!(profile.name, "legacy");
+        assert!(matches!(profile.kind, crate::models::ProfileKind::Weft), "old rows default to weft");
+        assert_eq!(profile.default_model, "");
+        let tables: i64 = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('mcp_servers','session_todos')",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(tables, 2);
+        // Opening twice must stay a no-op.
         drop(db);
         Db::open(&path).unwrap();
         let _ = std::fs::remove_file(&path);

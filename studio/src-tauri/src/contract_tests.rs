@@ -65,6 +65,64 @@ fn profile_input_matches_the_dialog_payload() {
 }
 
 #[test]
+fn profile_input_accepts_the_dual_mode_fields() {
+    use crate::models::{ProfileInput, ProfileKind};
+
+    let compat: ProfileInput = serde_json::from_value(json!({
+        "name": "Ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "kind": "openai_compat",
+        "default_model": "qwen2.5:7b",
+    }))
+    .unwrap();
+    assert!(matches!(compat.kind, Some(ProfileKind::OpenAiCompat)));
+    assert_eq!(compat.default_model.as_deref(), Some("qwen2.5:7b"));
+
+    // Omitted -> keeps the old behaviour (weft, no pinned model).
+    let plain: ProfileInput =
+        serde_json::from_value(json!({"name": "w", "base_url": "http://x"})).unwrap();
+    assert!(plain.kind.is_none() && plain.default_model.is_none());
+
+    // The dialog sends snake_case; a camelCase nested key must fail loudly.
+    let err = serde_json::from_value::<ProfileInput>(json!({
+        "name": "w", "base_url": "http://x", "defaultModel": "m"
+    }))
+    .expect_err("defaultModel must not be silently ignored");
+    assert!(err.to_string().contains("defaultModel"), "{err}");
+}
+
+#[test]
+fn mcp_input_matches_the_dialog_payload() {
+    use crate::models::McpServerInput;
+
+    let stdio: McpServerInput = serde_json::from_value(json!({
+        "name": "files",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+        "env": {"TOKEN": "secret"},
+        "enabled": true,
+    }))
+    .unwrap();
+    assert_eq!(stdio.transport, "stdio");
+    assert_eq!(stdio.args.len(), 3);
+    assert_eq!(stdio.env.unwrap().get("TOKEN").map(String::as_str), Some("secret"));
+
+    // `undefined` fields disappear from JSON.stringify; the Input must tolerate that.
+    let http: McpServerInput = serde_json::from_value(json!({
+        "name": "remote", "transport": "http", "url": "https://example.com/mcp"
+    }))
+    .unwrap();
+    assert!(http.args.is_empty() && http.env.is_none() && http.headers.is_none());
+
+    let err = serde_json::from_value::<McpServerInput>(json!({
+        "name": "x", "transport": "stdio", "command": "c", "argsJson": "[]"
+    }))
+    .expect_err("argsJson is not part of the contract");
+    assert!(err.to_string().contains("argsJson"), "{err}");
+}
+
+#[test]
 fn permission_modes_round_trip() {
     for (wire, expected) in [
         ("plan", PermissionMode::Plan),
@@ -74,4 +132,12 @@ fn permission_modes_round_trip() {
         assert_eq!(PermissionMode::parse(wire), expected);
         assert_eq!(expected.as_str(), wire);
     }
+}
+
+#[cfg(not(feature = "qa-harness"))]
+#[test]
+fn the_release_build_has_no_qa_injector() {
+    // `qa.rs` is behind `#[cfg(feature = "qa-harness")]`, so this test itself only proves
+    // the wiring: a default `cargo test` / `cargo tauri build` never compiles the injector.
+    assert!(!cfg!(feature = "qa-harness"));
 }

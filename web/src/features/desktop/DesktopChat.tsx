@@ -1,7 +1,7 @@
 // Conversation surface for the desktop agent: persisted transcript plus the live turn.
 // Tool cards are rebuilt from the transcript, and revert is conflict-aware and idempotent.
 
-import { ChevronRight, RotateCcw } from 'lucide-react'
+import { ChevronRight } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import type { ToolView } from '../../api/desktop'
@@ -9,9 +9,11 @@ import { Button } from '../../components/controls'
 import { Markdown } from '../../components/Markdown'
 import { Modal } from '../../components/Modal'
 import { useStore } from '../../stores/createStore'
-import { revertTurn, useAgent } from '../../stores/agent'
+import { regenerate, revertTurn, useAgent } from '../../stores/agent'
 import { desktopStore } from '../../stores/desktop'
 import { ToolTimeline } from '../agent/ToolTimeline'
+import { RegenerateAction, RevertAction } from './ChatActions'
+import { FirstRunCard } from './FirstRunCard'
 import { toolsForMessage } from './toolHistory'
 
 function Reasoning({ text, live }: { text: string; live: boolean }) {
@@ -105,8 +107,10 @@ export function DesktopChat() {
   }
 
   if (visible.length === 0 && !liveVisible && !agent.error) {
+    const { reachable } = desktopStore.get()
     return (
       <div className="scroll-y min-h-0 flex-1 p-6">
+        {!reachable ? <FirstRunCard /> : null}
         <div className="mx-auto mt-10 max-w-[560px] text-center">
           <p className="text-[13px] text-[var(--text-secondary)]">Weft Agent</p>
           <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-tertiary)]">
@@ -161,6 +165,10 @@ export function DesktopChat() {
           </div>
         ) : null}
 
+        {!agent.running && visible.length > 0 ? (
+          <RegenerateAction busy={false} onClick={() => void regenerate()} />
+        ) : null}
+
         {agent.error ? (
           <p className="rounded-[var(--radius-sm)] border border-[var(--error)] px-2 py-1 text-[11px] text-[var(--error-text)]">
             {agent.error}
@@ -213,30 +221,5 @@ export function DesktopChat() {
         </Modal>
       </div>
     </div>
-  )
-}
-
-function RevertAction({
-  turnId,
-  reverted,
-  busy,
-  onClick,
-}: {
-  turnId: string
-  reverted: boolean
-  busy: boolean
-  onClick: () => void
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={reverted || busy}
-      className="inline-flex w-fit items-center gap-1 text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-50"
-      title={reverted ? 'This turn has already been reverted' : `Restore every file turn ${turnId.slice(-6)} changed`}
-    >
-      <RotateCcw size={11} strokeWidth={1.5} />
-      {reverted ? 'Reverted' : busy ? 'reverting…' : 'Revert turn'}
-    </button>
   )
 }
