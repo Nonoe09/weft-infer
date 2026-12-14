@@ -90,7 +90,7 @@ export function EnginePulse({ compat }: { compat: boolean }) {
           <span style={{ width: `${pct}%` }} />
         </span>
         <span className="tnum hidden text-[10px] text-[var(--text-secondary)] md:inline" data-no-i18n>
-          {tok > 0 ? `${tok.toFixed(1)} tok/s` : '·'}
+          {tok > 0 ? `${tok.toFixed(1)} tok/s` : ''}
         </span>
         <ChevronDown size={11} strokeWidth={1.8} className="flex-none text-[var(--text-tertiary)]" />
       </button>
@@ -213,10 +213,10 @@ export function EnginePulse({ compat }: { compat: boolean }) {
           </div>
           <div className="loom-popover-section flex items-center justify-between text-[10px] text-[var(--text-tertiary)]">
             <span className="flex items-center gap-1">
-              <Gauge size={11} /> {data?.device.name || 'CUDA'}
+              <Gauge size={11} /> {data?.device.name || '—'}
             </span>
             <span className="flex items-center gap-1">
-              <RefreshCw size={10} /> {t('common.done')}
+              <RefreshCw size={10} /> {data?.state.loaded ? t('common.done') : t('top.offline')}
             </span>
           </div>
         </div>

@@ -147,6 +147,7 @@ export function setLocale(next: Locale): void {
   localStorage.setItem(STORAGE_KEY, next)
   document.documentElement.lang = next
   document.documentElement.dataset.locale = next
+  document.title = next === 'zh-CN' ? 'Weft Loom · 精工织纬' : 'Weft Loom · woven with care'
   schedule()
   listeners.forEach((listener) => listener())
 }
@@ -162,6 +163,7 @@ export function currentLocale(): Locale {
 export function initI18n(): void {
   document.documentElement.lang = locale
   document.documentElement.dataset.locale = locale
+  document.title = locale === 'zh-CN' ? 'Weft Loom · 精工织纬' : 'Weft Loom · woven with care'
   if (listening) return
   listening = true
   observer = new MutationObserver(schedule)
