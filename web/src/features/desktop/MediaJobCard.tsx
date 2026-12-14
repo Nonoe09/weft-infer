@@ -7,6 +7,7 @@
 import { X } from 'lucide-react'
 
 import type { MediaJob } from '../../api/desktop'
+import { useI18n } from '../../i18n'
 import { Badge, Button } from '../../components/controls'
 import { cancelJob } from '../../stores/media'
 import { useMediaRoot } from './MediaArtifacts'
@@ -43,23 +44,28 @@ function Result({ job }: { job: MediaJob }) {
   )
 }
 
+const STATUS: Record<MediaJob['status'], 'queued' | 'running' | 'done' | 'failed' | 'canceled'> = {
+  queued: 'queued', running: 'running', done: 'done', failed: 'failed', canceled: 'canceled',
+}
+
 export function MediaJobCard({ job }: { job: MediaJob }) {
+  const { t } = useI18n()
   const live = job.status === 'queued' || job.status === 'running'
-  const label = job.status === 'queued' ? 'queued' : job.status
+  const label = t(STATUS[job.status])
   return (
     <div className="mb-1.5 min-w-0 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1.5">
       <div className="flex items-center gap-2">
         <span className="flex-none text-[var(--chart-2)]">{job.kind === 'video' ? '▶' : '▣'}</span>
         <span className="flex-none font-mono text-[11px] text-[var(--text-primary)]">
-          {job.kind === 'video' ? 'generate_video' : 'generate_image'}
+          {job.kind === 'video' ? t('Generate video') : t('Generate image')}
         </span>
         <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--text-tertiary)]" title={job.prompt}>
           {job.note && live ? job.note : job.prompt}
         </span>
         <Badge tone={TONE[job.status]}>{label}</Badge>
         {live ? (
-          <Button variant="ghost" onClick={() => void cancelJob(job.id)} title="Cancel this generation">
-            <X size={10} strokeWidth={2} /> Cancel
+          <Button variant="ghost" onClick={() => void cancelJob(job.id)} title={t('Cancel this generation')}>
+            <X size={10} strokeWidth={2} /> {t('Cancel')}
           </Button>
         ) : null}
       </div>

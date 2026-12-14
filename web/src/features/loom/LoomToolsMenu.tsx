@@ -1,9 +1,10 @@
 // A single "Tools & extensions" shelf for the dock: active tools plus every panel that
 // used to live in the old workspace toolbar.
 import { FileStack, ImagePlus, Layers, SlidersHorizontal, Wrench } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { desktop, type PermissionMode } from '../../api/desktop'
+import { FixedPopover } from '../../components/FixedPopover'
 import { Modal } from '../../components/Modal'
 import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
@@ -16,6 +17,7 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
   const { session, workspace } = useStore(desktopStore)
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
   const [toolsOpen, setToolsOpen] = useState(false)
   const [stackOpen, setStackOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
@@ -50,51 +52,59 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
   return (
     <div className="relative">
       <button
+        ref={trigger}
         type="button"
         className="loom-dock-tool"
         aria-expanded={open}
-        aria-label={t('dock.tools')}
-        title={tools.length > 0 ? tools.join('\n') : t('dock.noTools')}
+        aria-label={t('Tools')}
+        title={tools.length > 0 ? tools.join('\n') : t('No tools: this session is pure chat.')}
         onClick={() => setOpen((value) => !value)}
       >
         <Wrench size={12} strokeWidth={1.7} />
-        <span className="loom-tooltext">{t('dock.toolCount', { n: tools.length })}</span>
+        <span className="loom-tooltext">{t('{n} tools', { n: tools.length })}</span>
       </button>
 
-      {open ? (
-        <div className="loom-tools-pop" role="menu" aria-label={t('dock.tools')}>
+      <FixedPopover
+        open={open}
+        anchor={trigger}
+        onClose={() => setOpen(false)}
+        width={280}
+        align="left"
+        prefer="top"
+        label={t('Tools')}
+        className="loom-tools-pop p-1.5"
+      >
           <button
             type="button"
             onClick={() => choose(() => setToolsOpen(true))}
-            title={tools.length > 0 ? tools.join('\n') : t('dock.noTools')}
+            title={tools.length > 0 ? tools.join('\n') : t('No tools: this session is pure chat.')}
           >
             <FileStack size={13} />
-            <span className="flex-1">{t('dock.toolCount', { n: tools.length })}</span>
+            <span className="flex-1">{t('{n} tools', { n: tools.length })}</span>
           </button>
           <button type="button" onClick={() => choose(() => setMcpOpen(true))}>
             <Wrench size={13} />
-            <span className="flex-1">{t('dock.mcp')}</span>
+            <span className="flex-1">{t('MCP servers')}</span>
           </button>
           {caps.localMedia ? (
             <button type="button" onClick={() => choose(() => setMediaOpen(true))}>
               <ImagePlus size={13} />
-              <span className="flex-1">{t('dock.media')}</span>
+              <span className="flex-1">{t('Media providers')}</span>
             </button>
           ) : null}
           <button type="button" onClick={() => choose(() => setParamsOpen(true))}>
             <SlidersHorizontal size={13} />
-            <span className="flex-1">{t('dock.params')}</span>
+            <span className="flex-1">{t('Session parameters')}</span>
           </button>
           <button type="button" disabled={!bound} onClick={() => choose(() => setStackOpen(true))}>
             <Layers size={13} />
-            <span className="flex-1">{t('dock.stack')}</span>
+            <span className="flex-1">{t('Stack summary')}</span>
           </button>
-        </div>
-      ) : null}
+      </FixedPopover>
 
-      <Modal open={toolsOpen} title={t('dock.tools')} onClose={() => setToolsOpen(false)} width={420}>
+      <Modal open={toolsOpen} title={t('Tools')} onClose={() => setToolsOpen(false)} width={420}>
         {tools.length === 0 ? (
-          <p className="text-[11px] text-[var(--text-tertiary)]">{t('dock.noTools')}</p>
+          <p className="text-[11px] text-[var(--text-tertiary)]">{t('No tools: this session is pure chat.')}</p>
         ) : (
           <ul className="space-y-1 font-mono text-[11px] text-[var(--text-secondary)]">
             {tools.map((name) => (
@@ -106,11 +116,11 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
         )}
       </Modal>
 
-      <Modal open={stackOpen} title={t('dock.stack')} onClose={() => setStackOpen(false)} width={560}>
+      <Modal open={stackOpen} title={t('Stack summary')} onClose={() => setStackOpen(false)} width={560}>
         <div className="space-y-3 text-[11px]">
           <p className="break-all font-mono text-[var(--text-secondary)]">{workspace?.root ?? session?.workspace_root}</p>
           <div>
-            <p className="mb-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-tertiary)]">Stack</p>
+            <p className="mb-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-tertiary)]">{t('Stack')}</p>
             <ul className="space-y-0.5">
               {(workspace?.stack ?? []).map((entry) => (
                 <li key={entry}>· {entry}</li>
@@ -129,7 +139,7 @@ export function LoomToolsMenu({ mode, bound }: { mode: PermissionMode; bound: bo
             </pre>
           </div>
           <div>
-            <p className="mb-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-tertiary)]">Docs</p>
+            <p className="mb-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-tertiary)]">{t('Docs')}</p>
             <p className="text-[var(--text-secondary)]">{(workspace?.docs ?? []).join(' · ') || '—'}</p>
           </div>
         </div>

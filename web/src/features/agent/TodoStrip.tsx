@@ -5,6 +5,7 @@ import { ChevronDown, ListTodo } from 'lucide-react'
 import { useState } from 'react'
 
 import type { TodoItem } from '../../api/desktop'
+import { useI18n } from '../../i18n'
 
 const MARK: Record<string, string> = {
   completed: 'text-[var(--exact)]',
@@ -19,6 +20,7 @@ function symbol(status: string): string {
 }
 
 export function TodoStrip({ todos }: { todos: TodoItem[] }) {
+  const { t } = useI18n()
   const [open, setOpen] = useState(false)
   if (todos.length === 0) return null
   const done = todos.filter((t) => t.status === 'completed').length
@@ -44,7 +46,7 @@ export function TodoStrip({ todos }: { todos: TodoItem[] }) {
           {done}/{todos.length}
         </span>
         <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-secondary)]">
-          {current?.content ?? 'all steps complete'}
+          {current?.content ?? t('all steps complete')}
         </span>
         <ChevronDown
           size={12}

@@ -1,4 +1,5 @@
 // Desktop workspace: the transcript and Loom Dock only. Navigation lives in the shell.
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { desktopStore } from '../../stores/desktop'
 import { DesktopChat } from './DesktopChat'
@@ -6,6 +7,7 @@ import { LoomDock } from '../loom/LoomDock'
 
 export function DesktopWorkspace() {
   const { booted, error } = useStore(desktopStore)
+  const { t } = useI18n()
 
   return (
     <section className="loom-workspace">
@@ -21,7 +23,7 @@ export function DesktopWorkspace() {
         </>
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center">
-          <p className="text-[12px] text-[var(--text-tertiary)]">Opening the local session store…</p>
+          <p className="text-[12px] text-[var(--text-tertiary)]">{t('Opening the local session store…')}</p>
         </div>
       )}
     </section>

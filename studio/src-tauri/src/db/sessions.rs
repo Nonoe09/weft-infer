@@ -16,12 +16,13 @@ fn map(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         params_json: row.get(5)?,
         workspace_root: row.get(6)?,
         permission_mode: PermissionMode::parse(&row.get::<_, String>(7)?),
+        thinking_mode: row.get(10)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
     })
 }
 
-const COLUMNS: &str = "id,title,profile_id,model,system_prompt,params_json,workspace_root,permission_mode,created_at,updated_at";
+const COLUMNS: &str = "id,title,profile_id,model,system_prompt,params_json,workspace_root,permission_mode,created_at,updated_at,thinking_mode";
 
 pub fn create(db: &Db, profile_id: &str, model: &str) -> rusqlite::Result<Session> {
     let now = now_ms();
@@ -34,13 +35,14 @@ pub fn create(db: &Db, profile_id: &str, model: &str) -> rusqlite::Result<Sessio
         params_json: "{}".to_string(),
         workspace_root: String::new(),
         permission_mode: PermissionMode::Ask,
+        thinking_mode: "auto".to_string(),
         created_at: now,
         updated_at: now,
     };
     db.with(|conn| {
         conn.execute(
-            "INSERT INTO sessions (id,title,profile_id,model,system_prompt,params_json,workspace_root,permission_mode,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
+            "INSERT INTO sessions (id,title,profile_id,model,system_prompt,params_json,workspace_root,permission_mode,thinking_mode,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
             params![
                 session.id,
                 session.title,
@@ -50,6 +52,7 @@ pub fn create(db: &Db, profile_id: &str, model: &str) -> rusqlite::Result<Sessio
                 session.params_json,
                 session.workspace_root,
                 session.permission_mode.as_str(),
+                session.thinking_mode,
                 now
             ],
         )?;
@@ -86,6 +89,11 @@ pub struct SessionPatch {
     pub params_json: Option<String>,
     pub workspace_root: Option<String>,
     pub permission_mode: Option<String>,
+    pub thinking_mode: Option<String>,
+}
+
+pub fn valid_thinking_mode(value: &str) -> bool {
+    matches!(value, "auto" | "on" | "off")
 }
 
 pub fn update(db: &Db, id: &str, patch: &SessionPatch) -> rusqlite::Result<Option<Session>> {
@@ -104,12 +112,18 @@ pub fn update(db: &Db, id: &str, patch: &SessionPatch) -> rusqlite::Result<Optio
             .as_deref()
             .map(PermissionMode::parse)
             .unwrap_or(current.permission_mode),
+        thinking_mode: patch
+            .thinking_mode
+            .as_deref()
+            .filter(|value| valid_thinking_mode(value))
+            .map(str::to_string)
+            .unwrap_or(current.thinking_mode),
         ..current
     };
     db.with(|conn| {
         conn.execute(
             "UPDATE sessions SET title=?2, profile_id=?3, model=?4, system_prompt=?5,
-             params_json=?6, workspace_root=?7, permission_mode=?8, updated_at=?9 WHERE id=?1",
+             params_json=?6, workspace_root=?7, permission_mode=?8, thinking_mode=?9, updated_at=?10 WHERE id=?1",
             params![
                 id,
                 next.title,
@@ -119,6 +133,7 @@ pub fn update(db: &Db, id: &str, patch: &SessionPatch) -> rusqlite::Result<Optio
                 next.params_json,
                 next.workspace_root,
                 next.permission_mode.as_str(),
+                next.thinking_mode,
                 now_ms()
             ],
         )?;
@@ -256,6 +271,22 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(updated.permission_mode, PermissionMode::AutoEdit);
+        let thought = update(
+            &db,
+            &s.id,
+            &SessionPatch { thinking_mode: Some("on".into()), ..Default::default() },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(thought.thinking_mode, "on");
+        let ignored = update(
+            &db,
+            &s.id,
+            &SessionPatch { thinking_mode: Some("bogus".into()), ..Default::default() },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ignored.thinking_mode, "on");
 
         messages::insert(&db, &s.id, "turn_1", "user", "the kernel leaks a block", "", &[], "", "{}")
             .unwrap();

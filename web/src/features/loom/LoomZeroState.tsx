@@ -22,21 +22,21 @@ export function LoomZeroState() {
       <div className="mb-5 grid h-16 w-16 place-items-center rounded-full bg-[var(--bg-surface)] text-[var(--accent)] shadow-[var(--shadow-card)]">
         <WeftMark size={38} />
       </div>
-      <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">{t('empty.title')}</h1>
+      <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">{t('Weft Loom')}</h1>
       <p className="mt-1 text-[11px] tracking-[0.16em] text-[var(--text-tertiary)] uppercase">
         {locale === 'zh-CN' ? '精工织纬' : 'woven with care'}
       </p>
       <p className="mt-4 max-w-[470px] text-[12px] leading-relaxed text-[var(--text-secondary)]">
-        {bound ? t('empty.bound') : t('empty.unbound')}
+        {bound ? t('The agent reads the project, edits surgically, and verifies with real commands.') : t('Ask anything: this session is pure chat. Bind a folder to read, edit, and run code.')}
       </p>
 
       <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[10px] text-[var(--text-tertiary)]">
-        {model ? <span className="rounded-full bg-[var(--bg-wash)] px-2.5 py-1" data-no-i18n>{model}</span> : null}
+        {model ? <span className="rounded-full bg-[var(--bg-wash)] px-2.5 py-1">{model}</span> : null}
         <span className="rounded-full bg-[var(--bg-wash)] px-2.5 py-1">
-          {data?.vision ? t('empty.vision') : t('empty.noVision')}
+          {data?.vision ? t('This model can see images — attach one below.') : t('This model is text only.')}
         </span>
         <span className="rounded-full bg-[var(--bg-wash)] px-2.5 py-1">
-          {bound ? t('empty.boundState') : t('empty.unboundState')}
+          {bound ? t('Folder bound') : t('Pure chat')}
         </span>
       </div>
 
@@ -47,7 +47,7 @@ export function LoomZeroState() {
           onClick={() => (bound ? fill('请分析当前目录里的 PDF 论文，并总结核心贡献。') : void bindWorkspace())}
         >
           <FolderOpen size={12} />
-          <span className="truncate">{t('empty.p1')}</span>
+          <span className="truncate">{t('Bind a folder and analyse a PDF paper')}</span>
           <ArrowUpRight size={11} className="flex-none opacity-50" />
         </button>
         <button
@@ -56,7 +56,7 @@ export function LoomZeroState() {
           onClick={() => fill('请审查这份代码，找出可维护性或正确性问题并直接修改。')}
         >
           <ScanSearch size={12} />
-          <span className="truncate">{t('empty.p2')}</span>
+          <span className="truncate">{t('Review this codebase and improve it')}</span>
           <ArrowUpRight size={11} className="flex-none opacity-50" />
         </button>
         <button
@@ -68,12 +68,12 @@ export function LoomZeroState() {
           }}
         >
           <ImagePlus size={12} />
-          <span className="truncate">{t('empty.p3')}</span>
+          <span className="truncate">{t('Upload an image and describe what it shows')}</span>
           <ArrowUpRight size={11} className="flex-none opacity-50" />
         </button>
       </div>
 
-      <p className="mt-5 text-[10px] text-[var(--text-tertiary)]">{t('empty.hint')}</p>
+      <p className="mt-5 text-[10px] text-[var(--text-tertiary)]">{t('Enter to send · Shift+Enter for a newline')}</p>
     </div>
   )
 }

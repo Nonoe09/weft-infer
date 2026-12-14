@@ -160,6 +160,7 @@ pub struct Session {
     pub params_json: String,
     pub workspace_root: String,
     pub permission_mode: PermissionMode,
+    pub thinking_mode: String,
     pub created_at: i64,
     pub updated_at: i64,
 }

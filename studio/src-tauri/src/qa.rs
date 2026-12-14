@@ -28,7 +28,7 @@ pub fn maybe_start(app: AppHandle) {
     };
     let state = app.state::<AppState>();
     if let (Some(base), Some(key)) = (env("WEFT_QA_BASE"), env("WEFT_QA_KEY")) {
-        let id = seed_profile(&state, "QA vision mock", &base, &key);
+        let id = seed_profile(&state, "102 视觉工作站", &base, &key);
         // The first turn must go to the mock, so the seeded profile is the active one.
         if !id.is_empty() {
             if let Err(e) = profiles::activate(&state.db, &id) {
@@ -49,6 +49,7 @@ pub fn maybe_start(app: AppHandle) {
         "workspace": env("WEFT_QA_WORKSPACE").unwrap_or_default(),
         "png_b64": env("WEFT_QA_PNG_B64").unwrap_or_default(),
         "png2_b64": env("WEFT_QA_PNG2_B64").unwrap_or_default(),
+        "pdf_b64": env("WEFT_QA_PDF_B64").unwrap_or_default(),
         "text_profile_id": text_profile,
         "mock_base": env("WEFT_QA_BASE").unwrap_or_default(),
     });

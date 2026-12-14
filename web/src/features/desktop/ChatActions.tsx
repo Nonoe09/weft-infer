@@ -3,6 +3,8 @@
 
 import { RefreshCw, RotateCcw } from 'lucide-react'
 
+import { useI18n } from '../../i18n'
+
 export function RevertAction({
   turnId,
   reverted,
@@ -14,31 +16,33 @@ export function RevertAction({
   busy: boolean
   onClick: () => void
 }) {
+  const { t } = useI18n()
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={reverted || busy}
       className="inline-flex w-fit items-center gap-1 text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-50"
-      title={reverted ? 'This turn has already been reverted' : `Restore every file turn ${turnId.slice(-6)} changed`}
+      title={reverted ? t('This turn has already been reverted') : t('Restore files changed by turn {id}', { id: turnId.slice(-6) })}
     >
       <RotateCcw size={11} strokeWidth={1.5} />
-      {reverted ? 'Reverted' : busy ? 'reverting…' : 'Revert turn'}
+      {reverted ? t('Reverted') : busy ? t('reverting…') : t('Revert turn')}
     </button>
   )
 }
 
 export function RegenerateAction({ busy, onClick }: { busy: boolean; onClick: () => void }) {
+  const { t } = useI18n()
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={busy}
       className="inline-flex w-fit items-center gap-1 self-center text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-50"
-      title="Discard the last answer and ask again"
+      title={t('Discard the last answer and ask again')}
     >
       <RefreshCw size={11} strokeWidth={1.5} />
-      {busy ? 'regenerating…' : 'Regenerate'}
+      {busy ? t('regenerating…') : t('Regenerate')}
     </button>
   )
 }

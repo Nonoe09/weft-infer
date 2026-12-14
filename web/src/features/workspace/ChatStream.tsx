@@ -47,7 +47,7 @@ export function ChatStream() {
       <div className="mx-auto flex w-full max-w-[760px] min-w-0 flex-col gap-4 px-3 py-4 sm:px-4">
         {messages.length === 0 ? (
           <p className="py-10 text-center text-[13px] text-[var(--text-tertiary)]">
-            {t('empty.unbound')}
+            {t('Ask anything: this session is pure chat. Bind a folder to read, edit, and run code.')}
           </p>
         ) : null}
         {messages.map((message, index) => (

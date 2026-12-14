@@ -8,7 +8,7 @@ export function LocaleButton({ compact = false }: { compact?: boolean }) {
       onClick={toggle}
       className="loom-pill"
       aria-label="Toggle language"
-      title={t('sidebar.language')}
+      title={t('Language')}
     >
       {compact ? <span>{locale === 'zh-CN' ? '中' : 'EN'}</span> : <span>{locale === 'zh-CN' ? '中 / EN' : 'EN / 中'}</span>}
     </button>

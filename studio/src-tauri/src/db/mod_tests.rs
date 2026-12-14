@@ -205,6 +205,10 @@ INSERT INTO messages VALUES ('m1','s1','t1',1,'user','hello','','[]','','{}',1);
         assert_eq!(version, SCHEMA_VERSION);
         let cols = db.with(|c| columns(c, "messages")).unwrap();
         assert!(cols.iter().any(|c| c == "attachments_json"), "{cols:?}");
+        let session_cols = db.with(|c| columns(c, "sessions")).unwrap();
+        assert!(session_cols.iter().any(|c| c == "thinking_mode"), "{session_cols:?}");
+        let legacy = crate::db::sessions::get(&db, "s1").unwrap().unwrap();
+        assert_eq!(legacy.thinking_mode, "auto");
 
         let kept = crate::db::messages::list(&db, "s1").unwrap();
         assert_eq!(kept.len(), 1, "no row is dropped by the upgrade");
@@ -263,3 +267,54 @@ INSERT INTO messages VALUES ('m1','s1','t1',1,'user','hello','','[]','','{}',1);
             }
         }
     }
+
+#[test]
+fn a_v5_schema_gains_thinking_mode_without_losing_sessions() {
+    let path = std::env::temp_dir().join(format!("weft-v5-{}.db", uuid::Uuid::new_v4().simple()));
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
+  api_key TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'weft', default_model TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, profile_id TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '',
+  params_json TEXT NOT NULL DEFAULT '{}', workspace_root TEXT NOT NULL DEFAULT '',
+  permission_mode TEXT NOT NULL DEFAULT 'ask', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT NOT NULL DEFAULT '',
+  seq INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '',
+  reasoning_content TEXT NOT NULL DEFAULT '', tool_calls_json TEXT NOT NULL DEFAULT '[]',
+  tool_call_id TEXT NOT NULL DEFAULT '', stats_json TEXT NOT NULL DEFAULT '{}',
+  attachments_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+PRAGMA user_version=5;
+INSERT INTO sessions VALUES ('s5','five c session','','m','','{}','','ask',1,1);
+"#,
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let version: i64 = db.with(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0))).unwrap();
+    assert_eq!(version, 6);
+    let session = crate::db::sessions::get(&db, "s5").unwrap().unwrap();
+    assert_eq!(session.title, "five c session");
+    assert_eq!(session.thinking_mode, "auto");
+    assert_eq!(
+        crate::db::sessions::update(
+            &db,
+            "s5",
+            &crate::db::sessions::SessionPatch { thinking_mode: Some("off".into()), ..Default::default() },
+        )
+        .unwrap()
+        .unwrap()
+        .thinking_mode,
+        "off"
+    );
+    let _ = std::fs::remove_file(&path);
+    for suffix in ["-wal", "-shm"] {
+        if let Some(sidecar) = sibling(&path, suffix) {
+            let _ = std::fs::remove_file(sidecar);
+        }
+    }
+}

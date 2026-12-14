@@ -4,6 +4,7 @@
 import { useEffect } from 'react'
 
 import { shortBytes, fileName } from '../features/desktop/mediaCache'
+import { useI18n } from '../i18n'
 
 export interface LightboxImage {
   src: string
@@ -13,6 +14,7 @@ export interface LightboxImage {
 }
 
 export function MediaLightbox({ image, onClose }: { image: LightboxImage | null; onClose: () => void }) {
+  const { t } = useI18n()
   useEffect(() => {
     if (!image) return
     const onKey = (event: KeyboardEvent): void => {
@@ -31,7 +33,7 @@ export function MediaLightbox({ image, onClose }: { image: LightboxImage | null;
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Image preview"
+      aria-label={t('Image preview')}
       className="fixed inset-0 z-[60] flex flex-col items-center justify-center gap-2 bg-black/85 p-4"
       onClick={onClose}
     >
@@ -52,7 +54,7 @@ export function MediaLightbox({ image, onClose }: { image: LightboxImage | null;
         onClick={onClose}
         className="rounded-full border border-white/30 px-3 py-1 text-[11px] text-white/80 hover:bg-white/10"
       >
-        Close (Esc)
+        {t('Close (Esc)')}
       </button>
     </div>
   )

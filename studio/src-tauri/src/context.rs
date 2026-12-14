@@ -34,6 +34,11 @@ pub fn estimate_messages(messages: &[Message]) -> usize {
                 // A screenshot costs roughly a thousand tokens once encoded; ignoring it
                 // would let a long image thread overflow the window before compaction.
                 + m.attachments.iter().filter(|a| a.is_image()).count() * 1_100
+                + m.attachments
+                    .iter()
+                    .filter(|a| a.is_document())
+                    .map(|a| (a.chars.unwrap_or(0) as usize / 4).min(6_000))
+                    .sum::<usize>()
                 + 6
         })
         .sum()
@@ -63,6 +68,18 @@ pub fn build_chat_with(
     messages: &[Message],
     system: &str,
     image_url: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+) -> Vec<Value> {
+    build_chat_rich(messages, system, image_url, &|_| None, 0)
+}
+
+/// Full builder used by the agent: images plus structured document text blocks, capped by
+/// the per-user-message character budget derived from the model context window.
+pub fn build_chat_rich(
+    messages: &[Message],
+    system: &str,
+    image_url: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+    doc_text: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+    doc_budget_chars: usize,
 ) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     if !system.trim().is_empty() {
@@ -97,7 +114,7 @@ pub fn build_chat_with(
                 "tool_call_id": m.tool_call_id,
                 "content": m.content,
             })),
-            _ => out.push(user_message(m, image_url)),
+            _ => out.push(user_message(m, image_url, doc_text, doc_budget_chars)),
         }
     }
     out
@@ -106,6 +123,8 @@ pub fn build_chat_with(
 fn user_message(
     m: &Message,
     image_url: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+    doc_text: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+    doc_budget_chars: usize,
 ) -> Value {
     let images: Vec<String> = m
         .attachments
@@ -113,12 +132,52 @@ fn user_message(
         .filter(|a| a.is_image())
         .filter_map(image_url)
         .collect();
+    let docs: Vec<&crate::attachments::Attachment> = m
+        .attachments
+        .iter()
+        .filter(|a| a.is_document())
+        .collect();
+    let per_doc = if doc_budget_chars > 0 && !docs.is_empty() {
+        (doc_budget_chars / docs.len()).max(512)
+    } else {
+        0
+    };
+    let mut body = m.content.clone();
+    for attachment in docs {
+        let Some(text) = doc_text(attachment) else { continue };
+        let meta = match (attachment.pages, attachment.chars) {
+            (Some(pages), Some(chars)) => format!("{}, {pages} pages, {chars} chars", attachment.mime),
+            (Some(pages), None) => format!("{}, {pages} pages", attachment.mime),
+            (None, Some(chars)) => format!("{}, {chars} chars", attachment.mime),
+            (None, None) => attachment.mime.clone(),
+        };
+        let total = text.chars().count();
+        let (shown, cut) = if per_doc > 0 && total > per_doc {
+            let (trimmed, _) = truncate_middle(&text, per_doc);
+            (trimmed, true)
+        } else {
+            (text, false)
+        };
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&format!(
+            "[Attached document: {} ({})]\n<<<DOCUMENT {}>>>\n{}\n<<<END DOCUMENT>>>",
+            attachment.name, meta, attachment.name, shown.trim_end()
+        ));
+        if cut {
+            body.push_str(&format!(
+                "\n[document truncated to fit the context budget: showing ~{} of {total} chars]",
+                shown.chars().count()
+            ));
+        }
+    }
     if images.is_empty() {
-        return json!({ "role": "user", "content": m.content });
+        return json!({ "role": "user", "content": body });
     }
     let mut parts: Vec<Value> = Vec::new();
-    if !m.content.trim().is_empty() {
-        parts.push(json!({ "type": "text", "text": m.content }));
+    if !body.trim().is_empty() {
+        parts.push(json!({ "type": "text", "text": body }));
     }
     for url in images {
         parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));

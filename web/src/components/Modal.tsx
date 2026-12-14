@@ -72,7 +72,7 @@ export function Modal({
   if (!open) return null
   return (
     <div
-      className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/50 px-3 pt-[16vh] pb-8"
+      className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/50 p-3"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose()
       }}
@@ -82,10 +82,10 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        style={{ width, maxWidth: 'calc(100vw - 24px)' }}
+        style={{ width, maxWidth: 'calc(100vw - 24px)', maxHeight: 'calc(100dvh - 24px)', display: 'flex', flexDirection: 'column' }}
         className="panel rounded-[var(--radius-lg)] shadow-[var(--shadow-overlay)]"
       >
-        <div className="flex h-10 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-3">
+        <div className="flex h-10 flex-none items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-3">
           <h2 id={titleId} className="truncate text-[12px] font-medium">
             {title}
           </h2>
@@ -99,9 +99,9 @@ export function Modal({
             <X size={14} strokeWidth={1.5} />
           </button>
         </div>
-        <div className="p-3">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-3">{children}</div>
         {footer ? (
-          <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--border-subtle)] px-3 py-2">
+          <div className="flex flex-none flex-wrap justify-end gap-2 border-t border-[var(--border-subtle)] px-3 py-2">
             {footer}
           </div>
         ) : null}

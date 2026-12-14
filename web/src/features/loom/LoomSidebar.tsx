@@ -33,12 +33,12 @@ import { ui, uiStore, type ViewId } from '../../stores/ui'
 import { ProfileSwitcher } from '../desktop/ProfileSwitcher'
 import { WeftMark } from '../../components/WeftMark'
 
-const ITEMS: Array<{ id: ViewId; key: 'nav.workspace' | 'nav.models' | 'nav.cluster' | 'nav.connect' | 'nav.monitor'; icon: typeof Cpu }> = [
-  { id: 'workspace', key: 'nav.workspace', icon: MessageSquare },
-  { id: 'models', key: 'nav.models', icon: Cpu },
-  { id: 'cluster', key: 'nav.cluster', icon: Network },
-  { id: 'connect', key: 'nav.connect', icon: Plug },
-  { id: 'monitor', key: 'nav.monitor', icon: Activity },
+const ITEMS: Array<{ id: ViewId; key: 'Workspace' | 'Models' | 'Cluster' | 'Connect' | 'Monitor'; icon: typeof Cpu }> = [
+  { id: 'workspace', key: 'Workspace', icon: MessageSquare },
+  { id: 'models', key: 'Models', icon: Cpu },
+  { id: 'cluster', key: 'Cluster', icon: Network },
+  { id: 'connect', key: 'Connect', icon: Plug },
+  { id: 'monitor', key: 'Monitor', icon: Activity },
 ]
 
 export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onClose?: () => void }) {
@@ -62,7 +62,7 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
 
   const themeIcon = theme === 'system' ? <Monitor size={13} /> : theme === 'dark' ? <Moon size={13} /> : <Sun size={13} />
   const themeLabel =
-    theme === 'system' ? t('sidebar.themeSystem') : theme === 'dark' ? t('sidebar.themeDark') : t('sidebar.themeLight')
+    theme === 'system' ? t('System') : theme === 'dark' ? t('Dark') : t('Light')
 
   return (
     <aside className={`loom-sidebar ${drawer ? 'h-full w-full' : 'hidden lg:flex'}`} aria-label="Primary navigation">
@@ -78,8 +78,8 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
           type="button"
           onClick={() => void newSession()}
           className="loom-iconbtn bg-[var(--accent)] text-[var(--text-inverse)] hover:bg-[var(--accent)] hover:opacity-90"
-          aria-label={t('sidebar.new')}
-          title={t('sidebar.new')}
+          aria-label={t('New session')}
+          title={t('New session')}
         >
           <Plus size={14} strokeWidth={2} />
         </button>
@@ -93,16 +93,16 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
       <div className="loom-search">
         <Search size={11} strokeWidth={1.7} />
         <input
-          aria-label={t('sidebar.search')}
-          placeholder={t('sidebar.searchShort')}
+          aria-label={t('Search sessions and messages')}
+          placeholder={t('Search sessions')}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
       </div>
 
-      <div className="scroll-y min-h-0 flex-1 px-2 pb-1" aria-label={t('nav.sessions')}>
+      <div className="scroll-y min-h-0 flex-1 px-2 pb-1" aria-label={t('Sessions')}>
         {sessions.length === 0 ? (
-          <p className="px-2 py-3 text-[11px] text-[var(--text-tertiary)]">{t('sidebar.empty')}</p>
+          <p className="px-2 py-3 text-[11px] text-[var(--text-tertiary)]">{t('No sessions match.')}</p>
         ) : null}
         {sessions.map((session) => {
           const isActive = session.id === activeSessionId
@@ -134,12 +134,12 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
                     setDraft(session.title)
                     setRenaming(session.id)
                   }}
-                  title={`${session.title} · ${t('sidebar.renameHint')}`}
+                  title={`${session.title} · ${t('Double-click to rename')}`}
                   className="min-w-0 flex-1 text-left"
                 >
                   <span className="loom-session-title">{session.title}</span>
                   <span className="loom-session-meta tnum block">
-                    {fmtRelative(session.updated_at)} · {t('sidebar.messageCount', { n: session.message_count })}
+                    {fmtRelative(session.updated_at)} · {t('{n} msg', { n: session.message_count })}
                   </span>
                 </button>
               )}
@@ -147,7 +147,7 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
                 <button
                   type="button"
                   aria-label={`Rename ${session.title}`}
-                  title={t('sidebar.renameHint')}
+                  title={t('Double-click to rename')}
                   onClick={() => {
                     setDraft(session.title)
                     setRenaming(session.id)
@@ -165,13 +165,13 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
                     }}
                     className="h-6 rounded-[5px] bg-[var(--error)] px-1.5 text-[9px] text-[var(--text-inverse)]"
                   >
-                    {t('sidebar.deleteConfirm')}
+                    {t('Sure?')}
                   </button>
                 ) : (
                   <button
                     type="button"
                     aria-label={`Delete ${session.title}`}
-                    title={t('sidebar.deleteHint')}
+                    title={t('Delete session (asks once)')}
                     onClick={() => {
                       setConfirmId(session.id)
                       window.setTimeout(() => setConfirmId(''), 4000)
@@ -187,7 +187,7 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
         })}
       </div>
 
-      <nav className="loom-nav" aria-label={t('nav.views')}>
+      <nav className="loom-nav" aria-label={t('Views')}>
         {items.map((item) => {
           const Icon = item.icon
           return (
@@ -208,11 +208,11 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
 
       <div className="loom-sidebar-foot">
         <div className="loom-footrow">
-          <span className="text-[10px] text-[var(--text-tertiary)]">{t('sidebar.profile')}</span>
+          <span className="text-[10px] text-[var(--text-tertiary)]">{t('Profile')}</span>
           <ProfileSwitcher />
         </div>
         <div className="loom-footrow">
-          <span className="text-[10px] text-[var(--text-tertiary)]">{t('sidebar.language')}</span>
+          <span className="text-[10px] text-[var(--text-tertiary)]">{t('Language')}</span>
           <div className="loom-seg">
             <button type="button" aria-pressed={locale === 'zh-CN'} onClick={() => locale !== 'zh-CN' && toggle()}>
               中
@@ -223,12 +223,12 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
           </div>
         </div>
         <div className="loom-footrow">
-          <span className="text-[10px] text-[var(--text-tertiary)]">{t('sidebar.theme')}</span>
+          <span className="text-[10px] text-[var(--text-tertiary)]">{t('Theme')}</span>
           <button
             type="button"
             onClick={() => ui.toggleTheme()}
             className="flex items-center gap-1.5 rounded-full px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title={`${t('sidebar.theme')}: ${themeLabel}`}
+            title={`${t('Theme')}: ${themeLabel}`}
           >
             {themeIcon}
             {themeLabel}

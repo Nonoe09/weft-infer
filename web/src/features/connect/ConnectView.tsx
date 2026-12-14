@@ -55,7 +55,7 @@ export function ConnectView() {
     <div className="flex h-full min-h-0 flex-col md:flex-row">
       <div className="flex w-full flex-none flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 md:w-[220px] md:border-r md:border-b-0">
         <SectionTitle>Tools</SectionTitle>
-        <div className="scroll-x flex gap-1 md:flex-col md:overflow-visible">
+        <div className="grid grid-cols-2 gap-1 md:flex md:flex-col">
           {TOOLS.map((entry) => (
             <button
               key={entry.id}
@@ -65,7 +65,7 @@ export function ConnectView() {
                 setResult(null)
               }}
               aria-pressed={selected === entry.id}
-              className={`flex w-[168px] flex-none flex-col rounded-[var(--radius-sm)] px-2 py-1.5 text-left md:w-auto ${
+              className={`flex min-w-0 w-full flex-col rounded-[var(--radius-sm)] px-2 py-1.5 text-left md:w-auto ${
                 selected === entry.id
                   ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'

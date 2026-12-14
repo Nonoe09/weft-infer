@@ -325,5 +325,7 @@ pub fn attachment_of(job: &MediaJob) -> Option<crate::attachments::Attachment> {
         bytes: 0,
         width: None,
         height: None,
+        pages: None,
+        chars: None,
     })
 }

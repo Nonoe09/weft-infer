@@ -68,18 +68,18 @@ export function DesktopChat() {
     const report = await revertTurn(turnId, force)
     setReverting('')
     if (!report) return
-    if (report.already_reverted) return setNote(t('thread.alreadyReverted'))
+    if (report.already_reverted) return setNote(t('That turn is already reverted.'))
     if (report.restored.length === 0 && report.deleted.length === 0 && report.conflicts.length > 0) {
       setConflict({ turnId, files: report.conflicts })
       return
     }
     const parts = [
-      t('thread.restored', { n: report.restored.length }),
-      t('thread.deleted', { n: report.deleted.length }),
+      t('restored {n}', { n: report.restored.length }),
+      t('deleted {n}', { n: report.deleted.length }),
     ]
-    if (report.failed.length > 0) parts.push(t('thread.failed', { n: report.failed.length }))
-    if (report.conflicts.length > 0) parts.push(t('thread.forced', { n: report.conflicts.length }))
-    setNote(`${t('thread.turn')} ${turnId.slice(-6)} · ${parts.join(' · ')}`)
+    if (report.failed.length > 0) parts.push(t('failed {n}', { n: report.failed.length }))
+    if (report.conflicts.length > 0) parts.push(t('forced {n}', { n: report.conflicts.length }))
+    setNote(`${t('Turn')} ${turnId.slice(-6)} · ${parts.join(' · ')}`)
   }
 
   if (visible.length === 0 && !liveVisible && !agent.error) {
@@ -151,7 +151,7 @@ export function DesktopChat() {
             {agent.content ? <Markdown text={agent.content} /> : null}
             {agent.running && !agent.content ? (
               <p className="text-[12px] text-[var(--text-tertiary)]">
-                {agent.tools.length > 0 ? t('thread.working') : t('thread.thinking')}
+                {agent.tools.length > 0 ? t('Working…') : t('Thinking…')}
               </p>
             ) : null}
           </div>
@@ -166,19 +166,19 @@ export function DesktopChat() {
           </p>
         ) : null}
         {note ? <p className="text-[10px] text-[var(--text-tertiary)]">{note}</p> : null}
-        {agent.compressed ? <p className="text-[10px] text-[var(--text-tertiary)]">{t('thread.compacted')}</p> : null}
+        {agent.compressed ? <p className="text-[10px] text-[var(--text-tertiary)]">{t('Context compacted to stay inside the window.')}</p> : null}
         <div ref={anchor} />
       </div>
 
       <Modal
         open={conflict !== null}
-        title={t('thread.revertBlocked')}
+        title={t('Revert blocked by newer changes')}
         onClose={() => setConflict(null)}
         width={520}
         footer={
           <>
             <Button variant="ghost" onClick={() => setConflict(null)}>
-              {t('common.cancel')}
+              {t('Cancel')}
             </Button>
             <Button
               variant="danger"
@@ -189,13 +189,13 @@ export function DesktopChat() {
                 if (pending) void revert(pending.turnId, true)
               }}
             >
-              {t('thread.forceRevert')}
+              {t('Force revert')}
             </Button>
           </>
         }
       >
         <div className="space-y-3 text-[12px] text-[var(--text-secondary)]">
-          <p>{forceable ? t('thread.revertConflict') : t('thread.revertOtherWorkspace')}</p>
+          <p>{forceable ? t('These files changed after this turn. Force-reverting overwrites newer edits with the snapshot.') : t('This turn was recorded in a different workspace. Bind the original folder or start a new turn.')}</p>
           <ul className="scroll-y max-h-[200px] space-y-0.5 font-mono text-[11px]">
             {(conflict?.files ?? []).map((file) => (
               <li key={file} className="break-all">

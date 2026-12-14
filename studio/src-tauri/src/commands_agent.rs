@@ -34,7 +34,7 @@ fn resolve_attachments(
     ids: Option<Vec<String>>,
 ) -> Result<Vec<crate::attachments::Attachment>, String> {
     let mut out = Vec::new();
-    for id in ids.unwrap_or_default().into_iter().take(4) {
+    for id in ids.unwrap_or_default().into_iter().take(6) {
         out.push(state.store.lookup(session_id, &id)?);
     }
     Ok(out)

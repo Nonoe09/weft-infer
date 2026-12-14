@@ -1,16 +1,37 @@
-// Attachment intake for the composer: picker, paste and drag & drop all funnel here.
-//
-// Validation happens twice on purpose. The browser side keeps a mistake cheap (a 40 MB
-// drop never crosses IPC), and Rust still re-checks the magic number, the size and the
-// path, because the webview cannot be trusted with a filesystem.
+// Attachment intake: images (paste/pick/drop), PDFs and UTF-8 text/code documents.
+// Validation is duplicated in Rust so the webview can never bypass a limit.
 
 import { useCallback, useState, type ClipboardEvent } from 'react'
 
 import { desktop, type Attachment } from '../../api/desktop'
 import { caps } from '../../stores/desktop'
 
-export const MAX_IMAGES = 4
-const MAX_BYTES = 20 * 1024 * 1024
+export const MAX_IMAGES = 6
+export const MAX_ATTACHMENTS = 6
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_PDF_BYTES = 25 * 1024 * 1024
+const MAX_TEXT_BYTES = 5 * 1024 * 1024
+
+export const TEXT_EXTENSIONS = [
+  'txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'yaml', 'yml', 'toml', 'xml', 'html', 'css',
+  'js', 'ts', 'tsx', 'jsx', 'py', 'rs', 'go', 'java', 'c', 'cpp', 'h', 'hpp', 'sh', 'sql', 'log',
+  'tex',
+]
+const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif']
+export const ATTACH_ACCEPT = `image/png,image/jpeg,image/webp,image/gif,application/pdf,.pdf,${TEXT_EXTENSIONS.map((e) => `.${e}`).join(',')}`
+
+function extOf(name: string): string {
+  return name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
+}
+
+function isImage(file: File): boolean {
+  return file.type.startsWith('image/') || IMAGE_EXTENSIONS.includes(extOf(file.name))
+}
+
+function isDocument(file: File): boolean {
+  const ext = extOf(file.name)
+  return ext === 'pdf' || TEXT_EXTENSIONS.includes(ext)
+}
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -25,9 +46,10 @@ function readAsDataUrl(file: File): Promise<string> {
   })
 }
 
-async function toPngIfNeeded(file: File): Promise<{ data: string; name: string }> {
-  const isWebp = file.type === 'image/webp' || /\.webp$/i.test(file.name)
-  if (!isWebp) return { data: await readAsDataUrl(file), name: file.name }
+async function normaliseImage(file: File): Promise<{ data: string; name: string }> {
+  const ext = extOf(file.name)
+  const convert = ['webp', 'avif'].includes(ext) || ['image/webp', 'image/avif'].includes(file.type)
+  if (!convert) return { data: await readAsDataUrl(file), name: file.name }
   const objectUrl = URL.createObjectURL(file)
   try {
     const image = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -42,7 +64,7 @@ async function toPngIfNeeded(file: File): Promise<{ data: string; name: string }
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('canvas is unavailable')
     ctx.drawImage(image, 0, 0)
-    return { data: canvas.toDataURL('image/png'), name: file.name.replace(/\.webp$/i, '.png') }
+    return { data: canvas.toDataURL('image/png'), name: file.name.replace(/\.(webp|avif)$/i, '.png') }
   } finally {
     URL.revokeObjectURL(objectUrl)
   }
@@ -67,35 +89,35 @@ export function useAttachments(sessionId: string | undefined): AttachmentIntake 
   const add = useCallback(
     async (files: File[]) => {
       if (!sessionId) return
-      const images = files.filter((file) => file.type.startsWith('image/'))
-      if (images.length === 0) {
-        setError('only images can be attached')
+      const supported = files.filter((file) => isImage(file) || isDocument(file))
+      if (supported.length === 0) {
+        setError('only images, PDFs and text/code documents can be attached')
         return
       }
-      const room = MAX_IMAGES - items.length
+      const room = MAX_ATTACHMENTS - items.length
       if (room <= 0) {
-        setError(`up to ${MAX_IMAGES} images per message`)
+        setError(`up to ${MAX_ATTACHMENTS} attachments per message`)
         return
       }
       setBusy(true)
       setError('')
       const accepted: Attachment[] = []
-      for (const file of images.slice(0, room)) {
-        if (file.size > MAX_BYTES) {
-          setError(`${file.name} is larger than 20 MB`)
+      for (const file of supported.slice(0, room)) {
+        const image = isImage(file)
+        const limit = image ? MAX_IMAGE_BYTES : extOf(file.name) === 'pdf' ? MAX_PDF_BYTES : MAX_TEXT_BYTES
+        if (file.size > limit) {
+          setError(`${file.name} is larger than ${Math.round(limit / (1024 * 1024))} MB`)
           continue
         }
         try {
-          const converted = await toPngIfNeeded(file)
-          accepted.push(
-            await desktop.attachments.save(sessionId, converted.data, undefined, converted.name),
-          )
+          const payload = image ? await normaliseImage(file) : { data: await readAsDataUrl(file), name: file.name }
+          accepted.push(await desktop.attachments.saveFile(sessionId, payload.data, undefined, payload.name))
         } catch (err) {
           setError(describe(err))
         }
       }
       if (accepted.length > 0) setItems((current) => [...current, ...accepted])
-      if (images.length > room) setError(`up to ${MAX_IMAGES} images per message`)
+      if (supported.length > room) setError(`up to ${MAX_ATTACHMENTS} attachments per message`)
       setBusy(false)
     },
     [items.length, sessionId],
@@ -113,7 +135,6 @@ export function useAttachments(sessionId: string | undefined): AttachmentIntake 
   return { items, error, busy, canAttach, add, remove, clear }
 }
 
-/** True when a clipboard payload contains at least one image. */
 export function clipboardImages(event: ClipboardEvent): File[] {
   const files: File[] = []
   for (const item of Array.from(event.clipboardData?.items ?? [])) {

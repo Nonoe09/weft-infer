@@ -12,6 +12,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::context::DEFAULT_CONTEXT;
+use crate::llm_think::ThinkSplitter;
 use crate::models::{ProfileProbe, ToolCall};
 
 #[derive(Default)]
@@ -23,16 +24,28 @@ pub struct Accumulator {
 }
 
 impl Accumulator {
+    pub fn push_content(&mut self, text: &str) {
+        self.content.push_str(text);
+    }
+
+    pub fn push_reasoning(&mut self, text: &str) {
+        self.reasoning.push_str(text);
+    }
+
     pub fn apply(&mut self, delta: &Value) {
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
-            self.content.push_str(text);
+            self.push_content(text);
         }
         // Weft emits `reasoning_content`; some gateways use `reasoning`.
         for key in ["reasoning_content", "reasoning"] {
             if let Some(text) = delta.get(key).and_then(Value::as_str) {
-                self.reasoning.push_str(text);
+                self.push_reasoning(text);
             }
         }
+        self.apply_tools(delta);
+    }
+
+    pub fn apply_tools(&mut self, delta: &Value) {
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for (fallback, call) in calls.iter().enumerate() {
                 let index = call
@@ -111,6 +124,8 @@ pub struct ChatRequest<'a> {
     /// True when this request carries `image_url` parts, so a 400 can be explained as a
     /// missing vision encoder instead of a generic protocol failure.
     pub has_images: bool,
+    /// auto sends nothing; on/off add enable_thinking hints.
+    pub thinking_mode: &'a str,
 }
 
 fn client() -> reqwest::Client {
@@ -128,23 +143,52 @@ pub fn http() -> reqwest::Client {
 fn bearer(key: &str) -> String {
     format!("Bearer {key}")
 }
+pub(crate) fn build_body(
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    temperature: f64,
+    max_tokens: u32,
+    thinking_mode: &str,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+        body["tool_choice"] = json!("auto");
+    }
+    match thinking_mode {
+        "on" => {
+            body["enable_thinking"] = json!(true);
+            body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+        }
+        "off" => {
+            body["enable_thinking"] = json!(false);
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
+        _ => {}
+    }
+    body
+}
 
 pub async fn stream_chat<F>(request: ChatRequest<'_>, mut on_delta: F) -> Result<ChatOutcome, String>
 where
     F: FnMut(&str, &str),
 {
     let url = format!("{}/v1/chat/completions", request.base_url.trim_end_matches('/'));
-    let mut body = json!({
-        "model": request.model,
-        "messages": request.messages,
-        "stream": true,
-        "temperature": request.temperature,
-        "max_tokens": request.max_tokens,
-    });
-    if !request.tools.is_empty() {
-        body["tools"] = Value::Array(request.tools.to_vec());
-        body["tool_choice"] = json!("auto");
-    }
+    let body = build_body(
+        request.model,
+        request.messages,
+        request.tools,
+        request.temperature,
+        request.max_tokens,
+        request.thinking_mode,
+    );
 
     let mut builder = client().post(&url).json(&body);
     if !request.api_key.is_empty() {
@@ -164,6 +208,7 @@ where
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut acc = Accumulator::default();
+    let mut splitter = ThinkSplitter::new();
     let mut done = false;
 
     while !done {
@@ -203,18 +248,36 @@ where
                     .or_else(|| delta.get("reasoning"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                acc.apply(delta);
+                acc.apply_tools(delta);
                 if !reasoning.is_empty() {
+                    acc.push_reasoning(reasoning);
                     on_delta("reasoning", reasoning);
                 }
                 if !content.is_empty() {
-                    on_delta("content", content);
+                    for (kind, text) in splitter.push(content) {
+                        if kind == "reasoning" {
+                            acc.push_reasoning(&text);
+                            on_delta("reasoning", &text);
+                        } else {
+                            acc.push_content(&text);
+                            on_delta("content", &text);
+                        }
+                    }
                 }
             }
             acc.finish_reason(choice);
         }
         if request.abort.load(Ordering::SeqCst) {
             return Err("aborted".to_string());
+        }
+    }
+    for (kind, text) in splitter.finish() {
+        if kind == "reasoning" {
+            acc.push_reasoning(&text);
+            on_delta("reasoning", &text);
+        } else {
+            acc.push_content(&text);
+            on_delta("content", &text);
         }
     }
     Ok(acc.into_outcome())
@@ -333,45 +396,5 @@ pub fn vision_error(status: u16, has_images: bool, model: &str) -> Option<String
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn accumulates_interleaved_content_reasoning_and_parallel_calls() {
-        let mut acc = Accumulator::default();
-        acc.apply(&json!({"reasoning_content": "think ", "content": "Hel"}));
-        acc.apply(&json!({"content": "lo"}));
-        acc.apply(&json!({"reasoning_content": "ing"}));
-        acc.apply(&json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "read_file", "arguments": "{\"pa"}}]}));
-        acc.apply(&json!({"tool_calls": [{"index": 1, "id": "b", "function": {"name": "list_dir", "arguments": "{}"}}]}));
-        acc.apply(&json!({"tool_calls": [{"index": 0, "function": {"arguments": "th\":\"x\"}"}}]}));
-        acc.finish_reason(&json!({"finish_reason": "tool_calls"}));
-        let out = acc.into_outcome();
-        assert_eq!(out.content, "Hello");
-        assert_eq!(out.reasoning, "think ing");
-        assert_eq!(out.tool_calls.len(), 2);
-        assert_eq!(out.tool_calls[0].name, "read_file");
-        assert_eq!(out.tool_calls[0].arguments, "{\"path\":\"x\"}");
-        assert_eq!(out.finish_reason, "tool_calls");
-    }
-
-    #[test]
-    fn missing_ids_and_arguments_get_safe_defaults() {
-        let mut acc = Accumulator::default();
-        acc.apply(&json!({"tool_calls": [{"index": 0, "function": {"name": "list_dir"}}]}));
-        let out = acc.into_outcome();
-        assert_eq!(out.tool_calls[0].id, "call_1");
-        assert_eq!(out.tool_calls[0].arguments, "{}");
-    }
-
-    #[test]
-    fn a_vision_rejection_is_explained_not_echoed() {
-        let message = vision_error(400, true, "qwen2.5-7b-instruct").unwrap();
-        assert!(message.contains("text-only model"), "{message}");
-        assert!(message.contains("Qwen2.5-VL"), "{message}");
-        assert!(vision_error(422, true, "m").is_some());
-        // A plain text request keeps the raw engine error: nothing to explain.
-        assert!(vision_error(400, false, "m").is_none());
-        assert!(vision_error(500, true, "m").is_none());
-    }
-}
+#[path = "llm_tests.rs"]
+mod tests;

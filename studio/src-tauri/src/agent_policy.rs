@@ -194,6 +194,7 @@ mod tests {
             params_json: "{}".into(),
             workspace_root: "/tmp/ws".into(),
             permission_mode: PermissionMode::AutoEdit,
+            thinking_mode: "auto".into(),
             created_at: 0,
             updated_at: 0,
         };

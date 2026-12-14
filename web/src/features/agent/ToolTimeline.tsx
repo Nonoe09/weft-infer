@@ -8,14 +8,14 @@ import { MediaArtifactCard } from '../desktop/MediaArtifacts'
 import { DiffView } from './DiffView'
 
 const NAMES: Record<string, MessageKey> = {
-  run_shell: 'tool.run_shell',
-  write_file: 'tool.write_file',
-  edit_file: 'tool.edit_file',
-  list_dir: 'tool.list_dir',
-  search_files: 'tool.search_files',
-  project_context: 'tool.project_context',
-  generate_image: 'tool.generate_image',
-  generate_video: 'tool.generate_video',
+  run_shell: 'Run command',
+  write_file: 'Write file',
+  edit_file: 'Edit file',
+  list_dir: 'List folder',
+  search_files: 'Search files',
+  project_context: 'Read project',
+  generate_image: 'Generate image',
+  generate_video: 'Generate video',
 }
 
 function icon(name: string) {
@@ -60,7 +60,7 @@ function ToolNode({ tool }: { tool: ToolView }) {
         <span className="loom-node-title">{key ? t(key) : tool.name}</span>
         <span className="loom-node-target">{tool.args_summary}</span>
         <Tone status={tool.status} />
-        <span className="tnum flex-none text-[9px] text-[var(--text-tertiary)]" data-no-i18n>
+        <span className="tnum flex-none text-[9px] text-[var(--text-tertiary)]">
           {duration(tool.duration_ms)}
         </span>
       </button>

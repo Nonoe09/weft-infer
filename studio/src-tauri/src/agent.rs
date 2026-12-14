@@ -275,7 +275,14 @@ impl Agent {
             let load_image = move |attachment: &Attachment| {
                 attachment.data_url(&store, &workspace_root).ok()
             };
-            let wire = context::build_chat_with(&live, &system, &load_image);
+            let docs_store = self.store.clone();
+            let docs_root = session.workspace_root.clone();
+            let load_doc = move |attachment: &Attachment| {
+                let text = docs_store.text_for(attachment, &docs_root).ok()?;
+                if text.is_empty() { None } else { Some(text) }
+            };
+            let doc_budget = (context_len / 8).saturating_mul(2).clamp(1_000, 24_000);
+            let wire = context::build_chat_rich(&live, &system, &load_image, &load_doc, doc_budget);
             let has_images = context::has_images(&live);
             // Leave room for the reply: a 75% history plus 4K output cannot fit an 8K model.
             let used = context::estimate_messages(&live) + context::estimate_tokens(&system);
@@ -297,6 +304,7 @@ impl Agent {
                 max_tokens,
                 abort: abort.clone(),
                 has_images,
+                thinking_mode: &session.thinking_mode,
             };
             let mut outcome = match llm::stream_chat(request, &mut on_delta).await {
                 Ok(outcome) => outcome,

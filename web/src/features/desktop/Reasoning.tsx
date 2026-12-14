@@ -26,8 +26,8 @@ export function Reasoning({ text, live }: { text: string; live: boolean }) {
           className="text-[var(--text-tertiary)] transition-transform"
           style={{ transform: open ? 'rotate(90deg)' : 'none' }}
         />
-        <span className="loom-node-title">{t('thread.reasoning')}</span>
-        <span className="loom-node-target">{live ? t('thread.thinking') : ''}</span>
+        <span className="loom-node-title">{t('Reasoning')}</span>
+        <span className="loom-node-target">{live ? t('Thinking…') : ''}</span>
         {live ? <span className="pulse-dot h-1 w-1 rounded-full bg-[var(--amber)]" /> : null}
       </button>
       {open ? (

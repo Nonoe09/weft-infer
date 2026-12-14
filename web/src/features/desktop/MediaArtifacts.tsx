@@ -6,9 +6,11 @@ import { Copy, ExternalLink } from 'lucide-react'
 import { useState } from 'react'
 
 import type { Attachment, MediaArtifact } from '../../api/desktop'
+import { useI18n } from '../../i18n'
 import { MediaLightbox, type LightboxImage } from '../../components/MediaLightbox'
 import { useStore } from '../../stores/createStore'
 import { desktopStore } from '../../stores/desktop'
+import { DocChip } from './DocArtifacts'
 import { dimensions, fileName, isVideo, shortBytes, useMediaUrl, useStreamUrl } from './mediaCache'
 
 /** The bound folder lets a generated `weft_media/x.png` resolve; '' for uploads. */
@@ -37,6 +39,7 @@ function Thumb({
   onOpen: (image: LightboxImage) => void
 }) {
   const root = useMediaRoot()
+  const { t } = useI18n()
   const video = isVideo(mime, path)
   const src = useMediaUrl(video ? '' : path, root)
   const videoSrc = useStreamUrl(video ? path : '', root)
@@ -44,7 +47,7 @@ function Thumb({
     <button
       type="button"
       onClick={() => src && !video && onOpen({ src, caption, name: label, bytes: 0 })}
-      title={video ? `${label} · ${caption}` : `${label} · ${caption} · click to enlarge`}
+      title={video ? `${label} · ${caption}` : `${label} · ${caption} · ${t('Click to enlarge')}`}
       className="block overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] transition-colors hover:border-[var(--border-strong)]"
     >
       {video ? (
@@ -58,7 +61,7 @@ function Thumb({
           />
         ) : (
           <span className="flex h-14 w-20 items-center justify-center text-[10px] text-[var(--text-tertiary)]">
-            loading…
+            {t('Loading…')}
           </span>
         )
       ) : src ? (
@@ -79,16 +82,20 @@ export function MessageAttachments({ items }: { items: Attachment[] }) {
   return (
     <>
       <div className="flex flex-wrap gap-1.5">
-        {items.map((item) => (
-          <Thumb
-            key={item.id}
-            path={item.rel_path}
-            mime={item.mime}
-            label={item.name}
-            caption={captionFor(item)}
-            onOpen={setOpen}
-          />
-        ))}
+        {items.map((item) =>
+          item.kind === 'document' ? (
+            <DocChip key={item.id} item={item} />
+          ) : (
+            <Thumb
+              key={item.id}
+              path={item.rel_path}
+              mime={item.mime}
+              label={item.name}
+              caption={captionFor(item)}
+              onOpen={setOpen}
+            />
+          ),
+        )}
       </div>
       <MediaLightbox image={open} onClose={() => setOpen(null)} />
     </>
@@ -101,6 +108,7 @@ function copy(text: string): void {
 
 /** One generated artefact: preview, size, path and a copy button. */
 export function MediaArtifactCard({ artifact }: { artifact: MediaArtifact }) {
+  const { t } = useI18n()
   const [open, setOpen] = useState<LightboxImage | null>(null)
   const [copied, setCopied] = useState(false)
   const root = useMediaRoot()
@@ -121,13 +129,13 @@ export function MediaArtifactCard({ artifact }: { artifact: MediaArtifact }) {
               className="max-h-[280px] w-full max-w-[420px] rounded-[var(--radius-sm)] bg-black"
             />
           ) : (
-            <span className="text-[11px] text-[var(--text-tertiary)]">loading video…</span>
+            <span className="text-[11px] text-[var(--text-tertiary)]">{t('Loading…')}</span>
           )
         ) : (
           <button
             type="button"
             onClick={() => src && setOpen({ src, caption, name: fileName(artifact.rel_path), bytes: 0 })}
-            title="Click to enlarge"
+            title={t('Click to enlarge')}
             className="block overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-subtle)]"
           >
             {src ? (
@@ -138,7 +146,7 @@ export function MediaArtifactCard({ artifact }: { artifact: MediaArtifact }) {
               />
             ) : (
               <span className="flex h-16 w-24 items-center justify-center text-[10px] text-[var(--text-tertiary)]">
-                loading…
+                {t('Loading…')}
               </span>
             )}
           </button>
@@ -158,7 +166,7 @@ export function MediaArtifactCard({ artifact }: { artifact: MediaArtifact }) {
               }}
               className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
             >
-              <Copy size={10} strokeWidth={1.5} /> {copied ? 'copied' : 'copy path'}
+              <Copy size={10} strokeWidth={1.5} /> {copied ? t('Copied') : t('Copy path')}
             </button>
             {artifact.kind === 'image' && src ? (
               <button
@@ -166,7 +174,7 @@ export function MediaArtifactCard({ artifact }: { artifact: MediaArtifact }) {
                 onClick={() => setOpen({ src, caption, name: fileName(artifact.rel_path), bytes: 0 })}
                 className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
               >
-                <ExternalLink size={10} strokeWidth={1.5} /> enlarge
+                <ExternalLink size={10} strokeWidth={1.5} /> {t('Enlarge')}
               </button>
             ) : null}
           </div>

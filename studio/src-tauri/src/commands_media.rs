@@ -40,6 +40,36 @@ pub fn attachment_save_image(
 /// Read an attachment (or a generated file inside the bound workspace) as a data URL.
 /// Both roots are checked by the store; this command is not an fs API.
 #[tauri::command]
+pub fn attachment_save_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    data_base64: Option<String>,
+    path: Option<String>,
+    name: Option<String>,
+) -> Result<Attachment, String> {
+    let label = name.unwrap_or_else(|| "document".to_string());
+    if let Some(data) = data_base64.filter(|value| !value.trim().is_empty()) {
+        return state.store.save_file_base64(&session_id, &label, &data);
+    }
+    match path.filter(|value| !value.trim().is_empty()) {
+        Some(path) => state.store.save_file_path(&session_id, &path),
+        None => Err("no file data was provided".into()),
+    }
+}
+
+/// Extract/read a document attachment's cached text, confined to the same sandbox.
+#[tauri::command]
+pub fn attachment_read_text(
+    state: State<'_, AppState>,
+    path: String,
+    workspace_root: Option<String>,
+) -> Result<String, String> {
+    state.store.read_text(&path, workspace_root.as_deref().unwrap_or(""))
+}
+
+/// Read an attachment (or a generated file inside the bound workspace) as a data URL.
+/// Both roots are checked by the store; this command is not an fs API.
+#[tauri::command]
 pub fn attachment_read_data_url(
     state: State<'_, AppState>,
     path: String,

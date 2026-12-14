@@ -6,6 +6,7 @@ import { useMemo, useState } from 'react'
 import type { ProfileKind, ProfileProbe } from '../../api/desktop'
 import { Badge, Button, Field, TextInput } from '../../components/controls'
 import { Modal } from '../../components/Modal'
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { activateProfile, deleteProfile, desktopStore, probeProfile, saveProfile } from '../../stores/desktop'
 
@@ -13,6 +14,7 @@ const EMPTY = { name: '', baseUrl: '', apiKey: '', kind: 'weft' as ProfileKind, 
 
 export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { profiles, activeProfileId } = useStore(desktopStore)
+  const { t } = useI18n()
   const [editing, setEditing] = useState<string | null>(null)
   const [form, setForm] = useState(EMPTY)
   const [probe, setProbe] = useState<ProfileProbe | null>(null)
@@ -79,7 +81,7 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
   return (
     <Modal
       open={open}
-      title="Service profiles"
+      title={t('Service profiles')}
       onClose={() => {
         reset()
         onClose()
@@ -88,10 +90,10 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
       footer={
         <>
           <Button variant="ghost" onClick={reset}>
-            New
+            {t('New')}
           </Button>
           <Button variant="primary" disabled={busy} onClick={() => void submit()}>
-            {editing ? 'Save changes' : 'Add profile'}
+            {editing ? t('Save changes') : t('Add profile')}
           </Button>
         </>
       }
@@ -100,7 +102,7 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
         <div className="space-y-1">
           {profiles.length === 0 ? (
             <p className="text-[11px] text-[var(--text-tertiary)]">
-              Add the 102 workstation or a loopback `weft serve` endpoint.
+              {t('Add the 102 workstation or a loopback weft serve endpoint.')}
             </p>
           ) : null}
           {profiles.map((profile) => (
@@ -114,12 +116,14 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
             >
               <button type="button" onClick={() => edit(profile.id)} className="min-w-0 flex-1 text-left">
                 <span className="flex items-center gap-1.5">
-                  <span className="truncate text-[12px] text-[var(--text-primary)]">{profile.name}</span>
-                  {profile.is_active ? <Badge tone="exact">active</Badge> : null}
+                  <span className="truncate text-[12px] text-[var(--text-primary)]">
+                    {profile.name === 'Local weft' ? t('Local weft') : profile.name}
+                  </span>
+                  {profile.is_active ? <Badge tone="exact">{t('active')}</Badge> : null}
                   <Badge tone={profile.kind === 'weft' ? 'accent' : 'neutral'}>
                     {profile.kind === 'weft' ? 'weft' : 'openai'}
                   </Badge>
-                  {profile.has_key ? <Badge tone="neutral">key</Badge> : <Badge tone="approx">no key</Badge>}
+                  {profile.has_key ? <Badge tone="neutral">{t('key')}</Badge> : <Badge tone="approx">{t('no key')}</Badge>}
                 </span>
                 <span className="block truncate font-mono text-[10px] text-[var(--text-tertiary)]">
                   {profile.base_url}
@@ -129,12 +133,12 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
                 variant="ghost"
                 onClick={() => void activateProfile(profile.id)}
                 disabled={profile.is_active}
-                title="Use this profile for the current session"
+                title={t('Use this profile for the current session')}
               >
-                Use
+                {t('Use')}
               </Button>
               <Button variant="ghost" disabled={busy} onClick={() => void runProbe(profile.id)}>
-                Test
+                {t('Test')}
               </Button>
               {confirmDelete === profile.id ? (
                 <Button
@@ -145,11 +149,11 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
                     setConfirmDelete(null)
                   }}
                 >
-                  Confirm
+                  {t('Confirm')}
                 </Button>
               ) : (
-                <Button variant="ghost" onClick={() => setConfirmDelete(profile.id)} title="Delete profile">
-                  Delete
+                <Button variant="ghost" onClick={() => setConfirmDelete(profile.id)} title={t('Delete profile')}>
+                  {t('Delete')}
                 </Button>
               )}
             </div>
@@ -157,51 +161,51 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
         </div>
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <Field label="Name">
+          <Field label={t('Name')}>
             <TextInput
               value={form.name}
               placeholder="102 · RTX 3090"
               onChange={(event) => setForm({ ...form, name: event.target.value })}
             />
           </Field>
-          <Field label="Service type" hint="console or plain /v1">
+          <Field label={t('Service type')} hint={t('console or plain /v1')}>
             <select
-              aria-label="Service type"
+              aria-label={t('Service type')}
               value={form.kind}
               onChange={(event) => setForm({ ...form, kind: event.target.value as ProfileKind })}
               className="h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
             >
-              <option value="weft">Weft Engine</option>
-              <option value="openai_compat">OpenAI Compatible</option>
+              <option value="weft">{t('Weft Engine')}</option>
+              <option value="openai_compat">{t('OpenAI Compatible')}</option>
             </select>
           </Field>
-          <Field label="Base URL" hint="http(s)://host:port">
+          <Field label={t('Base URL')} hint="http(s)://host:port">
             <TextInput
               value={form.baseUrl}
               placeholder="http://192.168.1.102:8080"
               onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
             />
           </Field>
-          <Field label="Default model" hint="optional; first listed model otherwise">
+          <Field label={t('Default model')} hint={t('optional; first listed model otherwise')}>
             <TextInput
               value={form.model}
-              placeholder={form.kind === 'weft' ? 'leave blank' : 'qwen2.5:7b'}
+              placeholder={form.kind === 'weft' ? t('leave blank') : 'qwen2.5:7b'}
               onChange={(event) => setForm({ ...form, model: event.target.value })}
             />
           </Field>
           <div className="sm:col-span-2">
-            <Field label="API key" hint="blank keeps the stored key">
+            <Field label={t('API key')} hint={t('blank keeps the stored key')}>
               <TextInput
                 type="password"
                 autoComplete="off"
                 value={form.apiKey}
-                placeholder={target?.has_key ? '•••••••• (stored)' : 'sk-…'}
+                placeholder={target?.has_key ? t('•••••••• (stored)') : 'sk-…'}
                 onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
               />
             </Field>
             {editing && target && form.baseUrl.trim() !== target.base_url && form.apiKey.length === 0 ? (
               <p className="mt-1 text-[10px] text-[var(--approx)]">
-                Changing the host clears the stored key. Enter the new server&apos;s key to save it.
+                {t('Changing the host clears the stored key. Enter the new server key to save it.')}
               </p>
             ) : null}
           </div>
@@ -210,10 +214,10 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
         {probe ? (
           <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[11px]">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge tone={probe.ok ? 'exact' : 'error'}>{probe.ok ? 'reachable' : 'unreachable'}</Badge>
+              <Badge tone={probe.ok ? 'exact' : 'error'}>{probe.ok ? t('Reachable') : t('Unreachable')}</Badge>
               <span className="tnum text-[var(--text-secondary)]">{probe.latency_ms} ms</span>
               <span className="tnum text-[var(--text-secondary)]">
-                context {probe.context_length.toLocaleString()}
+                {t('Context')} {probe.context_length.toLocaleString()}
               </span>
               <span className="min-w-0 flex-1 truncate text-[var(--text-tertiary)]">{probe.health}</span>
             </div>

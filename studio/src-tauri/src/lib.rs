@@ -24,6 +24,7 @@ pub mod advisor;
 pub mod db;
 pub mod downloader;
 pub mod llm;
+pub mod llm_think;
 pub mod mcp;
 pub mod media;
 pub mod media_server;
@@ -130,6 +131,8 @@ macro_rules! build_app {
                 commands_agent::agent_pending_approvals,
                 commands_agent::agent_regenerate,
                 commands_media::attachment_save_image,
+                commands_media::attachment_save_file,
+                commands_media::attachment_read_text,
                 commands_media::attachment_read_data_url,
                 commands_media::media_read_data_url,
                 commands_media::media_stream_url,

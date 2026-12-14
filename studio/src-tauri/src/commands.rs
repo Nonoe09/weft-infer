@@ -108,6 +108,11 @@ pub fn session_update(
     id: String,
     patch: sessions::SessionPatch,
 ) -> Result<Session, String> {
+    if let Some(mode) = patch.thinking_mode.as_deref() {
+        if !sessions::valid_thinking_mode(mode) {
+            return Err(format!("invalid thinking_mode `{mode}`: expected auto, on or off"));
+        }
+    }
     let before = sessions::get(&state.db, &id)
         .map_err(err)?
         .ok_or_else(|| format!("session {id} not found"))?;

@@ -12,11 +12,11 @@ import { openAuth } from '../../stores/auth'
 import { EnginePulse } from './EnginePulse'
 
 const TITLES = {
-  workspace: 'nav.workspace',
-  models: 'view.models.title',
-  cluster: 'view.cluster.title',
-  monitor: 'view.monitor.title',
-  connect: 'view.connect.title',
+  workspace: 'Workspace',
+  models: 'Models',
+  cluster: 'Cluster',
+  monitor: 'Monitor',
+  connect: 'Connect',
 } as const
 
 function folderName(root: string): string {
@@ -33,7 +33,7 @@ export function LoomTopbar() {
   const [draft, setDraft] = useState('')
   const active = profiles.find((profile) => profile.is_active) ?? profiles[0] ?? null
   const browserTitle = browser.sessions.find((entry) => entry.id === browser.activeId)?.title
-  const title = view === 'workspace' ? ((caps.isDesktop ? session?.title : browserTitle) ?? t('sidebar.new')) : t(TITLES[view])
+  const title = view === 'workspace' ? ((caps.isDesktop ? session?.title : browserTitle) ?? t('New session')) : t(TITLES[view])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
@@ -62,7 +62,7 @@ export function LoomTopbar() {
         type="button"
         className="loom-iconbtn"
         aria-label="Toggle sidebar"
-        title={t('nav.sessions')}
+        title={t('Sessions')}
         onClick={() => (railNarrow ? ui.setSessionsOpen(!sessionsOpen) : ui.toggleRail())}
       >
         <Menu size={16} strokeWidth={1.7} />
@@ -93,7 +93,7 @@ export function LoomTopbar() {
               setDraft(caps.isDesktop ? session?.title ?? '' : browserTitle ?? '')
               setEditing(true)
             }}
-            title={t('top.renameHint')}
+            title={t('Click to rename in place')}
             className="group flex min-w-0 items-center gap-1.5 rounded-[6px] px-1 py-1 text-[12px] font-medium text-[var(--text-primary)] disabled:cursor-default"
           >
             <span className="max-w-[min(360px,46vw)] truncate">{title}</span>
@@ -117,7 +117,7 @@ export function LoomTopbar() {
       <div className="flex-1" />
 
       {!caps.isDesktop ? (
-        <button type="button" onClick={openAuth} className="loom-iconbtn" aria-label="API key" title={t('common.open')}>
+        <button type="button" onClick={openAuth} className="loom-iconbtn" aria-label="API key" title={t('Open')}>
           <KeyRound size={14} strokeWidth={1.7} />
         </button>
       ) : null}
@@ -127,7 +127,7 @@ export function LoomTopbar() {
         onClick={toggle}
         className="loom-pill px-2 sm:px-2.5"
         aria-label="Toggle language"
-        title={t('sidebar.language')}
+        title={t('Language')}
       >
         <span className="sm:hidden">{locale === 'zh-CN' ? '中' : 'EN'}</span>
         <span className="hidden sm:inline">{locale === 'zh-CN' ? '中 / EN' : 'EN / 中'}</span>

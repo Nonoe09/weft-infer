@@ -17,7 +17,7 @@ pub mod sessions;
 pub mod snapshots;
 pub mod todos;
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS profiles (
@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     workspace_root  TEXT NOT NULL DEFAULT '',
     permission_mode TEXT NOT NULL DEFAULT 'ask'
                     CHECK (permission_mode IN ('plan','ask','auto_edit')),
+    thinking_mode   TEXT NOT NULL DEFAULT 'auto'
+                    CHECK (thinking_mode IN ('auto','on','off')),
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
 );
@@ -245,6 +247,13 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !message_columns.iter().any(|column| column == "attachments_json") {
         conn.execute_batch(
             "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    // v6: desktop thinking mode. Additive so v5 sessions keep working.
+    let session_columns = columns(conn, "sessions")?;
+    if !session_columns.iter().any(|column| column == "thinking_mode") {
+        conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN thinking_mode TEXT NOT NULL DEFAULT 'auto';",
         )?;
     }
     conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;

@@ -37,8 +37,8 @@ export function LoomDockContext({
             <button
               type="button"
               onClick={onUnbind}
-              aria-label={t('dock.unbind')}
-              title={t('dock.unbindHint')}
+              aria-label={t('Unbind workspace')}
+              title={t('Unbind the folder and continue in pure chat')}
               className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
             >
               <X size={9} />
@@ -53,7 +53,7 @@ export function LoomDockContext({
         <p className="mt-1 flex items-center gap-2 text-[10px] text-[var(--error-text)]">
           {attachments.error}
           <button type="button" onClick={attachments.clear} className="underline">
-            {t('common.close')}
+            {t('Close')}
           </button>
         </p>
       ) : null}

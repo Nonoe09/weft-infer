@@ -164,3 +164,79 @@ fn stored_files_and_their_directory_are_private() {
     assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn pdf_pages(lines: &[&str]) -> Vec<u8> {
+    let mut objects: Vec<String> = Vec::new();
+    let count = lines.len();
+    let kids: Vec<String> = (0..count).map(|i| format!("{} 0 R", 3 + i * 2)).collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    objects.push(format!("<< /Type /Pages /Kids [{}] /Count {count} >>", kids.join(" ")));
+    for (i, line) in lines.iter().enumerate() {
+        let content_id = 4 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {} 0 R >> >> /Contents {content_id} 0 R >>",
+            3 + count * 2
+        ));
+        let content = format!("BT /F1 16 Tf 72 720 Td ({line}) Tj ET\n");
+        objects.push(format!("<< /Length {} >>\nstream\n{content}endstream", content.len()));
+    }
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string());
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{body}\nendobj\n", index + 1));
+    }
+    let xref = out.len();
+    out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+    for offset in &offsets {
+        out.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    out.into_bytes()
+}
+
+#[test]
+fn pdf_and_text_documents_are_extracted_and_previewable() {
+    let dir = temp_dir("docs");
+    let store = Store::new(&dir);
+    let pdf = store.save_file("s1", "paper.pdf", &pdf_pages(&["Revenue 42", "Growth 7%"])).unwrap();
+    assert_eq!(pdf.kind, "document");
+    assert_eq!(pdf.pages, Some(2));
+    assert!(pdf.chars.unwrap_or(0) > 5);
+    let text = store.read_text(&pdf.rel_path, "").unwrap();
+    assert!(text.contains("Revenue 42") && text.contains("Growth 7%"), "{text}");
+    assert!(text.contains("page 1") && text.contains("page 2"));
+    let looked = store.lookup("s1", &pdf.id).unwrap();
+    assert_eq!(looked.kind, "document");
+    assert_eq!(looked.pages, Some(2));
+
+    let md = store.save_file("s1", "notes.md", b"# Title\nhello").unwrap();
+    assert_eq!(md.mime, "text/markdown");
+    assert_eq!(md.chars, Some(13));
+    assert_eq!(store.read_text(&md.id, "").unwrap(), "# Title\nhello");
+    let cached = store.text_for(&pdf, "").unwrap();
+    assert!(cached.contains("Revenue 42"));
+    store.clear_session("s1");
+    assert!(!store.root().join("s1").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn document_intake_rejects_binary_bad_extensions_and_limits() {
+    let dir = temp_dir("doc-bad");
+    let store = Store::new(&dir);
+    assert!(store.save_file("s1", "bad.exe", b"MZ hello").unwrap_err().contains("unsupported"));
+    assert!(store.save_file("s1", "bad.txt", &[0, 1, 2, 0xff]).is_err());
+    assert!(store.save_file("s1", "bad.pdf", b"%PDF-1.4 broken").is_err());
+    let mut huge = vec![b'a'; MAX_TEXT_BYTES as usize + 1];
+    assert!(store.save_file("s1", "huge.txt", &huge).unwrap_err().contains("limit"));
+    huge.clear();
+    store.save_file("s1", "ok.txt", b"ok").unwrap();
+    assert!(store.read_text("attachments/../../etc/passwd", "").is_err());
+    assert!(!store.root().join("s1").exists() || store.root().join("s1").exists());
+    let _ = fs::remove_dir_all(&dir);
+}

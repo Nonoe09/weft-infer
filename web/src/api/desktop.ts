@@ -4,6 +4,7 @@
 import { invokeHost } from './hostBridge'
 
 export type PermissionMode = 'plan' | 'ask' | 'auto_edit'
+export type ThinkingMode = 'auto' | 'on' | 'off'
 export type ProfileKind = 'weft' | 'openai_compat'
 
 export interface DesktopProfile {
@@ -37,6 +38,7 @@ export interface DesktopSession {
   params_json: string
   workspace_root: string
   permission_mode: PermissionMode
+  thinking_mode?: ThinkingMode
   created_at: number
   updated_at: number
 }
@@ -83,6 +85,8 @@ export interface Attachment {
   bytes: number
   width?: number
   height?: number
+  pages?: number
+  chars?: number
 }
 
 export type MediaAdapter = 'openai_images' | 'comfyui' | 'async_video_http' | 'local_sd_cli'
@@ -163,6 +167,7 @@ export interface SessionPatch {
   params_json?: string
   workspace_root?: string
   permission_mode?: PermissionMode
+  thinking_mode?: ThinkingMode
 }
 
 export interface TodoItem {
@@ -464,6 +469,18 @@ export const desktop = {
         name: name ?? null,
       }),
     /** Data URL for a stored attachment or a workspace-relative generated file. */
+    saveFile: (sessionId: string, dataBase64?: string, path?: string, name?: string) =>
+      invokeHost<Attachment>('attachment_save_file', {
+        sessionId,
+        dataBase64: dataBase64 ?? null,
+        path: path ?? null,
+        name: name ?? null,
+      }),
+    text: (path: string, workspaceRoot?: string) =>
+      invokeHost<string>('attachment_read_text', {
+        path,
+        workspaceRoot: workspaceRoot ?? null,
+      }),
     dataUrl: (path: string, workspaceRoot?: string) =>
       invokeHost<string>('attachment_read_data_url', {
         path,

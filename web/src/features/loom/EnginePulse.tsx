@@ -3,6 +3,7 @@ import { ChevronDown, Eye, Gauge, Power, RefreshCw, SlidersHorizontal, Sparkles 
 import { useEffect, useRef, useState } from 'react'
 
 import { desktop, type SidecarStatus } from '../../api/desktop'
+import { FixedPopover } from '../../components/FixedPopover'
 import { WeftMark } from '../../components/WeftMark'
 import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
@@ -23,7 +24,7 @@ export function EnginePulse({ compat }: { compat: boolean }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [sidecar, setSidecar] = useState<SidecarStatus | null>(null)
-  const pop = useRef<HTMLDivElement>(null)
+  const anchor = useRef<HTMLButtonElement>(null)
   const model = data?.model ?? session?.model ?? ''
   const used = data?.memory.vram_used_mb ?? 0
   const budget = data?.memory.vram_budget_mb ?? 0
@@ -32,15 +33,6 @@ export function EnginePulse({ compat }: { compat: boolean }) {
   const history = (data?.perf_history ?? []).slice(-18).map((point) => point.tok_s)
   const peak = Math.max(1, ...history)
   const dot = !connected || !data?.state.loaded ? 'bad' : data.fidelity.mode === 'approx' ? 'warn' : 'ok'
-
-  useEffect(() => {
-    if (!open) return
-    const close = (event: PointerEvent): void => {
-      if (!pop.current?.contains(event.target as Node)) setOpen(false)
-    }
-    document.addEventListener('pointerdown', close)
-    return () => document.removeEventListener('pointerdown', close)
-  }, [open])
 
   useEffect(() => {
     if (!open || !caps.isDesktop) return
@@ -52,12 +44,12 @@ export function EnginePulse({ compat }: { compat: boolean }) {
       <button
         type="button"
         className="loom-pill max-w-[50vw]"
-        aria-label={t('top.switchModel')}
+        aria-label={t('Switch model')}
         onClick={() => ui.openSwitcher(true)}
       >
         <span className="loom-dot ok" />
-        <span className="truncate text-[var(--text-primary)]" data-no-i18n>
-          {session?.model || t('top.compat')}
+        <span className="truncate text-[var(--text-primary)]">
+          {session?.model || t('OpenAI compatible')}
         </span>
         <ChevronDown size={11} className="text-[var(--text-tertiary)]" />
       </button>
@@ -65,61 +57,61 @@ export function EnginePulse({ compat }: { compat: boolean }) {
   }
 
   return (
-    <div className="relative flex min-w-0 flex-none" ref={pop}>
+    <div className="relative flex min-w-0 flex-none">
       <button
+        ref={anchor}
         type="button"
         className="loom-pill min-w-0 max-w-[min(390px,58vw)]"
         aria-expanded={open}
         aria-label="Engine Pulse"
-        title={t('top.engineConsole')}
+        title={t('Engine console')}
         onClick={() => setOpen((value) => !value)}
       >
         <span className={`loom-dot ${dot}`} />
-        <span className="min-w-0 truncate text-[var(--text-primary)]" data-no-i18n>
-          {model ? shortModel(model) : t('top.noModel')}
+        <span className="min-w-0 truncate text-[var(--text-primary)]">
+          {model ? shortModel(model) : t('No model loaded')}
         </span>
         {data?.vision ? (
-          <span className="hidden items-center gap-1 text-[var(--accent)] sm:flex" title={t('top.vision')}>
+          <span className="hidden items-center gap-1 text-[var(--accent)] sm:flex" title={t('Vision')}>
             <Eye size={11} strokeWidth={1.8} />
           </span>
         ) : null}
         <span
           className="loom-vram hidden sm:block"
-          title={`${t('top.vram')} ${used.toFixed(0)} / ${budget.toFixed(0)} MB`}
+          title={`${t('VRAM')} ${used.toFixed(0)} / ${budget.toFixed(0)} MB`}
         >
           <span style={{ width: `${pct}%` }} />
         </span>
-        <span className="tnum hidden text-[10px] text-[var(--text-secondary)] md:inline" data-no-i18n>
+        <span className="tnum hidden text-[10px] text-[var(--text-secondary)] md:inline">
           {tok > 0 ? `${tok.toFixed(1)} tok/s` : ''}
         </span>
         <ChevronDown size={11} strokeWidth={1.8} className="flex-none text-[var(--text-tertiary)]" />
       </button>
 
-      {open ? (
-        <div className="loom-popover" role="dialog" aria-label={t('top.engineConsole')}>
+      <FixedPopover open={open} anchor={anchor} onClose={() => setOpen(false)} width={340} align="right" label={t('Engine console')} className="loom-engine-pop">
           <div className="loom-popover-section">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-[10px] uppercase tracking-[0.14em] text-[var(--text-tertiary)]">
-                  {t('top.engine')}
+                  {t('Engine')}
                 </p>
                 <p className="mt-1 flex min-w-0 items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
                   <WeftMark size={16} />
-                  <span className="min-w-0 truncate" data-no-i18n>
-                    {model ? shortModel(model) : t('top.noModel')}
+                  <span className="min-w-0 truncate">
+                    {model ? shortModel(model) : t('No model loaded')}
                   </span>
                 </p>
                 <p className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-secondary)]">
                   <span className="loom-dot ok" />
-                  {data?.backend || '—'} · {data?.state.loaded ? t('top.ready') : t('top.offline')}
+                  {data?.backend || '—'} · {data?.state.loaded ? t('Ready') : t('Offline')}
                   {data?.vision ? (
                     <span className="rounded-full bg-[var(--accent-wash)] px-1.5 py-0.5 text-[var(--accent)]">
-                      {t('top.vision')}
+                      {t('Vision')}
                     </span>
                   ) : null}
                 </p>
               </div>
-              <button className="loom-iconbtn" onClick={() => setOpen(false)} aria-label={t('common.close')}>
+              <button className="loom-iconbtn" onClick={() => setOpen(false)} aria-label={t('Close')}>
                 <span aria-hidden="true">×</span>
               </button>
             </div>
@@ -127,18 +119,18 @@ export function EnginePulse({ compat }: { compat: boolean }) {
 
           <div className="loom-popover-section space-y-2">
             <div className="loom-kv">
-              <span>{t('top.vram')}</span>
+              <span>{t('VRAM')}</span>
               <b>{used.toFixed(0)} / {budget.toFixed(0)} MB</b>
             </div>
             <div className="loom-bar">
               <span style={{ width: `${pct}%` }} />
             </div>
             <div className="loom-kv">
-              <span>{t('top.speed')}</span>
+              <span>{t('Speed')}</span>
               <b>{tok > 0 ? `${tok.toFixed(1)} tok/s` : '—'}</b>
             </div>
             <div className="loom-kv">
-              <span>{t('top.context')}</span>
+              <span>{t('Context')}</span>
               <b>{data?.context.max_seq_len ? `${Math.round(data.context.max_seq_len / 1024)}K` : '—'}</b>
             </div>
             <div className="flex h-7 items-end gap-[2px]">
@@ -151,7 +143,7 @@ export function EnginePulse({ compat }: { compat: boolean }) {
                   />
                 ))
               ) : (
-                <span className="text-[10px] text-[var(--text-tertiary)]">{t('top.ready')}</span>
+                <span className="text-[10px] text-[var(--text-tertiary)]">{t('Ready')}</span>
               )}
             </div>
           </div>
@@ -164,7 +156,7 @@ export function EnginePulse({ compat }: { compat: boolean }) {
                 ui.openSwitcher(true)
               }}
             >
-              <Sparkles size={12} /> {t('top.models')}
+              <Sparkles size={12} /> {t('Models & load')}
             </button>
             <button
               className="loom-dock-tool justify-center"
@@ -173,7 +165,7 @@ export function EnginePulse({ compat }: { compat: boolean }) {
                 ui.setView('models')
               }}
             >
-              <SlidersHorizontal size={12} /> {t('top.sessionParams')}
+              <SlidersHorizontal size={12} /> {t('Context & KV')}
             </button>
           </div>
 
@@ -181,22 +173,22 @@ export function EnginePulse({ compat }: { compat: boolean }) {
             <div className="flex min-w-0 items-center gap-2">
               <span className={`loom-dot ${sidecar?.running ? 'ok' : ''}`} />
               <span className="truncate text-[11px] text-[var(--text-secondary)]">
-                {t('top.sidecar')} · {sidecar?.running ? t('top.sidecarRunning') : t('top.sidecarStopped')}
+                {t('Local sidecar')} · {sidecar?.running ? t('Running') : t('Stopped')}
               </span>
             </div>
             {sidecar?.running ? (
               <button className="loom-dock-tool" onClick={() => void desktop.sidecar.stop().then(setSidecar)}>
-                <Power size={11} /> {t('top.sidecarStop')}
+                <Power size={11} /> {t('Stop')}
               </button>
             ) : (
               <button className="loom-dock-tool" onClick={() => void desktop.sidecar.start().then(setSidecar)}>
-                <Power size={11} /> {t('top.sidecarStart')}
+                <Power size={11} /> {t('Start')}
               </button>
             )}
           </div>
 
           <div className="loom-popover-section flex items-center justify-between gap-2">
-            <p className="min-w-0 text-[10px] leading-relaxed text-[var(--text-tertiary)]">{t('top.unloadHint')}</p>
+            <p className="min-w-0 text-[10px] leading-relaxed text-[var(--text-tertiary)]">{t('Abort in-flight work and release the arena.')}</p>
             <button
               className="loom-chip flex-none text-[var(--error-text)]"
               disabled={busy || !data?.state.loaded}
@@ -208,7 +200,7 @@ export function EnginePulse({ compat }: { compat: boolean }) {
                 })
               }}
             >
-              <Power size={11} /> {busy ? t('common.loading') : t('common.unload')}
+              <Power size={11} /> {busy ? t('Loading…') : t('Unload')}
             </button>
           </div>
           <div className="loom-popover-section flex items-center justify-between text-[10px] text-[var(--text-tertiary)]">
@@ -216,11 +208,10 @@ export function EnginePulse({ compat }: { compat: boolean }) {
               <Gauge size={11} /> {data?.device.name || '—'}
             </span>
             <span className="flex items-center gap-1">
-              <RefreshCw size={10} /> {data?.state.loaded ? t('common.done') : t('top.offline')}
+              <RefreshCw size={10} /> {data?.state.loaded ? t('Done') : t('Offline')}
             </span>
           </div>
-        </div>
-      ) : null}
+      </FixedPopover>
     </div>
   )
 }
