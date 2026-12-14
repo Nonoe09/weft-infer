@@ -717,7 +717,7 @@ Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
     // Pad pure Decode batch up to {1, 2, 4, 8} CUDA Graph bucket if an idle/pad slot exists.
     std::uint32_t batch_tokens = real_n;
     std::int32_t pad_slot = -1;
-    if (cfg_.align_decode_buckets && real_n <= 8U && !any_mrope) {
+    if (cfg_.align_decode_buckets && real_n <= 8U) {
         const std::uint32_t target_b = round_up_cuda_decode_bucket(real_n);
         if (target_b > real_n) {
             for (std::uint32_t s = 0; s < cfg_.max_active_seqs; ++s) {
@@ -734,6 +734,9 @@ Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
                 for (std::uint32_t i = real_n; i < batch_tokens; ++i) {
                     batch_tokens_tmp_[i] = 0;
                     batch_pos_tmp_[i] = 0;
+                    batch_pos_t_tmp_[i] = 0;
+                    batch_pos_h_tmp_[i] = 0;
+                    batch_pos_w_tmp_[i] = 0;
                     batch_seq_slots_tmp_[i] = pad_slot;
                 }
                 ++total_bucket_padded_steps_;

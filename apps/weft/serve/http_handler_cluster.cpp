@@ -73,6 +73,8 @@ void WeftServeHandler::submit_cluster(const udf::pal::HttpRequest& req,
         ar.max_stop_len = std::max(ar.max_stop_len, s.size());
     }
     ar.decoder = udf::core::BpeTokenizer::StreamingDecoder(tokenizer, true);
+    ar.think_open_id = tokenizer->token_id("<think>");
+    ar.think_close_id = tokenizer->token_id("</think>");
     ar.model_id_text = cluster->model_id();
     const auto stats = cluster->stats();
     ar.cluster_mode = stats.degraded ? "degraded" : "pp";

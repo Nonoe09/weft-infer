@@ -64,17 +64,21 @@ const TOAST_TONE: Record<string, string> = {
 
 export function Toasts() {
   const { toasts } = useStore(uiStore)
+  const { t } = useI18n()
   useEffect(() => {
     if (toasts.length === 0) return
     const timers = toasts.map((toast) =>
-      window.setTimeout(() => ui.dismissToast(toast.id), toast.kind === 'error' ? 6000 : 3200),
+      window.setTimeout(
+        () => ui.dismissToast(toast.id),
+        toast.duration ?? (toast.kind === 'error' ? 8000 : toast.action ? 6000 : 3200),
+      ),
     )
     return () => timers.forEach((timer) => window.clearTimeout(timer))
   }, [toasts])
 
   return (
     <div
-      className="pointer-events-none fixed right-3 bottom-3 z-50 flex w-[min(320px,calc(100vw-24px))] flex-col gap-2"
+      className="pointer-events-none fixed right-3 bottom-3 z-50 flex w-[min(340px,calc(100vw-24px))] flex-col gap-2"
       role="status"
       aria-live="polite"
     >
@@ -84,10 +88,22 @@ export function Toasts() {
           className={`pointer-events-auto flex items-start gap-2 rounded-[var(--radius-sm)] border bg-[var(--bg-elevated)] px-3 py-2 shadow-[var(--shadow-overlay)] ${TOAST_TONE[toast.kind] ?? ''}`}
         >
           <p className="flex-1 text-[12px] leading-relaxed">{toast.message}</p>
+          {toast.action ? (
+            <button
+              type="button"
+              onClick={() => {
+                toast.action?.onClick()
+                ui.dismissToast(toast.id)
+              }}
+              className="flex-none rounded-[var(--radius-sm)] bg-[var(--bg-wash)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
+            >
+              {toast.action.label}
+            </button>
+          ) : null}
           <button
             type="button"
-            aria-label="Dismiss notification"
-            title="Dismiss"
+            aria-label={t('Close')}
+            title={t('Close')}
             onClick={() => ui.dismissToast(toast.id)}
             className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
           >

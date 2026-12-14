@@ -3,25 +3,28 @@ import { Fragment, useState } from 'react'
 
 import { Badge, Button, Card, SectionTitle } from '../../components/controls'
 import { EmptyState } from '../../components/feedback'
-import { useI18n } from '../../i18n'
+import { useI18n, loadingStageKey } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { catalogStore, refreshCatalog, unloadModel } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
 import { fmtBytes, fmtInt } from '../../lib/format'
 import { LoadOptions } from './LoadOptions'
 
-const LOAD_STAGES = ['draining', 'loading_weights', 'building_kv', 'ready'] as const
+const LOAD_STAGES = ['unloading', 'reading_weights', 'allocating_vram', 'warming_up', 'ready'] as const
 
 export function LocalModels() {
-  const { models, loading, error, busyModel } = useStore(catalogStore)
+  const { models, loading, error, busyModel, progress } = useStore(catalogStore)
   const telemetry = useStore(telemetryStore)
   const { t } = useI18n()
   const [expanded, setExpanded] = useState('')
   const current = telemetry.data?.model ?? ''
   const phase = telemetry.data?.state.phase ?? 'empty'
-  const stage = telemetry.data?.state.loading_stage ?? ''
+  const lp = progress ?? telemetry.data?.loading ?? null
+  const stage = lp?.stage ?? telemetry.data?.state.loading_stage ?? ''
   const lastError = telemetry.data?.state.last_error ?? ''
-  const swapping = phase === 'loading'
+  const swapping = lp?.active === true || phase === 'loading'
+  const pct = Math.max(0, Math.min(100, lp?.progress ?? 0))
+  const elapsed = ((lp?.elapsed_ms ?? 0) / 1000).toFixed(1)
 
   return (
     <Card className="min-w-0 p-3 sm:p-4">
@@ -43,26 +46,46 @@ export function LocalModels() {
 
       {error ? <p className="mb-2 text-[11px] text-[var(--error-text)]">{error}</p> : null}
       {swapping ? (
-        <div className="mb-3 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--radius-sm)] bg-[var(--bg-wash)] px-2.5 py-2 text-[11px] text-[var(--text-secondary)]">
-          <Loader2 size={12} strokeWidth={1.5} className="animate-spin" />
-          <span>{t('model swap')}</span>
-          <span className="flex flex-wrap items-center gap-1">
+        <div className="mb-3 min-w-0 rounded-[var(--radius-sm)] bg-[var(--bg-wash)] px-2.5 py-2 text-[11px] text-[var(--text-secondary)]">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            <Loader2 size={12} strokeWidth={1.5} className="animate-spin text-[var(--amber)]" />
+            <span className="truncate font-medium text-[var(--text-primary)]">
+              {lp?.target_model || t('model swap')}
+            </span>
+            <span className="tnum ml-auto text-[10px] text-[var(--text-secondary)]">
+              {t(loadingStageKey(stage))} · {Math.round(pct)}% · {elapsed}s
+            </span>
+          </div>
+          <div
+            className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--bg-elevated)]"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(pct)}
+            aria-label={t('model swap')}
+          >
+            <div
+              className="h-full rounded-full bg-[var(--amber)] transition-[width] duration-200"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
             {LOAD_STAGES.map((step) => (
               <span
                 key={step}
                 className={`rounded-full px-1.5 py-0.5 text-[10px] ${
                   stage === step
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    ? 'bg-[var(--amber-wash)] text-[var(--amber)]'
                     : 'text-[var(--text-tertiary)]'
                 }`}
               >
-                {t(step)}
+                {t(loadingStageKey(step))}
               </span>
             ))}
-          </span>
-          <span className="ml-auto text-[10px] text-[var(--text-tertiary)]">
-            {t('inference returns 503 meanwhile')}
-          </span>
+            <span className="ml-auto text-[10px] text-[var(--text-tertiary)]">
+              {t('inference returns 503 meanwhile')}
+            </span>
+          </div>
         </div>
       ) : null}
       {phase === 'failed' && lastError ? (

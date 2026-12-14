@@ -55,24 +55,39 @@ ContextWindowPlan plan_context_window(const udf::core::ModelConfig& cfg,
     ContextWindowPlan plan;
     plan.model_max_context = std::clamp<std::uint32_t>(cfg.max_position_embeddings, 512U,
                                                        1U << 20);
+    const std::uint64_t per_token = kv_bytes_per_token(cfg);
+    const std::uint64_t seqs = std::max<std::uint32_t>(1U, max_seqs);
+    std::uint64_t usable_budget = device_budget_bytes;
+    if (tiered) {
+        usable_budget += ram_kv_budget_bytes;
+    }
+    usable_budget = (usable_budget / 5ULL) * 4ULL;
+    const std::uint64_t spare =
+        usable_budget > weight_bytes ? usable_budget - weight_bytes : 0ULL;
+    const std::uint64_t tokens =
+        per_token == 0 ? 0 : (spare / per_token) / seqs;
+    // Hard ceiling the live budget can actually hold (0 when no budget was measured).
+    const std::uint64_t fit_limit =
+        device_budget_bytes == 0 ? 0
+                                 : (tokens >= kMinimumContext
+                                        ? clamp_to_model(tokens, plan.model_max_context)
+                                        : std::min<std::uint64_t>(tokens, plan.model_max_context));
     if (requested >= 64U) {
         plan.max_seq_len = std::min(requested, plan.model_max_context);
-        plan.auto_selected = false;
+        if (fit_limit > 0 && plan.max_seq_len > fit_limit) {
+            // A pinned window that no longer fits the real free VRAM converges downward
+            // instead of failing the arena allocation.
+            plan.max_seq_len = static_cast<std::uint32_t>(std::max<std::uint64_t>(64ULL, fit_limit));
+            plan.auto_selected = true;
+        } else {
+            plan.auto_selected = false;
+        }
     } else {
         plan.auto_selected = true;
-        const std::uint64_t per_token = kv_bytes_per_token(cfg);
-        // Keep a fifth of the budget for activations, workspace and allocator slack.
-        std::uint64_t budget = device_budget_bytes;
-        if (tiered) {
-            budget += ram_kv_budget_bytes;
-        }
-        budget = (budget / 5ULL) * 4ULL;
-        const std::uint64_t spare = budget > weight_bytes ? budget - weight_bytes : 0ULL;
-        const std::uint64_t seqs = std::max<std::uint32_t>(1U, max_seqs);
-        const std::uint64_t tokens = per_token == 0 ? 0 : (spare / per_token) / seqs;
         // Without a measured budget stay conservative: 4K is safe nearly everywhere,
         // and tiering lets the plan ladder higher on small devices.
-        const std::uint64_t candidate = budget == 0 ? 4096ULL : tokens;
+        const std::uint64_t candidate =
+            device_budget_bytes == 0 ? 4096ULL : tokens;
         plan.max_seq_len = clamp_to_model(candidate, plan.model_max_context);
         if (!tiered && plan.max_seq_len > plan.model_max_context) {
             plan.max_seq_len = plan.model_max_context;

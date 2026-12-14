@@ -125,10 +125,21 @@ Status MvpEngine::step(const StepBatchInput& input,
     // paths; chunked prefill is not, even when it happens to be short.
     const bool mrope_active = input.positions_t != nullptr && input.positions_h != nullptr &&
                               input.positions_w != nullptr;
+    auto bucket_of = [](std::uint32_t n) -> std::uint32_t {
+        if (n <= 1U) return 1U;
+        if (n <= 2U) return 2U;
+        if (n <= 4U) return 4U;
+        if (n <= 8U) return 8U;
+        return n;
+    };
+    const bool padded_decode_shape =
+        !input.return_all_logits && input.num_seqs > 1U &&
+        input.num_tokens > input.num_seqs && input.num_tokens == bucket_of(input.num_seqs);
     const bool decode_shaped =
-        !mrope_active && input.num_vision_rows == 0 &&
-        (input.return_all_logits ? (input.num_seqs == 1U && input.num_tokens <= 8U)
-                                 : (input.num_tokens == input.num_seqs));
+        input.num_vision_rows == 0 &&
+        (input.return_all_logits
+             ? (input.num_seqs == 1U && input.num_tokens <= 8U && !mrope_active)
+             : (input.num_tokens == input.num_seqs || padded_decode_shape));
     if (decode_shaped) {
         executor_->hint_decode_step(input.num_tokens);
     }

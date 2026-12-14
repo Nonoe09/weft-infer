@@ -70,8 +70,10 @@ struct RefLayer {
     std::vector<float> input_norm, q, k, v, o, post_norm, gate, up, down;
 };
 struct RefModel {
-    std::uint32_t hidden = 256, heads = 8, kv_heads = 4, head_dim = 32, layers = 2,
-                 inter = 256;
+    // Mixed quant types across multiple 256-element K blocks and an unaligned vocab tail
+    // (50 rows is not a multiple of 8/256).
+    std::uint32_t hidden = 512, heads = 16, kv_heads = 8, head_dim = 32, layers = 1,
+                 inter = 768;
     std::uint32_t vocab = static_cast<std::uint32_t>(tiny_tokens().size());
     std::vector<float> embed, final_norm, lm_head;
     std::vector<RefLayer> layer;
@@ -203,29 +205,18 @@ Mapped map_model(const std::filesystem::path& path) {
 
 float half_to_f32(std::uint16_t h) { return udf::core::gguf_fp16_to_f32(h); }
 
-float cpu_dot(const udf::core::GgufModelLoader& loader, const std::string& name,
-              const std::vector<std::uint16_t>& x, std::uint32_t row) {
-    udf::core::GgufTensorInfo info;
-    auto view = loader.tensor_view(name, &info);
-    expect(view.ok(), "tensor view");
-    std::vector<float> w(info.element_count);
-    expect(udf::core::dequantize_row(info.type, view.value(), w.data(), w.size()),
-           "dequant");
-    const std::uint32_t cols = static_cast<std::uint32_t>(info.dims[0]);
-    double acc = 0.0;
-    for (std::uint32_t j = 0; j < cols; ++j) {
-        acc += static_cast<double>(w[static_cast<std::size_t>(row) * cols + j]) *
-               half_to_f32(x[j]);
-    }
-    return static_cast<float>(acc);
-}
-
 void check_linear_gpu(udf::backends::IExecutionSession& session,
                       const udf::core::GgufModelLoader& loader,
                       const udf::core::QuantLinearHandle& handle, const std::string& name) {
     const std::uint32_t in = handle.in_features;
     const std::uint32_t out = handle.out_features;
-    for (std::uint32_t batch : {1U, 4U}) {
+    udf::core::GgufTensorInfo info;
+    auto view = loader.tensor_view(name, &info);
+    expect(view.ok(), "tensor view");
+    std::vector<float> w(info.element_count);
+    expect(udf::core::dequantize_row(info.type, view.value(), w.data(), w.size()),
+           "dequant reference");
+    for (std::uint32_t batch : {1U, 4U, 17U, 64U, 256U}) {
         std::vector<std::uint16_t> x(static_cast<std::size_t>(batch) * in);
         for (std::uint32_t b = 0; b < batch; ++b) {
             for (std::uint32_t j = 0; j < in; ++j) {
@@ -238,11 +229,15 @@ void check_linear_gpu(udf::backends::IExecutionSession& session,
         expect(st.ok(), "gpu linear");
         float max_err = 0.0f;
         for (std::uint32_t b = 0; b < batch; ++b) {
-            std::vector<std::uint16_t> xb(x.begin() + b * in, x.begin() + (b + 1) * in);
-            for (std::uint32_t r = 0; r < std::min<std::uint32_t>(out, 8U); ++r) {
-                const float ref = cpu_dot(loader, name, xb, r);
+            const std::uint16_t* xb = x.data() + static_cast<std::size_t>(b) * in;
+            for (std::uint32_t r = 0; r < out; ++r) {
+                double ref = 0.0;
+                const float* wr = w.data() + static_cast<std::size_t>(r) * in;
+                for (std::uint32_t j = 0; j < in; ++j) {
+                    ref += static_cast<double>(wr[j]) * half_to_f32(xb[j]);
+                }
                 const float got = half_to_f32(y[static_cast<std::size_t>(b) * out + r]);
-                max_err = std::max(max_err, std::fabs(ref - got));
+                max_err = std::max(max_err, std::fabs(static_cast<float>(ref) - got));
             }
         }
         expect(max_err < 1e-3f, "gpu linear within 1e-3");

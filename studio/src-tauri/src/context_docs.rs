@@ -8,29 +8,6 @@ use crate::context::estimate_tokens;
 use crate::models::Message;
 use crate::util::truncate_middle;
 
-/// The most recent uploaded document set: the latest doc-bearing user turn, or the
-/// previous upload when the latest user message is a pure-text follow-up.
-pub fn active_documents(messages: &[Message]) -> Vec<Attachment> {
-    messages
-        .iter()
-        .rev()
-        .filter(|m| m.role == "user")
-        .find_map(|m| {
-            let docs: Vec<Attachment> = m
-                .attachments
-                .iter()
-                .filter(|a| a.is_document())
-                .cloned()
-                .collect();
-            if docs.is_empty() {
-                None
-            } else {
-                Some(docs)
-            }
-        })
-        .unwrap_or_default()
-}
-
 fn latest_user_index(messages: &[Message]) -> Option<usize> {
     messages
         .iter()
@@ -74,7 +51,8 @@ fn shorten(text: &str, max_chars: usize) -> String {
 
 /// Keep the newest turn and its document budget first; shrink older history until it fits
 /// under the 75% compaction threshold. Older turns are shortened in place so tool-call
-/// pairing stays valid, while the current user message is never touched.
+/// pairing stays valid, while the current user message and document-bearing turns are
+/// never touched (documents already carry their own budget).
 fn fit_history(
     messages: &mut [Message],
     system: &str,
@@ -91,7 +69,10 @@ fn fit_history(
         return;
     }
     for i in 0..messages.len() {
-        if Some(i) == latest || messages[i].role == "summary" {
+        if Some(i) == latest
+            || messages[i].role == "summary"
+            || messages[i].attachments.iter().any(|a| a.is_document())
+        {
             continue;
         }
         {
@@ -117,15 +98,6 @@ pub fn build_chat_with_docs(
     doc_budget_chars: usize,
     context_len: usize,
 ) -> Vec<Value> {
-    let active_docs = active_documents(messages);
-    let inherited = latest_user_index(messages)
-        .map(|idx| {
-            !messages[idx]
-                .attachments
-                .iter()
-                .any(|a| a.is_document())
-        })
-        .unwrap_or(false);
     let latest = latest_user_index(messages);
     let mut fitted = messages.to_vec();
     fit_history(&mut fitted, system, latest, context_len, doc_budget_chars);
@@ -134,7 +106,7 @@ pub fn build_chat_with_docs(
     if !system.trim().is_empty() {
         out.push(json!({ "role": "system", "content": system }));
     }
-    for (index, m) in fitted.iter().enumerate() {
+    for m in fitted.iter() {
         match m.role.as_str() {
             "summary" => out.push(json!({
                 "role": "system",
@@ -164,8 +136,22 @@ pub fn build_chat_with_docs(
                 "content": m.content,
             })),
             _ => {
-                let docs: &[Attachment] = if Some(index) == latest { &active_docs } else { &[] };
-                out.push(user_message(m, image_url, doc_text, docs, doc_budget_chars, inherited));
+                // Document text is part of the message that originally carried the upload,
+                // so every later turn reproduces the exact same prefix for KV reuse without
+                // copying the whole document onto the tail of each follow-up.
+                let docs: Vec<Attachment> = m
+                    .attachments
+                    .iter()
+                    .filter(|a| a.is_document())
+                    .cloned()
+                    .collect();
+                out.push(user_message(
+                    m,
+                    image_url,
+                    doc_text,
+                    &docs,
+                    doc_budget_chars,
+                ));
             }
         }
     }
@@ -178,7 +164,6 @@ fn user_message(
     doc_text: &dyn Fn(&Attachment) -> Option<String>,
     docs: &[Attachment],
     doc_budget_chars: usize,
-    inherited: bool,
 ) -> Value {
     let images: Vec<String> = m
         .attachments
@@ -212,12 +197,10 @@ fn user_message(
         if !body.is_empty() {
             body.push_str("\n\n");
         }
-        let retained = if inherited { " (retained from an earlier upload)" } else { "" };
         body.push_str(&format!(
-            "[Attached document: {} ({}){} — full/excerpted text is provided directly below; DO NOT ask the user for a file path]\n<<<DOCUMENT {}>>>\n{}\n<<<END DOCUMENT>>>",
+            "[Attached document: {} ({}) — full/excerpted text is provided directly below; DO NOT ask the user for a file path]\n<<<DOCUMENT {}>>>\n{}\n<<<END DOCUMENT>>>",
             attachment.name,
             meta,
-            retained,
             attachment.name,
             shown.trim_end()
         ));
@@ -246,5 +229,71 @@ fn normalise_args(raw: &str) -> String {
         "{}".to_string()
     } else {
         raw.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Message;
+
+    fn msg(id: &str, role: &str, content: &str, attachments: Vec<Attachment>) -> Message {
+        Message {
+            id: id.into(),
+            session_id: "s".into(),
+            turn_id: "t".into(),
+            seq: 0,
+            role: role.into(),
+            content: content.into(),
+            reasoning_content: String::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            stats_json: "{}".into(),
+            attachments,
+            created_at: 0,
+        }
+    }
+
+    fn doc_attachment() -> Attachment {
+        Attachment {
+            id: "att_1".into(),
+            kind: "document".into(),
+            mime: "application/pdf".into(),
+            rel_path: "attachments/s/att_1__paper.pdf".into(),
+            name: "paper.pdf".into(),
+            bytes: 1024,
+            width: None,
+            height: None,
+            pages: Some(3),
+            chars: Some(19),
+        }
+    }
+
+    #[test]
+    fn follow_up_keeps_the_document_message_byte_identical() {
+        let attachment = doc_attachment();
+        let first = vec![msg("u1", "user", "summarize", vec![attachment])];
+        let image_url = |_: &Attachment| None;
+        let doc_text = |_: &Attachment| Some("DOC_BODY_UNIQUE".to_string());
+        let wire1 = build_chat_with_docs(&first, "SYSTEM", &image_url, &doc_text, 32_000, 8192);
+        let mut second = first.clone();
+        second.push(msg("a1", "assistant", "summary", Vec::new()));
+        second.push(msg("u2", "user", "follow up", Vec::new()));
+        let wire2 = build_chat_with_docs(&second, "SYSTEM", &image_url, &doc_text, 32_000, 8192);
+        assert_eq!(
+            serde_json::to_string(&wire1[0]).unwrap(),
+            serde_json::to_string(&wire2[0]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&wire1[1]).unwrap(),
+            serde_json::to_string(&wire2[1]).unwrap(),
+            "document-bearing history must stay byte-identical for radix prefix reuse"
+        );
+        assert!(wire1[1]["content"].as_str().unwrap().contains("DOC_BODY_UNIQUE"));
+        // The follow-up must not copy the document onto its tail: the original message
+        // already holds it and stays byte-identical, so only the small new turn is prefilled.
+        let tail = serde_json::to_string(wire2.last().unwrap()).unwrap();
+        assert!(tail.contains("follow up"), "{tail}");
+        assert!(!tail.contains("DOC_BODY_UNIQUE"), "{tail}");
     }
 }

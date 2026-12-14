@@ -91,6 +91,17 @@ LoadedModelRuntime::~LoadedModelRuntime() {
     }
     vision_model_.reset();
     mmproj_region_.reset();
+    // Release the execution session and its device buffers synchronously before the
+    // destructor returns so a following model load sees the freed VRAM immediately.
+    scheduler_.reset();
+    engine_.reset();
+    if (session_) {
+        (void)session_->synchronize();
+        session_.reset();
+    }
+    draft_.reset();
+    gguf_region_.reset();
+    tokenizer_.reset();
 }
 
 std::uint32_t LoadedModelRuntime::vision_out_hidden() const noexcept {
@@ -136,9 +147,11 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
                                                                std::string model_dir,
                                                                udf::pal::IHttpServer* server,
                                                                std::string& err,
-                                                               const StageCallback& stage) {
-    const auto report = [&stage](std::string_view value) {
+                                                               const StageCallback& stage,
+                                                               const ProgressCallback& progress) {
+    const auto report = [&stage, &progress](std::string_view value, int pct = -1) {
         if (stage) stage(value);
+        if (progress) progress(value, pct);
     };
     ServeCliOptions opts = opts_in;
     auto rt = std::make_shared<LoadedModelRuntime>();
@@ -150,20 +163,32 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     if (opts.profile_path.empty()) {
         opts.profile_path = resolve_or_auto_profile("", false);
     }
-    const auto device_budget_bytes = [&]() -> std::uint64_t {
-        if (opts.vram_budget_bytes > 0) return opts.vram_budget_bytes;
+    std::uint64_t profile_budget = 0;
+    if (opts.vram_budget_bytes > 0) {
+        profile_budget = opts.vram_budget_bytes;
+    } else if (!opts.profile_path.empty()) {
         std::string txt;
-        if (!opts.profile_path.empty() && read_text_file(opts.profile_path, txt)) {
-            return udf::core::advisor_hardware_from_profile_json(txt).device_budget_bytes;
+        if (read_text_file(opts.profile_path, txt)) {
+            profile_budget = udf::core::advisor_hardware_from_profile_json(txt).device_budget_bytes;
         }
-        return 0;
-    };
+    }
+    if (opts.backend != "cpu") {
+        const auto live = udf::backends::probe_live_hardware();
+        if (live.available && live.safe_working_set_bytes > 0 &&
+            (profile_budget == 0 || live.safe_working_set_bytes < profile_budget)) {
+            profile_budget = live.safe_working_set_bytes;
+        }
+    }
+    const std::uint64_t device_budget_bytes = static_cast<std::uint64_t>(profile_budget);
+    // Keep the live-clamped budget in opts so the backend session constructor uses the
+    // same ceiling after the old runtime has released its weights and KV arena.
+    if (device_budget_bytes > 0) opts.vram_budget_bytes = device_budget_bytes;
     const auto apply_context_window = [&](const udf::core::ModelConfig& cfg,
                                          std::uint64_t weight_bytes) {
-        // A caller-supplied window is honoured verbatim (`max_seq_len_set`);
-        // otherwise the plan picks the largest safe window for this device.
+        // A caller-supplied window is honoured verbatim (`max_seq_len_set`) unless it does
+        // not fit the live VRAM budget; then plan_context_window converges it downward.
         rt->context_ = plan_context_window(cfg, opts.max_seq_len_set ? opts.max_seq_len : 0U,
-                                          device_budget_bytes(), weight_bytes, opts.kv_tiered,
+                                          device_budget_bytes, weight_bytes, opts.kv_tiered,
                                           opts.ram_kv_budget_bytes, opts.max_concurrency);
         opts.max_seq_len = rt->context_.max_seq_len;
         if (opts.kv_tiered && !opts.kv_tier0_blocks_set &&
@@ -180,13 +205,14 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     };
 
     if (std::filesystem::is_regular_file(dir) && dir.extension() == ".gguf") {
-        report("loading_weights");
+        report("reading_weights", 5);
         auto region = udf::pal::open_mapped_file_ro(rt->model_dir_);
         if (!region.ok()) {
             err = "Failed to mmap GGUF: " + region.status().message();
             return nullptr;
         }
         rt->gguf_region_ = std::move(region.value());
+        rt->gguf_region_->advise_sequential(0, rt->gguf_region_->size());
         udf::core::GgufModelLoader loader;
         if (auto st = loader.open(rt->gguf_region_->data(), rt->gguf_region_->size()); !st.ok()) {
             err = "Failed to parse GGUF: " + st.message();
@@ -228,10 +254,13 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             err = "Speculative draft models are not supported with GGUF yet";
             return nullptr;
         }
-        rt->session_ = create_gguf_session(opts, loader, kv_tier, engine_max_seqs,
-                                           max_batch_tokens, err);
+        rt->session_ = create_gguf_session(
+            opts, loader, kv_tier, engine_max_seqs, max_batch_tokens, err,
+            [&report](int pct) {
+                report("reading_weights", 5 + (std::clamp(pct, 0, 100) * 70) / 100);
+            });
         if (!rt->session_) return nullptr;
-        report("building_kv");
+        report("allocating_vram", 82);
         rt->engine_ = std::make_unique<udf::core::MvpEngine>();
         if (auto st = rt->engine_->initialize(cfg, rt->session_->model_weights(),
                                              rt->session_.get(), max_batch_tokens,
@@ -243,12 +272,13 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         {
             std::string mmproj_path = companion_mmproj;
             if (!mmproj_path.empty()) {
-                report("loading_vision");
+                report("allocating_vram", 86);
                 auto mmreg = udf::pal::open_mapped_file_ro(mmproj_path);
                 if (!mmreg.ok()) {
                     err = "Failed to mmap mmproj: " + mmreg.status().message();
                     return nullptr;
                 }
+                mmreg.value()->advise_sequential(0, mmreg.value()->size());
                 udf::core::GgufReader mmreader;
                 if (auto st = mmreader.open(mmreg.value()->data(), mmreg.value()->size());
                     !st.ok()) {
@@ -285,6 +315,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             }
         }
         const bool kv_tiered = rt->session_->arena_telemetry().kv_tiering_active;
+        report("warming_up", 92);
         udf::core::SchedulerConfig scfg;
         scfg.max_active_seqs = opts.max_concurrency;
         scfg.engine_max_seqs = engine_max_seqs;
@@ -352,7 +383,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         h.kv_tier0_blocks = opts.kv_tier0_blocks_set ? opts.kv_tier0_blocks : 0U;
         h.radix_enabled = scfg.enable_radix_cache;
         rt->engine_max_seqs_ = engine_max_seqs;
-        report("ready");
+        report("ready", 100);
         rt->start_engine(server);
         return rt;
     }
@@ -415,11 +446,15 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     kv_tier.kv_sparse_topk = opts.kv_sparse_topk;
     if (opts.kv_tier0_blocks_set) kv_tier.tier0_kv_blocks_cap = opts.kv_tier0_blocks;
 
-    report("loading_weights");
-    rt->session_ = create_session(opts, loader, kv_tier, engine_max_seqs, max_batch_tokens, err);
+    report("reading_weights", 5);
+    rt->session_ = create_session(
+        opts, loader, kv_tier, engine_max_seqs, max_batch_tokens, err,
+        [&report](int pct) {
+            report("reading_weights", 5 + (std::clamp(pct, 0, 100) * 70) / 100);
+        });
     if (!rt->session_) return nullptr;
 
-    report("building_kv");
+    report("allocating_vram", 82);
     rt->engine_ = std::make_unique<udf::core::MvpEngine>();
     if (auto st = rt->engine_->initialize(loader.config(), rt->session_->model_weights(),
                                           rt->session_.get(), max_batch_tokens, engine_max_seqs,
@@ -511,6 +546,8 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     h.radix_enabled = scfg.enable_radix_cache;
 
     rt->engine_max_seqs_ = engine_max_seqs;
+    report("warming_up", 94);
+    report("ready", 100);
     rt->start_engine(server);
     return rt;
 }

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use super::ToolInfo;
 
 pub(super) fn parse_tools(listed: &Value) -> Vec<ToolInfo> {
-    listed
+    let mut out: Vec<ToolInfo> = listed
         .get("tools")
         .and_then(Value::as_array)
         .map(|tools| {
@@ -34,7 +34,9 @@ pub(super) fn parse_tools(listed: &Value) -> Vec<ToolInfo> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 pub(super) fn spec(name: &str, tool: &ToolInfo) -> Value {
@@ -129,6 +131,19 @@ mod tests {
         let long = safe_name(&"s".repeat(20), &"t".repeat(60), &mut taken);
         assert!(long.len() <= 64, "{long}");
         assert!(long.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    }
+
+    #[test]
+    fn tool_listing_is_sorted_by_name() {
+        let listed = json!({
+            "tools": [
+                { "name": "zeta", "description": "z" },
+                { "name": "alpha", "description": "a" },
+                { "name": "beta", "description": "b" }
+            ]
+        });
+        let names: Vec<String> = parse_tools(&listed).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, vec!["alpha", "beta", "zeta"]);
     }
 
     #[test]

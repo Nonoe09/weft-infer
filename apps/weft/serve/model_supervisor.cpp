@@ -1,17 +1,28 @@
 #include "serve/model_supervisor.hpp"
 
 #include <algorithm>
-#include <iostream>
+#include <chrono>
 #include <filesystem>
+#include <iostream>
+#include <thread>
 #include <utility>
 
 #include "serve/http_wire.hpp"
+#include "udf/pal/http_server.hpp"
 
 namespace weft {
 
 namespace {
 
 constexpr std::size_t kPerfHistoryPoints = 60;
+
+std::string target_model_name(const std::string& model_dir) {
+    if (model_dir.empty()) return {};
+    std::filesystem::path p(model_dir);
+    while (!p.filename().empty() && p.filename() == ".") p = p.parent_path();
+    std::string name = p.filename().string();
+    return name.empty() ? model_dir : name;
+}
 
 }  // namespace
 
@@ -32,6 +43,60 @@ void ModelSupervisor::set_stage(const std::string& stage) {
 std::string ModelSupervisor::loading_stage() const {
     std::lock_guard<std::mutex> lk(mu_);
     return loading_stage_;
+}
+
+void ModelSupervisor::begin_progress(const std::string& model_dir) {
+    std::lock_guard<std::mutex> lk(mu_);
+    load_active_ = true;
+    load_target_ = target_model_name(model_dir);
+    load_progress_ = 0;
+    loading_stage_ = "unloading";
+    load_started_ = std::chrono::steady_clock::now();
+    load_elapsed_ms_ = 0.0;
+    load_error_.clear();
+}
+
+void ModelSupervisor::set_progress(std::string_view stage, int progress) {
+    std::lock_guard<std::mutex> lk(mu_);
+    loading_stage_ = std::string(stage);
+    load_progress_ = std::clamp(progress, 0, 100);
+    if (load_active_ && load_started_.time_since_epoch().count() != 0) {
+        load_elapsed_ms_ = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - load_started_)
+                               .count();
+    }
+}
+
+void ModelSupervisor::finish_progress(std::string_view stage, int progress,
+                                      const std::string& error) {
+    std::lock_guard<std::mutex> lk(mu_);
+    loading_stage_ = std::string(stage);
+    load_progress_ = std::clamp(progress, 0, 100);
+    if (load_started_.time_since_epoch().count() != 0) {
+        load_elapsed_ms_ = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - load_started_)
+                               .count();
+    }
+    load_active_ = false;
+    load_error_ = error;
+}
+
+LoadingProgress ModelSupervisor::loading_progress() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    LoadingProgress p;
+    p.active = load_active_;
+    p.target_model = load_target_;
+    p.stage = loading_stage_;
+    p.progress = load_progress_;
+    if (load_active_ && load_started_.time_since_epoch().count() != 0) {
+        p.elapsed_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - load_started_)
+                           .count();
+    } else {
+        p.elapsed_ms = load_elapsed_ms_;
+    }
+    p.error = load_error_;
+    return p;
 }
 
 std::string ModelSupervisor::last_error() const {
@@ -61,11 +126,23 @@ void ModelSupervisor::retire_current() {
     }
     if (!old) return;
     old->drain();
+    if (server_) server_->wake();
     {
         std::lock_guard<std::mutex> lk(mu_);
         draining_.push_back(std::move(old));
     }
     reap_drained();
+    // A request may still hold a shared_ptr while its abort unwinds. Wait briefly for
+    // it to drop so the device memory is genuinely free before the next model budgets VRAM.
+    for (int attempt = 0; attempt < 1200; ++attempt) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (draining_.empty()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        reap_drained();
+        if (server_) server_->wake();
+    }
 }
 
 // A drained runtime is kept until every in-flight request drops it; `use_count() == 1`
@@ -93,25 +170,27 @@ bool ModelSupervisor::load(const std::string& model_dir, std::string& err,
         std::lock_guard<std::mutex> lk(mu_);
         state_ = ModelState::Loading;
         state_message_ = "loading " + model_dir;
-        loading_stage_ = "draining";
         last_error_.clear();
     }
+    begin_progress(model_dir);
 
     retire_current();
-    set_stage("loading_weights");
+    set_progress("reading_weights", 5);
 
     std::string local_err;
     const ServeCliOptions load_opts = override_opts ? *override_opts : opts_;
-    auto rt = LoadedModelRuntime::create(load_opts, model_dir, server_, local_err,
-                                         [this](std::string_view stage) {
-                                             set_stage(std::string(stage));
-                                         });
+    auto rt = LoadedModelRuntime::create(
+        load_opts, model_dir, server_, local_err,
+        [this](std::string_view stage) { set_stage(std::string(stage)); },
+        [this](std::string_view stage, int pct) { set_progress(stage, pct); });
     if (!rt) {
-        std::lock_guard<std::mutex> lk(mu_);
-        state_ = ModelState::Failed;
-        state_message_ = local_err;
-        last_error_ = local_err;
-        loading_stage_ = "failed";
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_ = ModelState::Failed;
+            state_message_ = local_err;
+            last_error_ = local_err;
+        }
+        finish_progress("error", 100, local_err);
         err = local_err;
         return false;
     }
@@ -121,28 +200,33 @@ bool ModelSupervisor::load(const std::string& model_dir, std::string& err,
 }
 
 void ModelSupervisor::publish(std::shared_ptr<LoadedModelRuntime> rt) {
-    std::lock_guard<std::mutex> lk(mu_);
-    current_ = std::move(rt);
-    ++load_count_;
-    state_ = ModelState::Ready;
-    state_message_ = "ready";
-    loading_stage_ = "ready";
-    job_running_ = false;
-    // Reap drained runtimes that no request references any more.
-    draining_.erase(std::remove_if(draining_.begin(), draining_.end(),
-                                   [](const std::shared_ptr<LoadedModelRuntime>& r) {
-                                       return r.use_count() == 1;
-                                   }),
-                    draining_.end());
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        current_ = std::move(rt);
+        ++load_count_;
+        state_ = ModelState::Ready;
+        state_message_ = "ready";
+        job_running_ = false;
+        // Reap drained runtimes that no request references any more.
+        draining_.erase(std::remove_if(draining_.begin(), draining_.end(),
+                                       [](const std::shared_ptr<LoadedModelRuntime>& r) {
+                                           return r.use_count() == 1;
+                                       }),
+                        draining_.end());
+    }
+    finish_progress("ready", 100, "");
 }
 
 bool ModelSupervisor::unload(std::string& err) {
     std::lock_guard<std::mutex> switch_lk(switch_mu_);
+    begin_progress({});
     retire_current();
-    std::lock_guard<std::mutex> lk(mu_);
-    state_ = ModelState::Empty;
-    state_message_ = "no model loaded";
-    loading_stage_ = "empty";
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        state_ = ModelState::Empty;
+        state_message_ = "no model loaded";
+    }
+    finish_progress("idle", 0, "");
     err.clear();
     return true;
 }
@@ -212,9 +296,9 @@ bool ModelSupervisor::begin_load(const std::string& model_dir,
         job_running_ = true;
         state_ = ModelState::Loading;
         state_message_ = "loading " + model_dir;
-        loading_stage_ = "draining";
         last_error_.clear();
     }
+    begin_progress(model_dir);
     join_background();
     const ServeCliOptions load_opts = override_opts ? *override_opts : opts_;
     job_thread_ = std::thread([this, model_dir, load_opts]() { run_load(model_dir, load_opts); });
@@ -238,8 +322,8 @@ bool ModelSupervisor::begin_unload(std::string& err) {
         job_running_ = true;
         state_ = ModelState::Empty;
         state_message_ = "unloading";
-        loading_stage_ = "draining";
     }
+    begin_progress({});
     join_background();
     job_thread_ = std::thread([this]() { run_unload(); });
     return true;
@@ -257,38 +341,43 @@ void ModelSupervisor::retire_cluster() {
 }
 
 void ModelSupervisor::run_load(std::string model_dir, ServeCliOptions load_opts) {
-    set_stage("draining");
+    set_progress("unloading", 0);
     retire_cluster();
     retire_current();
+    set_progress("reading_weights", 5);
 
     std::string local_err;
-    auto rt = LoadedModelRuntime::create(load_opts, model_dir, server_, local_err,
-                                         [this](std::string_view stage) {
-                                             set_stage(std::string(stage));
-                                         });
+    auto rt = LoadedModelRuntime::create(
+        load_opts, model_dir, server_, local_err,
+        [this](std::string_view stage) { set_stage(std::string(stage)); },
+        [this](std::string_view stage, int pct) { set_progress(stage, pct); });
     if (!rt) {
-        std::lock_guard<std::mutex> lk(mu_);
-        state_ = ModelState::Failed;
-        state_message_ = local_err;
-        last_error_ = local_err;
-        loading_stage_ = "failed";
-        job_running_ = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_ = ModelState::Failed;
+            state_message_ = local_err;
+            last_error_ = local_err;
+            job_running_ = false;
+        }
+        finish_progress("error", 100, local_err);
         return;
     }
     publish(std::move(rt));
 }
 
 void ModelSupervisor::run_unload() {
-    set_stage("draining");
+    set_progress("unloading", 0);
     retire_cluster();
     // retire_current() drains and then reaps, so an unload hands the weights back to the
     // driver instead of parking them in `draining_` until some later load succeeds.
     retire_current();
-    std::lock_guard<std::mutex> lk(mu_);
-    state_ = ModelState::Empty;
-    state_message_ = "no model loaded";
-    loading_stage_ = "empty";
-    job_running_ = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        state_ = ModelState::Empty;
+        state_message_ = "no model loaded";
+        job_running_ = false;
+    }
+    finish_progress("idle", 0, "");
 }
 
 RuntimeMode ModelSupervisor::mode() const {
@@ -312,9 +401,9 @@ bool ModelSupervisor::begin_cluster_connect(const ClusterConnectOptions& cfg, st
         job_running_ = true;
         state_ = ModelState::Loading;
         state_message_ = "connecting cluster head to " + cfg.peer_host;
-        loading_stage_ = "draining";
         last_error_.clear();
     }
+    begin_progress(cfg.model_dir);
     join_background();
     job_thread_ = std::thread([this, cfg]() { run_cluster_connect(cfg); });
     return true;
@@ -340,14 +429,16 @@ bool ModelSupervisor::begin_cluster_disconnect(std::string& err) {
 }
 
 void ModelSupervisor::publish_cluster(std::shared_ptr<ClusterRuntime> rt) {
-    std::lock_guard<std::mutex> lk(mu_);
-    cluster_ = std::move(rt);
-    mode_ = RuntimeMode::ClusterHead;
-    ++load_count_;
-    state_ = ModelState::Ready;
-    state_message_ = "pipeline parallel ready";
-    loading_stage_ = "ready";
-    job_running_ = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cluster_ = std::move(rt);
+        mode_ = RuntimeMode::ClusterHead;
+        ++load_count_;
+        state_ = ModelState::Ready;
+        state_message_ = "pipeline parallel ready";
+        job_running_ = false;
+    }
+    finish_progress("ready", 100, "");
 }
 
 void ModelSupervisor::run_cluster_connect(ClusterConnectOptions cfg) {
@@ -387,25 +478,29 @@ void ModelSupervisor::run_cluster_connect(ClusterConnectOptions cfg) {
     });
     if (!ok) {
         std::cerr << "[weft serve] cluster connect failed: " << local_err << "\n";
-        std::lock_guard<std::mutex> lk(mu_);
-        state_ = ModelState::Failed;
-        state_message_ = local_err;
-        last_error_ = local_err;
-        loading_stage_ = "failed";
-        job_running_ = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_ = ModelState::Failed;
+            state_message_ = local_err;
+            last_error_ = local_err;
+            job_running_ = false;
+        }
+        finish_progress("error", 100, local_err);
         return;
     }
     publish_cluster(std::move(rt));
 }
 
 void ModelSupervisor::run_cluster_disconnect() {
-    set_stage("draining");
+    set_stage("unloading");
     retire_cluster();
-    std::lock_guard<std::mutex> lk(mu_);
-    state_ = ModelState::Empty;
-    state_message_ = "no model loaded";
-    loading_stage_ = "empty";
-    job_running_ = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        state_ = ModelState::Empty;
+        state_message_ = "no model loaded";
+        job_running_ = false;
+    }
+    finish_progress("idle", 0, "");
 }
 
 }  // namespace weft

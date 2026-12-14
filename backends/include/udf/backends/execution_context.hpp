@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -193,6 +194,8 @@ public:
                                                const core::SafetensorsWeightLoader& loader,
                                                std::uint32_t max_batch_tokens) = 0;
 
+    /// Optional host progress callback (0..100) invoked during weight loading.
+    virtual void set_progress_callback(std::function<void(int)> /*cb*/) {}
     /// Loads a single-file GGUF. Backends that do not implement GGUF kernels keep
     /// the default NotSupported so the engine can fall back explicitly.
     virtual core::Status load_from_gguf(const core::ModelConfig& /*cfg*/,

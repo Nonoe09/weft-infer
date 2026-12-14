@@ -78,14 +78,18 @@ pub fn snapshot(root: &Path, limit: usize) -> String {
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         items.push((name, size, is_dir));
-        if items.len() >= limit {
-            break;
-        }
     }
     if items.is_empty() {
         return "--- live workspace listing ---\n(empty folder)\n".to_string();
     }
-    items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    // Sort before truncating: read_dir order is filesystem-dependent and must never leak
+    // into the prompt prefix or decide which first 40 entries are shown.
+    items.sort_by(|a, b| {
+        a.0.to_lowercase()
+            .cmp(&b.0.to_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    items.truncate(limit);
     let mut out = format!(
         "--- live workspace listing (top level, {} entries, refreshed every turn) ---\n",
         items.len()
@@ -248,6 +252,24 @@ mod tests {
         let ranged = read_file(&c, &serde_json::json!({"path": "README.md", "start_line": 2})).unwrap();
         assert!(ranged.output.contains("2 | world"));
         assert!(!ranged.output.contains("1 | hello"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_sorts_before_truncating_deterministically() {
+        let dir = std::env::temp_dir().join(format!("weft-snap-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["zeta.txt", "Beta.txt", "alpha.txt", "middle.txt", "gamma.txt"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        let first = snapshot(&dir, 3);
+        let second = snapshot(&dir, 3);
+        assert_eq!(first, second);
+        let a = first.find("alpha.txt").unwrap();
+        let b = first.find("Beta.txt").unwrap();
+        let g = first.find("gamma.txt").unwrap();
+        assert!(a < b && b < g, "{first}");
+        assert!(!first.contains("middle.txt") && !first.contains("zeta.txt"));
         fs::remove_dir_all(&dir).ok();
     }
 

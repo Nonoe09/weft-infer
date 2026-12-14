@@ -16,6 +16,28 @@ std::vector<std::unique_ptr<IComputeBackend>> create_all_backends() {
     return list;
 }
 
+LiveHardwareInfo probe_live_hardware() {
+    LiveHardwareInfo out;
+    auto backends = create_all_backends();
+    for (const auto& backend : backends) {
+        if (!backend) continue;
+        auto kind = backend->kind();
+        if (kind != core::BackendKind::Cuda && kind != core::BackendKind::Metal) continue;
+        auto devices = backend->discover_devices();
+        if (!devices.ok() || devices.value().empty()) continue;
+        const auto& dev = devices.value().front();
+        if (dev.name.empty()) continue;
+        out.available = true;
+        out.backend = backend->name();
+        out.device_name = dev.name;
+        out.total_bytes = dev.total_vram_bytes;
+        out.safe_working_set_bytes = dev.safe_working_set_bytes;
+        out.free_bytes = dev.free_bytes;
+        return out;
+    }
+    return out;
+}
+
 #if !defined(UDF_HAS_METAL)
 std::unique_ptr<IComputeBackend> create_metal_backend() {
     return nullptr;

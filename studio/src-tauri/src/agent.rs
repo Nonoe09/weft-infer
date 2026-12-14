@@ -192,21 +192,27 @@ impl Agent {
                 )
             })
             .unwrap_or(1);
-        // A folder can gain files between turns (the user drops a paper in while the app is
-        // open), so the listing is refreshed on every turn, not just the first.
+        // Volatile per-turn context lives at the end of the latest user message, never in
+        // the system prompt, so the stable prefix stays byte-identical across turns.
+        let mut tail_context = String::new();
         if let Some(ctx) = ctx.as_ref() {
             let listing = tools::fs_tools::snapshot(ctx.workspace.root(), 40);
             if !listing.is_empty() {
-                system.push_str(&format!("\n{listing}"));
+                tail_context.push_str(&format!("\n\n{listing}"));
             }
         }
         if user_turns <= 1 {
             if let Some(ctx) = ctx.as_ref() {
                 if let Ok(outcome) = tools::project::project_context(ctx).await {
-                    system.push_str(&format!("\n\n--- auto-injected project context ---\n{}", outcome.output));
+                    tail_context.push_str(&format!(
+                        "\n\n--- auto-injected project context ---\n{}",
+                        outcome.output
+                    ));
                 }
             }
         }
+        // The skill index and conventions stay in the system prompt: both are sorted
+        // deterministically and only change when the user edits skills or WEFT.md.
         system.push_str(&crate::skills::prompt_sections(
             &self.db,
             self.store.app_data(),
@@ -307,6 +313,7 @@ impl Agent {
                 skill_names,
             );
             context::append_to_last_user(&mut wire, &explicit_skills);
+            context::append_to_last_user(&mut wire, &tail_context);
             let has_images = context::has_images(&live);
             // Leave room for the reply: a 75% history plus 4K output cannot fit an 8K model.
             let used = context::estimate_messages(&live) + context::estimate_tokens(&system);

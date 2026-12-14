@@ -4,10 +4,17 @@ export type ViewId = 'workspace' | 'models' | 'cluster' | 'connect' | 'monitor'
 export type Theme = 'light' | 'dark' | 'system'
 export type ToastKind = 'info' | 'success' | 'error'
 
+export interface ToastAction {
+  label: string
+  onClick: () => void
+}
+
 export interface Toast {
   id: number
   kind: ToastKind
   message: string
+  action?: ToastAction
+  duration?: number
 }
 
 export interface PreviewRequest {
@@ -98,10 +105,23 @@ export const ui = {
   openPreview: (request: PreviewRequest | null): void =>
     uiStore.set((s) => ({ ...s, preview: request, previewOpen: request !== null })),
   togglePreview: (): void => uiStore.set((s) => ({ ...s, previewOpen: !s.previewOpen })),
-  toast: (message: string, kind: ToastKind = 'info'): void =>
+  toast: (
+    message: string,
+    kind: ToastKind = 'info',
+    options?: { action?: ToastAction; duration?: number },
+  ): void =>
     uiStore.set((s) => ({
       ...s,
-      toasts: [...s.toasts, { id: ++toastSeq, kind, message }].slice(-4),
+      toasts: [
+        ...s.toasts,
+        {
+          id: ++toastSeq,
+          kind,
+          message,
+          action: options?.action,
+          duration: options?.duration,
+        },
+      ].slice(-4),
     })),
   dismissToast: (id: number): void =>
     uiStore.set((s) => ({ ...s, toasts: s.toasts.filter((t) => t.id !== id) })),

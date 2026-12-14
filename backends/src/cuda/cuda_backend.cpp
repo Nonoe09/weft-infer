@@ -131,6 +131,7 @@ public:
             info.memory_architecture = prop.integrated
                                            ? core::MemoryArchitecture::Unified
                                            : core::MemoryArchitecture::Discrete;
+            info.free_bytes = static_cast<std::uint64_t>(free_b);
             compute_safe_vram_watermark(i, prop, free_b, info);
             info.vmm_granularity_bytes = query_vmm_granularity(i);
 

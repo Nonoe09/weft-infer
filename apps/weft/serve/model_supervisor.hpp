@@ -8,6 +8,7 @@
 // The supervisor also owns the figures that must survive a swap (perf history, last
 // error, load counters) so telemetry stays continuous across models.
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -62,6 +63,16 @@ struct ServePerfSample {
     double bw_gbps = 0.0;
 };
 
+/// Atomic load progress exposed by `/health` and `/v1/system/telemetry`.
+struct LoadingProgress {
+    bool active = false;
+    std::string target_model;
+    std::string stage = "idle";  // idle|unloading|reading_weights|allocating_vram|warming_up|ready|error
+    int progress = 0;            // 0..100
+    double elapsed_ms = 0.0;
+    std::string error;
+};
+
 class ModelSupervisor {
 public:
     ModelSupervisor(ServeCliOptions opts, udf::pal::IHttpServer* server);
@@ -88,6 +99,7 @@ public:
     void join_background();
 
     [[nodiscard]] std::string loading_stage() const;
+    [[nodiscard]] LoadingProgress loading_progress() const;
     [[nodiscard]] std::string last_error() const;
     /// Drains and drops the current runtime; the server keeps answering with 503.
     bool unload(std::string& err);
@@ -121,6 +133,9 @@ private:
     void run_load(std::string model_dir, ServeCliOptions load_opts);
     void run_unload();
     void set_stage(const std::string& stage);
+    void begin_progress(const std::string& model_dir);
+    void set_progress(std::string_view stage, int progress);
+    void finish_progress(std::string_view stage, int progress, const std::string& error);
 
     mutable std::mutex mu_;
     std::mutex switch_mu_;
@@ -134,8 +149,14 @@ private:
 
     ModelState state_ = ModelState::Empty;
     std::string state_message_;
-    std::string loading_stage_ = "empty";
+    std::string loading_stage_ = "idle";
     std::string last_error_;
+    bool load_active_ = false;
+    std::string load_target_;
+    int load_progress_ = 0;
+    std::chrono::steady_clock::time_point load_started_{};
+    double load_elapsed_ms_ = 0.0;
+    std::string load_error_;
     std::uint64_t load_count_ = 0;
     bool job_running_ = false;
     std::thread job_thread_;

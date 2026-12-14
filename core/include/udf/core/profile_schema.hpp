@@ -103,6 +103,8 @@ struct ComputeDeviceInfo {
     MemoryArchitecture memory_architecture = MemoryArchitecture::Discrete;
     std::uint64_t total_vram_bytes = 0;
     std::uint64_t safe_working_set_bytes = 0;
+    /// Live free device memory reported by the backend probe (0 when unavailable).
+    std::uint64_t free_bytes = 0;
     bool wddm_managed = false;
     std::uint64_t wddm_headroom_bytes = 0;
     std::uint64_t vmm_granularity_bytes = 0;

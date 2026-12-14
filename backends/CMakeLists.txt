@@ -47,7 +47,7 @@ target_link_libraries(udf_backends
 
 if(UDF_USE_CUDA)
     target_compile_definitions(udf_backends PRIVATE UDF_HAS_CUDA=1)
-    target_link_libraries(udf_backends PRIVATE CUDA::cudart CUDA::cuda_driver)
+    target_link_libraries(udf_backends PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
     set_target_properties(udf_backends PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
     if(WIN32)
         target_link_libraries(udf_backends PRIVATE dxgi)

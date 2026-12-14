@@ -1,5 +1,6 @@
 #include "serve_system_api.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -68,6 +69,22 @@ void append_bool(std::string& out, const char* key, bool value) {
     out += value ? "true" : "false";
 }
 
+void append_loading(std::string& out, const SystemTelemetry& t) {
+    out += "\"loading\":{";
+    append_bool(out, "active", t.load_active);
+    out += ',';
+    append_kv(out, "target_model", t.load_target_model);
+    out += ',';
+    append_kv(out, "stage", t.load_stage);
+    out += ',';
+    append_u64(out, "progress", static_cast<std::uint64_t>(std::clamp(t.load_progress, 0, 100)));
+    out += ',';
+    append_num(out, "elapsed_ms", t.load_elapsed_ms, 1);
+    out += ',';
+    append_kv(out, "error", t.load_error);
+    out += '}';
+}
+
 }  // namespace
 
 std::string build_health_json(const SystemTelemetry& t) {
@@ -125,6 +142,8 @@ std::string build_health_json(const SystemTelemetry& t) {
     append_num(out, "spec_mean_accepted_len", t.spec_mean_accepted, 3);
     out += ',';
     append_num(out, "spec_acceptance_rate", t.spec_acceptance, 4);
+    out += ',';
+    append_loading(out, t);
     out += '}';
     return out;
 }
@@ -273,6 +292,8 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     }
     out += ']';
 
+    out += ',';
+    append_loading(out, t);
     out += '}';
     return out;
 }

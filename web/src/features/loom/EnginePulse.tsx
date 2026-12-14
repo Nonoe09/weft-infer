@@ -5,12 +5,13 @@ import { useEffect, useRef, useState } from 'react'
 import { desktop, type SidecarStatus } from '../../api/desktop'
 import { FixedPopover } from '../../components/FixedPopover'
 import { WeftMark } from '../../components/WeftMark'
-import { useI18n } from '../../i18n'
+import { loadingStageKey, useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
-import { unloadModel } from '../../stores/catalog'
+import { catalogStore, unloadModel } from '../../stores/catalog'
 import { caps, desktopStore } from '../../stores/desktop'
 import { telemetryStore } from '../../stores/telemetry'
 import { ui } from '../../stores/ui'
+import { LoadingStrip } from './LoadingStrip'
 
 function shortModel(name: string): string {
   const base = name.split('/').pop() ?? name
@@ -19,20 +20,32 @@ function shortModel(name: string): string {
 
 export function EnginePulse({ compat }: { compat: boolean }) {
   const { data, connected } = useStore(telemetryStore)
+  const { progress } = useStore(catalogStore)
   const { session } = useStore(desktopStore)
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [sidecar, setSidecar] = useState<SidecarStatus | null>(null)
   const anchor = useRef<HTMLButtonElement>(null)
+  const lp = progress ?? data?.loading ?? null
+  const loading = lp?.active === true
   const model = data?.model ?? session?.model ?? ''
+  const shownModel = loading ? lp?.target_model || model : model
+  const loadPct = Math.max(0, Math.min(100, lp?.progress ?? 0))
+  const loadStage = t(loadingStageKey(lp?.stage ?? 'idle'))
   const used = data?.memory.vram_used_mb ?? 0
   const budget = data?.memory.vram_budget_mb ?? 0
-  const pct = budget > 0 ? Math.min(100, (used / budget) * 100) : 0
+  const pct = loading ? loadPct : budget > 0 ? Math.min(100, (used / budget) * 100) : 0
   const tok = data?.perf.live_tok_s || data?.perf.tok_s || 0
   const history = (data?.perf_history ?? []).slice(-18).map((point) => point.tok_s)
   const peak = Math.max(1, ...history)
-  const dot = !connected || !data?.state.loaded ? 'bad' : data.fidelity.mode === 'approx' ? 'warn' : 'ok'
+  const dot = loading
+    ? 'warn'
+    : !connected || !data?.state.loaded
+      ? 'bad'
+      : data.fidelity.mode === 'approx'
+        ? 'warn'
+        : 'ok'
 
   useEffect(() => {
     if (!open || !caps.isDesktop) return
@@ -67,23 +80,31 @@ export function EnginePulse({ compat }: { compat: boolean }) {
         title={t('Engine console')}
         onClick={() => setOpen((value) => !value)}
       >
-        <span className={`loom-dot ${dot}`} />
+        <span className={`loom-dot ${dot}${loading ? ' animate-pulse' : ''}`} />
         <span className="min-w-0 truncate text-[var(--text-primary)]">
-          {model ? shortModel(model) : t('No model loaded')}
+          {shownModel ? shortModel(shownModel) : t('No model loaded')}
         </span>
-        {data?.vision ? (
+        {loading ? (
+          <span className="tnum hidden text-[10px] text-[var(--amber)] sm:inline">
+            {loadStage} {Math.round(loadPct)}%
+          </span>
+        ) : data?.vision ? (
           <span className="hidden items-center gap-1 text-[var(--accent)] sm:flex" title={t('Vision')}>
             <Eye size={11} strokeWidth={1.8} />
           </span>
         ) : null}
         <span
           className="loom-vram hidden sm:block"
-          title={`${t('VRAM')} ${used.toFixed(0)} / ${budget.toFixed(0)} MB`}
+          title={
+            loading
+              ? `${loadStage} ${Math.round(loadPct)}% · ${((lp?.elapsed_ms ?? 0) / 1000).toFixed(1)}s`
+              : `${t('VRAM')} ${used.toFixed(0)} / ${budget.toFixed(0)} MB`
+          }
         >
           <span style={{ width: `${pct}%` }} />
         </span>
         <span className="tnum hidden text-[10px] text-[var(--text-secondary)] md:inline">
-          {tok > 0 ? `${tok.toFixed(1)} tok/s` : ''}
+          {loading ? '' : tok > 0 ? `${tok.toFixed(1)} tok/s` : ''}
         </span>
         <ChevronDown size={11} strokeWidth={1.8} className="flex-none text-[var(--text-tertiary)]" />
       </button>
@@ -98,9 +119,16 @@ export function EnginePulse({ compat }: { compat: boolean }) {
                 <p className="mt-1 flex min-w-0 items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
                   <WeftMark size={16} />
                   <span className="min-w-0 truncate">
-                    {model ? shortModel(model) : t('No model loaded')}
+                    {shownModel ? shortModel(shownModel) : t('No model loaded')}
                   </span>
                 </p>
+                {loading ? (
+                  <LoadingStrip
+                    stage={lp?.stage ?? 'idle'}
+                    progress={loadPct}
+                    elapsedMs={lp?.elapsed_ms ?? 0}
+                  />
+                ) : null}
                 <p className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-secondary)]">
                   <span className="loom-dot ok" />
                   {data?.backend || '—'} · {data?.state.loaded ? t('Ready') : t('Offline')}

@@ -279,9 +279,23 @@ async fn long_history_with_17_page_pdf_keeps_document_and_followup_context() {
     assert_eq!(Harness::status(&follow), "done", "{follow:?}");
     let request2 = harness.engine.last_request().expect("follow-up request");
     let text2 = user_text(&request2);
-    assert!(text2.contains("UNIQUE_PDF_MARKER_01"), "{text2}");
-    assert!(text2.contains("retained from an earlier upload"), "{text2}");
     assert!(text2.contains("请继续总结核心方法"), "{text2}");
+    assert!(!text2.contains("UNIQUE_PDF_MARKER"), "follow-up should stay small");
+    let wire2 = serde_json::to_string(&request2["messages"]).unwrap();
+    assert!(wire2.contains("UNIQUE_PDF_MARKER_01"), "document context was lost");
+    assert!(wire2.contains("UNIQUE_PDF_MARKER_17"), "document context was lost");
+    // The whole prefix up to the first follow-up must stay byte-identical so the radix
+    // cache can reuse the long document instead of recomputing it on every turn.
+    let first_msgs = request["messages"].as_array().unwrap();
+    let second_msgs = request2["messages"].as_array().unwrap();
+    assert!(second_msgs.len() > first_msgs.len());
+    for (i, msg) in first_msgs.iter().enumerate() {
+        assert_eq!(
+            serde_json::to_string(msg).unwrap(),
+            serde_json::to_string(&second_msgs[i]).unwrap(),
+            "message {i} changed between the PDF turn and the follow-up"
+        );
+    }
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 

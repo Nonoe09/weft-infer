@@ -166,9 +166,7 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
     }
 
     if (req.method == "GET" && path == "/v1/system/recommend") {
-        auto rt = supervisor_.current();
-        const std::string profile = rt ? rt->profile_json() : std::string();
-        const auto hw = udf::core::advisor_hardware_from_profile_json(profile);
+        const auto hw = advisor_hardware_for(supervisor_);
         const auto report = udf::core::advise(hw);
         send_json(req.conn_id, 200, "OK", udf::core::advisor_report_to_json(report, false),
                   req.keep_alive);
@@ -419,6 +417,8 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
         ar.max_stop_len = std::max(ar.max_stop_len, s.size());
     }
     ar.decoder = udf::core::BpeTokenizer::StreamingDecoder(&rt->tokenizer(), true);
+    ar.think_open_id = rt->tokenizer().token_id("<think>");
+    ar.think_close_id = rt->tokenizer().token_id("</think>");
     if (proto == ServeProtocol::OpenAiChat || proto == ServeProtocol::AnthropicMessages) {
         ar.reasoner.reset(udf::core::ReasoningMarkers::ThinkTag);
         if (parsed.tools_requested) {
@@ -549,7 +549,16 @@ void WeftServeHandler::handle_event(const std::shared_ptr<LoadedModelRuntime>& r
     if (ev.kind == udf::core::StepEventKind::Token) {
         if (ar.first_token_ms <= 0.0) ar.first_token_ms = now_ms();
         ++ar.emitted;
-        handle_text_piece(ar, ar.decoder.push_token(ev.token_id));
+        std::string piece;
+        if (ar.reasoner.enabled() && ar.think_open_id >= 0 && ev.token_id == ar.think_open_id) {
+            piece = "<think>";
+        } else if (ar.reasoner.enabled() && ar.think_close_id >= 0 &&
+                   ev.token_id == ar.think_close_id) {
+            piece = "</think>";
+        } else {
+            piece = ar.decoder.push_token(ev.token_id);
+        }
+        handle_text_piece(ar, piece);
         if (ar.aborted) finish_stream(ar, "stop", ev);
         return;
     }

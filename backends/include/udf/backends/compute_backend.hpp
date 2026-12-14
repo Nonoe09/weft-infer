@@ -63,4 +63,17 @@ public:
 /// Returns all backends active for the current platform/build configuration.
 [[nodiscard]] std::vector<std::unique_ptr<IComputeBackend>> create_all_backends();
 
+/// Live hardware snapshot used for idle telemetry and memory budgeting. Prefers an
+/// available discrete/integrated GPU backend (CUDA, then Metal) and falls back to none.
+struct LiveHardwareInfo {
+    bool available = false;
+    std::string backend;
+    std::string device_name;
+    std::uint64_t total_bytes = 0;
+    std::uint64_t safe_working_set_bytes = 0;
+    std::uint64_t free_bytes = 0;
+};
+
+[[nodiscard]] LiveHardwareInfo probe_live_hardware();
+
 } // namespace udf::backends

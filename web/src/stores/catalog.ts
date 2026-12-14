@@ -4,7 +4,8 @@
 
 import { ApiError, api } from '../api/client'
 import { weftConsole } from '../api/hostBridge'
-import type { AdvisorReport, AdvisorReport as Report, LoadRequest, LocalModel } from '../api/types'
+import type { AdvisorReport, LoadingInfo, LoadRequest, LocalModel } from '../api/types'
+import { t } from '../i18n'
 import { createStore } from './createStore'
 import { refreshTelemetry } from './telemetry'
 import { ui } from './ui'
@@ -14,14 +15,15 @@ export interface CatalogState {
   /** Model ids from a plain `/v1/models`, used when the profile is not a Weft engine. */
   remote: string[]
   root: string
-  report: Report | null
+  report: AdvisorReport | null
   loading: boolean
   error: string
   busyModel: string
   hardwareError: string
+  progress: LoadingInfo | null
 }
 
-export const catalogStore = createStore<CatalogState>({
+const EMPTY_CATALOG: CatalogState = {
   models: [],
   remote: [],
   root: '',
@@ -30,20 +32,25 @@ export const catalogStore = createStore<CatalogState>({
   error: '',
   busyModel: '',
   hardwareError: '',
-})
+  progress: null,
+}
+
+export const catalogStore = createStore<CatalogState>({ ...EMPTY_CATALOG })
+
+let loadEpoch = 0
+
+function shortName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
+}
 
 /** Forget a previous profile's catalogue before fetching the next one. */
 export function resetCatalog(): void {
-  catalogStore.set(() => ({
-    models: [],
-    remote: [],
-    root: '',
-    report: null,
-    loading: false,
-    error: '',
-    busyModel: '',
-    hardwareError: '',
-  }))
+  loadEpoch += 1
+  catalogStore.set(() => ({ ...EMPTY_CATALOG }))
 }
 
 /**
@@ -98,6 +105,61 @@ export async function refreshAll(): Promise<void> {
   await Promise.all([refreshCatalog(), refreshHardware()])
 }
 
+function failLoad(modelDir: string, knobs: Omit<LoadRequest, 'model_dir'>, message: string): void {
+  catalogStore.set((s) => ({ ...s, busyModel: '', progress: null }))
+  void refreshTelemetry()
+  ui.toast(t('Load failed: {error}', { error: message }), 'error', {
+    action: { label: t('Retry'), onClick: () => void loadModel(modelDir, knobs) },
+    duration: 8000,
+  })
+}
+
+async function pollLoad(
+  epoch: number,
+  modelDir: string,
+  knobs: Omit<LoadRequest, 'model_dir'>,
+  resolvedName: string,
+): Promise<void> {
+  const target = shortName(resolvedName || modelDir)
+  while (epoch === loadEpoch && catalogStore.get().busyModel === modelDir) {
+    try {
+      const health = await api.health()
+      if (epoch !== loadEpoch) return
+      const lp = health.loading
+      if (lp) {
+        catalogStore.set((s) => ({
+          ...s,
+          progress: { ...lp, target_model: lp.target_model || target },
+        }))
+        if (lp.stage === 'error' || (!lp.active && lp.error)) {
+          failLoad(modelDir, knobs, lp.error || t('load failed: {error}', { error: '' }))
+          return
+        }
+        if (!lp.active && lp.stage === 'ready') {
+          catalogStore.set((s) => ({ ...s, busyModel: '', progress: null }))
+          await Promise.all([refreshCatalog(), refreshHardware(), refreshTelemetry()])
+          ui.toast(t('Loaded {model}', { model: target }), 'success', {
+            action: { label: t('Go to chat'), onClick: () => ui.setView('workspace') },
+            duration: 7000,
+          })
+          return
+        }
+      } else if (health.model && (health.model === target || health.model === resolvedName)) {
+        catalogStore.set((s) => ({ ...s, busyModel: '', progress: null }))
+        await Promise.all([refreshCatalog(), refreshHardware(), refreshTelemetry()])
+        ui.toast(t('Loaded {model}', { model: target }), 'success', {
+          action: { label: t('Go to chat'), onClick: () => ui.setView('workspace') },
+          duration: 7000,
+        })
+        return
+      }
+    } catch {
+      // Transient health failures should not abort a running load; retry on the next tick.
+    }
+    await sleep(150)
+  }
+}
+
 export async function loadModel(
   modelDir: string,
   knobs: Omit<LoadRequest, 'model_dir'> = {},
@@ -106,27 +168,44 @@ export async function loadModel(
     ui.toast('this profile has no model manager; pick a model id instead', 'error')
     return false
   }
-  catalogStore.set((s) => ({ ...s, busyModel: modelDir }))
+  if (catalogStore.get().busyModel) return false
+  const epoch = ++loadEpoch
+  const target = shortName(modelDir)
+  catalogStore.set((s) => ({
+    ...s,
+    busyModel: modelDir,
+    progress: {
+      active: true,
+      target_model: target,
+      stage: 'unloading',
+      progress: 0,
+      elapsed_ms: 0,
+      error: '',
+    },
+  }))
   try {
     const result = await api.loadModel({ model_dir: modelDir, ...knobs })
-    ui.toast(`Loading ${result.model_dir ?? result.model ?? modelDir}…`, 'info')
-    await refreshCatalog()
-    await refreshTelemetry()
+    const resolved = result.model_dir ?? result.model ?? modelDir
+    void pollLoad(epoch, modelDir, knobs, resolved)
     return true
   } catch (err) {
     const message = err instanceof ApiError ? err.message : 'load failed'
-    ui.toast(message, 'error')
+    if (epoch === loadEpoch) failLoad(modelDir, knobs, message)
     return false
-  } finally {
-    catalogStore.set((s) => ({ ...s, busyModel: '' }))
   }
 }
 
 export async function unloadModel(): Promise<boolean> {
+  if (catalogStore.get().busyModel) return false
   catalogStore.set((s) => ({ ...s, busyModel: '__unload__' }))
   try {
     await api.unloadModel()
-    ui.toast('Unloading…', 'info')
+    ui.toast(t('Unloading'), 'info')
+    for (let i = 0; i < 60; i += 1) {
+      await sleep(150)
+      const health = await api.health().catch(() => null)
+      if (health?.loading && !health.loading.active) break
+    }
     await refreshCatalog()
     await refreshTelemetry()
     return true

@@ -2,8 +2,33 @@
 #include <mutex>
 
 #include "serve/http_handler.hpp"
+#include "udf/backends/compute_backend.hpp"
+#include "weft_commands.hpp"
 
 namespace weft {
+
+udf::core::AdvisorHardware advisor_hardware_for(const ModelSupervisor& supervisor) {
+    std::string profile;
+    if (auto rt = supervisor.current()) profile = rt->profile_json();
+    if (profile.empty()) {
+        (void)read_text_file(supervisor.options().profile_path, profile);
+    }
+    auto hw = udf::core::advisor_hardware_from_profile_json(profile);
+    const auto live = udf::backends::probe_live_hardware();
+    if (live.available) {
+        if (hw.backend.empty() || hw.backend == "cpu") hw.backend = live.backend;
+        if (hw.device_name.empty() || hw.device_name == hw.backend) {
+            hw.device_name = live.device_name;
+        }
+        if (hw.device_budget_bytes == 0) hw.device_budget_bytes = live.safe_working_set_bytes;
+        if (live.backend == "metal") hw.unified_memory = true;
+    }
+    if (hw.device_bw_gbps <= 0.0) {
+        hw.device_bw_gbps =
+            resolve_baseline_bw_gbps(supervisor.options().profile_path, hw.backend);
+    }
+    return hw;
+}
 
 SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
     SystemTelemetry t;
@@ -14,8 +39,15 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
               : state == ModelState::Failed ? "failed"
                                             : "ready";
     t.state_message = supervisor_.state_message();
-    t.loading_stage = supervisor_.loading_stage();
+    const auto lp = supervisor_.loading_progress();
+    t.loading_stage = lp.stage;
     t.last_error = supervisor_.last_error();
+    t.load_active = lp.active;
+    t.load_target_model = lp.target_model;
+    t.load_stage = lp.stage;
+    t.load_progress = lp.progress;
+    t.load_elapsed_ms = lp.elapsed_ms;
+    t.load_error = lp.error;
 
     if (auto rt = supervisor_.current()) {
         std::lock_guard<std::mutex> lk(rt->health().mu);
@@ -73,6 +105,30 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
             t.fidelity_reasons = cs.wire_codec == "int8" ? "int8_activations" : "";
         }
     }
+    if (!supervisor_.current() && !supervisor_.cluster()) {
+        const auto hw = advisor_hardware_for(supervisor_);
+        t.backend = hw.backend;
+        t.device_kind = hw.backend;
+        t.device_name = hw.device_name;
+        t.device_bw_gbps = hw.device_bw_gbps;
+        t.ram_bytes = hw.ram_bytes;
+        t.usable_ram_bytes = (hw.ram_bytes / 10U) * 8U;
+        t.vram_budget_mb =
+            static_cast<double>(hw.device_budget_bytes) / (1024.0 * 1024.0);
+        const auto live = udf::backends::probe_live_hardware();
+        if (live.available) {
+            if (!live.device_name.empty()) t.device_name = live.device_name;
+            if (live.total_bytes > live.free_bytes && live.free_bytes > 0) {
+                t.vram_used_mb = static_cast<double>(live.total_bytes - live.free_bytes) /
+                                 (1024.0 * 1024.0);
+            }
+            if (t.vram_budget_mb <= 0.0 && live.safe_working_set_bytes > 0) {
+                t.vram_budget_mb =
+                    static_cast<double>(live.safe_working_set_bytes) / (1024.0 * 1024.0);
+            }
+        }
+    }
+    if (t.model.empty() && lp.active && !lp.target_model.empty()) t.model = lp.target_model;
     t.auth_required = !api_key_.empty();
     {
         const double now = now_ms();

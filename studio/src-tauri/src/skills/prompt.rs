@@ -52,7 +52,8 @@ pub fn workspace_conventions(workspace_root: &str) -> Option<String> {
 /// Build the system-prompt additions: minimal enabled index (max 24, no bodies) and
 /// workspace conventions (WEFT.md preferred over AGENTS.md, cap 8 KB).
 pub fn prompt_sections(db: &Db, app_data: &Path, workspace_root: &str) -> String {
-    let entries = scan_all(db, app_data, workspace_root);
+    let mut entries = scan_all(db, app_data, workspace_root);
+    entries.sort_by(|a, b| a.view.name.cmp(&b.view.name));
     let enabled: Vec<&SkillEntry> = entries.iter().filter(|e| e.view.enabled).collect();
     let mut out = String::new();
     if !enabled.is_empty() {
@@ -100,6 +101,8 @@ pub fn explicit_skill_text(
             requested.push(name.clone());
         }
     }
+    requested.sort();
+    requested.dedup();
     for name in requested {
         match load_enabled(db, app_data, workspace_root, &name) {
             Ok(detail) => {

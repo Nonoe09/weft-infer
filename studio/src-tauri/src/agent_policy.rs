@@ -107,7 +107,7 @@ pub fn build_system(session: &Session, profile: &Profile, context_len: usize) ->
     // The rule that stops "which file do you mean?" for a folder with one obvious paper.
     system.push_str(
         "- When the user refers to a file without giving a path (\"this paper\", \"这篇论文\", \
-         \"the config\"), NEVER ask for the path. The live listing below names the top-level \
+         \"the config\"), NEVER ask for the path. The live listing for this turn names the top-level \
          files, and list_dir finds anything deeper: locate the file yourself, call read_file \
          on it (PDFs are read natively by page), and analyse it in the same turn.\n",
     );

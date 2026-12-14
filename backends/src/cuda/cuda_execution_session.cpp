@@ -14,6 +14,7 @@
 #include "udf/core/scratchpad.hpp"
 #include "udf/core/vram_arena.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -490,6 +492,21 @@ public:
                     (free_b > reserve) ? (free_b - reserve) : (free_b * 85ULL) / 100ULL;
             }
         }
+        // Always clamp against the real free VRAM at session construction time. After a
+        // previous runtime has been synchronously released this is the true capacity.
+        {
+            std::size_t free_b = 0;
+            std::size_t total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const std::uint64_t reserve =
+                    std::min<std::uint64_t>(512ULL * 1024ULL * 1024ULL, total_b / 10ULL);
+                const std::uint64_t live_safe =
+                    (free_b > reserve) ? (free_b - reserve) : (free_b * 85ULL) / 100ULL;
+                if (vram_budget_bytes_ == 0 || live_safe < vram_budget_bytes_) {
+                    vram_budget_bytes_ = live_safe;
+                }
+            }
+        }
         if (opts_.vram_budget_bytes > 0 && vram_budget_bytes_ > 0) {
             vram_budget_bytes_ = std::min(vram_budget_bytes_, opts_.vram_budget_bytes);
         } else if (opts_.vram_budget_bytes > 0) {
@@ -511,6 +528,10 @@ public:
     }
 
     ~CudaExecutionSession() override { reset_allocations(); }
+
+    void set_progress_callback(std::function<void(int)> cb) override {
+        progress_cb_ = std::move(cb);
+    }
 
     std::string backend_name() const override { return "cuda"; }
     std::uint64_t wired_budget_bytes() const noexcept override { return vram_budget_bytes_; }
@@ -561,10 +582,12 @@ public:
         if (!host || head_dim < 2U) return nullptr;
         const std::size_t floats = head_dim / 2U;
         if (!d_rope_inv_freq_) {
-            if (cudaMalloc(reinterpret_cast<void**>(&d_rope_inv_freq_), 64U * sizeof(float)) != cudaSuccess) {
+            void* p = alloc_device_bytes(64U * sizeof(float));
+            if (!p) {
                 d_rope_inv_freq_ = nullptr;
                 return nullptr;
             }
+            d_rope_inv_freq_ = static_cast<float*>(p);
             cached_rope_inv_host_ = nullptr;
         }
         if (cached_rope_inv_host_ != host || cached_rope_inv_floats_ != floats) {
@@ -931,7 +954,8 @@ public:
             return core::Status::NotSupported(
                 "Unified VRAM Arena allocation exceeds --vram-budget / safe_working_set_bytes");
         }
-        cudaMemsetAsync(d_arena_, 0, hetero_plan_.arena_bytes(), stream_);
+        // KV slots are always written before they are read; skipping the full-arena
+        // memset avoids gigabytes of unnecessary H2D-independent write traffic at load.
         arena_kv_slots_per_layer_ =
             tiered_kv_.active ? tiered_kv_.total_phys_slots : kv_plan_.num_blocks;
         arena_kv_handles_.assign(
@@ -1055,6 +1079,7 @@ public:
 
         reset_device_resources_only();
         active_loader_ = &loader;
+        if (progress_cb_) progress_cb_(0);
         if (auto st = prepare_runtime(cfg, max_batch_tokens); !st.ok()) {
             return st;
         }
@@ -1093,6 +1118,7 @@ public:
         stats_.active_decode_weight_bytes =
             static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
             handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
+        if (progress_cb_) progress_cb_(5);
 
         const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
         const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
@@ -1191,6 +1217,10 @@ public:
                     }
                 }
             }
+            if (progress_cb_) {
+                const std::uint32_t layers = std::max<std::uint32_t>(1U, cfg.num_hidden_layers);
+                progress_cb_(5 + static_cast<int>(((l + 1U) * 90ULL) / layers));
+            }
         }
 
         if (auto st = staging_ring_.drain(); !st.ok()) {
@@ -1200,6 +1230,7 @@ public:
         if (auto st = finalize_runtime(cfg, max_seqs, max_batch_tokens); !st.ok()) {
             return st;
         }
+        if (progress_cb_) progress_cb_(100);
 
         // Release upload staging temporary host scratch buffers, keep staging ring cleanly drained,
         // or free ring if no longer needed (keep ring alive only if streaming later; here all weights loaded).
@@ -1228,10 +1259,27 @@ public:
         reset_device_resources_only();
         active_loader_ = nullptr;
         active_gguf_loader_ = &loader;
+        if (progress_cb_) progress_cb_(0);
         if (auto st = prepare_runtime(cfg, max_batch_tokens); !st.ok()) {
             active_gguf_loader_ = nullptr;
             return st;
         }
+        allocate_gemm_staging(cfg);
+        std::size_t load_total_bytes = 0;
+        for (const auto& t : loader.reader().tensors()) load_total_bytes += t.byte_size;
+        if (load_total_bytes == 0) load_total_bytes = 1;
+        std::size_t load_done_bytes = 0;
+        int last_progress = -1;
+        auto report_weight_progress = [&](std::size_t delta) {
+            load_done_bytes += delta;
+            if (!progress_cb_) return;
+            const int pct = static_cast<int>(
+                std::min<std::uint64_t>(100ULL, (load_done_bytes * 100ULL) / load_total_bytes));
+            if (pct != last_progress) {
+                last_progress = pct;
+                progress_cb_(pct);
+            }
+        };
 
         auto layout = [](core::GgmlType t, std::uint32_t& elems, std::uint32_t& bytes) {
             elems = core::ggml_type_block_elems(t);
@@ -1257,11 +1305,13 @@ public:
             type = info.type;
             d_ptr = alloc_device_bytes(static_cast<std::size_t>(info.byte_size));
             if (!d_ptr) return core::Status::NotSupported("GGUF weight exceeds VRAM budget: " + name);
-            if (cudaMemcpyAsync(d_ptr, res.value(), static_cast<std::size_t>(info.byte_size),
-                                cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-                return core::Status::InternalError("GGUF weight upload failed: " + name);
+            if (auto st = staging_ring_.upload_host_span_chunked(
+                    d_ptr, res.value(), static_cast<std::size_t>(info.byte_size));
+                !st.ok()) {
+                return st;
             }
             stats_.total_resident_weight_bytes += info.byte_size;
+            report_weight_progress(static_cast<std::size_t>(info.byte_size));
             return core::Status::Ok();
         };
 
@@ -1284,6 +1334,7 @@ public:
             out.ptr = d;
             out.byte_size = elems * sizeof(float);
             stats_.total_resident_weight_bytes += out.byte_size;
+            report_weight_progress(out.byte_size);
             return core::Status::Ok();
         };
 
@@ -1314,6 +1365,7 @@ public:
                     return core::Status::InternalError("GGUF bias upload failed");
                 w->has_bias = true;
                 out_bytes += host.size() * sizeof(float);
+                report_weight_progress(host.size() * sizeof(float));
             }
             handle.impl = w.get();
             handle.in_features = in_f;
@@ -1341,10 +1393,13 @@ public:
             if (t->row_stride_bytes == 0) return core::Status::InvalidArgument("GGUF embed row");
             t->d_data = alloc_device_bytes(static_cast<std::size_t>(info.byte_size));
             if (!t->d_data) return core::Status::NotSupported("GGUF embedding exceeds VRAM budget");
-            if (cudaMemcpyAsync(t->d_data, res.value(), static_cast<std::size_t>(info.byte_size),
-                                cudaMemcpyHostToDevice, stream_) != cudaSuccess)
-                return core::Status::InternalError("GGUF embedding upload failed");
+            if (auto st = staging_ring_.upload_host_span_chunked(
+                    t->d_data, res.value(), static_cast<std::size_t>(info.byte_size));
+                !st.ok()) {
+                return st;
+            }
             stats_.total_resident_weight_bytes += info.byte_size;
+            report_weight_progress(static_cast<std::size_t>(info.byte_size));
             out = std::move(t);
             return core::Status::Ok();
         };
@@ -1468,10 +1523,15 @@ public:
             }
         }
         const std::uint32_t max_seqs = std::max<std::uint32_t>(1U, opts_.max_seqs);
+        if (auto st = staging_ring_.drain(); !st.ok()) {
+            active_gguf_loader_ = nullptr;
+            return st;
+        }
         if (auto st = finalize_runtime(cfg, max_seqs, max_batch_tokens); !st.ok()) {
             active_gguf_loader_ = nullptr;
             return st;
         }
+        if (progress_cb_) progress_cb_(100);
         if (cudaStreamSynchronize(stream_) != cudaSuccess)
             return core::Status::InternalError("CUDA GGUF upload sync failed");
         active_gguf_loader_ = nullptr;
@@ -1756,6 +1816,22 @@ public:
                     !resolve_scratch_offset(out_ptr, out_off)) {
                     return abort_with(core::Status::InvalidArgument("Out-of-bounds GGUF linear ptr"));
                 }
+                const bool can_gemm =
+                    batch_rows >= 16U && !capturing_body_ && !capturing_head_ &&
+                    cublas_ != nullptr && d_gemm_weight_f16_ != nullptr &&
+                    gguf_gemm_supported(gw->type);
+                if (can_gemm) {
+                    const std::size_t need = static_cast<std::size_t>(gw->out_features) *
+                                             gw->in_features * sizeof(std::uint16_t);
+                    if (need <= gemm_staging_bytes_ || gw->type == core::GgmlType::F16) {
+                        if (auto st = run_gguf_gemm(*gw, d_scratch_ + x_off,
+                                                    d_scratch_ + out_off, batch_rows);
+                            !st.ok()) {
+                            return abort_with(st);
+                        }
+                        return core::Status::Ok();
+                    }
+                }
                 cuda_kernels::launch_linear_gguf(gw->d_w, gw->d_bias,
                     d_scratch_ + x_off, d_scratch_ + out_off, p, stream_);
                 return core::Status::Ok();
@@ -1772,6 +1848,25 @@ public:
                 return core::Status::InternalError("GGUF standalone CUDA alloc failed");
             }
             cudaMemcpyAsync(d_x, x_ptr, in_b, cudaMemcpyHostToDevice, stream_);
+            const bool can_gemm =
+                batch_rows >= 16U && cublas_ != nullptr && d_gemm_weight_f16_ != nullptr &&
+                gguf_gemm_supported(gw->type);
+            if (can_gemm) {
+                const std::size_t need = static_cast<std::size_t>(gw->out_features) *
+                                         gw->in_features * sizeof(std::uint16_t);
+                if (need <= gemm_staging_bytes_ || gw->type == core::GgmlType::F16) {
+                    if (auto gm = run_gguf_gemm(*gw, d_x, d_y, batch_rows); gm.ok()) {
+                        cudaMemcpyAsync(out_ptr, d_y, out_b, cudaMemcpyDeviceToHost, stream_);
+                        const cudaError_t synced = cudaStreamSynchronize(stream_);
+                        cudaFree(d_x);
+                        cudaFree(d_y);
+                        if (synced != cudaSuccess) {
+                            return core::Status::InternalError("GGUF standalone linear failed");
+                        }
+                        return core::Status::Ok();
+                    }
+                }
+            }
             cuda_kernels::launch_linear_gguf(gw->d_w, gw->d_bias, d_x, d_y, p, stream_);
             cudaMemcpyAsync(out_ptr, d_y, out_b, cudaMemcpyDeviceToHost, stream_);
             const cudaError_t synced = cudaStreamSynchronize(stream_);
@@ -2077,6 +2172,9 @@ public:
             const std::size_t bt_b =
                 bt_rows * static_cast<std::size_t>(max_blocks_per_seq) * sizeof(std::int32_t);
             std::memcpy(meta_host_ptr(meta_layout_.positions_off), positions, pos_b);
+            std::memcpy(meta_host_ptr(meta_layout_.positions_t_off), positions_t, pos_b);
+            std::memcpy(meta_host_ptr(meta_layout_.positions_h_off), positions_h, pos_b);
+            std::memcpy(meta_host_ptr(meta_layout_.positions_w_off), positions_w, pos_b);
             std::memcpy(meta_host_ptr(meta_layout_.token_seq_slots_off), token_seq_slots, pos_b);
             bool arena_kv_dirty = false;
             if (auto st = ensure_arena_kv_for_step(kv_cache_k_ptr, kv_cache_v_ptr, positions,
@@ -2095,11 +2193,14 @@ public:
                 cudaMemcpyAsync(d_meta_ + meta_layout_.positions_off,
                                 meta_host_ptr(meta_layout_.positions_off), pos_b,
                                 cudaMemcpyHostToDevice, stream_);
-                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_t_off, positions_t, pos_b,
+                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_t_off,
+                                meta_host_ptr(meta_layout_.positions_t_off), pos_b,
                                 cudaMemcpyHostToDevice, stream_);
-                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_h_off, positions_h, pos_b,
+                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_h_off,
+                                meta_host_ptr(meta_layout_.positions_h_off), pos_b,
                                 cudaMemcpyHostToDevice, stream_);
-                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_w_off, positions_w, pos_b,
+                cudaMemcpyAsync(d_meta_ + meta_layout_.positions_w_off,
+                                meta_host_ptr(meta_layout_.positions_w_off), pos_b,
                                 cudaMemcpyHostToDevice, stream_);
                 cudaMemcpyAsync(d_meta_ + meta_layout_.token_seq_slots_off,
                                 meta_host_ptr(meta_layout_.token_seq_slots_off), pos_b,
@@ -3561,6 +3662,107 @@ private:
         }
     };
 
+    bool gguf_gemm_supported(core::GgmlType type) const noexcept {
+        switch (type) {
+            case core::GgmlType::F32:
+            case core::GgmlType::F16:
+            case core::GgmlType::BF16:
+            case core::GgmlType::Q4_0:
+            case core::GgmlType::Q5_0:
+            case core::GgmlType::Q8_0:
+            case core::GgmlType::Q4_K:
+            case core::GgmlType::Q6_K:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void allocate_gemm_staging(const core::ModelConfig& cfg) noexcept {
+        if (!cublas_) {
+            if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
+                cublas_ = nullptr;
+                return;
+            }
+            (void)cublasSetStream(cublas_, stream_);
+        }
+        const std::uint64_t hidden = cfg.hidden_size;
+        const std::uint64_t q_dim =
+            static_cast<std::uint64_t>(cfg.num_attention_heads) * cfg.head_dim;
+        std::uint64_t max_elems = 0;
+        auto consider = [&](std::uint64_t out_f, std::uint64_t in_f) {
+            if (out_f * in_f > max_elems) max_elems = out_f * in_f;
+        };
+        consider(q_dim, hidden);
+        consider(hidden, q_dim);
+        consider(cfg.intermediate_size, hidden);
+        consider(hidden, cfg.intermediate_size);
+        if (cfg.arch == core::ModelArchKind::SparseMoE) {
+            consider(cfg.moe_intermediate_size, hidden);
+            consider(hidden, cfg.moe_intermediate_size);
+            consider(cfg.shared_expert_intermediate_size, hidden);
+            consider(hidden, cfg.shared_expert_intermediate_size);
+        }
+        const std::size_t bytes =
+            static_cast<std::size_t>(max_elems * sizeof(std::uint16_t));
+        if (bytes == 0U) return;
+        void* p = alloc_device_bytes(bytes);
+        if (p) {
+            d_gemm_weight_f16_ = p;
+            gemm_staging_bytes_ = align_up(bytes, 256ULL);
+        }
+    }
+
+    core::Status run_gguf_gemm(const CudaGgufLinearWeight& gw, const void* d_x, void* d_y,
+                               std::uint32_t batch_rows) {
+        if (!cublas_ || !d_gemm_weight_f16_) {
+            return core::Status::NotSupported("cuBLAS GGUF GEMM staging unavailable");
+        }
+        const void* w_ptr = nullptr;
+        const std::size_t row_f16_bytes =
+            static_cast<std::size_t>(gw.in_features) * sizeof(std::uint16_t);
+        if (gw.type == core::GgmlType::F16 && gw.row_stride_bytes == row_f16_bytes) {
+            w_ptr = gw.d_w;
+        } else {
+            const std::size_t need =
+                static_cast<std::size_t>(gw.out_features) * gw.in_features *
+                sizeof(std::uint16_t);
+            if (need > gemm_staging_bytes_) {
+                return core::Status::NotSupported("GGUF GEMM staging too small");
+            }
+            cuda_kernels::CudaGgufLinearParams dp{
+                gw.in_features, gw.out_features, 1U,
+                static_cast<std::uint32_t>(gw.type), 0U,
+                static_cast<std::uint32_t>(gw.row_stride_bytes), gw.block_elems,
+                gw.block_bytes};
+            cuda_kernels::launch_dequant_gguf_f16(gw.d_w, d_gemm_weight_f16_, dp, stream_);
+            w_ptr = d_gemm_weight_f16_;
+        }
+        if (cublasSetStream(cublas_, stream_) != CUBLAS_STATUS_SUCCESS) {
+            return core::Status::InternalError("cuBLASSetStream failed");
+        }
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        const cublasStatus_t st = cublasGemmEx(
+            cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+            static_cast<int>(gw.out_features), static_cast<int>(batch_rows),
+            static_cast<int>(gw.in_features),
+            &alpha, w_ptr, CUDA_R_16F, static_cast<int>(gw.in_features),
+            d_x, CUDA_R_16F, static_cast<int>(gw.in_features),
+            &beta, d_y, CUDA_R_16F, static_cast<int>(gw.out_features),
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            return core::Status::InternalError(
+                "cuBLAS GGUF GEMM failed (status " + std::to_string(static_cast<int>(st)) +
+                ")");
+        }
+        if (gw.has_bias && gw.d_bias) {
+            cuda_kernels::launch_bias_add_f16(d_y, gw.d_bias, batch_rows, gw.out_features,
+                                              stream_);
+        }
+        return core::Status::Ok();
+    }
+
     void* alloc_device_bytes(std::size_t bytes) {
         const std::size_t alloc_sz = std::max<std::size_t>(256ULL, align_up(bytes, 256ULL));
         if (vram_budget_bytes_ > 0 && allocated_vram_bytes_ + alloc_sz > vram_budget_bytes_) {
@@ -4929,6 +5131,14 @@ private:
             stream_xfer_ = nullptr;
         }
         d_scratch_ = nullptr;
+        d_int8_wire_ = nullptr;
+        d_rope_inv_freq_ = nullptr;
+        cached_rope_inv_host_ = nullptr;
+        cached_rope_inv_floats_ = 0;
+        d_tc_partial_ = nullptr;
+        d_tc_partial_floats_ = 0;
+        d_gemm_weight_f16_ = nullptr;
+        gemm_staging_bytes_ = 0;
         d_arena_ = nullptr;
         d_meta_ = nullptr;
         d_hetero_swap_ = nullptr;
@@ -4966,11 +5176,21 @@ private:
         last_lm_logits_off_ = 0;
         last_lm_logits_floats_ = 0;
         graph_replays_ = 0;
+        body_graph_replays_ = 0;
+        // Force a device-wide sync so every freed buffer is truly returned before the
+        // next runtime measures free VRAM.
+        if (device_ready_) {
+            (void)cudaDeviceSynchronize();
+        }
     }
 
     void reset_allocations() noexcept {
         reset_device_resources_only();
         staging_ring_.destroy();
+        if (cublas_) {
+            cublasDestroy(cublas_);
+            cublas_ = nullptr;
+        }
         if (stream_) {
             cudaStreamDestroy(stream_);
             stream_ = nullptr;
@@ -5011,6 +5231,7 @@ private:
     CudaSessionOptions opts_;
     bool device_ready_ = false;
     std::string init_error_;
+    std::function<void(int)> progress_cb_;
     std::uint64_t vram_budget_bytes_ = 0;
     std::uint32_t crossover_batch_size_ = 4;
     std::uint64_t allocated_vram_bytes_ = 0;
@@ -5019,6 +5240,9 @@ private:
 
     cudaStream_t stream_ = nullptr;
     cudaStream_t stream_xfer_ = nullptr;
+    cublasHandle_t cublas_ = nullptr;
+    void* d_gemm_weight_f16_ = nullptr;
+    std::size_t gemm_staging_bytes_ = 0;
     float* d_tc_partial_ = nullptr;
     std::size_t d_tc_partial_floats_ = 0;
     bool tc_ok_ = false;

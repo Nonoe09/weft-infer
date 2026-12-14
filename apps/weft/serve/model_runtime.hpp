@@ -51,12 +51,14 @@ public:
 
     /// Loads `model_dir` and starts the engine thread. Returns nullptr with `err` set.
     using StageCallback = std::function<void(std::string_view)>;
+    using ProgressCallback = std::function<void(std::string_view, int)>;
 
     static std::shared_ptr<LoadedModelRuntime> create(const ServeCliOptions& opts,
                                                       std::string model_dir,
                                                       udf::pal::IHttpServer* server,
                                                       std::string& err,
-                                                      const StageCallback& stage = {});
+                                                      const StageCallback& stage = {},
+                                                      const ProgressCallback& progress = {});
 
     // ---- queue surface (HTTP thread -> engine thread) ----
     [[nodiscard]] std::int32_t acquire_payload_slot();

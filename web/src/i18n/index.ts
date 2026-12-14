@@ -41,6 +41,28 @@ export function t(key: MessageKey, vars?: Record<string, string | number>): stri
   return interpolate(raw, vars)
 }
 
+/** Maps the server's atomic loading stage to a translatable label key. */
+export function loadingStageKey(stage: string): MessageKey {
+  switch (stage) {
+    case 'unloading':
+      return 'Unloading'
+    case 'reading_weights':
+      return 'Reading weights'
+    case 'allocating_vram':
+      return 'Allocating VRAM'
+    case 'warming_up':
+      return 'Warming up'
+    case 'ready':
+      return 'Ready'
+    case 'error':
+      return 'failed'
+    case 'idle':
+      return 'idle'
+    default:
+      return 'Loading…'
+  }
+}
+
 export function setLocale(next: Locale): void {
   if (next === locale) return
   locale = next

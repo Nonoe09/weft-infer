@@ -44,5 +44,9 @@ void launch_lm_head_gguf(const void* w, const void* hidden_f16, float* logits,
                          const CudaGgufLmHeadParams& p, cudaStream_t stream);
 void launch_embed_gguf(const void* table, const std::int32_t* token_ids, void* out_f16,
                        const CudaGgufEmbedParams& p, cudaStream_t stream);
+void launch_dequant_gguf_f16(const void* w, void* out_f16, const CudaGgufLinearParams& p,
+                             cudaStream_t stream);
+void launch_bias_add_f16(void* y_f16, const float* bias, std::uint32_t rows,
+                         std::uint32_t cols, cudaStream_t stream);
 
 } // namespace udf::backends::cuda_kernels

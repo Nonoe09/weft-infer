@@ -37,6 +37,10 @@
 
 namespace weft {
 
+/// Resolves the active hardware profile (falling back to a live device probe) for the
+/// advisor when no model runtime is loaded.
+[[nodiscard]] udf::core::AdvisorHardware advisor_hardware_for(const ModelSupervisor& supervisor);
+
 class WeftServeHandler final : public udf::pal::IHttpServerHandler {
 public:
     WeftServeHandler(ModelSupervisor& supervisor, udf::pal::IHttpServer* server,
@@ -74,6 +78,10 @@ private:
         udf::core::RequestPriority priority = udf::core::RequestPriority::Agent;
         bool tools_enabled = false;
         udf::core::ReasoningStream reasoner;
+        // Special-symbol IDs decoded as literal markers so the reasoner can split
+        // thinking output even when the tokenizer marks them as skipped controls.
+        std::int32_t think_open_id = -1;
+        std::int32_t think_close_id = -1;
         udf::core::ToolCallStream tool_splitter;
         // Promotes a fenced / bare JSON call that a checkpoint printed as prose.
         TextToolSalvage salvage;

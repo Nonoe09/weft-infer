@@ -15,7 +15,8 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
     const udf::backends::KvTierOptions& kv_tier,
     std::uint32_t engine_max_seqs,
     std::uint32_t max_batch_tokens,
-    std::string& err) {
+    std::string& err,
+    const std::function<void(int)>& progress) {
     std::unique_ptr<udf::backends::IExecutionSession> session;
     auto init_cpu = [&]() -> bool {
         udf::backends::CpuSessionOptions copts;
@@ -25,6 +26,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         copts.max_seqs = engine_max_seqs;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cpu_execution_session(copts);
+        if (session) session->set_progress_callback(progress);
         return session
             ->load_from_safetensors(loader.config(), loader.weights(), max_batch_tokens)
             .ok();
@@ -44,8 +46,10 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         copts.cpu_threads_override = opts.threads;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cuda_execution_session(copts);
+        if (session) session->set_progress_callback(progress);
         auto st =
-            session->load_from_safetensors(loader.config(), loader.weights(), max_batch_tokens);
+            session
+                ->load_from_safetensors(loader.config(), loader.weights(), max_batch_tokens);
         if (!st.ok()) {
             if (opts.backend == "cuda" || opts.vram_budget_bytes > 0) {
                 err = "CUDA init failed: " + st.message();
@@ -65,8 +69,10 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         mopts.vram_budget_bytes = opts.vram_budget_bytes;
         mopts.kv_tier = kv_tier;
         session = udf::backends::create_metal_execution_session(mopts);
+        if (session) session->set_progress_callback(progress);
         auto st =
-            session->load_from_safetensors(loader.config(), loader.weights(), max_batch_tokens);
+            session
+                ->load_from_safetensors(loader.config(), loader.weights(), max_batch_tokens);
         if (!st.ok()) {
             if (opts.backend == "metal" || opts.vram_budget_bytes > 0) {
                 err = "Metal init failed: " + st.message();
@@ -90,7 +96,8 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
     const udf::backends::KvTierOptions& kv_tier,
     std::uint32_t engine_max_seqs,
     std::uint32_t max_batch_tokens,
-    std::string& err) {
+    std::string& err,
+    const std::function<void(int)>& progress) {
     std::unique_ptr<udf::backends::IExecutionSession> session;
     auto init_cpu = [&]() -> bool {
         udf::backends::CpuSessionOptions copts;
@@ -100,6 +107,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         copts.max_seqs = engine_max_seqs;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cpu_execution_session(copts);
+        if (session) session->set_progress_callback(progress);
         return session &&
                session->load_from_gguf(loader.config(), loader, max_batch_tokens).ok();
     };
@@ -115,6 +123,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         copts.cpu_threads_override = opts.threads;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cuda_execution_session(copts);
+        if (session) session->set_progress_callback(progress);
         auto st = session
                       ? session->load_from_gguf(loader.config(), loader, max_batch_tokens)
                       : udf::core::Status::NotSupported("CUDA unavailable");
@@ -137,6 +146,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         mopts.vram_budget_bytes = opts.vram_budget_bytes;
         mopts.kv_tier = kv_tier;
         session = udf::backends::create_metal_execution_session(mopts);
+        if (session) session->set_progress_callback(progress);
         auto st = session
                       ? session->load_from_gguf(loader.config(), loader, max_batch_tokens)
                       : udf::core::Status::NotSupported("Metal unavailable");

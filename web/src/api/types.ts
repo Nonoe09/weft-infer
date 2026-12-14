@@ -8,6 +8,15 @@
 
 export type ModelPhase = 'empty' | 'loading' | 'ready' | 'failed'
 
+export interface LoadingInfo {
+  active: boolean
+  target_model: string
+  stage: string
+  progress: number
+  elapsed_ms: number
+  error: string
+}
+
 export interface TelemetryState {
   loaded: boolean
   phase: ModelPhase
@@ -110,6 +119,7 @@ export interface Telemetry {
   scheduler: SchedulerInfo
   perf: PerfInfo
   perf_history: PerfPoint[]
+  loading?: LoadingInfo
 }
 
 export interface LocalModel {
@@ -202,6 +212,7 @@ export interface Health {
   decode_steps: number
   spec_mean_accepted_len: number
   spec_acceptance_rate: number
+  loading?: LoadingInfo
 }
 
 // ---- GET /v1/system/cluster : build_cluster_json in serve/api_cluster.cpp

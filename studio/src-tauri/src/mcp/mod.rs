@@ -189,7 +189,14 @@ impl McpManager {
     /// Advertise every enabled, reachable server. In `plan` mode only tools that declare
     /// `readOnlyHint == true` are injected, so a read-only session cannot even see a writer.
     pub async fn catalog(&self, db: &Db, mode: PermissionMode) -> Catalog {
-        let servers = crate::db::mcp::enabled(db).unwrap_or_default();
+        let mut servers = crate::db::mcp::enabled(db).unwrap_or_default();
+        servers.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut catalog = Catalog::default();
         let mut meta = HashMap::new();
         for server in servers {

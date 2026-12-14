@@ -27,8 +27,14 @@ struct SystemTelemetry {
     bool loaded = false;
     std::string state;          // empty | loading | ready | failed
     std::string state_message;   // human readable reason when not ready
-    std::string loading_stage;   // draining | loading_weights | building_kv | ready | failed
+    std::string loading_stage;   // idle | unloading | reading_weights | allocating_vram | warming_up | ready | error
     std::string last_error;      // last failed load, empty when none
+    bool load_active = false;
+    std::string load_target_model;
+    std::string load_stage = "idle";
+    int load_progress = 0;
+    double load_elapsed_ms = 0.0;
+    std::string load_error;
     std::string fidelity = "exact";
     std::string fidelity_reasons;  // comma separated, empty when exact
     std::uint32_t waiting_interactive = 0;
