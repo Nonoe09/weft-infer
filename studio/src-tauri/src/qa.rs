@@ -184,6 +184,26 @@ pub fn qa_seed_history(
     Ok(inserted)
 }
 
+/// Compares the inspector's exact total with a fresh direct `/v1/tokenize` call using
+/// the exact same batch texts. Used by the real-webview checkpoint 6D acceptance run.
+#[tauri::command]
+pub async fn qa_tokenize_probe(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let agent = crate::commands_agent::build_agent(&app, &state);
+    let session = crate::db::sessions::get(&agent.db, &session_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("session {session_id} not found"))?;
+    let profile = agent.profile_for(&session)?;
+    let context_len = agent.context_window(&profile, &session.model).await;
+    let (inspected, direct) =
+        crate::context_inspect::probe_exact_totals(&agent, &session, &profile, context_len)
+            .await?;
+    Ok(json!({ "inspected_total": inspected, "direct_total": direct, "delta": (inspected as i64 - direct as i64).abs() }))
+}
+
 /// Reads a file inside the QA workspace so the harness can assert on real disk state.
 /// Disabled unless QA mode is on, and confined to `WEFT_QA_WORKSPACE`.
 #[tauri::command]

@@ -11,6 +11,7 @@ pub mod agent_tools;
 mod agent_turn;
 pub mod approval;
 pub mod attachments;
+pub mod cancel;
 pub mod catalog;
 pub mod commands;
 pub mod commands_agent;
@@ -28,11 +29,13 @@ pub mod doc_budget;
 #[cfg(test)]
 mod contract_tests;
 pub mod advisor;
+pub mod advisor_scenes;
 pub mod db;
 pub mod downloader;
 pub mod llm;
 pub mod llm_stream;
 pub mod llm_think;
+pub mod llm_tokenize;
 pub mod mcp;
 pub mod media;
 pub mod media_server;
@@ -50,6 +53,7 @@ pub mod salvage;
 pub mod sandbox;
 pub mod sidecar;
 pub mod skills;
+pub mod token_cache;
 pub mod tools;
 pub mod tray;
 pub mod turn_prep;
@@ -167,6 +171,7 @@ macro_rules! build_app {
                 commands_skills::skill_delete,
                 commands_skills::skill_toggle,
                 commands_models::catalog_recommend,
+                commands_models::catalog_update,
                 commands_models::downloads_list,
                 commands_models::download_start,
                 commands_models::download_pause,
@@ -189,7 +194,8 @@ pub fn run() {
         qa::qa_log,
         qa::qa_read_file,
         qa::qa_seed_history,
-        qa::qa_seed_snapshot
+        qa::qa_seed_snapshot,
+        qa::qa_tokenize_probe
     );
     #[cfg(not(feature = "qa-harness"))]
     let app = build_app!();

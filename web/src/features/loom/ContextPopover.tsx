@@ -75,7 +75,19 @@ export function ContextPopover({
         <>
           <div className="loom-popover-section">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-[11px] font-medium text-[var(--text-primary)]">{t('Context usage')}</p>
+              <p className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]">
+                <span className="truncate">{t('Context usage')}</span>
+                <span
+                  data-testid="ctx-exact-badge"
+                  className={`flex-none rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
+                    data.exact
+                      ? 'bg-[var(--badge-exact-bg)] text-[var(--exact)]'
+                      : 'bg-[var(--badge-approx-bg)] text-[var(--approx)]'
+                  }`}
+                >
+                  {data.exact ? t('Exact') : t('Est.')}
+                </span>
+              </p>
               {cached > 0 ? (
                 <span className="loom-ctx-cache">
                   {t('Prefix cache {n} tok ({pct}%)', { n: shortTokens(cached), pct: cachedPct })}
@@ -129,7 +141,7 @@ export function ContextPopover({
                     <div
                       key={`${item.name}-${index}`}
                       className="flex min-w-0 items-center justify-between gap-2 text-[11px]"
-                      title={`${item.name} · ${item.included_chars}/${item.total_chars} chars`}
+                      title={`${item.name} · ${item.included_chars}/${item.total_chars} chars · ${fmtInt(item.tokens)} / ${fmtInt(item.total_tokens)} tokens`}
                     >
                       <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">
                         {item.name}

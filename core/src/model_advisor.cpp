@@ -36,7 +36,42 @@ std::string join_args(const std::vector<std::string>& args) {
     return out;
 }
 
+std::uint32_t recommended_ctx_from_budget(std::uint64_t room_bytes, std::uint64_t kv_per_token,
+                                          std::uint32_t native_ctx) noexcept {
+    if (kv_per_token == 0U || room_bytes == 0U) return 0U;
+    const std::uint64_t fit = room_bytes / kv_per_token;
+    static constexpr std::uint32_t kLadder[] = {131072, 65536, 32768, 16384, 8192, 4096, 2048};
+    const std::uint64_t cap = std::min<std::uint64_t>(fit, native_ctx);
+    for (const std::uint32_t step : kLadder) {
+        if (cap >= step) return step;
+    }
+    return 0U;
+}
+
+bool has_capability(const AdvisorModelSpec& spec, std::string_view cap) {
+    for (const auto& item : spec.capabilities) {
+        if (item == cap) return true;
+    }
+    if (cap == "reasoning" && (spec.id.find("r1") != std::string::npos ||
+                               spec.family.find("qwen3") != std::string::npos)) {
+        return true;
+    }
+    if (cap == "coding" && spec.id.find("coder") != std::string::npos) return true;
+    if (cap == "thinking" && spec.id.find("qwen3") != std::string::npos) return true;
+    return false;
+}
+
 }  // namespace
+
+double default_bandwidth_efficiency(std::string_view backend,
+                                    std::string_view quant_family) noexcept {
+    const bool q4 = quant_family == "q4_k" || quant_family == "q4_0";
+    const bool q8 = quant_family == "q8_0";
+    if (backend == "cuda") return q4 ? 0.60 : (q8 ? 0.65 : 0.58);
+    if (backend == "metal") return q4 ? 0.55 : (q8 ? 0.60 : 0.52);
+    if (backend == "cpu") return q4 ? 0.52 : 0.48;
+    return q4 ? 0.58 : 0.55;
+}
 
 const char* advisor_mode_name(AdvisorMode mode) noexcept {
     switch (mode) {
@@ -115,6 +150,63 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
                 128, 32768, 23.0, 6.0, 46.7, 12.9, "sparse MoE, w1/w2/w3 layout");
         add_moe("mixtral-8x22b", "mixtral", "mistralai/Mixtral-8x22B-Instruct-v0.1", 56, 6144, 8,
                 128, 65536, 42.0, 8.5, 141.0, 39.0, "large sparse MoE");
+        auto set_caps = [&](const char* id, std::vector<std::string> caps, bool vision = false,
+                            const char* mmproj = "", double mmproj_gib = 0.0) {
+            for (auto& s : v) {
+                if (s.id != id) continue;
+                s.capabilities = std::move(caps);
+                s.vision = vision;
+                if (mmproj && *mmproj) s.mmproj_filename = mmproj;
+                s.mmproj_bytes = static_cast<std::uint64_t>(
+                    mmproj_gib * static_cast<double>(kGiB));
+            }
+        };
+        set_caps("qwen2.5-0.5b", {"general"});
+        set_caps("qwen2.5-1.5b", {"general"});
+        set_caps("qwen2.5-3b", {"general", "coding"});
+        set_caps("qwen2.5-7b", {"general", "coding"});
+        set_caps("qwen2.5-14b", {"general", "coding"});
+        set_caps("qwen2.5-32b", {"general", "coding"});
+        set_caps("qwen2.5-72b", {"general", "coding", "long_context"});
+        set_caps("qwen3-8b", {"general", "thinking", "reasoning", "coding", "long_context"});
+        set_caps("qwen3-30b-a3b", {"general", "thinking", "reasoning", "coding"});
+        set_caps("llama3.1-8b", {"general", "long_context"});
+        set_caps("llama3.3-70b", {"general", "thinking", "long_context"});
+        set_caps("mistral-7b", {"general"});
+        set_caps("mixtral-8x7b", {"general"});
+        set_caps("mixtral-8x22b", {"general", "thinking"});
+
+        // Current-generation dense / coder / reasoning / vision checkpoints covering
+        // 8 GB, 12 GB, 16 GB, 24 GB and 48 GB+ machines.
+        add("qwen3-4b", "qwen3", "Qwen/Qwen3-4B-GGUF", 36, 2560, 8, 128, 40960, 2.5, 4.0,
+            "compact Qwen3 thinking model for 8-12 GB targets");
+        add("qwen3-14b", "qwen3", "Qwen/Qwen3-14B-GGUF", 40, 5120, 8, 128, 40960, 9.3, 14.8,
+            "Qwen3 14B dense with thinking");
+        add("qwen3-32b", "qwen3", "Qwen/Qwen3-32B-GGUF", 64, 5120, 8, 128, 40960, 20.5, 32.8,
+            "Qwen3 32B flagship for 48 GB+");
+        add("qwen2.5-vl-7b", "qwen2.5-vl", "ggml-org/Qwen2.5-VL-7B-Instruct-GGUF", 28, 3584, 4,
+            128, 32768, 5.2, 7.6, "Qwen2.5-VL multimodal 7B");
+        add("qwen2.5-coder-7b", "qwen2.5-coder", "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF", 28, 3584,
+            4, 128, 32768, 4.4, 7.6, "coding specialist 7B");
+        add("qwen2.5-coder-14b", "qwen2.5-coder", "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF", 48, 5120,
+            8, 128, 32768, 8.4, 14.7, "coding specialist 14B");
+        add("deepseek-r1-distill-qwen-7b", "deepseek-r1", "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF",
+            28, 3584, 4, 128, 32768, 4.4, 7.6, "R1 distilled reasoning 7B");
+        add("deepseek-r1-distill-qwen-14b", "deepseek-r1",
+            "bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF", 48, 5120, 8, 128, 32768, 8.4, 14.7,
+            "R1 distilled reasoning 14B");
+        for (auto& s : v) {
+            if (s.quant_family.empty()) s.quant_family = "q4_k";
+        }
+        set_caps("qwen3-4b", {"general", "thinking", "reasoning", "coding", "long_context"});
+        set_caps("qwen3-14b", {"general", "thinking", "reasoning", "coding", "long_context"});
+        set_caps("qwen3-32b", {"general", "thinking", "reasoning", "coding", "long_context"});
+        set_caps("qwen2.5-vl-7b", {"general", "vision", "long_context"}, true,
+                 "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf", 1.2);
+        set_caps("qwen2.5-coder-7b", {"general", "coding", "coder", "long_context"});
+        set_caps("qwen2.5-coder-14b", {"general", "coding", "coder", "long_context"});
+        set_caps("deepseek-r1-distill-qwen-7b", {"general", "thinking", "reasoning"});
+        set_caps("deepseek-r1-distill-qwen-14b", {"general", "thinking", "reasoning"});
         return v;
     }();
     return catalog;
@@ -125,23 +217,30 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     c.model_id = spec.id;
     c.hf_repo = spec.hf_repo;
     c.note = spec.note;
+    c.capabilities = spec.capabilities;
+    c.needs_mmproj = spec.vision && !spec.mmproj_filename.empty();
+    c.mmproj_filename = c.needs_mmproj ? spec.mmproj_filename : std::string();
 
     const std::uint64_t kv_per_token = kv_bytes_per_token(spec);
     const std::uint64_t budget = hw.device_budget_bytes > 0 ? hw.device_budget_bytes : hw.ram_bytes;
     const double gpu_bw = hw.device_bw_gbps > 0.0 ? hw.device_bw_gbps : 20.0;
     const double cpu_bw = hw.cpu_bw_gbps > 0.0 ? hw.cpu_bw_gbps : 10.0;
     const double pcie_bw = hw.pcie_gbps > 0.0 ? hw.pcie_gbps : 6.0;
-    // Achievable share of the theoretical bandwidth ceiling (88-92% measured on
-    // the 3090, ~85% on M3). Using 100% produced 1960 tok/s for a 0.5B checkpoint,
-    // which is not a rate any real step loop reaches.
-    constexpr double kBandwidthEfficiency = 0.80;
+    // A calibrated machine uses its measured bandwidth efficiency; otherwise a
+    // conservative per-backend default replaces the old optimistic 0.80 ceiling.
+    const double eff = hw.calibrated && hw.empirical_bw_efficiency > 0.02
+                           ? std::min(1.0, std::max(0.05, hw.empirical_bw_efficiency))
+                           : default_bandwidth_efficiency(hw.backend, spec.quant_family);
+    c.calibrated = hw.calibrated && hw.empirical_bw_efficiency > 0.02;
+    c.effective_efficiency = eff;
 
     // Headroom for the runtime: tokenizer, activations, workspace.
-    const std::uint64_t runtime_overhead = 512ULL * kMiB;
+    const std::uint64_t runtime_overhead = 256ULL * kMiB;
+    const std::uint64_t weights_total = spec.weight_bytes_int4 + spec.mmproj_bytes;
     // Nothing may be staged through host RAM beyond 80% of physical memory: a
     // 42 GiB MoE cannot be "offloaded" onto a 24 GiB machine.
     const std::uint64_t usable_ram = (hw.ram_bytes / 10U) * 8U;
-    const bool weights_fit = spec.weight_bytes_int4 + runtime_overhead < budget;
+    const bool weights_fit = weights_total + runtime_overhead < budget;
     const bool active_fits = spec.active_weight_bytes_int4 + runtime_overhead < budget;
     const bool ram_feasible =
         usable_ram == 0U || spec.weight_bytes_int4 + runtime_overhead <= usable_ram;
@@ -153,20 +252,37 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     const double traffic_gb = static_cast<double>(decode_traffic) / 1.0e9;
 
     if (weights_fit) {
-        c.mode = AdvisorMode::FullResident;
-        c.resident_bytes = spec.weight_bytes_int4;
-        c.offloaded_bytes = 0;
-        // Decode is bandwidth bound: one pass over the per-token working set.
-        c.decode_tok_s = kBandwidthEfficiency * gpu_bw / std::max(traffic_gb, 1.0e-6);
-        c.prefill_tok_s = c.decode_tok_s * 8.0;
-        const std::uint64_t kv_budget = budget - spec.weight_bytes_int4 - runtime_overhead;
-        const std::uint64_t ctx = kv_per_token > 0 ? kv_budget / kv_per_token : 0;
-        c.safe_context =
-            static_cast<std::uint32_t>(std::min<std::uint64_t>(ctx, spec.native_context));
-        if (c.safe_context < spec.native_context && hw.nvme_hot_kv) {
+        const std::uint64_t kv_budget =
+            budget > weights_total + runtime_overhead ? budget - weights_total - runtime_overhead
+                                                      : 0;
+        const std::uint32_t rec_ctx =
+            recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
+        if (rec_ctx >= 2048U) {
+            c.mode = AdvisorMode::FullResident;
+            c.resident_bytes = weights_total;
+            c.offloaded_bytes = 0;
+            // Decode is bandwidth bound: one pass over the per-token working set.
+            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
+            c.prefill_tok_s = c.decode_tok_s * 8.0;
+            c.safe_context = rec_ctx;
+            c.kv_mode = "resident";
+        } else if (hw.nvme_hot_kv) {
             c.mode = AdvisorMode::TieredLongContext;
-            c.safe_context = spec.native_context;
-            c.note += "; long context via NVMe KV tier";
+            c.resident_bytes = weights_total;
+            c.offloaded_bytes = 0;
+            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
+            c.prefill_tok_s = c.decode_tok_s * 8.0;
+            c.safe_context = std::min<std::uint32_t>(spec.native_context, 32768U);
+            c.kv_mode = "tiered";
+            c.note += "; long context via tiered KV";
+        } else {
+            c.mode = AdvisorMode::TieredLongContext;
+            c.resident_bytes = weights_total;
+            c.offloaded_bytes = 0;
+            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
+            c.prefill_tok_s = c.decode_tok_s * 8.0;
+            c.safe_context = 2048U;
+            c.kv_mode = "tiered";
         }
     } else if (spec.moe && active_fits && ram_feasible) {
         c.mode = AdvisorMode::HeteroMoE;
@@ -183,7 +299,7 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
         const double hot_gb = traffic_gb * r_hot;
         const double cold_gb = traffic_gb * (1.0 - r_hot);
         const double cold_bw = std::max(cpu_bw, pcie_bw);
-        const double hot_ms = hot_gb / (kBandwidthEfficiency * gpu_bw) * 1000.0;
+        const double hot_ms = hot_gb / (eff * gpu_bw) * 1000.0;
         const double cold_ms = cold_gb / cold_bw * 1000.0;
         c.decode_tok_s = 1000.0 / std::max(hot_ms + cold_ms, 0.05);
         c.prefill_tok_s = c.decode_tok_s * 4.0;
@@ -193,33 +309,34 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             resident_capacity > spec.active_weight_bytes_int4
                 ? resident_capacity - spec.active_weight_bytes_int4
                 : 0;
-        const std::uint64_t ctx = kv_per_token > 0 ? kv_budget / kv_per_token : 0;
         c.safe_context =
-            static_cast<std::uint32_t>(std::min<std::uint64_t>(ctx, spec.native_context));
+            recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
+        c.kv_mode = "resident";
         c.note += "; hot experts in VRAM, cold experts streamed";
     } else if (ram_feasible && usable_ram > spec.weight_bytes_int4 + runtime_overhead) {
         c.mode = AdvisorMode::TieredLongContext;
-        c.resident_bytes = std::min(budget, spec.weight_bytes_int4);
-        c.offloaded_bytes = spec.weight_bytes_int4 - c.resident_bytes;
+        c.resident_bytes = std::min(budget, weights_total);
+        c.offloaded_bytes = weights_total - c.resident_bytes;
         // Host streaming reaches ~60% of the measured GEMV bandwidth in practice.
         const double stream_bw = cpu_bw * 0.6;
         const double resident =
-            static_cast<double>(c.resident_bytes) /
-            (kBandwidthEfficiency * gpu_bw * 1.0e9) * 1000.0;
-        const double streamed = static_cast<double>(c.offloaded_bytes) /
-                                (stream_bw * 1.0e9) * 1000.0;
+            static_cast<double>(c.resident_bytes) / (eff * gpu_bw * 1.0e9) * 1000.0;
+        const double streamed =
+            static_cast<double>(c.offloaded_bytes) / (stream_bw * 1.0e9) * 1000.0;
         c.decode_tok_s = 1000.0 / std::max(resident + streamed, 0.05);
         c.prefill_tok_s = c.decode_tok_s * 3.0;
         c.safe_context = 4096;
+        c.kv_mode = "tiered";
         c.note += "; weights stream from host RAM";
     } else {
         c.mode = AdvisorMode::NeedsCluster;
         c.resident_bytes = 0;
-        c.offloaded_bytes = spec.weight_bytes_int4;
+        c.offloaded_bytes = weights_total;
         c.decode_tok_s = 0.0;
         c.prefill_tok_s = 0.0;
         c.safe_context = 0;
-        c.note += spec.weight_bytes_int4 + runtime_overhead > usable_ram && usable_ram > 0
+        c.kv_mode = "cluster";
+        c.note += weights_total + runtime_overhead > usable_ram && usable_ram > 0
                       ? "; exceeds 80% host RAM, needs a pipeline cluster"
                       : "; needs a pipeline cluster";
     }
@@ -231,7 +348,7 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     c.launch_args.push_back(spec.hf_repo);
     if (c.mode == AdvisorMode::FullResident || c.mode == AdvisorMode::TieredLongContext) {
         c.launch_args.push_back("--vram-budget");
-        c.launch_args.push_back(fmt_budget(spec.weight_bytes_int4 + runtime_overhead));
+        c.launch_args.push_back(fmt_budget(weights_total + runtime_overhead));
     }
     c.launch_args.push_back("--max-seq-len");
     c.launch_args.push_back(std::to_string(c.safe_context > 0 ? c.safe_context : 2048));
@@ -303,6 +420,66 @@ AdvisorReport advise(const AdvisorHardware& hw) {
     report.most_capable = capable;
     report.longest_context = longest;
     report.has_recommendation = have_any;
+
+    // Five task-oriented scene picks. A candidate must fit (resident preferred), satisfy
+    // the scene's capability and leave a workable context window; among those we take the
+    // largest capable model so a 24 GB card never falls back to a toy 0.5B model.
+    struct SceneDef {
+        const char* name;
+        const char* cap;
+        std::uint32_t min_ctx;
+    };
+    static constexpr SceneDef kScenes[] = {
+        {"general", "general", 16384},
+        {"reasoning", "reasoning", 16384},
+        {"vision", "vision", 2048},
+        {"coding", "coding", 16384},
+        {"long_context", "long_context", 16384},
+    };
+    for (const auto& def : kScenes) {
+        AdvisorScenePick pick;
+        pick.scene = def.name;
+        std::size_t best_idx = 0;
+        bool found = false;
+        int best_tier = -1;
+        double best_score = -1.0;
+        for (std::size_t i = 0; i < report.all.size(); ++i) {
+            const auto& cand = report.all[i];
+            const auto& spec = catalog[i];
+            if (cand.mode != AdvisorMode::FullResident &&
+                cand.mode != AdvisorMode::TieredLongContext) {
+                continue;
+            }
+            if (!has_capability(spec, def.cap)) continue;
+            if (cand.safe_context < def.min_ctx) continue;
+            const int tier = cand.mode == AdvisorMode::FullResident ? 2 : 1;
+            double score = spec.total_params_b;
+            if (std::string_view(def.name) == "long_context") {
+                score = static_cast<double>(cand.safe_context) * 1000.0 + spec.total_params_b;
+            }
+            if (tier > best_tier || (tier == best_tier && score > best_score)) {
+                found = true;
+                best_tier = tier;
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        if (found) {
+            const auto& cand = report.all[best_idx];
+            const auto& spec = catalog[best_idx];
+            pick.available = true;
+            pick.model_id = cand.model_id;
+            pick.mode = advisor_mode_name(cand.mode);
+            pick.kv_mode = cand.kv_mode;
+            pick.recommended_ctx = cand.safe_context;
+            pick.decode_tok_s = cand.decode_tok_s;
+            pick.calibrated = cand.calibrated;
+            pick.needs_mmproj = cand.needs_mmproj;
+            pick.mmproj_filename = cand.mmproj_filename;
+            (void)spec;
+        }
+        report.scenes.push_back(std::move(pick));
+    }
     return report;
 }
 
@@ -455,7 +632,7 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
     std::string out;
     const char* nl = pretty ? "\n" : "";
     const char* pad = pretty ? "  " : "";
-    char buf[640];
+    char buf[1024];
     out += "{";
     out += nl;
     out += pad;
@@ -463,15 +640,26 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
     std::snprintf(buf, sizeof(buf),
                   "\"backend\":\"%s\",\"device\":\"%s\",\"budget_bytes\":%llu,"
                   "\"device_bw_gbps\":%.1f,\"cpu_bw_gbps\":%.1f,\"pcie_gbps\":%.1f,"
-                  "\"unified_memory\":%s,\"nvme_hot_kv\":%s",
+                  "\"unified_memory\":%s,\"nvme_hot_kv\":%s,\"calibrated\":%s,"
+                  "\"empirical_bw_efficiency\":%.4f",
                   escape_json_field(report.hardware.backend).c_str(),
                   escape_json_field(report.hardware.device_name).c_str(),
                   static_cast<unsigned long long>(report.hardware.device_budget_bytes),
                   report.hardware.device_bw_gbps, report.hardware.cpu_bw_gbps,
                   report.hardware.pcie_gbps, report.hardware.unified_memory ? "true" : "false",
-                  report.hardware.nvme_hot_kv ? "true" : "false");
+                  report.hardware.nvme_hot_kv ? "true" : "false",
+                  report.hardware.calibrated ? "true" : "false",
+                  report.hardware.empirical_bw_efficiency);
     out += buf;
     out += "},";
+    out += nl;
+    out += pad;
+    out += "\"calibration\":{";
+    std::snprintf(buf, sizeof(buf), "\"calibrated\":%s,\"efficiency\":%.4f}",
+                  report.hardware.calibrated ? "true" : "false",
+                  report.hardware.empirical_bw_efficiency);
+    out += buf;
+    out += ",";
     out += nl;
     out += pad;
     out += "\"models\":[";
@@ -483,14 +671,28 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
         out += pad;
         std::snprintf(buf, sizeof(buf),
                       "{\"id\":\"%s\",\"repo\":\"%s\",\"mode\":\"%s\",\"safe_context\":%u,"
+                      "\"recommended_ctx\":%u,\"kv_mode\":\"%s\","
                       "\"resident_bytes\":%llu,\"offloaded_bytes\":%llu,"
-                      "\"decode_tok_s\":%.2f,\"prefill_tok_s\":%.2f}",
+                      "\"decode_tok_s\":%.2f,\"prefill_tok_s\":%.2f,"
+                      "\"calibrated\":%s,\"effective_efficiency\":%.4f,"
+                      "\"vision\":%s,\"needs_mmproj\":%s,\"mmproj_filename\":\"%s\","
+                      "\"capabilities\":[",
                       escape_json_field(c.model_id).c_str(), escape_json_field(c.hf_repo).c_str(),
-                      advisor_mode_name(c.mode),
-                      c.safe_context, static_cast<unsigned long long>(c.resident_bytes),
+                      advisor_mode_name(c.mode), c.safe_context, c.safe_context,
+                      escape_json_field(c.kv_mode).c_str(),
+                      static_cast<unsigned long long>(c.resident_bytes),
                       static_cast<unsigned long long>(c.offloaded_bytes), c.decode_tok_s,
-                      c.prefill_tok_s);
+                      c.prefill_tok_s, c.calibrated ? "true" : "false", c.effective_efficiency,
+                      c.needs_mmproj ? "true" : "false", c.needs_mmproj ? "true" : "false",
+                      escape_json_field(c.mmproj_filename).c_str());
         out += buf;
+        for (std::size_t ci = 0; ci < c.capabilities.size(); ++ci) {
+            if (ci) out += ",";
+            out += "\"";
+            out += escape_json_field(c.capabilities[ci]);
+            out += "\"";
+        }
+        out += "]}";
     }
     out += nl;
     out += pad;
@@ -503,9 +705,9 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
         const std::string args = join_args(c.launch_args);
         std::snprintf(buf, sizeof(buf),
                       "\"%s\":{\"id\":\"%s\",\"mode\":\"%s\",\"safe_context\":%u,"
-                      "\"decode_tok_s\":%.2f,\"launch\":\"",
+                      "\"decode_tok_s\":%.2f,\"calibrated\":%s,\"launch\":\"",
                       key, escape_json_field(c.model_id).c_str(), advisor_mode_name(c.mode),
-                      c.safe_context, c.decode_tok_s);
+                      c.safe_context, c.decode_tok_s, c.calibrated ? "true" : "false");
         out += buf;
         out += escape_json_field(args);
         out += last ? "\"}" : "\"},";
@@ -513,7 +715,32 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
     pick("fastest", report.fastest, false);
     pick("most_capable", report.most_capable, false);
     pick("longest_context", report.longest_context, true);
-    out += "}";
+    out += "},";
+    out += nl;
+    out += pad;
+    out += "\"scenes\":[";
+    for (std::size_t i = 0; i < report.scenes.size(); ++i) {
+        const auto& s = report.scenes[i];
+        if (i) out += ",";
+        out += nl;
+        out += pad;
+        out += pad;
+        std::snprintf(buf, sizeof(buf),
+                      "{\"scene\":\"%s\",\"available\":%s,\"id\":\"%s\",\"model_id\":\"%s\","
+                      "\"mode\":\"%s\",\"kv_mode\":\"%s\",\"recommended_ctx\":%u,"
+                      "\"decode_tok_s\":%.2f,\"calibrated\":%s,"
+                      "\"needs_mmproj\":%s,\"mmproj_filename\":\"%s\"}",
+                      escape_json_field(s.scene).c_str(), s.available ? "true" : "false",
+                      escape_json_field(s.model_id).c_str(), escape_json_field(s.model_id).c_str(),
+                      escape_json_field(s.mode).c_str(), escape_json_field(s.kv_mode).c_str(),
+                      s.recommended_ctx, s.decode_tok_s, s.calibrated ? "true" : "false",
+                      s.needs_mmproj ? "true" : "false",
+                      escape_json_field(s.mmproj_filename).c_str());
+        out += buf;
+    }
+    out += nl;
+    out += pad;
+    out += "]";
     out += nl;
     out += "}";
     return out;

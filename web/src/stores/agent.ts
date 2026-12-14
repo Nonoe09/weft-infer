@@ -251,12 +251,21 @@ export async function regenerate(): Promise<void> {
 export async function abortTurn(): Promise<void> {
   const session = desktopStore.get().session
   if (!session) return
+  const current = agentStore.get().bySession[session.id]
+  if (!current?.running || current.status === 'aborting') return
+  // Lock the Stop button immediately so repeated clicks collapse into one request.
+  setFor(session.id, (state) => ({ ...state, status: 'aborting' }))
   try {
     await desktop.agent.abort(session.id)
-    setFor(session.id, (state) => ({ ...state, status: 'aborting' }))
+    setFor(session.id, (state) => (state.running ? { ...state, status: 'aborting' } : state))
   } catch (error) {
     setFor(session.id, (state) => ({ ...state, error: describe(error) }))
   }
+}
+
+/** Continue a reply that stopped because the model hit max_tokens. */
+export async function continueTurn(): Promise<void> {
+  await sendPrompt('请从中断处继续上一段回答，不要重复已输出的内容。 / Continue the previous answer from where it stopped without repeating.')
 }
 
 /** Delete flow: cancel the turn first, release its approvals, then drop the bucket. */

@@ -1,10 +1,21 @@
 // One persisted desktop transcript row, extracted from DesktopChat to stay in budget.
 import type { AgentMessage, ToolView, TurnState } from '../../api/desktop'
+import { Button } from '../../components/controls'
 import { Markdown } from '../../components/Markdown'
+import { useI18n } from '../../i18n'
+import { continueTurn } from '../../stores/agent'
 import { ToolTimeline } from '../agent/ToolTimeline'
 import { MessageAttachments } from './MediaArtifacts'
 import { AssistantActions } from './MessageActions'
 import { Reasoning } from './Reasoning'
+
+function hitLength(stats: string): boolean {
+  try {
+    return (JSON.parse(stats) as { finish_reason?: string }).finish_reason === 'length'
+  } catch {
+    return false
+  }
+}
 
 export function MessageRow({
   message,
@@ -23,6 +34,7 @@ export function MessageRow({
   onRegenerate: () => void
   onRevert: () => void
 }) {
+  const { t } = useI18n()
   if (message.role === 'user') {
     return (
       <div className="flex flex-col items-end gap-1.5">
@@ -44,6 +56,13 @@ export function MessageRow({
         </div>
       ) : null}
       {message.content ? <Markdown text={message.content} /> : null}
+      {hitLength(message.stats_json) ? (
+        <div>
+          <Button variant="secondary" data-testid="continue-generation" onClick={() => void continueTurn()}>
+            {t('Continue generation')}
+          </Button>
+        </div>
+      ) : null}
       <MessageAttachments items={message.attachments ?? []} />
       <AssistantActions
         markdown={message.content}

@@ -12,16 +12,7 @@ const KEEP_RECENT: usize = 6;
 const SUMMARY_BUDGET: usize = 6_000;
 
 pub fn estimate_tokens(text: &str) -> usize {
-    let mut ascii = 0usize;
-    let mut wide = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii += 1;
-        } else {
-            wide += 1;
-        }
-    }
-    (ascii / 4 + wide).max(1)
+    crate::token_cache::cached_or_estimate(text)
 }
 
 pub fn estimate_messages(messages: &[Message]) -> usize {

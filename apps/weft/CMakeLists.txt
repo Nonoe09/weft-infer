@@ -25,7 +25,9 @@ add_library(weft_cli STATIC
     serve/context_window.cpp
     serve/tool_choice.cpp
     serve/model_supervisor.cpp
+    serve/calibration.cpp
     serve/cluster_runtime.cpp
+    serve/api_tokenize.cpp
     serve/api_cluster.cpp
     serve/http_handler_cluster.cpp
     serve/http_handler.cpp

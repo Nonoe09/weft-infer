@@ -17,7 +17,8 @@ import { ThinkingControl } from './ThinkingControl'
 import { useSlashSkills } from './useSlashSkills'
 export function LoomDock() {
   const { session, workspace, activeSessionId } = useStore(desktopStore)
-  const { running } = useAgent()
+  const { running, status } = useAgent()
+  const stopping = status === 'aborting'
   const { t } = useI18n()
   const [text, setText] = useState('')
   const [dragging, setDragging] = useState(false)
@@ -94,7 +95,9 @@ export function LoomDock() {
   const placeholder = !ready
     ? t('Message, or drop images, PDFs and documents…')
     : running
-      ? t('Agent is working… (Stop to abort)')
+      ? stopping
+        ? t('Stopping…')
+        : t('Agent is working… (Stop to abort)')
       : t('Message, or drop images, PDFs and documents…')
   return (
     <div className="loom-dockwrap">
@@ -184,9 +187,15 @@ export function LoomDock() {
           <ContextRing sessionId={session?.id ?? ''} />
           <span className="flex-1" />
           {running ? (
-            <button type="button" className="loom-send stop" onClick={() => void abortTurn()} aria-label={t('Stop')}>
+            <button
+              type="button"
+              className="loom-send stop"
+              disabled={stopping}
+              onClick={() => void abortTurn()}
+              aria-label={stopping ? t('Stopping…') : t('Stop')}
+            >
               <Square size={12} strokeWidth={2.2} />
-              <span className="hidden sm:inline">{t('Stop')}</span>
+              <span className="hidden sm:inline">{stopping ? t('Stopping…') : t('Stop')}</span>
             </button>
           ) : (
             <button

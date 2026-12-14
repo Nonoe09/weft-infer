@@ -96,6 +96,7 @@ async fn context_inspect_reports_buckets_attachments_and_manual_compact() {
     assert_eq!(before.context_limit, 8192);
     assert_eq!(before.reserve_output_tokens, 2048);
     assert_eq!(before.auto_compact_threshold_pct, 75.0);
+    assert!(before.exact, "Weft profile with a loaded engine must report exact counts");
     assert!(before.system_tokens > 0);
     assert!(before.tools_tokens > 0);
     assert!(before.attachments_tokens > 0);
@@ -111,6 +112,7 @@ async fn context_inspect_reports_buckets_attachments_and_manual_compact() {
     assert!(pdf.truncated, "large PDF should be trimmed to fit the wire");
     assert!(pdf.included_chars < pdf.total_chars);
     assert!(pdf.tokens > 0);
+    assert!(pdf.total_tokens >= pdf.tokens, "full document token count is tracked");
     assert_eq!(before.compacted_count, 0);
 
     h.engine.push(text_script("SUMMARY_MARKER: earlier questions summarized."));

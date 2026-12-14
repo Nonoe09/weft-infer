@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -333,6 +334,8 @@ int main() {
         const auto r = http_post(port, "/v1/chat/completions", chat_body());
         expect(has(status_of(r), "503"), "empty start answers 503");
         expect(!has(body_of(r), "\"choices\""), "empty start has no completion");
+        const auto unresolved = http_post(port, "/v1/tokenize", R"({"text":"hi"})");
+        expect(has(status_of(unresolved), "503"), "tokenize without a model answers 503");
         const auto list = http_get(port, "/v1/models/local");
         expect(has(status_of(list), "200") && has(body_of(list), "\"data\":["),
                "local model list works before load");
@@ -422,6 +425,92 @@ int main() {
                "over-long prompt names context_length_exceeded");
         expect(has(body_of(too_long), "invalid_request_error"),
                "over-long prompt reports invalid_request_error");
+
+        (void)http_post(port, "/v1/models/unload", "{}");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+
+    // 3c. Exact /v1/tokenize counts, disconnect abort and calibrated advisor.
+    {
+        const auto load =
+            http_post(port, "/v1/models/load", R"({"model_dir":"m1","max_seq_len":256})");
+        expect(has(status_of(load), "202"), "load for tokenize answers 202");
+        expect(wait_ready(port), "tokenize model ready");
+
+        auto first_count = [](const std::string& body) -> std::uint64_t {
+            const std::size_t pos = body.find("\"counts\":[");
+            if (pos == std::string::npos) return 0;
+            return std::strtoull(body.c_str() + pos + 10, nullptr, 10);
+        };
+        const auto single = http_post(port, "/v1/tokenize", R"({"text":"hello world"})");
+        expect(has(status_of(single), "200"), "tokenize single text answers 200");
+        expect(has(body_of(single), "\"counts\":[") && has(body_of(single), "\"model\":"),
+               "tokenize response has counts and model");
+        const auto single_count = first_count(body_of(single));
+        expect(single_count > 0, "tokenize single text count positive");
+
+        const auto batch = http_post(
+            port, "/v1/tokenize",
+            "{\"texts\":[\"hello world\",\"你好世界 hello\"]}");
+        expect(has(status_of(batch), "200"), "tokenize batch answers 200");
+        expect(first_count(body_of(batch)) == single_count,
+               "tokenize batch keeps per-text exact counts");
+        expect(has(body_of(batch), "\"total\":"), "tokenize batch reports total");
+
+        const auto messages = http_post(
+            port, "/v1/tokenize",
+            R"({"messages":[{"role":"user","content":"hello world"}]})");
+        expect(has(status_of(messages), "200"), "tokenize messages answers 200");
+        expect(first_count(body_of(messages)) > 0, "tokenize messages counts prompt");
+        const auto invalid = http_post(port, "/v1/tokenize", R"({"foo":1})");
+        expect(has(status_of(invalid), "400"), "tokenize missing inputs answers 400");
+
+        // Disconnect the SSE client mid-generation and verify the slot is reclaimed.
+        {
+            const std::string body =
+                R"({"model":"m","messages":[{"role":"user","content":"write a long answer"}],"max_tokens":128,"stream":true})";
+            const std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                "Content-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body;
+            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(port);
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            expect(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0,
+                   "sse disconnect client connected");
+            std::size_t sent = 0;
+            while (sent < req.size()) {
+                const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+                if (n <= 0) break;
+                sent += static_cast<std::size_t>(n);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            ::close(fd);
+            bool released = false;
+            for (int i = 0; i < 100; ++i) {
+                bool slots_zero = true;
+                if (auto rt = supervisor.current()) {
+                    std::lock_guard<std::mutex> lk(rt->health().mu);
+                    const auto& sched = rt->health().sched;
+                    slots_zero = (sched.prefill_slots + sched.decode_slots) == 0U;
+                }
+                if (handler.active_count() == 0 && slots_zero) {
+                    released = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            expect(released, "client disconnect reclaims the scheduler slot promptly");
+            const auto next = http_post(port, "/v1/chat/completions", chat_body());
+            expect(has(status_of(next), "200"), "new request works after a disconnect");
+        }
+
+        const auto advisor = http_get(port, "/v1/models/advisor");
+        expect(has(status_of(advisor), "200"), "GET /v1/models/advisor answers 200");
+        expect(has(body_of(advisor), "\"scenes\":["), "advisor returns five scene picks");
+        expect(has(body_of(advisor), "\"calibration\":{"), "advisor exposes calibration block");
 
         (void)http_post(port, "/v1/models/unload", "{}");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));

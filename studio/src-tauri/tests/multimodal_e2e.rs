@@ -97,7 +97,7 @@ async fn a_text_only_backend_gets_a_readable_explanation() {
         tools: &[],
         temperature: 0.2,
         max_tokens: 256,
-        abort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cancel: weft_studio_lib::cancel::CancelSignal::new(),
         has_images: true,
         thinking_mode: "auto",
     };

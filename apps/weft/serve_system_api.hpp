@@ -82,6 +82,8 @@ struct SystemTelemetry {
 
     std::uint64_t scheduler_steps = 0;
     std::uint64_t decode_steps = 0;
+    std::uint32_t prefill_slots = 0;
+    std::uint32_t decode_slots = 0;
     double spec_mean_accepted = 0.0;
     double spec_acceptance = 0.0;
 

@@ -2,12 +2,12 @@
 // checkpoints (model summary with deterministic fallback), todos persistence and the
 // error notice shown when a turn fails before streaming starts.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
 use crate::agent::Agent;
+use crate::cancel::CancelSignal;
 use crate::context;
 use crate::db::{messages, profiles};
 use crate::llm::{self, ChatRequest};
@@ -76,7 +76,7 @@ impl Agent {
         profile: &Profile,
         model: &str,
         context_len: usize,
-        abort: &Arc<AtomicBool>,
+        cancel: &CancelSignal,
     ) -> Result<bool, String> {
         let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
         let split = context::compaction_split_budgeted(&live, context_len);
@@ -88,9 +88,9 @@ impl Agent {
             .filter(|m| m.role == "summary")
             .map(|m| m.content.as_str());
         let summary = self
-            .summarize_prefix(profile, model, &live[..split], previous, context_len, abort)
+            .summarize_prefix(profile, model, &live[..split], previous, context_len, cancel)
             .await;
-        if abort.load(Ordering::SeqCst) {
+        if cancel.is_cancelled() {
             return Ok(false);
         }
         let cutoff = live[split].seq.saturating_sub(1);
@@ -106,14 +106,14 @@ impl Agent {
         prefix: &[Message],
         previous: Option<&str>,
         context_len: usize,
-        abort: &Arc<AtomicBool>,
+        cancel: &CancelSignal,
     ) -> String {
         let mut deterministic = context::deterministic_summary(prefix);
         if let Some(prev) = previous {
             deterministic = format!("{prev}\n\n{deterministic}");
         }
         let deterministic = context::cap_summary(&deterministic);
-        if abort.load(Ordering::SeqCst) {
+        if cancel.is_cancelled() {
             return deterministic;
         }
         let transcript = render_transcript(prefix);
@@ -145,14 +145,21 @@ impl Agent {
             tools: &[],
             temperature: 0.1,
             max_tokens: summary_max,
-            abort: abort.clone(),
+            cancel: cancel.clone(),
             has_images: false,
             thinking_mode: "off",
         };
         // Strict isolation: internal compaction never emits deltas/reasoning to the UI
         // or into the active turn's message stream.
-        match llm::stream_chat(request, |_, _| {}).await {
+        match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return deterministic,
+            result = llm::stream_chat(request, |_, _| {}) => result,
+        } {
             Ok(outcome) => {
+                if cancel.is_cancelled() {
+                    return deterministic;
+                }
                 let content = outcome.content.trim();
                 let echoed = content.is_empty()
                     || content.len() > 20_000
@@ -168,6 +175,20 @@ impl Agent {
             }
             Err(_) => deterministic,
         }
+    }
+}
+
+pub(crate) fn empty_answer_reason(finish: &str, reasoning: &str) -> String {
+    if finish == "length" {
+        if !reasoning.trim().is_empty() {
+            "The model exhausted its output budget while thinking and produced no final answer. Increase max tokens, turn thinking off, or compact the context, then retry.".into()
+        } else {
+            "The model hit the output limit before producing an answer. Increase max tokens or compact the context, then retry.".into()
+        }
+    } else if !reasoning.trim().is_empty() {
+        "The model stopped after thinking without producing a final answer. Retry the turn.".into()
+    } else {
+        "The model returned an empty response. Retry the turn.".into()
     }
 }
 

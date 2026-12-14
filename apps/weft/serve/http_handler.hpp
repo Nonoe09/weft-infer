@@ -101,6 +101,7 @@ private:
     };
 
     void handle_inference(const udf::pal::HttpRequest& req, std::string_view path);
+    void handle_tokenize(const udf::pal::HttpRequest& req);
     [[nodiscard]] bool authorized(const udf::pal::HttpRequest& req) const;
     void handle_preflight(const udf::pal::HttpRequest& req);
     void submit(const udf::pal::HttpRequest& req, const std::shared_ptr<LoadedModelRuntime>& rt,

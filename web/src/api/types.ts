@@ -71,6 +71,9 @@ export interface RadixInfo {
 export interface SchedulerInfo {
   steps: number
   decode_steps: number
+  prefill_slots?: number
+  decode_slots?: number
+  active_slots?: number
   spec_mean_accepted: number
   spec_acceptance: number
 }
@@ -160,10 +163,31 @@ export interface AdvisorModel {
   repo: string
   mode: string
   safe_context: number
+  recommended_ctx?: number
+  kv_mode?: string
   resident_bytes: number
   offloaded_bytes: number
   decode_tok_s: number
   prefill_tok_s: number
+  calibrated?: boolean
+  capabilities?: string[]
+  vision?: boolean
+  needs_mmproj?: boolean
+  mmproj_filename?: string
+}
+
+export interface AdvisorScene {
+  scene: string
+  available: boolean
+  id?: string
+  model_id?: string
+  mode?: string
+  kv_mode?: string
+  recommended_ctx?: number
+  decode_tok_s?: number
+  calibrated?: boolean
+  needs_mmproj?: boolean
+  mmproj_filename?: string
 }
 
 export interface AdvisorPick {
@@ -177,6 +201,7 @@ export interface AdvisorPick {
 export interface AdvisorReport {
   hardware: AdvisorHardware
   models: AdvisorModel[]
+  scenes?: AdvisorScene[]
   picks: {
     fastest: AdvisorPick
     most_capable: AdvisorPick

@@ -101,7 +101,7 @@ impl Approvals {
                 decided = &mut rx => {
                     return decided.unwrap_or(Decision::Rejected);
                 }
-                _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
                     if abort.load(Ordering::SeqCst) || started.elapsed() > APPROVAL_TIMEOUT {
                         self.cancel(&request.id);
                         return Decision::Rejected;

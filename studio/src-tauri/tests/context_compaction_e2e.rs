@@ -157,7 +157,7 @@ async fn qwen3_thinking_auto_compaction_keeps_turn_and_window_intact() {
 async fn reasoning_only_reply_is_an_explicit_error_not_an_empty_bubble() {
     let _net = net_slot().await;
     let mut h = Harness::new(PermissionMode::Ask, &[("README.md", "x\n")], 8192).await;
-    let mut script = Script { frames: Vec::new(), hang: false };
+    let mut script = Script { frames: Vec::new(), hang: false, hang_headers: false };
     script.frames.push(
         json!({"choices":[{"delta":{"reasoning_content":"long thinking"},"finish_reason":null}]})
             .to_string(),

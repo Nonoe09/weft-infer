@@ -199,6 +199,7 @@ fn user_message(
                 total_chars: 0,
                 included_chars: 0,
                 truncated: false,
+                injected_text: String::new(),
             });
         }
     }
@@ -239,6 +240,7 @@ fn user_message(
             total_chars: total,
             included_chars: included,
             truncated: cut,
+            injected_text: shown.clone(),
         });
     }
     if images.is_empty() {

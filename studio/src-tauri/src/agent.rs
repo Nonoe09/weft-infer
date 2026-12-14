@@ -2,7 +2,6 @@
 // The loop owns context budgeting; tool execution lives in `agent_tools.rs`, prompt and
 // policy helpers in `agent_policy.rs`.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -110,6 +109,14 @@ impl Agent {
         let mut session = sessions::get(&self.db, session_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("session {session_id} not found"))?;
+        // Start the turn guard and arm cancellation before any async setup so an
+        // immediate Stop click cannot be lost while the turn is still starting.
+        let Some(_turn_guard) = self.runtime.start_turn(session_id) else {
+            return Err("a turn is already running for this session".into());
+        };
+        let cancel = self.runtime.begin_signal(session_id);
+        let abort = cancel.flag();
+        self.emit(json!({ "type": "turn_start", "session_id": session_id, "turn_id": turn_id }));
         let (slash_skill, clean_prompt) = crate::skills::parse_slash(prompt);
         let prompt = clean_prompt.as_str();
         if prompt.trim().is_empty() {
@@ -125,8 +132,14 @@ impl Agent {
             session.model = if !preferred.is_empty() {
                 preferred
             } else {
-                let (ids, _) = llm::models(&profile.base_url, &profile.api_key).await?;
-                ids.first().cloned().unwrap_or_default()
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Ok(TurnReport { status: "cancelled", steps: 0, compressed: false, error: String::new() });
+                    }
+                    res = llm::models(&profile.base_url, &profile.api_key) => res?.0,
+                }
+                .first().cloned().unwrap_or_default()
             };
             if session.model.is_empty() {
                 return Err("the profile exposes no model; load one first".into());
@@ -149,12 +162,6 @@ impl Agent {
             )
         };
 
-        let Some(_turn_guard) = self.runtime.start_turn(session_id) else {
-            return Err("a turn is already running for this session".into());
-        };
-        let abort = self.runtime.begin(session_id);
-        self.emit(json!({ "type": "turn_start", "session_id": session_id, "turn_id": turn_id }));
-
         messages::insert_with(
             &self.db,
             session_id,
@@ -169,7 +176,11 @@ impl Agent {
         )
         .map_err(|e| e.to_string())?;
 
-        let context_len = self.context_window(&profile, &session.model).await;
+        let context_len = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(TurnReport { status: "cancelled", steps: 0, compressed: false, error: String::new() }),
+            len = self.context_window(&profile, &session.model) => len,
+        };
         let todos = Arc::new(Mutex::new(self.runtime.todos(session_id)));
         let ctx = workspace.map(|workspace| ToolCtx {
             workspace,
@@ -180,16 +191,19 @@ impl Agent {
             db: self.db.clone(),
             abort: abort.clone(),
         });
-        let prep = crate::turn_prep::build_turn_prep(
-            self,
-            &session,
-            &profile,
-            context_len,
-            ctx.as_ref(),
-            slash_skill.as_deref(),
-            skill_names,
-        )
-        .await?;
+        let prep = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(TurnReport { status: "cancelled", steps: 0, compressed: false, error: String::new() }),
+            prep = crate::turn_prep::build_turn_prep(
+                self,
+                &session,
+                &profile,
+                context_len,
+                ctx.as_ref(),
+                slash_skill.as_deref(),
+                skill_names,
+            ) => prep?,
+        };
         for notice in &prep.notices {
             self.emit(json!({ "type": "notice", "session_id": session_id, "text": notice }));
         }
@@ -197,16 +211,22 @@ impl Agent {
         let steps_limit = max_steps(&session.params_json);
         let settings = tuning(&session.params_json);
         let temperature = settings.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
-        let configured_max = settings.max_tokens.unwrap_or(4096).clamp(64, 32_768);
         let mut compressed = false;
         let mut steps = 0usize;
         let loaders = crate::turn_prep::loaders(self, &session.workspace_root);
 
         while steps < steps_limit {
-            if abort.load(Ordering::SeqCst) {
-                return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
+            if cancel.is_cancelled() {
+                return Ok(TurnReport { status: "cancelled", steps, compressed, error: String::new() });
             }
             let live = messages::live(&self.db, session_id).map_err(|e| e.to_string())?;
+            if profile.kind == crate::models::ProfileKind::Weft {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(TurnReport { status: "cancelled", steps, compressed, error: String::new() }),
+                    _ = crate::llm_tokenize::prefetch_context(&profile, &prep, &live) => {}
+                }
+            }
             let raw = crate::context_wire::raw_wire(
                 &live,
                 &prep.system,
@@ -219,10 +239,10 @@ impl Agent {
             );
             if context::needs_compaction(raw.buckets.total_tokens, context_len) {
                 let changed = self
-                    .compact(session_id, &profile, &session.model, context_len, &abort)
+                    .compact(session_id, &profile, &session.model, context_len, &cancel)
                     .await?;
-                if abort.load(Ordering::SeqCst) {
-                    return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
+                if cancel.is_cancelled() {
+                    return Ok(TurnReport { status: "cancelled", steps, compressed, error: String::new() });
                 }
                 if changed {
                     compressed = true;
@@ -240,8 +260,12 @@ impl Agent {
                 &*loaders.load_doc,
                 context_len,
             );
-            let remaining = context_len.saturating_sub(fitted.buckets.total_tokens);
-            let max_tokens = configured_max.min(remaining.max(64) as u32);
+            let remaining = context_len.saturating_sub(fitted.buckets.total_tokens).saturating_sub(1);
+            let budget_cap = remaining.max(64).min(32_768) as u32;
+            let max_tokens = match settings.max_tokens {
+                Some(value) => value.clamp(64, 32_768).min(budget_cap),
+                None => budget_cap,
+            };
             let has_images = context::has_images(&live);
             let mut on_delta = |kind: &str, text: &str| {
                 self.emit(json!({
@@ -257,20 +281,42 @@ impl Agent {
                 tools: &prep.tool_schemas,
                 temperature,
                 max_tokens,
-                abort: abort.clone(),
+                cancel: cancel.clone(),
                 has_images,
                 thinking_mode: &session.thinking_mode,
             };
             let mut outcome = match llm::stream_chat(request, &mut on_delta).await {
                 Ok(outcome) => outcome,
-                Err(e) if abort.load(Ordering::SeqCst) || e == "aborted" => {
-                    return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
+                Err(e) if cancel.is_cancelled() || e == "aborted" => {
+                    return Ok(TurnReport { status: "cancelled", steps, compressed, error: String::new() });
                 }
                 Err(e) => {
                     self.persist_stop_notice(session_id, turn_id, &e);
                     return Ok(TurnReport { status: "error", steps, compressed, error: e });
                 }
             };
+            if cancel.is_cancelled() {
+                // Persist the visible fragment before emitting turn_end(cancelled).
+                if !outcome.content.trim().is_empty() || !outcome.reasoning.trim().is_empty() {
+                    let stats = json!({
+                        "finish_reason": "cancelled",
+                        "step": steps + 1,
+                        "estimated_tokens": fitted.buckets.total_tokens,
+                    });
+                    let _ = messages::insert(
+                        &self.db,
+                        session_id,
+                        turn_id,
+                        "assistant",
+                        &outcome.content,
+                        &outcome.reasoning,
+                        &[],
+                        "",
+                        &stats.to_string(),
+                    );
+                }
+                return Ok(TurnReport { status: "cancelled", steps: steps + 1, compressed, error: String::new() });
+            }
             steps += 1;
             // Templates that leak the textual tool protocol still get their calls executed.
             if outcome.tool_calls.is_empty() {
@@ -282,9 +328,17 @@ impl Agent {
             }
             // Never persist a reasoning-only empty bubble as a successful turn.
             if outcome.tool_calls.is_empty() && outcome.content.trim().is_empty() {
-                let reason = empty_answer_reason(&outcome.finish_reason, &outcome.reasoning);
+                let reason = crate::agent_turn::empty_answer_reason(&outcome.finish_reason, &outcome.reasoning);
                 self.persist_stop_notice(session_id, turn_id, &reason);
                 return Ok(TurnReport { status: "error", steps, compressed, error: reason });
+            }
+            if outcome.finish_reason == "length" && outcome.tool_calls.is_empty() {
+                let notice = "\n\n---\n⚠️ 输出达到上限而截断 / Output truncated at max_tokens (length). 点击「继续生成」或发送「继续」以续写。";
+                outcome.content.push_str(notice);
+                self.emit(json!({
+                    "type": "delta", "session_id": session_id, "turn_id": turn_id,
+                    "kind": "content", "text": notice,
+                }));
             }
             let stats = json!({
                 "finish_reason": outcome.finish_reason,
@@ -312,35 +366,24 @@ impl Agent {
                 return Ok(TurnReport { status: "done", steps, compressed, error: String::new() });
             }
             for call in outcome.tool_calls {
-                if abort.load(Ordering::SeqCst) {
-                    return Ok(TurnReport { status: "aborted", steps, compressed, error: String::new() });
+                if cancel.is_cancelled() {
+                    return Ok(TurnReport { status: "cancelled", steps, compressed, error: String::new() });
                 }
-                self.execute_call(
-                    ctx.as_ref(),
-                    &call,
-                    session.permission_mode,
-                    session_id,
-                    turn_id,
-                    &abort,
-                )
-                .await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(TurnReport { status: "cancelled", steps, compressed, error: String::new() }),
+                    _ = self.execute_call(
+                        ctx.as_ref(),
+                        &call,
+                        session.permission_mode,
+                        session_id,
+                        turn_id,
+                        &abort,
+                    ) => {}
+                }
                 self.sync_todos(session_id, &todos);
             }
         }
         Ok(TurnReport { status: "max_steps", steps, compressed, error: String::new() })
-    }
-}
-
-fn empty_answer_reason(finish: &str, reasoning: &str) -> String {
-    if finish == "length" {
-        if !reasoning.trim().is_empty() {
-            "The model exhausted its output budget while thinking and produced no final answer. Increase max tokens, turn thinking off, or compact the context, then retry.".into()
-        } else {
-            "The model hit the output limit before producing an answer. Increase max tokens or compact the context, then retry.".into()
-        }
-    } else if !reasoning.trim().is_empty() {
-        "The model stopped after thinking without producing a final answer. Retry the turn.".into()
-    } else {
-        "The model returned an empty response. Retry the turn.".into()
     }
 }

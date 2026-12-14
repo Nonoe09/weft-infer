@@ -2,6 +2,8 @@
 #include <mutex>
 
 #include "serve/http_handler.hpp"
+
+#include "serve/calibration.hpp"
 #include "udf/backends/compute_backend.hpp"
 #include "weft_commands.hpp"
 
@@ -26,6 +28,16 @@ udf::core::AdvisorHardware advisor_hardware_for(const ModelSupervisor& superviso
     if (hw.device_bw_gbps <= 0.0) {
         hw.device_bw_gbps =
             resolve_baseline_bw_gbps(supervisor.options().profile_path, hw.backend);
+    }
+    std::string quant = "q4_k";
+    if (auto rt = supervisor.current()) {
+        const std::string name = rt->model_id().empty() ? rt->model_dir() : rt->model_id();
+        quant = quant_family_from_model_name(name);
+    }
+    const auto calibration = HardwareCalibration::instance().lookup(hw.backend, quant);
+    if (calibration.calibrated && calibration.efficiency > 0.0) {
+        hw.calibrated = true;
+        hw.empirical_bw_efficiency = calibration.efficiency;
     }
     return hw;
 }
@@ -84,6 +96,8 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.radix_evictions = h.sched.radix.evictions;
         t.scheduler_steps = h.sched.total_steps;
         t.decode_steps = h.sched.total_decode_steps;
+        t.prefill_slots = h.sched.prefill_slots;
+        t.decode_slots = h.sched.decode_slots;
         t.spec_mean_accepted = h.sched.mean_accepted;
         t.spec_acceptance = h.sched.acceptance;
         t.waiting_interactive = h.sched.waiting_interactive;

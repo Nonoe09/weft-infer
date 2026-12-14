@@ -402,12 +402,12 @@ public:
                 } else if (ev.filter == EVFILT_READ) {
                     handle_read(static_cast<SocketHandle>(fd), handler);
                 } else if (ev.filter == EVFILT_WRITE) {
-                    handle_write(static_cast<SocketHandle>(fd));
+                    handle_write(static_cast<SocketHandle>(fd), handler);
                 }
             }
             handler->on_reactor_tick();
             reap_idle(handler);
-            flush_outgoing_queue();
+            flush_outgoing_queue(handler);
         }
 #elif defined(__linux__)
         std::vector<epoll_event> events(128);
@@ -433,13 +433,13 @@ public:
                         handle_read(static_cast<SocketHandle>(fd), handler);
                     }
                     if (ev.events & EPOLLOUT) {
-                        handle_write(static_cast<SocketHandle>(fd));
+                        handle_write(static_cast<SocketHandle>(fd), handler);
                     }
                 }
             }
             handler->on_reactor_tick();
             reap_idle(handler);
-            flush_outgoing_queue();
+            flush_outgoing_queue(handler);
         }
 #else
         std::vector<WSAPOLLFD> pfds;
@@ -464,13 +464,13 @@ public:
                         handle_read(fd, handler);
                     }
                     if (pfds[i].revents & POLLWRNORM) {
-                        handle_write(fd);
+                        handle_write(fd, handler);
                     }
                 }
             }
             handler->on_reactor_tick();
             reap_idle(handler);
-            flush_outgoing_queue();
+            flush_outgoing_queue(handler);
         }
 #endif
         return core::Status::Ok();
@@ -647,7 +647,7 @@ private:
                     it->second.write_buf.append(status);
                     it->second.close_after_flush = true;
                     it->second.read_buf.clear();
-                    handle_write(fd);
+                    handle_write(fd, handler);
                 }
                 break;
             }
@@ -663,7 +663,7 @@ private:
         }
     }
 
-    void handle_write(SocketHandle fd) {
+    void handle_write(SocketHandle fd, IHttpServerHandler* handler) {
         auto fid = fd_to_conn_.find(fd);
         if (fid == fd_to_conn_.end()) {
             return;
@@ -688,7 +688,7 @@ private:
                 c.write_sent += static_cast<std::size_t>(n);
             } else {
                 if (!is_would_block(last_net_error())) {
-                    close_conn(cid, nullptr, false);
+                    close_conn(cid, handler, true);
                     return;
                 }
                 break;
@@ -699,14 +699,14 @@ private:
             c.write_sent = 0;
             update_write_interest(fd, false);
             if (c.close_after_flush) {
-                close_conn(cid, nullptr, false);
+                close_conn(cid, handler, true);
             }
         } else {
             update_write_interest(fd, true);
         }
     }
 
-    void flush_outgoing_queue() {
+    void flush_outgoing_queue(IHttpServerHandler* handler) {
         std::deque<OutgoingChunk> batch;
         {
             std::lock_guard<std::mutex> lk(tx_mu_);
@@ -729,7 +729,7 @@ private:
             if (chunk.close_after_flush) {
                 it->second.close_after_flush = true;
             }
-            handle_write(it->second.fd);
+            handle_write(it->second.fd, handler);
         }
     }
 

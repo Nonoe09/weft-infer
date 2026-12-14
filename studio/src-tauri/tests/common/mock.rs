@@ -21,6 +21,12 @@ pub enum Auto {
 pub struct Script {
     pub frames: Vec<String>,
     pub hang: bool,
+    /// Never send response headers or a first byte (simulates a stuck prefill/network).
+    pub hang_headers: bool,
+}
+
+pub fn hang_headers_script() -> Script {
+    Script { hang_headers: true, ..Default::default() }
 }
 
 pub fn text_script(text: &str) -> Script {
@@ -30,6 +36,7 @@ pub fn text_script(text: &str) -> Script {
             json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}).to_string(),
         ],
         hang: false,
+        hang_headers: false,
     }
 }
 
@@ -42,6 +49,7 @@ pub fn reasoning_script(reasoning: &str, text: &str) -> Script {
             json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}).to_string(),
         ],
         hang: false,
+        hang_headers: false,
     }
 }
 
@@ -58,6 +66,7 @@ pub fn reasoning_tool_script(reasoning: &str, call_id: &str, name: &str, args: V
             json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}).to_string(),
         ],
         hang: false,
+        hang_headers: false,
     }
 }
 
@@ -72,6 +81,7 @@ pub fn tool_script(call_id: &str, name: &str, args: Value) -> Script {
             json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}).to_string(),
         ],
         hang: false,
+        hang_headers: false,
     }
 }
 
@@ -80,6 +90,7 @@ pub fn hang_script(text: &str) -> Script {
         frames: vec![json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]})
             .to_string()],
         hang: true,
+        hang_headers: false,
     }
 }
 
@@ -200,6 +211,29 @@ async fn serve(
         .await;
         return;
     }
+    if path.starts_with("/v1/tokenize") {
+        let value: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+        let count = |text: &str| -> usize { text.chars().count() };
+        let counts: Vec<usize> = if let Some(items) = value.get("texts").and_then(Value::as_array) {
+            items
+                .iter()
+                .map(|v| count(v.as_str().unwrap_or("")))
+                .collect()
+        } else if let Some(text) = value.get("text").and_then(Value::as_str) {
+            vec![count(text)]
+        } else if value.get("messages").is_some() {
+            vec![count(&value["messages"].to_string())]
+        } else {
+            Vec::new()
+        };
+        let total: usize = counts.iter().sum();
+        respond_json(
+            &mut socket,
+            json!({"counts": counts, "total": total, "model": "mock-7b"}),
+        )
+        .await;
+        return;
+    }
     if !path.starts_with("/v1/chat/completions") {
         respond_json(&mut socket, json!({"error": {"message": "not found"}})).await;
         return;
@@ -208,6 +242,10 @@ async fn serve(
         requests.lock().unwrap().push(value);
     }
     let script = queue.lock().unwrap().pop_front().unwrap_or_else(|| text_script("done"));
+    if script.hang_headers {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        return;
+    }
     let _ = socket
         .write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",

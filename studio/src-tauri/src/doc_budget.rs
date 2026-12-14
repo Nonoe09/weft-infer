@@ -14,6 +14,9 @@ pub struct DocInclusion {
     pub total_chars: usize,
     pub included_chars: usize,
     pub truncated: bool,
+    /// Exact text injected into the wire for this document (empty for images).
+    #[serde(skip)]
+    pub injected_text: String,
 }
 
 fn is_key_section(line: &str) -> bool {

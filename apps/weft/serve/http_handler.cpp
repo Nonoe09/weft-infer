@@ -5,6 +5,7 @@
 #include <ctime>
 #include <vector>
 
+#include "serve/calibration.hpp"
 #include "udf/core/vision.hpp"
 
 namespace weft {
@@ -165,11 +166,17 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
         return;
     }
 
-    if (req.method == "GET" && path == "/v1/system/recommend") {
+    if (req.method == "GET" &&
+        (path == "/v1/system/recommend" || path == "/v1/models/advisor")) {
         const auto hw = advisor_hardware_for(supervisor_);
         const auto report = udf::core::advise(hw);
         send_json(req.conn_id, 200, "OK", udf::core::advisor_report_to_json(report, false),
                   req.keep_alive);
+        return;
+    }
+
+    if (req.method == "POST" && path == "/v1/tokenize") {
+        handle_tokenize(req);
         return;
     }
 
@@ -638,7 +645,18 @@ void WeftServeHandler::record_perf(const ActiveRequest& ar) {
         tps = static_cast<double>(ar.emitted) * 1000.0 / decode_ms;
         if (ar.rt) {
             std::lock_guard<std::mutex> lk(ar.rt->health().mu);
-            bw = tps * (ar.rt->health().active_step_mb / 1024.0);
+            const auto& h = ar.rt->health();
+            bw = tps * (h.active_step_mb / 1024.0);
+            if (ar.emitted >= 16U && tps > 0.0 && h.device_bw_gbps > 0.0 &&
+                h.active_step_mb > 0.0) {
+                const double traffic_gb = h.active_step_mb / 1024.0;
+                const double theoretical = h.device_bw_gbps / traffic_gb;
+                if (theoretical > 0.0) {
+                    HardwareCalibration::instance().record(
+                        h.backend, quant_family_from_model_name(ar.rt->model_id()),
+                        tps / theoretical);
+                }
+            }
         }
     }
     supervisor_.record_request(ttft, tps, bw);

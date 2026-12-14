@@ -496,6 +496,7 @@ bool run_forward(const std::filesystem::path& dir, const char* label) {
 // ---------------------------------------------------------------------------
 void test_advisor() {
     using namespace udf::core;
+    constexpr std::uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
     AdvisorHardware laptop;  // ~24 GiB unified, 67 GB/s, no PCIe
     laptop.device_budget_bytes = 19ULL * 1024 * 1024 * 1024;
     laptop.ram_bytes = 24ULL * 1024 * 1024 * 1024;
@@ -623,6 +624,101 @@ void test_advisor() {
     expect(from_json.device_budget_bytes == from_struct.device_budget_bytes,
            "advisor: json budget matches the struct path");
     expect(close_to(from_json.device_bw_gbps, 66.9, 1e-6), "advisor: json bandwidth");
+
+    // Checkpoint 6D: conservative defaults, measured calibration and 5 scene picks.
+    const double cuda_q4 = default_bandwidth_efficiency("cuda", "q4_k");
+    expect(cuda_q4 >= 0.55 && cuda_q4 <= 0.65,
+           "advisor: CUDA Q4_K default efficiency is conservative (0.55-0.65)");
+    expect(default_bandwidth_efficiency("metal", "q4_k") < 1.0,
+           "advisor: metal default efficiency never claims 100%");
+    {
+        AdvisorHardware h;
+        h.device_budget_bytes = 22ULL * 1024 * 1024 * 1024;
+        h.ram_bytes = 64ULL * 1024 * 1024 * 1024;
+        h.device_bw_gbps = 900.0;
+        h.cpu_bw_gbps = 40.0;
+        h.pcie_gbps = 25.0;
+        h.backend = "cuda";
+        h.nvme_hot_kv = true;
+        const auto uncalibrated = advise_model(advisor_model_catalog()[7], h);
+        expect(!uncalibrated.calibrated, "advisor: uncalibrated until a sample exists");
+        h.calibrated = true;
+        h.empirical_bw_efficiency = 0.30;
+        const auto calibrated = advise_model(advisor_model_catalog()[7], h);
+        expect(calibrated.calibrated, "advisor: calibrated flag propagates");
+        expect(calibrated.decode_tok_s < uncalibrated.decode_tok_s,
+               "advisor: measured efficiency scales the predicted tok/s");
+    }
+    {
+        struct Tier {
+            double vram_gib;
+            double min_general_params;
+        };
+        const Tier tiers[] = {{8.0, 7.0}, {16.0, 14.0}, {24.0, 14.0}, {48.0, 32.0}};
+        for (const auto& tier : tiers) {
+            AdvisorHardware h;
+            h.device_budget_bytes = static_cast<std::uint64_t>(tier.vram_gib * 0.92 *
+                                                               static_cast<double>(GiB));
+            h.ram_bytes = 128ULL * 1024 * 1024 * 1024;
+            h.device_bw_gbps = 900.0;
+            h.cpu_bw_gbps = 40.0;
+            h.pcie_gbps = 25.0;
+            h.backend = "cuda";
+            h.nvme_hot_kv = true;
+            const auto report = advise(h);
+            expect(report.scenes.size() == 5, "advisor: five scene picks present");
+            for (const auto& scene : report.scenes) {
+                expect(scene.available, "advisor: every scene has a local pick");
+                expect(scene.recommended_ctx >= 2048U, "advisor: safe recommended ctx");
+                expect(!scene.model_id.empty(), "advisor: scene names a model");
+            }
+            const auto find_scene = [&](const char* name) -> const AdvisorScenePick& {
+                for (const auto& s : report.scenes) {
+                    if (s.scene == name) return s;
+                }
+                return report.scenes.at(0);
+            };
+            const auto& general = find_scene("general");
+            expect(general.model_id != "qwen2.5-0.5b" &&
+                       general.model_id != "qwen2.5-1.5b",
+                   "advisor: 24GB+ general scene never picks a toy checkpoint");
+            if (tier.vram_gib >= 8.0) {
+                expect(general.decode_tok_s > 0.0, "advisor: scene speed positive");
+            }
+        }
+        AdvisorHardware h24;
+        h24.device_budget_bytes = static_cast<std::uint64_t>(24.0 * 0.92 * static_cast<double>(GiB));
+        h24.ram_bytes = 128ULL * 1024 * 1024 * 1024;
+        h24.device_bw_gbps = 900.0;
+        h24.cpu_bw_gbps = 40.0;
+        h24.pcie_gbps = 25.0;
+        h24.backend = "cuda";
+        h24.nvme_hot_kv = true;
+        const auto r24 = advise(h24);
+        for (const auto& scene : r24.scenes) {
+            const auto& spec = [&]() -> const AdvisorModelSpec& {
+                for (const auto& s : advisor_model_catalog()) {
+                    if (s.id == scene.model_id) return s;
+                }
+                return advisor_model_catalog().at(0);
+            }();
+            const std::uint64_t used = spec.weight_bytes_int4 + spec.mmproj_bytes +
+                                       2ULL * 2ULL * static_cast<std::uint64_t>(spec.layers) *
+                                           spec.kv_heads * spec.head_dim * scene.recommended_ctx;
+            expect(used <= h24.device_budget_bytes,
+                   "advisor: 24GB scene pick fits the VRAM budget");
+        }
+        const auto& general24 = [&]() -> const AdvisorScenePick& {
+            for (const auto& s : r24.scenes) {
+                if (s.scene == "general") return s;
+            }
+            return r24.scenes.at(0);
+        }();
+        expect(general24.model_id != "qwen2.5-0.5b",
+               "advisor: 24GB 3090 general pick is not 0.5B");
+        expect(general24.recommended_ctx >= 16384U,
+               "advisor: 24GB general pick gets a workable context");
+    }
 }
 
 }  // namespace

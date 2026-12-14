@@ -127,7 +127,11 @@ export function DesktopChat() {
               {agent.content ? <Markdown text={agent.content} streaming={agent.running} /> : null}
               {agent.running && !agent.content ? (
                 <p className="text-[12px] text-[var(--text-tertiary)]">
-                  {agent.tools.length > 0 ? t('Working…') : t('Thinking…')}
+                  {agent.status === 'aborting'
+                    ? t('Stopping…')
+                    : agent.tools.length > 0
+                      ? t('Working…')
+                      : t('Thinking…')}
                 </p>
               ) : null}
             </div>

@@ -1,17 +1,19 @@
-// Hardware advice: for each catalog entry, decide whether the current target can run it and
-// which parameters make that work — full context, tiered KV, or cross-node pipeline parallel.
+// Hardware advice: for each catalog entry, decide whether the current target can run it,
+// the safest recommended context window, calibrated decode speed, and the five task-scene
+// picks that replace the old fastest/strongest heuristics.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::CatalogEntry;
 
-/// Fraction of the budget we are willing to spend on weights + KV; the rest is left for the
-/// compute graph, activations and the driver.
+/// Fraction of the budget we are willing to spend on weights + KV.
 const HEADROOM: f64 = 0.92;
-/// Tier-0 pinning must stay useful: below one block there is nothing to pin.
+/// Runtime/activation headroom reserved before KV is sized.
+const RUNTIME_OVERHEAD_GB: f64 = 0.25;
 const MIN_TIER0_BLOCKS: u32 = 32;
 const KV_BLOCK_TOKENS: f64 = 16.0;
+const CTX_LADDER: [u32; 7] = [131_072, 65_536, 32_768, 16_384, 8_192, 4_096, 2_048];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hardware {
@@ -22,6 +24,14 @@ pub struct Hardware {
     pub ram_gb: f32,
     pub nodes: u32,
     pub unified: bool,
+    #[serde(default)]
+    pub bw_gbps: f32,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub calibrated: bool,
+    #[serde(default)]
+    pub efficiency: f32,
 }
 
 impl Hardware {
@@ -50,26 +60,70 @@ pub struct Advice {
     /// recommended | tiered_kv | multi_node_pp | insufficient
     pub fit: String,
     pub max_seq_len: u32,
+    pub recommended_ctx: u32,
+    pub kv_mode: String,
     pub tiered_kv: bool,
     pub tier0_blocks: u32,
     pub pp_splits: Vec<u32>,
     pub temperature: f32,
     pub top_p: f32,
     pub headroom_gb: f32,
+    pub memory_gb: f32,
     pub note: String,
+    pub capabilities: Vec<String>,
+    pub tok_per_s: f32,
+    pub calibrated: bool,
+    pub needs_mmproj: bool,
+    pub mmproj_filename: String,
 }
+
+pub use crate::advisor_scenes::{select_scenes, SceneAdvice};
 
 fn kv_gb(entry: &CatalogEntry, ctx: u32) -> f64 {
     entry.kv_bytes_per_token as f64 * ctx as f64 / 1e9
 }
 
-fn fit_rank(fit: &str) -> u8 {
-    match fit {
-        "recommended" => 0,
-        "tiered_kv" => 1,
-        "multi_node_pp" => 2,
-        _ => 3,
+fn weights_gb(entry: &CatalogEntry) -> f64 {
+    entry.size_gb as f64
+        + if entry.vision { entry.mmproj_size_gb.max(0.0) as f64 } else { 0.0 }
+}
+
+pub fn quant_family(quant: &str) -> String {
+    let low = quant.to_lowercase();
+    if low.contains("q4_k") || low.contains("q4k") {
+        "q4_k".into()
+    } else if low.contains("q8_0") || low.contains("q80") {
+        "q8_0".into()
+    } else if low.contains("q6_k") {
+        "q6_k".into()
+    } else if low.contains("q5_k") {
+        "q5_k".into()
+    } else {
+        "other".into()
     }
+}
+
+/// Conservative default bandwidth efficiency; never the 100% theoretical ceiling.
+pub fn default_efficiency(backend: &str, quant_family: &str) -> f64 {
+    let q4 = quant_family == "q4_k";
+    match backend {
+        "cuda" => if q4 { 0.60 } else { 0.62 },
+        "metal" => if q4 { 0.55 } else { 0.58 },
+        "cpu" => 0.50,
+        _ => 0.55,
+    }
+}
+
+fn ladder_ctx(room_gb: f64, entry: &CatalogEntry) -> Option<u32> {
+    if entry.kv_bytes_per_token == 0 || room_gb <= 0.0 {
+        return None;
+    }
+    let max_tokens = (room_gb * 1e9 / entry.kv_bytes_per_token as f64).floor() as u32;
+    let cap = max_tokens.min(entry.recommended_ctx);
+    CTX_LADDER
+        .iter()
+        .copied()
+        .find(|step| *step <= cap && *step >= entry.min_ctx)
 }
 
 fn sampling(entry: &CatalogEntry) -> (f32, f32) {
@@ -81,8 +135,17 @@ fn sampling(entry: &CatalogEntry) -> (f32, f32) {
     }
 }
 
-fn advice(entry: &CatalogEntry, downloaded: bool, fit: &str) -> Advice {
+fn base_advice(entry: &CatalogEntry, hw: &Hardware, downloaded: bool, fit: &str) -> Advice {
     let (temperature, top_p) = sampling(entry);
+    let quant_family = quant_family(&entry.quant);
+    let calibrated = hw.calibrated && hw.efficiency > 0.02;
+    let efficiency = if calibrated {
+        hw.efficiency as f64
+    } else {
+        default_efficiency(&hw.backend, &quant_family)
+    };
+    let bw = if hw.bw_gbps > 0.0 { hw.bw_gbps as f64 } else { 60.0 };
+    let tok_per_s = (efficiency * bw / entry.size_gb.max(0.1) as f64) as f32;
     Advice {
         id: entry.id.clone(),
         name: entry.name.clone(),
@@ -97,72 +160,96 @@ fn advice(entry: &CatalogEntry, downloaded: bool, fit: &str) -> Advice {
         downloaded,
         fit: fit.to_string(),
         max_seq_len: entry.recommended_ctx,
+        recommended_ctx: entry.recommended_ctx,
+        kv_mode: "resident".into(),
         tiered_kv: false,
         tier0_blocks: 0,
         pp_splits: Vec::new(),
         temperature,
         top_p,
         headroom_gb: 0.0,
+        memory_gb: 0.0,
         note: String::new(),
+        capabilities: entry.capabilities.clone(),
+        tok_per_s,
+        calibrated,
+        needs_mmproj: entry.vision && !entry.mmproj_filename.trim().is_empty(),
+        mmproj_filename: entry.mmproj_filename.clone(),
     }
 }
 
-/// Decide one model against one hardware target. Pure function: every input is explicit, so
-/// the four hardware profiles in the tests exercise the real logic.
+/// Decide one model against one hardware target. Pure function.
 pub fn advise(hw: &Hardware, entry: &CatalogEntry, downloaded: bool) -> Advice {
     let per_node = hw.budget_per_node();
-    let weights = entry.size_gb as f64;
+    let weights = weights_gb(entry);
     if per_node <= 0.0 {
-        let mut out = advice(entry, downloaded, "insufficient");
+        let mut out = base_advice(entry, hw, downloaded, "insufficient");
+        out.kv_mode = "cluster".into();
+        out.max_seq_len = 0;
+        out.recommended_ctx = 0;
         out.note = "hardware unknown: pick a profile or configure a models directory".into();
         return out;
     }
 
-    let full = weights + kv_gb(entry, entry.recommended_ctx);
-    if full <= per_node {
-        let mut out = advice(entry, downloaded, "recommended");
-        out.headroom_gb = (per_node - full) as f32;
-        return out;
+    let room = per_node - weights - RUNTIME_OVERHEAD_GB;
+    if room >= 0.0 {
+        if let Some(ctx) = ladder_ctx(room, entry) {
+            let mut out = base_advice(entry, hw, downloaded, "recommended");
+            out.max_seq_len = ctx;
+            out.recommended_ctx = ctx;
+            out.headroom_gb = (room - kv_gb(entry, ctx)).max(0.0) as f32;
+            out.memory_gb = (weights + kv_gb(entry, ctx)) as f32;
+            return out;
+        }
     }
 
-    // Tiered KV pins a prefix in VRAM and spills the rest: roughly half the KV stays local.
-    let tiered = weights + kv_gb(entry, entry.recommended_ctx) / 2.0;
-    if tiered <= per_node {
-        let spare = per_node - weights;
-        let pinned_tokens = (spare / entry.kv_bytes_per_token as f64 * 1e9).max(0.0);
-        let blocks = ((pinned_tokens / KV_BLOCK_TOKENS) as u32).max(MIN_TIER0_BLOCKS);
-        let mut out = advice(entry, downloaded, "tiered_kv");
-        out.tiered_kv = true;
-        out.tier0_blocks = blocks.min(4_096);
-        out.headroom_gb = (per_node - tiered) as f32;
-        out.note = format!(
-            "full {} ctx needs tiered KV: {} of {} blocks pinned in VRAM",
-            entry.recommended_ctx,
-            out.tier0_blocks,
-            entry.recommended_ctx / KV_BLOCK_TOKENS as u32
-        );
-        return out;
+    // Tiered KV keeps roughly half the KV window pinned in VRAM and spills the rest.
+    // Multi-node targets skip reduced-context tiering so a cluster split can still win.
+    if room >= 0.0 && (hw.nodes <= 1 || room * 2.0 >= kv_gb(entry, entry.recommended_ctx)) {
+        let half_room = room;
+        let ctx = if half_room * 2.0 >= kv_gb(entry, entry.recommended_ctx) {
+            Some(entry.recommended_ctx)
+        } else if half_room * 2.0 >= kv_gb(entry, entry.min_ctx) {
+            Some(entry.min_ctx)
+        } else {
+            None
+        };
+        if let Some(ctx) = ctx {
+            let spare = half_room;
+            let pinned_tokens =
+                (spare / entry.kv_bytes_per_token as f64 * 1e9).max(0.0);
+            let blocks = ((pinned_tokens / KV_BLOCK_TOKENS) as u32).max(MIN_TIER0_BLOCKS);
+            let mut out = base_advice(entry, hw, downloaded, "tiered_kv");
+            out.tiered_kv = true;
+            out.kv_mode = "tiered".into();
+            out.max_seq_len = ctx;
+            out.recommended_ctx = ctx;
+            out.tier0_blocks = blocks.min(4_096);
+            out.headroom_gb = (half_room - kv_gb(entry, ctx) / 2.0).max(0.0) as f32;
+            out.memory_gb = (weights + kv_gb(entry, ctx) / 2.0) as f32;
+            out.note = format!(
+                "full {} ctx needs tiered KV: {} of {} blocks pinned in VRAM",
+                ctx,
+                out.tier0_blocks,
+                ctx / KV_BLOCK_TOKENS as u32
+            );
+            return out;
+        }
     }
 
-    let short = weights + kv_gb(entry, entry.min_ctx);
-    if short <= per_node {
-        let mut out = advice(entry, downloaded, "recommended");
-        out.max_seq_len = entry.min_ctx;
-        out.headroom_gb = (per_node - short) as f32;
-        out.note = format!("context reduced to the {} token minimum to fit VRAM", entry.min_ctx);
-        return out;
-    }
-
-    // Cross-node pipeline parallel: each node holds a slice of the layers.
     if hw.nodes > 1 {
         let total = hw.budget_total();
-        let need = short.min(full);
+        let need = weights + RUNTIME_OVERHEAD_GB + kv_gb(entry, entry.min_ctx);
         if need <= total {
             let per_node_layers = (100 / hw.nodes.max(1)).max(1);
-            let mut out = advice(entry, downloaded, "multi_node_pp");
+            let mut out = base_advice(entry, hw, downloaded, "multi_node_pp");
+            out.kv_mode = "cluster".into();
+            let full = weights + RUNTIME_OVERHEAD_GB + kv_gb(entry, entry.recommended_ctx);
             out.max_seq_len = if full <= total { entry.recommended_ctx } else { entry.min_ctx };
+            out.recommended_ctx = out.max_seq_len;
             out.pp_splits = vec![per_node_layers; hw.nodes as usize];
-            out.headroom_gb = (total - need) as f32;
+            out.headroom_gb = (total - need).max(0.0) as f32;
+            out.memory_gb = (weights + kv_gb(entry, out.max_seq_len)) as f32;
             out.note = format!(
                 "needs {} nodes: pipeline parallel with {} layers per stage",
                 hw.nodes, per_node_layers
@@ -171,13 +258,25 @@ pub fn advise(hw: &Hardware, entry: &CatalogEntry, downloaded: bool) -> Advice {
         }
     }
 
-    let mut out = advice(entry, downloaded, "insufficient");
+    let mut out = base_advice(entry, hw, downloaded, "insufficient");
+    out.kv_mode = "cluster".into();
+    out.max_seq_len = 0;
+    out.recommended_ctx = 0;
     out.note = format!(
         "needs {:.1} GB but this target offers {:.1} GB usable",
         weights + kv_gb(entry, entry.min_ctx),
         per_node
     );
     out
+}
+
+fn fit_rank(fit: &str) -> u8 {
+    match fit {
+        "recommended" => 0,
+        "tiered_kv" => 1,
+        "multi_node_pp" => 2,
+        _ => 3,
+    }
 }
 
 /// Every entry, best fit first and bigger models before smaller ones inside a tier.
@@ -192,32 +291,26 @@ pub fn rank(hw: &Hardware, entries: &[CatalogEntry], downloaded: impl Fn(&str) -
     list
 }
 
-/// Hardware of the machine running the studio. macOS reports unified memory, so a slice of
-/// RAM is the GPU budget; Windows has no portable query here, and says so instead of lying.
+/// Hardware of the machine running the studio.
 pub fn local_hardware() -> Hardware {
     let ram_gb = detect_ram_gb();
     let unified = cfg!(target_os = "macos");
-    // Metal's recommended working set is ~70% of RAM on Apple silicon.
     let vram = if unified { ram_gb * 0.7 } else { 0.0 };
     Hardware {
         scope: "local_machine".into(),
         label: format!("{} · {:.0} GB RAM", platform_label(), ram_gb),
-        vram_gb: vram as f32,
-        total_vram_gb: vram as f32,
-        ram_gb: ram_gb as f32,
-        nodes: 1,
-        unified,
+        vram_gb: vram as f32, total_vram_gb: vram as f32,
+        ram_gb: ram_gb as f32, nodes: 1, unified,
+        bw_gbps: if unified { 60.0 } else { 0.0 },
+        backend: if unified { "metal".into() } else { "cpu".into() },
+        calibrated: false, efficiency: 0.0,
     }
 }
 
 fn platform_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "This Mac"
-    } else if cfg!(target_os = "windows") {
-        "This PC"
-    } else {
-        "This machine"
-    }
+    if cfg!(target_os = "macos") { "This Mac" }
+    else if cfg!(target_os = "windows") { "This PC" }
+    else { "This machine" }
 }
 
 fn detect_ram_gb() -> f64 {
@@ -236,7 +329,9 @@ fn detect_ram_gb() -> f64 {
         if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
             for line in text.lines() {
                 if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+                    if let Some(kb) =
+                        rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok())
+                    {
                         return kb / 1e6;
                     }
                 }
@@ -247,8 +342,7 @@ fn detect_ram_gb() -> f64 {
     0.0
 }
 
-/// Hardware for the active Weft profile, read from the telemetry/cluster payloads the studio
-/// already polls. A cluster contributes its live peers to the node count.
+/// Hardware for the active Weft profile, read from telemetry and cluster payloads.
 pub fn profile_hardware(label: &str, telemetry: &Value, peers: usize) -> Hardware {
     let budget_mb = telemetry
         .pointer("/memory/vram_budget_mb")
@@ -260,114 +354,43 @@ pub fn profile_hardware(label: &str, telemetry: &Value, peers: usize) -> Hardwar
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         / 1e9;
+    let bw_gbps = telemetry
+        .pointer("/device/bw_gbps")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let backend = telemetry
+        .pointer("/device/kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let nodes = (peers as u32 + 1).max(1);
     let per_node = budget_mb / 1024.0;
     Hardware {
-        scope: "active_profile".into(),
-        label: label.to_string(),
-        vram_gb: per_node as f32,
-        total_vram_gb: (per_node * nodes as f64) as f32,
-        ram_gb: ram_gb as f32,
-        nodes,
-        unified: false,
+        scope: "active_profile".into(), label: label.to_string(),
+        vram_gb: per_node as f32, total_vram_gb: (per_node * nodes as f64) as f32,
+        ram_gb: ram_gb as f32, nodes, unified: false,
+        bw_gbps: bw_gbps as f32, backend, calibrated: false, efficiency: 0.0,
+    }
+}
+
+/// Apply calibration fields fetched from the engine's `/v1/models/advisor`.
+pub fn apply_calibration(hw: &mut Hardware, advisor: &Value) {
+    if let Some(bw) = advisor.pointer("/hardware/device_bw_gbps").and_then(Value::as_f64) {
+        if bw > 0.0 {
+            hw.bw_gbps = bw as f32;
+        }
+    }
+    if let Some(backend) = advisor.pointer("/hardware/backend").and_then(Value::as_str) {
+        if !backend.is_empty() {
+            hw.backend = backend.to_string();
+        }
+    }
+    if let Some(cal) = advisor.get("calibration") {
+        hw.calibrated = cal.get("calibrated").and_then(Value::as_bool).unwrap_or(false);
+        hw.efficiency = cal.get("efficiency").and_then(Value::as_f64).unwrap_or(0.0) as f32;
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catalog::builtin;
-
-    fn hw(vram: f64, nodes: u32, unified: bool, ram: f64) -> Hardware {
-        Hardware {
-            scope: "test".into(),
-            label: "test".into(),
-            vram_gb: vram as f32,
-            total_vram_gb: (vram * nodes as f64) as f32,
-            ram_gb: ram as f32,
-            nodes,
-            unified,
-        }
-    }
-
-    fn entry(id: &str) -> CatalogEntry {
-        builtin().into_iter().find(|m| m.id == id).expect(id)
-    }
-
-    #[test]
-    fn eight_gigabytes_recommends_the_7b_and_refuses_the_14b() {
-        let h = hw(8.0, 1, false, 16.0);
-        let small = advise(&h, &entry("qwen2.5-7b-instruct-q4_k_m"), true);
-        assert_eq!(small.fit, "recommended");
-        assert_eq!(small.max_seq_len, 32768);
-        assert!(!small.tiered_kv);
-
-        let big = advise(&h, &entry("qwen2.5-14b-instruct-q4_k_m"), false);
-        assert_eq!(big.fit, "insufficient", "{}", big.note);
-    }
-
-    #[test]
-    fn twenty_four_gigabytes_runs_14b_and_reduces_the_32b() {
-        let h = hw(24.0, 1, false, 64.0);
-        assert_eq!(advise(&h, &entry("qwen2.5-14b-instruct-q4_k_m"), true).fit, "recommended");
-        let big = advise(&h, &entry("qwen2.5-32b-instruct-q4_k_m"), false);
-        assert_ne!(big.fit, "recommended", "32B cannot fit fully in 24 GB");
-        assert!(big.tiered_kv || big.fit == "insufficient", "{}", big.fit);
-    }
-
-    #[test]
-    fn two_nodes_pipeline_the_32b() {
-        let h = hw(24.0, 2, false, 128.0);
-        let adv = advise(&h, &entry("qwen2.5-32b-instruct-q4_k_m"), false);
-        assert_eq!(adv.fit, "multi_node_pp");
-        assert_eq!(adv.pp_splits.len(), 2);
-        assert_eq!(adv.max_seq_len, 32768);
-    }
-
-    #[test]
-    fn a_sixty_four_gigabyte_mac_uses_unified_memory_but_still_refuses_70b() {
-        let h = hw(44.8, 1, true, 64.0);
-        assert_eq!(advise(&h, &entry("qwen2.5-32b-instruct-q4_k_m"), false).fit, "recommended");
-        assert_eq!(advise(&h, &entry("llama-3.3-70b-instruct-q4_k_m"), false).fit, "insufficient");
-    }
-
-    #[test]
-    fn tiering_kicks_in_when_full_context_does_not_fit_but_half_does() {
-        // 28 GB: full 32K KV (28.6 GB) does not fit, half of it (24.3 GB) does.
-        let h = hw(28.0, 1, false, 32.0);
-        let adv = advise(&h, &entry("qwen2.5-32b-instruct-q4_k_m"), false);
-        assert_eq!(adv.fit, "tiered_kv", "{}", adv.note);
-        assert!(adv.tiered_kv && adv.tier0_blocks >= 32);
-        assert!(adv.tier0_blocks <= 4_096);
-    }
-
-    #[test]
-    fn coding_models_get_a_cooler_sampling() {
-        let chat = entry("qwen2.5-7b-instruct-q4_k_m");
-        let code = entry("qwen2.5-coder-7b-instruct-q4_k_m");
-        let h = hw(24.0, 1, false, 64.0);
-        assert!(advise(&h, &code, false).temperature <= 0.3);
-        assert!(advise(&h, &code, false).temperature <= advise(&h, &chat, false).temperature);
-    }
-
-    #[test]
-    fn ranking_puts_runnable_models_first() {
-        let h = hw(8.0, 1, false, 16.0);
-        let list = rank(&h, &builtin(), |_| false);
-        assert_eq!(list[0].fit, "recommended");
-        let first_bad = list.iter().position(|a| a.fit == "insufficient").unwrap_or(list.len());
-        assert!(list[..first_bad].iter().all(|a| a.fit != "insufficient"));
-        assert_eq!(list.last().map(|a| a.fit.as_str()), Some("insufficient"));
-    }
-
-    #[test]
-    fn profile_hardware_reads_the_telemetry_payload() {
-        let telemetry = serde_json::json!({
-            "memory": { "vram_budget_mb": 24576, "vram_used_mb": 8000, "usable_ram_bytes": 68_000_000_000u64 }
-        });
-        let h = profile_hardware("RTX 3090", &telemetry, 1);
-        assert!((h.vram_gb - 24.0).abs() < 0.01, "{}", h.vram_gb);
-        assert_eq!(h.nodes, 2);
-        assert!((h.total_vram_gb - 48.0).abs() < 0.01);
-    }
-}
+#[path = "advisor_tests.rs"]
+mod tests;

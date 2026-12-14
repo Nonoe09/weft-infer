@@ -133,9 +133,45 @@ async fn abort_stops_the_turn_cleanly() {
     h.engine.push(hang_script("working on it"));
 
     let events = h.run_and_abort("do a long task", Duration::from_millis(500)).await;
-    assert_eq!(Harness::status(&events), "aborted");
+    assert_eq!(Harness::status(&events), "cancelled");
     assert_eq!(Harness::count_type(&events, "turn_end", "agent:event"), 1);
     assert!(Harness::tools(&events).is_empty());
+    // The visible fragment already streamed must be persisted on cancel.
+    let rows = messages::list(&h.db, &h.session_id).unwrap();
+    assert!(rows.iter().any(|m| m.role == "assistant" && m.content.contains("working on it")));
+}
+
+#[tokio::test]
+async fn length_truncation_appends_a_visible_bilingual_notice() {
+    let mut h = Harness::chat("mock-7b").await;
+    let script = common::Script {
+        frames: vec![json!({"choices": [{"delta": {"content": "partial answer"}, "finish_reason": "length"}]}).to_string()],
+        hang: false,
+        hang_headers: false,
+    };
+    h.engine.push(script);
+    let events = h.run("write a very long answer", Auto::Approve).await;
+    assert_eq!(Harness::status(&events), "done");
+    let rows = messages::list(&h.db, &h.session_id).unwrap();
+    let reply = rows.iter().rev().find(|m| m.role == "assistant").unwrap();
+    assert!(reply.content.contains("partial answer"));
+    assert!(reply.content.contains("Output truncated at max_tokens"));
+    assert!(reply.content.contains("继续生成"));
+    assert!(reply.stats_json.contains("\"finish_reason\":\"length\""));
+}
+
+#[tokio::test]
+async fn cancel_interrupts_a_hung_prefill_within_500ms_and_next_turn_works() {
+    let mut h = Harness::new(PermissionMode::Ask, &[("README.md", "x\n")], 8192).await;
+    h.engine.push(common::hang_headers_script());
+    h.engine.push(text_script("pong"));
+    let started = std::time::Instant::now();
+    let events = h.run_and_abort("slow prefill", Duration::from_millis(120)).await;
+    let elapsed = started.elapsed();
+    assert_eq!(Harness::status(&events), "cancelled");
+    assert!(elapsed < Duration::from_millis(500), "cancel took {elapsed:?}");
+    let next = h.run("next question", Auto::Approve).await;
+    assert_eq!(Harness::status(&next), "done");
 }
 
 #[tokio::test]

@@ -262,6 +262,12 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     out += ',';
     append_u64(out, "decode_steps", t.decode_steps);
     out += ',';
+    append_u64(out, "prefill_slots", t.prefill_slots);
+    out += ',';
+    append_u64(out, "decode_slots", t.decode_slots);
+    out += ',';
+    append_u64(out, "active_slots", t.prefill_slots + t.decode_slots);
+    out += ',';
     append_num(out, "spec_mean_accepted", t.spec_mean_accepted, 3);
     out += ',';
     append_num(out, "spec_acceptance", t.spec_acceptance, 4);

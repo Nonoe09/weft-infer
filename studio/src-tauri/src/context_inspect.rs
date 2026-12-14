@@ -1,9 +1,6 @@
 // Context inspector: real wire-based token accounting (calibrated against the last
 // engine-reported prompt/cache usage) plus safe manual compaction.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-
 use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, State};
@@ -22,6 +19,7 @@ pub struct ContextAttachment {
     pub kind: String,
     pub mime: String,
     pub tokens: usize,
+    pub total_tokens: usize,
     pub total_chars: usize,
     pub included_chars: usize,
     pub truncated: bool,
@@ -44,6 +42,8 @@ pub struct ContextInspect {
     pub history_tokens: usize,
     pub attachments: Vec<ContextAttachment>,
     pub calibrated: bool,
+    /// True when the counts came from the engine's real GGUF tokenizer.
+    pub exact: bool,
     pub last_prompt_tokens: u32,
     pub model: String,
 }
@@ -106,6 +106,62 @@ fn scaled(n: usize, ratio: Option<f64>) -> usize {
     }
 }
 
+fn exact_bucket_texts(
+    prep: &crate::turn_prep::TurnPrep,
+    fitted: &context_wire::FittedWire,
+    live: &[crate::models::Message],
+    load_doc: &dyn Fn(&crate::attachments::Attachment) -> Option<String>,
+) -> (Vec<String>, usize, usize) {
+    let parts: Vec<&str> = [prep.system.as_str(), prep.explicit_skills.as_str(), prep.tail_context.as_str()]
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect();
+    let system_text = parts.join("\n\n");
+    let tools_text = if prep.tool_schemas.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&prep.tool_schemas).unwrap_or_default()
+    };
+    let mut full_docs: Vec<String> = Vec::new();
+    for message in live {
+        for attachment in &message.attachments {
+            if attachment.is_document() {
+                full_docs.push(load_doc(attachment).unwrap_or_default());
+            }
+        }
+    }
+    let mut texts = vec![system_text, tools_text];
+    let mut full_idx = 0usize;
+    for doc in &fitted.docs {
+        texts.push(doc.injected_text.clone());
+        if doc.kind == "document" {
+            texts.push(full_docs.get(full_idx).cloned().unwrap_or_default());
+            full_idx += 1;
+        } else {
+            texts.push(String::new());
+        }
+    }
+    let mut history = String::new();
+    for message in live {
+        history.push_str(&message.role);
+        history.push(':');
+        history.push_str(&message.content);
+        history.push('\n');
+        if !message.reasoning_content.trim().is_empty() {
+            history.push_str(&message.reasoning_content);
+            history.push('\n');
+        }
+        for call in &message.tool_calls {
+            history.push_str(&call.name);
+            history.push('(');
+            history.push_str(&call.arguments);
+            history.push_str(")\n");
+        }
+    }
+    texts.push(history);
+    (texts, 2usize, fitted.docs.len())
+}
+
 pub async fn inspect_with_agent(
     agent: &Agent,
     session: &Session,
@@ -137,14 +193,12 @@ pub async fn inspect_with_agent(
     );
     let stats = usage_stats(&agent.db, &session.id);
     let ratio = stats.calibration;
-    let system_tokens = scaled(fitted.buckets.system_tokens, ratio);
-    let tools_tokens = scaled(fitted.buckets.tools_tokens, ratio);
-    let attachments_tokens = scaled(fitted.buckets.attachments_tokens, ratio);
-    let history_tokens = scaled(fitted.buckets.history_tokens, ratio);
-    let total_tokens = system_tokens + tools_tokens + attachments_tokens + history_tokens;
-    let context_limit = context_len.max(1);
-    let used_pct = ((total_tokens as f64 * 1000.0 / context_limit as f64).round()) / 10.0;
-    let attachments = fitted
+    let mut exact = false;
+    let mut system_tokens = scaled(fitted.buckets.system_tokens, ratio);
+    let mut tools_tokens = scaled(fitted.buckets.tools_tokens, ratio);
+    let mut attachments_tokens = scaled(fitted.buckets.attachments_tokens, ratio);
+    let mut history_tokens = scaled(fitted.buckets.history_tokens, ratio);
+    let mut attachments: Vec<ContextAttachment> = fitted
         .docs
         .iter()
         .map(|doc| ContextAttachment {
@@ -152,11 +206,55 @@ pub async fn inspect_with_agent(
             kind: doc.kind.clone(),
             mime: doc.mime.clone(),
             tokens: scaled(doc.tokens, ratio),
+            total_tokens: scaled(doc.tokens, ratio),
             total_chars: doc.total_chars,
             included_chars: doc.included_chars,
             truncated: doc.truncated,
         })
         .collect();
+    if profile.kind == crate::models::ProfileKind::Weft {
+        let (texts, docs_start, doc_count) =
+            exact_bucket_texts(&prep, &fitted, &live, &*loaders.load_doc);
+        if let Ok(counts) =
+            crate::llm_tokenize::tokenize_texts(&profile.base_url, &profile.api_key, &texts).await
+        {
+            if counts.len() == texts.len() {
+                let mut index = docs_start;
+                let mut rows = Vec::with_capacity(doc_count);
+                let mut total_att = 0usize;
+                for doc in &fitted.docs {
+                    let injected = counts.get(index).copied().unwrap_or(0);
+                    let full = counts.get(index + 1).copied().unwrap_or(injected);
+                    index += 2;
+                    let tokens = if doc.kind == "document" { injected } else { 1_100 };
+                    let total_tokens = if doc.kind == "document" { full } else { 1_100 };
+                    total_att += tokens;
+                    rows.push(ContextAttachment {
+                        name: doc.name.clone(),
+                        kind: doc.kind.clone(),
+                        mime: doc.mime.clone(),
+                        tokens,
+                        total_tokens,
+                        total_chars: doc.total_chars,
+                        included_chars: doc.included_chars,
+                        truncated: doc.truncated,
+                    });
+                }
+                system_tokens = counts[0];
+                tools_tokens = counts[1];
+                attachments_tokens = total_att;
+                history_tokens = counts.get(index).copied().unwrap_or(0);
+                attachments = rows;
+                exact = true;
+                for (text, count) in texts.iter().zip(counts.iter()) {
+                    crate::token_cache::store(text, *count);
+                }
+            }
+        }
+    }
+    let total_tokens = system_tokens + tools_tokens + attachments_tokens + history_tokens;
+    let context_limit = context_len.max(1);
+    let used_pct = ((total_tokens as f64 * 1000.0 / context_limit as f64).round()) / 10.0;
     Ok(ContextInspect {
         context_limit,
         reserve_output_tokens: context::reserve_output_tokens(context_len),
@@ -173,9 +271,55 @@ pub async fn inspect_with_agent(
         history_tokens,
         attachments,
         calibrated: ratio.is_some(),
+        exact,
         last_prompt_tokens: stats.prompt_tokens,
         model: session.model.clone(),
     })
+}
+
+#[cfg(feature = "qa-harness")]
+pub(crate) async fn probe_exact_totals(
+    agent: &Agent,
+    session: &Session,
+    profile: &Profile,
+    context_len: usize,
+) -> Result<(usize, usize), String> {
+    let inspected = inspect_with_agent(agent, session, profile, context_len).await?.total_tokens;
+    let ctx = crate::turn_prep::inspector_ctx(agent, session)?;
+    let prep = crate::turn_prep::build_turn_prep(
+        agent, session, profile, context_len, ctx.as_ref(), None, &[],
+    )
+    .await?;
+    let loaders = crate::turn_prep::loaders(agent, &session.workspace_root);
+    let live = messages::live(&agent.db, &session.id).map_err(|e| e.to_string())?;
+    let fitted = context_wire::fit_wire(
+        &live,
+        &prep.system,
+        &prep.explicit_skills,
+        &prep.tail_context,
+        &prep.tool_schemas,
+        &*loaders.load_image,
+        &*loaders.load_doc,
+        context_len,
+    );
+    let (texts, docs_start, _) = exact_bucket_texts(&prep, &fitted, &live, &*loaders.load_doc);
+    let counts =
+        crate::llm_tokenize::tokenize_texts(&profile.base_url, &profile.api_key, &texts).await?;
+    if counts.len() != texts.len() {
+        return Err("tokenize returned a mismatched count array".into());
+    }
+    let mut direct = counts[0] + counts[1];
+    let mut index = docs_start;
+    for doc in &fitted.docs {
+        direct += if doc.kind == "document" {
+            counts.get(index).copied().unwrap_or(0)
+        } else {
+            1_100
+        };
+        index += 2;
+    }
+    direct += counts.get(index).copied().unwrap_or(0);
+    Ok((inspected, direct))
 }
 
 pub async fn compact_for_session(
@@ -184,9 +328,9 @@ pub async fn compact_for_session(
     profile: &Profile,
     context_len: usize,
 ) -> Result<bool, String> {
-    let abort = Arc::new(AtomicBool::new(false));
+    let cancel = crate::cancel::CancelSignal::new();
     agent
-        .compact(&session.id, profile, &session.model, context_len, &abort)
+        .compact(&session.id, profile, &session.model, context_len, &cancel)
         .await
 }
 

@@ -33,12 +33,21 @@ pub struct CatalogEntry {
     pub vision: bool,
     #[serde(default)]
     pub mmproj_filename: String,
+    #[serde(default)]
+    pub mmproj_size_gb: f32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub default_sampling: Sampling,
 }
 
 impl CatalogEntry {
     pub fn is_coding(&self) -> bool {
-        self.tags.iter().any(|tag| tag == "coding" || tag == "agent")
+        self.capabilities.iter().any(|c| c == "coder" || c == "coding")
+            || self.tags.iter().any(|tag| tag == "coding" || tag == "agent")
+    }
+
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|item| item == capability)
     }
 }
 
@@ -81,6 +90,17 @@ pub fn load(data_dir: &Path) -> (Vec<CatalogEntry>, String) {
         }
     }
     (builtin(), "built-in".to_string())
+}
+
+/// Save a fetched/updated catalog into the user override path.
+pub fn save_user(data_dir: &Path, raw: &str) -> Result<usize, String> {
+    let models = parse(raw)?;
+    if models.is_empty() {
+        return Err("catalog contains no valid models".into());
+    }
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    std::fs::write(user_path(data_dir), raw).map_err(|e| e.to_string())?;
+    Ok(models.len())
 }
 
 /// Download URL for a file, honouring the mirror preference.

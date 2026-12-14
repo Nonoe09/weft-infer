@@ -3,13 +3,12 @@
 // The engine is reached from Rust, not the webview, so no CORS handshake and no key ever
 // enters JavaScript. Only the deltas cross the IPC boundary.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
+use crate::cancel::CancelSignal;
 use crate::context::DEFAULT_CONTEXT;
 pub use crate::llm_stream::{Accumulator, ChatOutcome};
 use crate::llm_think::ThinkSplitter;
@@ -23,7 +22,7 @@ pub struct ChatRequest<'a> {
     pub tools: &'a [Value],
     pub temperature: f64,
     pub max_tokens: u32,
-    pub abort: Arc<AtomicBool>,
+    pub cancel: CancelSignal,
     /// True when this request carries `image_url` parts, so a 400 can be explained as a
     /// missing vision encoder instead of a generic protocol failure.
     pub has_images: bool,
@@ -98,10 +97,20 @@ where
     if !request.api_key.is_empty() {
         builder = builder.header("Authorization", bearer(request.api_key));
     }
-    let response = builder.send().await.map_err(|e| format!("request failed: {e}"))?;
+    // Both connection establishment and waiting for the first byte/headers are
+    // cancellable: dropping the reqwest future closes the TCP socket immediately.
+    let response = tokio::select! {
+        biased;
+        _ = request.cancel.cancelled() => return Err("aborted".to_string()),
+        res = builder.send() => res.map_err(|e| format!("request failed: {e}"))?,
+    };
     if !response.status().is_success() {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = tokio::select! {
+            biased;
+            _ = request.cancel.cancelled() => return Err("aborted".to_string()),
+            text = response.text() => text.unwrap_or_default(),
+        };
         if let Some(message) = vision_error(status.as_u16(), request.has_images, request.model) {
             return Err(format!("{message} ({})", text.chars().take(300).collect::<String>()));
         }
@@ -114,17 +123,20 @@ where
     let mut acc = Accumulator::default();
     let mut splitter = ThinkSplitter::new();
     let mut done = false;
+    let mut cancelled = false;
 
-    while !done {
+    while !done && !cancelled {
         let chunk = tokio::select! {
-            next = stream.next() => next,
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {
-                if request.abort.load(Ordering::SeqCst) {
-                    return Err("aborted".to_string());
-                }
-                continue;
+            biased;
+            _ = request.cancel.cancelled() => {
+                cancelled = true;
+                None
             }
+            next = stream.next() => next,
         };
+        if cancelled {
+            break;
+        }
         let Some(chunk) = chunk else { break };
         let bytes = chunk.map_err(|e| format!("stream error: {e}"))?;
         buffer.push_str(&String::from_utf8_lossy(&bytes));
@@ -177,8 +189,8 @@ where
             }
             acc.finish_reason(choice);
         }
-        if request.abort.load(Ordering::SeqCst) {
-            return Err("aborted".to_string());
+        if request.cancel.is_cancelled() {
+            cancelled = true;
         }
     }
     for (kind, text) in splitter.finish() {
@@ -190,7 +202,11 @@ where
             on_delta("content", &text);
         }
     }
-    Ok(acc.into_outcome())
+    let mut outcome = acc.into_outcome();
+    if cancelled && outcome.finish_reason.is_empty() {
+        outcome.finish_reason = "cancelled".into();
+    }
+    Ok(outcome)
 }
 
 /// Read `/v1/models` and return (ids, context_length). Uses the advertised

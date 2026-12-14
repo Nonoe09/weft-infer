@@ -63,6 +63,7 @@ pub fn agent_send(
         .take(8)
         .collect();
     let turn_id = new_id("turn");
+    state.runtime.prepare_turn(&session_id);
     let agent = build_agent(&app, &state);
     let sid = session_id.clone();
     let tid = turn_id.clone();
@@ -138,6 +139,7 @@ pub fn agent_regenerate(
     // Mark the previous tail as superseded so the transcript shows one answer, not two.
     crate::db::messages::mark_tail_superseded(&state.db, &session_id).map_err(err)?;
     let turn_id = new_id("turn");
+    state.runtime.prepare_turn(&session_id);
     let agent = build_agent(&app, &state);
     let sid = session_id.clone();
     let tid = turn_id.clone();

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Curated GGUF catalog. Sizes are the Q4_K_M/Q8_0 downloads; kv_bytes_per_token is measured for the matching architecture at fp16 KV. Users can override this file in the app data directory (model_catalog.json) without rebuilding.",
+  "note": "Curated GGUF catalog. Sizes are the Q4_K_M/Q8_0 downloads; kv_bytes_per_token is measured for the matching architecture at fp16 KV. Users can override this file in the app data directory (model_catalog.json) without rebuilding. capability tags: general, thinking, vision, coder, long_context.",
   "models": [
     {
       "id": "qwen2.5-vl-7b-instruct-q4_k_m",
@@ -10,7 +10,7 @@
       "quant": "Q4_K_M",
       "size_gb": 5.6,
       "kv_bytes_per_token": 57344,
-      "min_ctx": 8192,
+      "min_ctx": 4096,
       "recommended_ctx": 32768,
       "tags": [
         "vision",
@@ -24,6 +24,39 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.9
+      },
+      "capabilities": [
+        "general",
+        "vision",
+        "long_context"
+      ],
+      "mmproj_size_gb": 1.1
+    },
+    {
+      "id": "qwen3-4b-q4_k_m",
+      "name": "Qwen3 4B (Q4_K_M)",
+      "family": "Qwen3",
+      "params_b": 4.0,
+      "quant": "Q4_K_M",
+      "size_gb": 2.5,
+      "kv_bytes_per_token": 147456,
+      "min_ctx": 4096,
+      "recommended_ctx": 32768,
+      "tags": [
+        "general",
+        "reasoning",
+        "agent"
+      ],
+      "capabilities": [
+        "general",
+        "thinking",
+        "long_context"
+      ],
+      "hf_repo": "Qwen/Qwen3-4B-GGUF",
+      "filename": "Qwen3-4B-Q4_K_M.gguf",
+      "default_sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95
       }
     },
     {
@@ -45,7 +78,10 @@
       "default_sampling": {
         "temperature": 0.7,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general"
+      ]
     },
     {
       "id": "qwen2.5-1.5b-instruct-q4_k_m",
@@ -66,7 +102,10 @@
       "default_sampling": {
         "temperature": 0.7,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general"
+      ]
     },
     {
       "id": "qwen2.5-3b-instruct-q4_k_m",
@@ -87,7 +126,10 @@
       "default_sampling": {
         "temperature": 0.7,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general"
+      ]
     },
     {
       "id": "qwen2.5-7b-instruct-q4_k_m",
@@ -109,7 +151,11 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general",
+        "long_context"
+      ]
     },
     {
       "id": "qwen2.5-7b-instruct-q8_0",
@@ -130,7 +176,11 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general",
+        "long_context"
+      ]
     },
     {
       "id": "qwen2.5-coder-7b-instruct-q4_k_m",
@@ -151,7 +201,11 @@
       "default_sampling": {
         "temperature": 0.2,
         "top_p": 0.95
-      }
+      },
+      "capabilities": [
+        "coder",
+        "long_context"
+      ]
     },
     {
       "id": "qwen2.5-14b-instruct-q4_k_m",
@@ -172,7 +226,11 @@
       "default_sampling": {
         "temperature": 0.7,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general",
+        "long_context"
+      ]
     },
     {
       "id": "qwen2.5-coder-14b-instruct-q4_k_m",
@@ -193,7 +251,11 @@
       "default_sampling": {
         "temperature": 0.2,
         "top_p": 0.95
-      }
+      },
+      "capabilities": [
+        "coder",
+        "long_context"
+      ]
     },
     {
       "id": "qwen3-8b-q4_k_m",
@@ -215,7 +277,12 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.95
-      }
+      },
+      "capabilities": [
+        "general",
+        "thinking",
+        "long_context"
+      ]
     },
     {
       "id": "qwen3-14b-q4_k_m",
@@ -236,7 +303,12 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.95
-      }
+      },
+      "capabilities": [
+        "general",
+        "thinking",
+        "long_context"
+      ]
     },
     {
       "id": "qwen2.5-32b-instruct-q4_k_m",
@@ -258,7 +330,11 @@
       "default_sampling": {
         "temperature": 0.7,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general",
+        "long_context"
+      ]
     },
     {
       "id": "qwen2.5-coder-32b-instruct-q4_k_m",
@@ -279,7 +355,11 @@
       "default_sampling": {
         "temperature": 0.2,
         "top_p": 0.95
-      }
+      },
+      "capabilities": [
+        "coder",
+        "long_context"
+      ]
     },
     {
       "id": "qwen3-32b-q4_k_m",
@@ -300,7 +380,12 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.95
-      }
+      },
+      "capabilities": [
+        "general",
+        "thinking",
+        "long_context"
+      ]
     },
     {
       "id": "deepseek-r1-distill-qwen-7b-q4_k_m",
@@ -320,7 +405,11 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.95
-      }
+      },
+      "capabilities": [
+        "thinking",
+        "long_context"
+      ]
     },
     {
       "id": "deepseek-r1-distill-llama-8b-q4_k_m",
@@ -340,7 +429,11 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.95
-      }
+      },
+      "capabilities": [
+        "thinking",
+        "long_context"
+      ]
     },
     {
       "id": "llama-3.1-8b-instruct-q4_k_m",
@@ -360,7 +453,11 @@
       "default_sampling": {
         "temperature": 0.7,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general",
+        "long_context"
+      ]
     },
     {
       "id": "llama-3.3-70b-instruct-q4_k_m",
@@ -381,7 +478,12 @@
       "default_sampling": {
         "temperature": 0.7,
         "top_p": 0.9
-      }
+      },
+      "capabilities": [
+        "general",
+        "thinking",
+        "long_context"
+      ]
     },
     {
       "id": "qwen2.5-72b-instruct-q4_k_m",
@@ -403,6 +505,35 @@
       "default_sampling": {
         "temperature": 0.7,
         "top_p": 0.9
+      },
+      "capabilities": [
+        "general",
+        "thinking",
+        "long_context"
+      ]
+    },
+    {
+      "id": "deepseek-r1-distill-qwen-14b-q4_k_m",
+      "name": "DeepSeek-R1 Distill Qwen 14B (Q4_K_M)",
+      "family": "DeepSeek-R1",
+      "params_b": 14.7,
+      "quant": "Q4_K_M",
+      "size_gb": 9.0,
+      "kv_bytes_per_token": 196608,
+      "min_ctx": 8192,
+      "recommended_ctx": 32768,
+      "tags": [
+        "reasoning"
+      ],
+      "capabilities": [
+        "thinking",
+        "long_context"
+      ],
+      "hf_repo": "bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF",
+      "filename": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+      "default_sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95
       }
     }
   ]

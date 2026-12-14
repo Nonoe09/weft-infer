@@ -271,6 +271,7 @@ mod tests {
             total_chars: 0,
             included_chars: 0,
             truncated: false,
+            injected_text: String::new(),
         }];
         let b = buckets_for(&wire, &docs, "sys", "", "", &[]);
         assert_eq!(b.attachments_tokens, 1_100);

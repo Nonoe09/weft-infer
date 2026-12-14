@@ -253,6 +253,7 @@ export interface ContextAttachment {
   kind: string
   mime: string
   tokens: number
+  total_tokens: number
   total_chars: number
   included_chars: number
   truncated: boolean
@@ -274,6 +275,7 @@ export interface ContextInspect {
   history_tokens: number
   attachments: ContextAttachment[]
   calibrated: boolean
+  exact: boolean
   last_prompt_tokens: number
   model: string
 }
@@ -339,13 +341,21 @@ export interface CatalogAdvice {
   downloaded: boolean
   fit: Fit
   max_seq_len: number
+  recommended_ctx: number
+  kv_mode: string
   tiered_kv: boolean
   tier0_blocks: number
   pp_splits: number[]
   temperature: number
   top_p: number
   headroom_gb: number
+  memory_gb: number
   note: string
+  capabilities: string[]
+  tok_per_s: number
+  calibrated: boolean
+  needs_mmproj: boolean
+  mmproj_filename: string
 }
 
 export interface HardwareAdvice {
@@ -356,14 +366,32 @@ export interface HardwareAdvice {
   ram_gb: number
   nodes: number
   unified: boolean
+  bw_gbps: number
+  backend: string
+  calibrated: boolean
+  efficiency: number
+}
+
+export interface SceneAdvice {
+  scene: string
+  available: boolean
+  model: CatalogAdvice | null
 }
 
 export interface CatalogView {
   hardware: HardwareAdvice
   source: string
   models: CatalogAdvice[]
+  scenes: SceneAdvice[]
   mirror: string
   models_dir: string
+}
+
+export interface CatalogUpdateResult {
+  updated: boolean
+  source: string
+  models: number
+  message: string
 }
 
 export interface DownloadProgress {
@@ -630,6 +658,7 @@ export const desktop = {
   models: {
     catalog: (scope: 'active_profile' | 'local_machine') =>
       invokeHost<CatalogView>('catalog_recommend', { scope }),
+    updateCatalog: () => invokeHost<CatalogUpdateResult>('catalog_update'),
     settings: () => invokeHost<ModelSettings>('model_settings'),
     saveSettings: (modelsDir?: string | null, mirror?: string | null) =>
       invokeHost<ModelSettings>('model_settings_set', {

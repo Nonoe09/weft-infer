@@ -3,9 +3,10 @@
 // and the one-turn-per-session guard.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use crate::cancel::CancelSignal;
 use crate::models::TodoItem;
 use crate::util::now_ms;
 
@@ -13,7 +14,10 @@ const CONTEXT_TTL_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Default)]
 pub struct SessionRuntime {
-    aborts: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    aborts: Mutex<HashMap<String, CancelSignal>>,
+    /// Sessions whose turn was armed synchronously by the command layer; `begin_signal`
+    /// must not reset a cancel that arrived before the spawned task started.
+    prepared: Mutex<HashSet<String>>,
     trust: Mutex<HashMap<String, Vec<String>>>,
     todos: Mutex<HashMap<String, Vec<TodoItem>>>,
     contexts: Mutex<HashMap<String, (usize, i64)>>,
@@ -21,23 +25,45 @@ pub struct SessionRuntime {
 }
 
 impl SessionRuntime {
-    pub fn abort_handle(&self, session_id: &str) -> Arc<AtomicBool> {
+    pub fn signal(&self, session_id: &str) -> CancelSignal {
         let mut guard = self.aborts.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .or_insert_with(CancelSignal::new)
             .clone()
     }
 
+    pub fn abort_handle(&self, session_id: &str) -> Arc<AtomicBool> {
+        self.signal(session_id).flag()
+    }
+
+    /// Arm a fresh cancel channel before spawning the turn task.
+    pub fn prepare_turn(&self, session_id: &str) -> CancelSignal {
+        let signal = self.signal(session_id);
+        signal.reset();
+        let mut guard = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(session_id.to_string());
+        signal
+    }
+
+    pub fn begin_signal(&self, session_id: &str) -> CancelSignal {
+        let signal = self.signal(session_id);
+        let was_prepared = {
+            let mut guard = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(session_id)
+        };
+        if !was_prepared {
+            signal.reset();
+        }
+        signal
+    }
+
     pub fn begin(&self, session_id: &str) -> Arc<AtomicBool> {
-        let handle = self.abort_handle(session_id);
-        handle.store(false, Ordering::SeqCst);
-        handle
+        self.begin_signal(session_id).flag()
     }
 
     pub fn abort(&self, session_id: &str) {
-        let handle = self.abort_handle(session_id);
-        handle.store(true, Ordering::SeqCst);
+        self.signal(session_id).cancel();
     }
 
     /// Mark a session busy for the duration of one turn. The guard clears the flag even
@@ -68,6 +94,10 @@ impl SessionRuntime {
     pub fn forget(&self, session_id: &str) {
         {
             let mut guard = self.aborts.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(session_id);
+        }
+        {
+            let mut guard = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(session_id);
         }
         {
@@ -180,6 +210,7 @@ fn has_shell_metachars(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
     #[test]

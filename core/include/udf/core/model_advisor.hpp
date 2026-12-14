@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "udf/core/profile_schema.hpp"
@@ -40,6 +41,11 @@ struct AdvisorModelSpec {
     double active_params_b = 0.0;
     bool moe = false;
     std::string note;
+    std::string quant_family = "q4_k";
+    std::vector<std::string> capabilities{"general"};
+    bool vision = false;
+    std::string mmproj_filename;
+    std::uint64_t mmproj_bytes = 0;
 };
 
 /// Everything the advisor needs from the machine. Filled from a HardwareProfile.
@@ -53,6 +59,9 @@ struct AdvisorHardware {
     bool nvme_hot_kv = true;                // storage tier can hold cold KV
     std::string device_name;
     std::string backend;
+    /// Empirical efficiency calibrated from real local generations, or 0 when uncalibrated.
+    double empirical_bw_efficiency = 0.0;
+    bool calibrated = false;
 };
 
 struct AdvisorCandidate {
@@ -66,17 +75,43 @@ struct AdvisorCandidate {
     double prefill_tok_s = 0.0;
     std::vector<std::string> launch_args;
     std::string note;
+    std::vector<std::string> capabilities;
+    std::string kv_mode = "resident";
+    bool calibrated = false;
+    bool needs_mmproj = false;
+    std::string mmproj_filename;
+    double effective_efficiency = 0.0;
+};
+
+struct AdvisorScenePick {
+    std::string scene;
+    bool available = false;
+    std::string model_id;
+    std::string mode;
+    std::string kv_mode = "resident";
+    std::uint32_t recommended_ctx = 0;
+    double decode_tok_s = 0.0;
+    bool calibrated = false;
+    bool needs_mmproj = false;
+    std::string mmproj_filename;
 };
 
 struct AdvisorReport {
     AdvisorHardware hardware;
     std::vector<AdvisorCandidate> all;
-    // Three picks: lowest latency / most capable / longest context.
+    // Legacy picks (kept for compatibility): fastest / most capable / longest context.
     std::size_t fastest = 0;
     std::size_t most_capable = 0;
     std::size_t longest_context = 0;
     bool has_recommendation = false;
+    // Five task scenes: general / reasoning / vision / coding / long_context.
+    std::vector<AdvisorScenePick> scenes;
 };
+
+/// Conservative default decode efficiency for a backend/quant pair when no local
+/// calibration sample exists yet. Never returns 1.0.
+[[nodiscard]] double default_bandwidth_efficiency(std::string_view backend,
+                                                  std::string_view quant_family) noexcept;
 
 /// The built-in catalog (Qwen2.5/Qwen3, Llama 3.1/3.3, Mistral, Mixtral, INT4).
 [[nodiscard]] const std::vector<AdvisorModelSpec>& advisor_model_catalog();
