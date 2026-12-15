@@ -35,6 +35,7 @@ pub mod doc_budget;
 #[cfg(test)]
 mod contract_tests;
 pub mod advisor;
+pub mod advisor_hybrid;
 pub mod advisor_scenes;
 pub mod db;
 pub mod downloader;

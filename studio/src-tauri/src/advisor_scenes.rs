@@ -25,7 +25,7 @@ pub fn select_scenes(models: &[Advice]) -> Vec<SceneAdvice> {
         let mut best: Option<&Advice> = None;
         let mut best_key = (0i32, 0u32, 0i64);
         for model in models {
-            if model.fit != "recommended" && model.fit != "tiered_kv" {
+            if model.fit != "recommended" && model.fit != "tiered_kv" && model.fit != "hybrid" {
                 continue;
             }
             if !model.capabilities.iter().any(|cap| cap == capability) {
@@ -34,7 +34,13 @@ pub fn select_scenes(models: &[Advice]) -> Vec<SceneAdvice> {
             if model.max_seq_len < min_ctx {
                 continue;
             }
-            let tier = if model.fit == "recommended" { 2 } else { 1 };
+            let tier = if model.fit == "recommended" {
+                2
+            } else if model.fit == "tiered_kv" {
+                1
+            } else {
+                0
+            };
             let ctx_score = if scene == "long_context" { model.max_seq_len } else { 0 };
             let key = (tier, ctx_score, (model.params_b * 1000.0) as i64);
             if best.is_none() || key > best_key {

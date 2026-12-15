@@ -10,6 +10,7 @@ import { fmtBytes } from '../../lib/format'
 const FIT_TONE: Record<Fit, 'exact' | 'accent' | 'neutral'> = {
   recommended: 'exact',
   tiered_kv: 'accent',
+  hybrid: 'accent',
   multi_node_pp: 'accent',
   insufficient: 'neutral',
 }
@@ -17,6 +18,7 @@ const FIT_TONE: Record<Fit, 'exact' | 'accent' | 'neutral'> = {
 const FIT_LABEL = {
   recommended: 'fits',
   tiered_kv: 'tiered KV',
+  hybrid: 'hybrid',
   multi_node_pp: 'multi-node',
   insufficient: 'too big',
 } as const

@@ -1,9 +1,9 @@
 // The Engine Pulse: a compact live capsule that opens a deliberate engine console.
 import { ChevronDown, Eye, Gauge, Power, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-
 import { desktop, type SidecarStatus } from '../../api/desktop'
 import { FixedPopover } from '../../components/FixedPopover'
+import { HybridStatus } from '../../components/HybridStatus'
 import { WeftMark } from '../../components/WeftMark'
 import { loadingStageKey, useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
@@ -143,13 +143,13 @@ export function EnginePulse({ compat }: { compat: boolean }) {
                     </span>
                   ) : null}
                 </p>
+                <HybridStatus offload={data?.offload} className="mt-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-wash)] px-2 py-1 text-[10px] text-[var(--accent)]" />
               </div>
               <button className="loom-iconbtn" onClick={() => setOpen(false)} aria-label={t('Close')}>
                 <span aria-hidden="true">×</span>
               </button>
             </div>
           </div>
-
           <div className="loom-popover-section space-y-2">
             <div className="loom-kv">
               <span>{t('VRAM')}</span>

@@ -70,6 +70,8 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.device_name = h.device_name;
         t.device_kind = h.device_kind;
         t.device_bw_gbps = h.device_bw_gbps;
+        t.ram_bytes = h.ram_bytes;
+        t.usable_ram_bytes = h.usable_ram_bytes;
         t.active_step_mb = h.active_step_mb;
         t.vram_used_mb = h.vram_used_mb;
         t.vram_budget_mb = h.vram_budget_mb;
@@ -83,6 +85,10 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.radix_enabled = h.radix_enabled;
         t.vision = h.vision;
         t.thinking = h.thinking;
+        t.offload_active = h.offload_active;
+        t.offload_gpu_layers = h.offload_gpu_layers;
+        t.offload_total_layers = h.offload_total_layers;
+        t.offload_ram_weights_mb = h.offload_ram_weights_mb;
         t.vision_model = h.vision_model;
         t.vision_backend = h.vision_backend;
         t.vision_encode_ms = h.vision_encode_ms;

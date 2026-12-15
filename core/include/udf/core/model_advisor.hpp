@@ -23,6 +23,7 @@ enum class AdvisorMode : std::uint8_t {
     TieredLongContext = 2,// weights fit, KV spilling to host/NVMe is required
     NeedsCluster = 3,     // no single-node placement can hold it
     Unsupported = 4,      // this engine cannot load or infer this checkpoint
+    HybridOffload = 5,    // dense weights split: prefix layers in VRAM, suffix in Host RAM
 };
 
 [[nodiscard]] const char* advisor_mode_name(AdvisorMode mode) noexcept;

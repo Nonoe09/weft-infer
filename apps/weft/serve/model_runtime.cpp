@@ -25,6 +25,7 @@
 #include "udf/core/sampler.hpp"
 #include "udf/core/vram_arena.hpp"
 #include "udf/pal/http_server.hpp"
+#include "udf/pal/sys_probe.hpp"
 #include "udf/pal/mapped_file.hpp"
 #include "weft_commands.hpp"
 
@@ -287,9 +288,62 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             const auto v_sz = std::filesystem::file_size(companion_mmproj, v_ec);
             if (!v_ec) gguf_weight_bytes += static_cast<std::uint64_t>(v_sz);
         }
-        apply_context_window(cfg, gguf_weight_bytes);
         const std::uint32_t max_batch_tokens =
             std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
+        const bool cuda_backend =
+            opts.backend == "cuda" ||
+            (opts.backend == "auto" && udf::backends::is_cuda_device_available());
+        if (cuda_backend) {
+            GgufWeightLayout layout = gguf_weight_layout(loader);
+            std::uint64_t host_total = 0, host_avail = 0;
+            if (auto sys = udf::pal::create_sys_probe()) {
+                if (auto mem = sys->probe_host_memory(); mem.ok()) {
+                    host_total = mem.value().total_ram_bytes;
+                    host_avail = mem.value().available_ram_bytes;
+                }
+            }
+            if (host_total == 0 && !opts.profile_path.empty()) {
+                std::string ptxt;
+                if (read_text_file(opts.profile_path, ptxt)) {
+                    host_total = udf::core::advisor_hardware_from_profile_json(ptxt).ram_bytes;
+                }
+            }
+            const auto plan = plan_gguf_offload(
+                cfg, layout, opts.max_seq_len_set ? opts.max_seq_len : 0U, device_budget_bytes,
+                host_total, host_avail, opts.kv_tiered, opts.ram_kv_budget_bytes,
+                engine_max_seqs, max_batch_tokens, opts.gpu_layers);
+            if (!plan.feasible) {
+                err = plan.error.empty() ? "GGUF load plan is not feasible" : plan.error;
+                return nullptr;
+            }
+            if (plan.hybrid) {
+                const bool extra_tier_knobs =
+                    !opts.kv_cache_dir.empty() || opts.ram_kv_budget_bytes > 0 ||
+                    opts.kv_sparse_offload != udf::core::KvSparseOffloadMode::Off ||
+                    opts.kv_tier0_blocks_set;
+                if (opts.kv_tiered || extra_tier_knobs) {
+                    err = "Hybrid GGUF offload does not support tiered KV; disable kv_tiered / kv_cache_dir";
+                    return nullptr;
+                }
+                rt->context_.model_max_context =
+                    std::clamp<std::uint32_t>(cfg.max_position_embeddings, 512U, 1U << 20);
+                rt->context_.max_seq_len = plan.max_seq_len;
+                rt->context_.auto_selected = plan.auto_selected;
+                rt->context_.kv_tier0_blocks = 0;
+                opts.max_seq_len = plan.max_seq_len;
+                opts.gpu_layers = static_cast<std::int32_t>(plan.gpu_layers);
+            } else {
+                apply_context_window(cfg, gguf_weight_bytes);
+            }
+        } else {
+            if (opts.gpu_layers >= 0 &&
+                static_cast<std::uint32_t>(opts.gpu_layers) < cfg.num_hidden_layers &&
+                opts.gpu_layers > 0) {
+                err = "GGUF hybrid gpu_layers requires the CUDA backend";
+                return nullptr;
+            }
+            apply_context_window(cfg, gguf_weight_bytes);
+        }
         udf::backends::KvTierOptions kv_tier;
         kv_tier.kv_cache_dir = opts.kv_cache_dir;
         kv_tier.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
@@ -398,6 +452,14 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         h.vision_backend = rt->vision_backend_;
         h.vram_budget_mb = static_cast<double>(rt->session_->wired_budget_bytes()) /
                            (1024.0 * 1024.0);
+        {
+            const auto off = rt->session_->offload_telemetry();
+            h.offload_active = off.active;
+            h.offload_gpu_layers = off.total_layers > 0 ? off.gpu_layers : 0U;
+            h.offload_total_layers =
+                off.total_layers > 0 ? off.total_layers : cfg.num_hidden_layers;
+            h.offload_ram_weights_mb = off.ram_weights_mb;
+        }
         h.kv_blocks_free = rt->engine_->free_kv_block_count();
         h.kv_blocks_total = rt->engine_->total_kv_block_count();
         h.chat_template = udf::core::chat_template_name(rt->chat_kind_);
@@ -556,6 +618,14 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
                                                ? rt->draft_->joint_device_budget_bytes
                                                : rt->session_->wired_budget_bytes()) /
                        (1024.0 * 1024.0);
+    {
+        const auto off = rt->session_->offload_telemetry();
+        h.offload_active = off.active;
+        h.offload_gpu_layers = off.total_layers > 0 ? off.gpu_layers : 0U;
+        h.offload_total_layers =
+            off.total_layers > 0 ? off.total_layers : loader.config().num_hidden_layers;
+        h.offload_ram_weights_mb = off.ram_weights_mb;
+    }
     h.kv_blocks_free = rt->engine_->free_kv_block_count();
     h.kv_blocks_total = rt->engine_->total_kv_block_count();
     h.chat_template = udf::core::chat_template_name(rt->chat_kind_);

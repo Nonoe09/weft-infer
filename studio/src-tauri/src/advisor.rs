@@ -29,6 +29,8 @@ pub struct Hardware {
     #[serde(default)]
     pub backend: String,
     #[serde(default)]
+    pub cpu_bw_gbps: f32,
+    #[serde(default)]
     pub calibrated: bool,
     #[serde(default)]
     pub efficiency: f32,
@@ -79,11 +81,11 @@ pub struct Advice {
 
 pub use crate::advisor_scenes::{select_scenes, SceneAdvice};
 
-fn kv_gb(entry: &CatalogEntry, ctx: u32) -> f64 {
+pub(crate) fn kv_gb(entry: &CatalogEntry, ctx: u32) -> f64 {
     entry.kv_bytes_per_token as f64 * ctx as f64 / 1e9
 }
 
-fn weights_gb(entry: &CatalogEntry) -> f64 {
+pub(crate) fn weights_gb(entry: &CatalogEntry) -> f64 {
     entry.size_gb as f64
         + if entry.vision { entry.mmproj_size_gb.max(0.0) as f64 } else { 0.0 }
 }
@@ -114,7 +116,7 @@ pub fn default_efficiency(backend: &str, quant_family: &str) -> f64 {
     }
 }
 
-fn ladder_ctx(room_gb: f64, entry: &CatalogEntry) -> Option<u32> {
+pub(crate) fn ladder_ctx(room_gb: f64, entry: &CatalogEntry) -> Option<u32> {
     if entry.kv_bytes_per_token == 0 || room_gb <= 0.0 {
         return None;
     }
@@ -135,7 +137,7 @@ fn sampling(entry: &CatalogEntry) -> (f32, f32) {
     }
 }
 
-fn base_advice(entry: &CatalogEntry, hw: &Hardware, downloaded: bool, fit: &str) -> Advice {
+pub(crate) fn base_advice(entry: &CatalogEntry, hw: &Hardware, downloaded: bool, fit: &str) -> Advice {
     let (temperature, top_p) = sampling(entry);
     let quant_family = quant_family(&entry.quant);
     let calibrated = hw.calibrated && hw.efficiency > 0.02;
@@ -195,8 +197,7 @@ pub fn advise(hw: &Hardware, entry: &CatalogEntry, downloaded: bool) -> Advice {
     if room >= 0.0 {
         if let Some(ctx) = ladder_ctx(room, entry) {
             let mut out = base_advice(entry, hw, downloaded, "recommended");
-            out.max_seq_len = ctx;
-            out.recommended_ctx = ctx;
+            out.max_seq_len = ctx; out.recommended_ctx = ctx;
             out.headroom_gb = (room - kv_gb(entry, ctx)).max(0.0) as f32;
             out.memory_gb = (weights + kv_gb(entry, ctx)) as f32;
             return out;
@@ -222,8 +223,7 @@ pub fn advise(hw: &Hardware, entry: &CatalogEntry, downloaded: bool) -> Advice {
             let mut out = base_advice(entry, hw, downloaded, "tiered_kv");
             out.tiered_kv = true;
             out.kv_mode = "tiered".into();
-            out.max_seq_len = ctx;
-            out.recommended_ctx = ctx;
+            out.max_seq_len = ctx; out.recommended_ctx = ctx;
             out.tier0_blocks = blocks.min(4_096);
             out.headroom_gb = (half_room - kv_gb(entry, ctx) / 2.0).max(0.0) as f32;
             out.memory_gb = (weights + kv_gb(entry, ctx) / 2.0) as f32;
@@ -237,6 +237,9 @@ pub fn advise(hw: &Hardware, entry: &CatalogEntry, downloaded: bool) -> Advice {
         }
     }
 
+    if let Some(out) = crate::advisor_hybrid::advise_hybrid(hw, entry, downloaded, per_node, weights) {
+        return out;
+    }
     if hw.nodes > 1 {
         let total = hw.budget_total();
         let need = weights + RUNTIME_OVERHEAD_GB + kv_gb(entry, entry.min_ctx);
@@ -274,8 +277,9 @@ fn fit_rank(fit: &str) -> u8 {
     match fit {
         "recommended" => 0,
         "tiered_kv" => 1,
-        "multi_node_pp" => 2,
-        _ => 3,
+        "hybrid" => 2,
+        "multi_node_pp" => 3,
+        _ => 4,
     }
 }
 
@@ -303,7 +307,7 @@ pub fn local_hardware() -> Hardware {
         ram_gb: ram_gb as f32, nodes: 1, unified,
         bw_gbps: if unified { 60.0 } else { 0.0 },
         backend: if unified { "metal".into() } else { "cpu".into() },
-        calibrated: false, efficiency: 0.0,
+        cpu_bw_gbps: 0.0, calibrated: false, efficiency: 0.0,
     }
 }
 
@@ -349,11 +353,10 @@ pub fn profile_hardware(label: &str, telemetry: &Value, peers: usize) -> Hardwar
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         .max(telemetry.pointer("/memory/vram_used_mb").and_then(Value::as_f64).unwrap_or(0.0));
-    let ram_gb = telemetry
-        .pointer("/memory/usable_ram_bytes")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        / 1e9;
+    let ram_gb = telemetry.pointer("/memory/ram_bytes").and_then(Value::as_f64)
+        .filter(|v| *v > 0.0)
+        .or_else(|| telemetry.pointer("/memory/usable_ram_bytes").and_then(Value::as_f64))
+        .unwrap_or(0.0) / 1e9;
     let bw_gbps = telemetry
         .pointer("/device/bw_gbps")
         .and_then(Value::as_f64)
@@ -369,21 +372,20 @@ pub fn profile_hardware(label: &str, telemetry: &Value, peers: usize) -> Hardwar
         scope: "active_profile".into(), label: label.to_string(),
         vram_gb: per_node as f32, total_vram_gb: (per_node * nodes as f64) as f32,
         ram_gb: ram_gb as f32, nodes, unified: false,
-        bw_gbps: bw_gbps as f32, backend, calibrated: false, efficiency: 0.0,
+        bw_gbps: bw_gbps as f32, backend, cpu_bw_gbps: 0.0, calibrated: false, efficiency: 0.0,
     }
 }
 
 /// Apply calibration fields fetched from the engine's `/v1/models/advisor`.
 pub fn apply_calibration(hw: &mut Hardware, advisor: &Value) {
     if let Some(bw) = advisor.pointer("/hardware/device_bw_gbps").and_then(Value::as_f64) {
-        if bw > 0.0 {
-            hw.bw_gbps = bw as f32;
-        }
+        if bw > 0.0 { hw.bw_gbps = bw as f32; }
     }
     if let Some(backend) = advisor.pointer("/hardware/backend").and_then(Value::as_str) {
-        if !backend.is_empty() {
-            hw.backend = backend.to_string();
-        }
+        if !backend.is_empty() { hw.backend = backend.to_string(); }
+    }
+    if let Some(cpu_bw) = advisor.pointer("/hardware/cpu_bw_gbps").and_then(Value::as_f64) {
+        if cpu_bw > 0.0 { hw.cpu_bw_gbps = cpu_bw as f32; }
     }
     if let Some(cal) = advisor.get("calibration") {
         hw.calibrated = cal.get("calibrated").and_then(Value::as_bool).unwrap_or(false);

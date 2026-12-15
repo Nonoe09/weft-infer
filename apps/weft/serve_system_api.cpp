@@ -69,6 +69,18 @@ void append_bool(std::string& out, const char* key, bool value) {
     out += value ? "true" : "false";
 }
 
+void append_offload(std::string& out, const SystemTelemetry& t) {
+    out += "\"offload\":{";
+    append_bool(out, "active", t.offload_active);
+    out += ',';
+    append_u64(out, "gpu_layers", t.offload_gpu_layers);
+    out += ',';
+    append_u64(out, "total_layers", t.offload_total_layers);
+    out += ',';
+    append_num(out, "ram_weights_mb", t.offload_ram_weights_mb, 1);
+    out += '}';
+}
+
 void append_loading(std::string& out, const SystemTelemetry& t) {
     out += "\"loading\":{";
     append_bool(out, "active", t.load_active);
@@ -143,6 +155,8 @@ std::string build_health_json(const SystemTelemetry& t) {
     out += ',';
     append_num(out, "spec_acceptance_rate", t.spec_acceptance, 4);
     out += ',';
+    append_offload(out, t);
+    out += ',';
     append_loading(out, t);
     out += '}';
     return out;
@@ -169,6 +183,8 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_num(out, "vision_encode_ms", t.vision_encode_ms, 1);
     out += ',';
     append_num(out, "vision_peak_mb", t.vision_peak_mb, 1);
+    out += ',';
+    append_offload(out, t);
 
     out += ",\"state\":{";
     append_bool(out, "loaded", t.loaded);

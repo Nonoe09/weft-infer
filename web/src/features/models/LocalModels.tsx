@@ -2,6 +2,7 @@ import { ChevronDown, Loader2, Power, RefreshCw } from 'lucide-react'
 import { Fragment, useState } from 'react'
 
 import { Badge, Button, Card, SectionTitle } from '../../components/controls'
+import { HybridStatus } from '../../components/HybridStatus'
 import { EmptyState } from '../../components/feedback'
 import { useI18n, loadingStageKey } from '../../i18n'
 import { useStore } from '../../stores/createStore'
@@ -102,6 +103,11 @@ export function LocalModels() {
         >
           {t('Tiered KV active: cold KV blocks spill to host RAM / NVMe')}
         </p>
+      ) : null}
+      {phase === 'ready' ? (
+        <div className="mb-2">
+          <HybridStatus offload={telemetry.data?.offload} />
+        </div>
       ) : null}
 
       {models.length === 0 && !loading ? (

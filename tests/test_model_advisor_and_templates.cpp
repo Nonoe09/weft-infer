@@ -563,12 +563,18 @@ void test_advisor() {
     expect(server_7b.decode_tok_s > small.decode_tok_s,
            "advisor: faster device yields a higher decode estimate");
 
-    // Oversized dense checkpoints have no partial-layer host streaming in this engine,
-    // even when the host has plenty of RAM (regression: 72B was advertised as TieredLongContext).
+    // Oversized dense checkpoints use Hybrid GPU+CPU offload when host RAM can hold
+    // the suffix layers; otherwise they need a cluster.
     const auto dense_over = advise_model(advisor_model_catalog()[6], server);  // qwen2.5-72b
-    expect(dense_over.mode == AdvisorMode::NeedsCluster,
-           "advisor: oversized dense model is never advertised as host-streamed");
-    expect(dense_over.decode_tok_s == 0.0, "advisor: oversized dense has no local estimate");
+    expect(dense_over.mode == AdvisorMode::HybridOffload,
+           "advisor: oversized dense uses hybrid offload with 128G host RAM");
+    expect(dense_over.offloaded_bytes > 0 && dense_over.resident_bytes > 0,
+           "advisor: hybrid splits weights between VRAM and host RAM");
+    expect(dense_over.decode_tok_s > 0.0, "advisor: hybrid has an honest local estimate");
+    expect(dense_over.kv_mode == "hybrid", "advisor: hybrid marks kv_mode");
+    const auto dense_no_ram = advise_model(advisor_model_catalog()[6], laptop);  // 24G RAM
+    expect(dense_no_ram.mode == AdvisorMode::NeedsCluster,
+           "advisor: oversized dense still needs cluster when host RAM is insufficient");
 
     // Discrete two-track MoE: most experts stay resident, the cold tail streams
     // over PCIe, so the estimate must stay in the tens of tok/s rather than 0.67.

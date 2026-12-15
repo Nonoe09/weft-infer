@@ -27,6 +27,7 @@ void print_serve_usage(const char* argv0) {
               << "  --backend <mode>      auto | cpu | metal | cuda (default: auto)\n"
               << "  --profile <json>      Optional profile.json (auto-probes & caches if omitted)\n"
               << "  --vram-budget <spec>  Hard GPU/unified memory ceiling (e.g. 6144MiB, 8G)\n"
+              << "  --gpu-layers <N>      GGUF hybrid offload GPU layers (default: auto)\n"
               << "  --hetero-mode <mode>  auto | cpu_cold | pcie_only\n"
               << "  --kv-cache-dir <path> NVMe/SSD Tier-2 cold KV cache directory\n"
               << "  --ram-kv-budget <spec> Host RAM KV cache ceiling\n"
@@ -90,6 +91,10 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
         }
         if (arg == "--threads" && i + 1 < argc) {
             opts.threads = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        if (arg == "--gpu-layers" && i + 1 < argc) {
+            opts.gpu_layers = static_cast<std::int32_t>(std::stol(argv[++i]));
             continue;
         }
         if (arg == "--vram-budget" && i + 1 < argc) {

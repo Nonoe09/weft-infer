@@ -443,6 +443,15 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
                 std::clamp<std::uint64_t>(conc.value, 1U, 16U));
             overridden = true;
         }
+        if (const auto gl = extract_number_field(req.body, "gpu_layers"); gl.present) {
+            const bool minus_one = gl.value == ~0ULL;
+            if (!minus_one && gl.value > 4096ULL) {
+                return bad_request("gpu_layers must be -1 (auto) or between 0 and 4096");
+            }
+            overrides.gpu_layers =
+                minus_one ? -1 : static_cast<std::int32_t>(gl.value);
+            overridden = true;
+        }
         if (const auto seq = extract_number_field(req.body, "max_seq_len"); seq.present) {
             if (seq.value < 64 || seq.value > (1ULL << 20)) {
                 return bad_request("max_seq_len must be between 64 and 1048576");

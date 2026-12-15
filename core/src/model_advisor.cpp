@@ -80,6 +80,7 @@ const char* advisor_mode_name(AdvisorMode mode) noexcept {
         case AdvisorMode::TieredLongContext: return "TieredLongContext";
         case AdvisorMode::NeedsCluster: return "NeedsCluster";
         case AdvisorMode::Unsupported: return "Unsupported";
+        case AdvisorMode::HybridOffload: return "HybridOffload";
     }
     return "NeedsCluster";
 }
@@ -348,11 +349,42 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
         c.kv_mode = "resident";
         c.note += "; hot experts in VRAM, cold experts streamed";
+    } else if (!spec.moe && !hw.unified_memory && hw.ram_bytes > 0 &&
+               weights_total + runtime_overhead <= usable_ram) {
+        // Dense Hybrid GPU+CPU offload: prefix layers + KV stay in VRAM, suffix layers
+        // and lm_head stay in Host RAM; only activations cross the PCIe bridge.
+        const std::uint64_t resident_capacity =
+            budget > runtime_overhead ? budget - runtime_overhead : 0;
+        const std::uint64_t min_kv =
+            std::min<std::uint64_t>(resident_capacity, kv_per_token * 2048ULL);
+        const std::uint64_t gpu_weight_capacity =
+            resident_capacity > min_kv ? resident_capacity - min_kv : 0;
+        const std::uint64_t gpu_bytes = std::min(weights_total, gpu_weight_capacity);
+        const std::uint64_t host_bytes = gpu_bytes > spec.weight_bytes_int4
+                                             ? 0
+                                             : (spec.weight_bytes_int4 - gpu_bytes);
+        const double gpu_gb = static_cast<double>(gpu_bytes) / 1.0e9;
+        const double cpu_gb = static_cast<double>(spec.weight_bytes_int4 - gpu_bytes) / 1.0e9;
+        const double eff_gpu_bw = std::max(0.1, eff * gpu_bw);
+        const double eff_cpu_bw = std::max(0.5, cpu_bw * 0.35);
+        const double gpu_ms = gpu_gb / eff_gpu_bw * 1000.0;
+        const double cpu_ms = cpu_gb / eff_cpu_bw * 1000.0;
+        c.mode = AdvisorMode::HybridOffload;
+        c.resident_bytes = gpu_bytes;
+        c.offloaded_bytes = host_bytes;
+        c.decode_tok_s = 1000.0 / std::max(gpu_ms + cpu_ms, 0.05);
+        c.prefill_tok_s = c.decode_tok_s * 3.0;
+        const std::uint64_t kv_budget =
+            resident_capacity > gpu_bytes ? resident_capacity - gpu_bytes : 0;
+        std::uint32_t ctx =
+            recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
+        if (ctx < 2048U) ctx = 2048U;
+        c.safe_context = ctx;
+        c.kv_mode = "hybrid";
+        c.note += "; hybrid GPU+CPU offload (prefix layers in VRAM, suffix in host RAM)";
     } else {
-        // Dense weights cannot be split between VRAM and host RAM: the engine has no
-        // partial dense-layer weight offload. Only sparse MoE experts have a two-track
-        // path (handled above), so an oversized dense checkpoint needs a cluster (or a
-        // smaller/quantized checkpoint). Never advertise host streaming for dense.
+        // No single-node placement can hold the weights. Never advertise host streaming
+        // unless both the VRAM and 80%-of-RAM hybrid bounds are satisfied above.
         c.mode = AdvisorMode::NeedsCluster;
         c.resident_bytes = 0;
         c.offloaded_bytes = weights_total;
@@ -375,9 +407,12 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     c.launch_args.push_back("run");
     c.launch_args.push_back("--model");
     c.launch_args.push_back(spec.hf_repo);
-    if (c.mode == AdvisorMode::FullResident || c.mode == AdvisorMode::TieredLongContext) {
+    if (c.mode == AdvisorMode::FullResident || c.mode == AdvisorMode::TieredLongContext ||
+        c.mode == AdvisorMode::HybridOffload) {
         c.launch_args.push_back("--vram-budget");
-        c.launch_args.push_back(fmt_budget(weights_total + runtime_overhead));
+        c.launch_args.push_back(fmt_budget(c.mode == AdvisorMode::HybridOffload
+                                               ? budget
+                                               : weights_total + runtime_overhead));
     }
     c.launch_args.push_back("--max-seq-len");
     c.launch_args.push_back(std::to_string(c.safe_context > 0 ? c.safe_context : 2048));
@@ -491,12 +526,15 @@ AdvisorReport advise(const AdvisorHardware& hw) {
             const auto& cand = report.all[i];
             const auto& spec = catalog[i];
             if (cand.mode != AdvisorMode::FullResident &&
-                cand.mode != AdvisorMode::TieredLongContext) {
+                cand.mode != AdvisorMode::TieredLongContext &&
+                cand.mode != AdvisorMode::HybridOffload) {
                 continue;
             }
             if (!has_capability(spec, def.cap)) continue;
             if (cand.safe_context < def.min_ctx) continue;
-            const int tier = cand.mode == AdvisorMode::FullResident ? 2 : 1;
+            const int tier = cand.mode == AdvisorMode::FullResident
+                                 ? 2
+                                 : (cand.mode == AdvisorMode::TieredLongContext ? 1 : 0);
             double score = spec.total_params_b;
             if (std::string_view(def.name) == "long_context") {
                 score = static_cast<double>(cand.safe_context) * 1000.0 + spec.total_params_b;

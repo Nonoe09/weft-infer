@@ -9,7 +9,9 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "udf/core/gguf_model.hpp"
 #include "udf/core/model_config.hpp"
 
 namespace weft {
@@ -43,5 +45,43 @@ struct ContextWindowPlan {
                                                     bool tiered,
                                                     std::uint64_t ram_kv_budget_bytes,
                                                     std::uint32_t max_seqs);
+
+/// Measured per-layer GGUF footprint (weights + float norms) used for joint
+/// VRAM + Host-RAM offload planning.
+struct GgufWeightLayout {
+    std::vector<std::uint64_t> layer_bytes;
+    std::uint64_t embed_bytes = 0;
+    std::uint64_t lm_head_bytes = 0;
+    std::uint64_t final_norm_bytes = 0;
+    std::uint64_t total_bytes = 0;
+    bool tied_lm_head = false;
+};
+
+[[nodiscard]] GgufWeightLayout gguf_weight_layout(const udf::core::GgufModelLoader& loader);
+
+struct GgufOffloadPlan {
+    bool feasible = true;
+    bool hybrid = false;
+    std::uint32_t gpu_layers = 0;
+    std::uint32_t total_layers = 0;
+    std::uint32_t max_seq_len = 2048;
+    bool auto_selected = true;
+    std::uint64_t device_budget_bytes = 0;
+    std::uint64_t host_ram_budget_bytes = 0;
+    std::uint64_t gpu_weights_bytes = 0;
+    std::uint64_t host_weights_bytes = 0;
+    std::uint64_t gpu_kv_bytes = 0;
+    std::uint64_t host_kv_bytes = 0;
+    std::string error;
+};
+
+/// Joint VRAM + Host-RAM planner for dense GGUF. Keeps the legacy full-GPU path
+/// (and its context window) when all weights + fixed overhead + 256 MiB reserve fit.
+[[nodiscard]] GgufOffloadPlan plan_gguf_offload(
+    const udf::core::ModelConfig& cfg, const GgufWeightLayout& layout,
+    std::uint32_t requested_max_seq_len, std::uint64_t device_budget_bytes,
+    std::uint64_t host_ram_total_bytes, std::uint64_t host_ram_available_bytes,
+    bool kv_tiered, std::uint64_t ram_kv_budget_bytes, std::uint32_t max_seqs,
+    std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers);
 
 }  // namespace weft

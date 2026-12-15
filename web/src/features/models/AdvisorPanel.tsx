@@ -18,6 +18,7 @@ const PICK_LABELS = {
 const MODE_KEYS = {
   FullResident: 'FullResident',
   TieredLongContext: 'TieredLongContext',
+  HybridOffload: 'HybridOffload',
   HeteroMoE: 'HeteroMoE',
   NeedsCluster: 'NeedsCluster',
   Unsupported: 'Unsupported',

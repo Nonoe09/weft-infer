@@ -325,7 +325,7 @@ export interface SearchHit {
   created_at: number
 }
 
-export type Fit = 'recommended' | 'tiered_kv' | 'multi_node_pp' | 'insufficient'
+export type Fit = 'recommended' | 'tiered_kv' | 'hybrid' | 'multi_node_pp' | 'insufficient'
 
 export interface CatalogAdvice {
   id: string
@@ -367,6 +367,7 @@ export interface HardwareAdvice {
   nodes: number
   unified: boolean
   bw_gbps: number
+  cpu_bw_gbps?: number
   backend: string
   calibrated: boolean
   efficiency: number

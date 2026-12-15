@@ -12,6 +12,7 @@ fn hw(vram: f64, nodes: u32, unified: bool, ram: f64) -> Hardware {
         unified,
         bw_gbps: 900.0,
         backend: "cuda".into(),
+        cpu_bw_gbps: 40.0,
         calibrated: false,
         efficiency: 0.0,
     }
@@ -22,14 +23,16 @@ fn entry(id: &str) -> CatalogEntry {
 }
 
 #[test]
-fn eight_gigabytes_recommends_the_7b_and_refuses_the_14b() {
+fn eight_gigabytes_recommends_the_7b_and_hybrids_the_14b() {
     let h = hw(8.0, 1, false, 16.0);
     let small = advise(&h, &entry("qwen2.5-7b-instruct-q4_k_m"), true);
     assert_eq!(small.fit, "recommended");
     assert_eq!(small.max_seq_len, 32768);
     assert!(!small.tiered_kv);
     let big = advise(&h, &entry("qwen2.5-14b-instruct-q4_k_m"), false);
-    assert_eq!(big.fit, "insufficient", "{}", big.note);
+    assert_eq!(big.fit, "hybrid", "{}", big.note);
+    assert_eq!(big.kv_mode, "hybrid");
+    assert!(big.tok_per_s > 0.0);
 }
 
 #[test]
@@ -100,10 +103,14 @@ fn scenes_scale_across_vram_tiers_and_never_use_0_5b_on_24gb() {
             assert!(scene.available, "scene {} missing on {} GB", scene.scene, vram);
             let model = scene.model.as_ref().unwrap();
             assert!(model.max_seq_len > 0);
+            let e = entry(&model.id);
+            let total_cap = if model.fit == "hybrid" {
+                h.budget_per_node() + h.ram_gb as f64 * 0.8
+            } else {
+                h.budget_per_node()
+            };
             assert!(
-                weights_gb(&entry(&model.id))
-                    + kv_gb(&entry(&model.id), model.max_seq_len)
-                    <= h.budget_per_node() + 1.0,
+                weights_gb(&e) + kv_gb(&e, model.max_seq_len) <= total_cap + 1.0,
                 "{} exceeds budget on {} GB",
                 model.id,
                 vram
@@ -134,9 +141,9 @@ fn tiered_kv_recommendation_exposes_blocks_for_32b_on_24gb() {
 fn tiered_kv_is_never_claimed_for_weights_over_budget() {
     let h = hw(8.0, 1, false, 128.0);
     let adv = advise(&h, &entry("qwen3-32b-q4_k_m"), false);
-    assert_eq!(adv.fit, "insufficient", "note={}", adv.note);
+    assert_eq!(adv.fit, "hybrid", "note={}", adv.note);
     assert!(!adv.tiered_kv);
-    assert_eq!(adv.kv_mode, "cluster");
+    assert_eq!(adv.kv_mode, "hybrid");
 }
 
 #[test]

@@ -104,6 +104,14 @@ struct WeightMemoryStats {
     std::uint64_t active_decode_weight_bytes = 0;
 };
 
+/// Dense GGUF Hybrid Offload telemetry: GPU prefix layers + host-RAM suffix.
+struct OffloadTelemetry {
+    bool active = false;
+    std::uint32_t gpu_layers = 0;
+    std::uint32_t total_layers = 0;
+    double ram_weights_mb = 0.0;
+};
+
 struct KvTierOptions {
     // Protect the two blocks that can contain an in-flight speculative suffix.
     bool speculative_enabled = false;
@@ -182,6 +190,7 @@ struct CudaSessionOptions {
     std::uint64_t vram_budget_bytes = 0;   // 0 = auto from profile.json; >0 clamps working set
     core::HeteroModePolicy hetero_mode = core::HeteroModePolicy::Auto;
     std::uint32_t cpu_threads_override = 0; // 0 = auto from profile.json / topology
+    std::int32_t gpu_layers = -1;          // -1/full = all layers on GPU; 0..L-1 = hybrid offload
     KvTierOptions kv_tier;
 };
 
@@ -206,6 +215,7 @@ public:
     }
     [[nodiscard]] virtual const core::ModelWeightHandles& model_weights() const noexcept = 0;
     [[nodiscard]] virtual WeightMemoryStats weight_stats() const noexcept = 0;
+    [[nodiscard]] virtual OffloadTelemetry offload_telemetry() const noexcept { return {}; }
     [[nodiscard]] virtual std::string backend_name() const { return "cpu"; }
     [[nodiscard]] virtual std::uint32_t active_threads() const noexcept { return 1; }
     [[nodiscard]] virtual bool prefer_p_core_only() const noexcept { return false; }

@@ -1,6 +1,7 @@
 #include "cuda_kernels.cuh"
 #include "cuda_vision_kernels.cuh"
 #include "cuda_gguf_kernels.cuh"
+#include "cuda_gguf_hybrid.hpp"
 #include "udf/backends/compute_backend.hpp"
 #include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
@@ -29,6 +30,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -559,6 +561,7 @@ public:
         tiered_kv_.fill_telemetry(t);
         return t;
     }
+    OffloadTelemetry offload_telemetry() const noexcept override { return offload_info_; }
     std::uint64_t graph_replay_count() const noexcept override { return graph_replays_; }
     core::Status synchronize() override {
         if (!stream_) return core::Status::Ok();
@@ -660,15 +663,15 @@ public:
         return core::Status::Ok();
     }
 
+    [[nodiscard]] std::uint32_t kv_layers() const noexcept {
+        return hybrid_active_ ? hybrid_gpu_layers_ : cfg_.num_hidden_layers;
+    }
+
     core::Status prepare_runtime(const core::ModelConfig& cfg, std::uint32_t max_batch_tokens) {
         cfg_ = cfg;
         stats_ = WeightMemoryStats{};
         handles_ = core::ModelWeightHandles{};
         handles_.layers.resize(cfg.num_hidden_layers);
-
-        if (auto st = staging_ring_.init(); !st.ok()) {
-            return st;
-        }
 
         // Verification evaluates up to eight rows even for a single live sequence.
         max_batch_tokens = std::max<std::uint32_t>(8U, max_batch_tokens);
@@ -692,12 +695,44 @@ public:
         }
         kv_plan_ = kv_res.value();
 
-        d_scratch_ = static_cast<std::uint8_t*>(alloc_device_bytes(scratch_plan_.total_bytes));
+        if (hybrid_active_ && hybrid_gpu_layers_ == 0U) {
+            // Pure CPU suffix: zero CUDA tensor allocations, CPU sampling/logits.
+            d_scratch_bytes_ = 0;
+            return core::Status::Ok();
+        }
+        if (auto st = staging_ring_.init(); !st.ok()) {
+            return st;
+        }
+
+        std::size_t scratch_alloc_bytes = scratch_plan_.total_bytes;
+        if (hybrid_active_) {
+            const std::size_t elem2 = sizeof(std::uint16_t);
+            const std::size_t t = static_cast<std::size_t>(max_batch_tokens);
+            const std::size_t h = cfg_.hidden_size;
+            const std::size_t end_a =
+                scratch_plan_.o_proj_out + t * h * elem2;
+            const std::size_t end_b =
+                scratch_plan_.mlp_down + t * h * elem2;
+            scratch_alloc_bytes = align_up(std::max(end_a, end_b), 256ULL);
+        }
+        d_scratch_bytes_ = scratch_alloc_bytes;
+        d_scratch_ = static_cast<std::uint8_t*>(alloc_device_bytes(scratch_alloc_bytes));
         if (!d_scratch_) {
             return core::Status::NotSupported(
                 "CUDA scratchpad allocation exceeds --vram-budget / safe_working_set_bytes");
         }
-        cudaMemsetAsync(d_scratch_, 0, scratch_plan_.total_bytes, stream_);
+        cudaMemsetAsync(d_scratch_, 0, scratch_alloc_bytes, stream_);
+        if (hybrid_active_) {
+            const std::size_t bridge_bytes =
+                static_cast<std::size_t>(max_batch_tokens) * cfg_.hidden_size *
+                sizeof(std::uint16_t);
+            if (cudaHostAlloc(&h_hybrid_bridge_, bridge_bytes, cudaHostAllocDefault) !=
+                cudaSuccess) {
+                return core::Status::InternalError(
+                    "Failed to allocate pinned hybrid activation bridge");
+            }
+            h_hybrid_bridge_bytes_ = bridge_bytes;
+        }
 
         {
             const std::uint32_t xq_rows = std::max(max_batch_tokens, head_capacity);
@@ -725,11 +760,13 @@ public:
 
         // Threshold-adaptive INT8 wire staging: one FP16 scale + `hidden` int8 per
         // row, capped by the same batch capacity as the FP16 activation scratch.
-        d_int8_wire_ = static_cast<std::uint8_t*>(alloc_device_bytes(
-            static_cast<std::size_t>(max_batch_tokens) * (cfg.hidden_size + 2U)));
-        if (!d_int8_wire_) {
-            return core::Status::NotSupported(
-                "CUDA INT8 wire staging exceeds --vram-budget / safe_working_set_bytes");
+        if (!hybrid_active_) {
+            d_int8_wire_ = static_cast<std::uint8_t*>(alloc_device_bytes(
+                static_cast<std::size_t>(max_batch_tokens) * (cfg.hidden_size + 2U)));
+            if (!d_int8_wire_) {
+                return core::Status::NotSupported(
+                    "CUDA INT8 wire staging exceeds --vram-budget / safe_working_set_bytes");
+            }
         }
 
         std::size_t cur = 0;
@@ -786,42 +823,61 @@ public:
         std::memset(h_meta_pinned_, 0, meta_layout_.total_bytes);
         d_meta_ = static_cast<std::uint8_t*>(alloc_device_bytes(meta_layout_.total_bytes));
 
-        const std::size_t partials_bytes =
-            static_cast<std::size_t>(head_capacity) * kMaxSampleStages * 128ULL *
-            sizeof(cuda_kernels::CudaSampleCandidate);
-        d_sample_partials_ = static_cast<cuda_kernels::CudaSampleCandidate*>(
-            alloc_device_bytes(partials_bytes));
-        if (!d_meta_ || !d_sample_partials_) {
-            return core::Status::NotSupported("CUDA metadata/sampling buffer exceeds VRAM budget");
-        }
+        if (!hybrid_active_) {
+            const std::size_t partials_bytes =
+                static_cast<std::size_t>(head_capacity) * kMaxSampleStages * 128ULL *
+                sizeof(cuda_kernels::CudaSampleCandidate);
+            d_sample_partials_ = static_cast<cuda_kernels::CudaSampleCandidate*>(
+                alloc_device_bytes(partials_bytes));
+            if (!d_meta_ || !d_sample_partials_) {
+                return core::Status::NotSupported(
+                    "CUDA metadata/sampling buffer exceeds VRAM budget");
+            }
 
-        // Six draft snapshots and eight target rows stay resident for the entire session.
-        const std::size_t row_bytes = static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float);
-        d_spec_probabilities_ = static_cast<float*>(alloc_device_bytes((6U + head_capacity) * row_bytes));
-        d_spec_workspace_.keys_in = static_cast<float*>(alloc_device_bytes(row_bytes));
-        const std::size_t partial_row_bytes = std::max(row_bytes,
-            static_cast<std::size_t>(head_capacity) * ((cfg_.vocab_size + 255U) / 256U) * sizeof(float));
-        d_spec_workspace_.keys_out = static_cast<float*>(alloc_device_bytes(partial_row_bytes));
-        d_spec_workspace_.ids_in = static_cast<std::int32_t*>(alloc_device_bytes(row_bytes));
-        d_spec_workspace_.ids_out = static_cast<std::int32_t*>(alloc_device_bytes(partial_row_bytes));
-        d_spec_workspace_.conf_sums = static_cast<float*>(alloc_device_bytes(partial_row_bytes));
-        d_spec_workspace_.sort_bytes = cuda_kernels::speculative_sort_scratch_bytes(cfg_.vocab_size);
-        d_spec_workspace_.sort_temp = alloc_device_bytes(d_spec_workspace_.sort_bytes);
-        d_spec_drafts_ = static_cast<const float**>(alloc_device_bytes(6U * sizeof(float*)));
-        d_spec_ids_ = static_cast<std::int32_t*>(alloc_device_bytes(6U * sizeof(std::int32_t)));
-        d_spec_result_ = static_cast<cuda_kernels::CudaSpecResult*>(
-            alloc_device_bytes(sizeof(cuda_kernels::CudaSpecResult)));
-        if (!d_spec_probabilities_ || !d_spec_workspace_.keys_in || !d_spec_workspace_.keys_out ||
-            !d_spec_workspace_.ids_in || !d_spec_workspace_.ids_out || !d_spec_workspace_.conf_sums ||
-            !d_spec_workspace_.sort_temp || !d_spec_drafts_ || !d_spec_ids_ || !d_spec_result_) {
-            return core::Status::NotSupported("CUDA speculative scratch exceeds VRAM budget");
-        }
-        for (std::uint32_t i = 0; i < spec_snapshots_.size(); ++i) {
-            auto& descriptor = spec_snapshots_[i];
-            descriptor.backend = SpeculativeDistribution::Cuda;
-            descriptor.vocab = cfg_.vocab_size;
-            descriptor.probabilities = d_spec_probabilities_ + static_cast<std::size_t>(i) * cfg_.vocab_size;
-            descriptor.device = reinterpret_cast<void*>(static_cast<std::uintptr_t>(opts_.device_index) + 1U);
+            // Six draft snapshots and eight target rows stay resident for the entire session.
+            const std::size_t row_bytes =
+                static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float);
+            d_spec_probabilities_ =
+                static_cast<float*>(alloc_device_bytes((6U + head_capacity) * row_bytes));
+            d_spec_workspace_.keys_in = static_cast<float*>(alloc_device_bytes(row_bytes));
+            const std::size_t partial_row_bytes = std::max(row_bytes,
+                static_cast<std::size_t>(head_capacity) *
+                    ((cfg_.vocab_size + 255U) / 256U) * sizeof(float));
+            d_spec_workspace_.keys_out =
+                static_cast<float*>(alloc_device_bytes(partial_row_bytes));
+            d_spec_workspace_.ids_in =
+                static_cast<std::int32_t*>(alloc_device_bytes(row_bytes));
+            d_spec_workspace_.ids_out =
+                static_cast<std::int32_t*>(alloc_device_bytes(partial_row_bytes));
+            d_spec_workspace_.conf_sums =
+                static_cast<float*>(alloc_device_bytes(partial_row_bytes));
+            d_spec_workspace_.sort_bytes =
+                cuda_kernels::speculative_sort_scratch_bytes(cfg_.vocab_size);
+            d_spec_workspace_.sort_temp = alloc_device_bytes(d_spec_workspace_.sort_bytes);
+            d_spec_drafts_ =
+                static_cast<const float**>(alloc_device_bytes(6U * sizeof(float*)));
+            d_spec_ids_ =
+                static_cast<std::int32_t*>(alloc_device_bytes(6U * sizeof(std::int32_t)));
+            d_spec_result_ = static_cast<cuda_kernels::CudaSpecResult*>(
+                alloc_device_bytes(sizeof(cuda_kernels::CudaSpecResult)));
+            if (!d_spec_probabilities_ || !d_spec_workspace_.keys_in ||
+                !d_spec_workspace_.keys_out || !d_spec_workspace_.ids_in ||
+                !d_spec_workspace_.ids_out || !d_spec_workspace_.conf_sums ||
+                !d_spec_workspace_.sort_temp || !d_spec_drafts_ || !d_spec_ids_ ||
+                !d_spec_result_) {
+                return core::Status::NotSupported("CUDA speculative scratch exceeds VRAM budget");
+            }
+            for (std::uint32_t i = 0; i < spec_snapshots_.size(); ++i) {
+                auto& descriptor = spec_snapshots_[i];
+                descriptor.backend = SpeculativeDistribution::Cuda;
+                descriptor.vocab = cfg_.vocab_size;
+                descriptor.probabilities =
+                    d_spec_probabilities_ + static_cast<std::size_t>(i) * cfg_.vocab_size;
+                descriptor.device = reinterpret_cast<void*>(
+                    static_cast<std::uintptr_t>(opts_.device_index) + 1U);
+            }
+        } else if (!d_meta_) {
+            return core::Status::NotSupported("CUDA metadata buffer exceeds VRAM budget");
         }
 
         return core::Status::Ok();
@@ -830,6 +886,16 @@ public:
     core::Status finalize_runtime(const core::ModelConfig& cfg, std::uint32_t max_seqs,
                                   std::uint32_t max_batch_tokens) {
         (void)cfg;
+        if (hybrid_active_ && hybrid_gpu_layers_ == 0U) {
+            hetero_plan_ = core::HeteroPlan{};
+            hetero_offload_active_ = false;
+            // Keep bookkeeping vectors sized so sequence release/rollback stay safe without GPU KV.
+            slot_bound_highwater_.assign(max_seqs, 0U);
+            slot_bound_blocks_.assign(
+                static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
+            phys_blk_refcnt_.assign(kv_plan_.num_blocks, 0);
+            return core::Status::Ok();
+        }
         // 4. Plan Unified VRAM Arena + CPU/GPU Heterogeneous Dual-Track policy after exact
         // resident skeleton footprint is measured.
         const std::uint64_t kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
@@ -897,10 +963,16 @@ public:
                     static_cast<std::uint64_t>(free_b), kReserveBytes);
             }
         }
+        if (hybrid_active_ && explicit_kv_tier) {
+            return core::Status::NotSupported(
+                "Hybrid GGUF offload does not support tiered KV; disable kv_tiered / kv_cache_dir");
+        }
+        const std::uint64_t hybrid_kv_bytes =
+            static_cast<std::uint64_t>(kv_layers()) * kv_plan_.num_blocks * kv_block_bytes;
         const bool kv_overflows_budget =
-            (effective_budget_bytes > 0) &&
+            !hybrid_active_ && (effective_budget_bytes > 0) &&
             (approx_static_bytes + kv_plan_.total_kv_bytes > effective_budget_bytes);
-        const bool enable_kv_tier = explicit_kv_tier || kv_overflows_budget;
+        const bool enable_kv_tier = !hybrid_active_ && (explicit_kv_tier || kv_overflows_budget);
 
         core::HeteroPlannerInput hpi;
         hpi.memory_arch = core::MemoryArchitecture::Discrete;
@@ -940,6 +1012,8 @@ public:
             }
             hpi.required_kv_bytes =
                 static_cast<std::uint64_t>(tiered_kv_.total_phys_slots) * per_logical_blk_bytes;
+        } else if (hybrid_active_) {
+            hpi.required_kv_bytes = hybrid_kv_bytes;
         } else {
             hpi.required_kv_bytes = kv_plan_.total_kv_bytes;
         }
@@ -1015,7 +1089,7 @@ public:
         arena_kv_slots_per_layer_ =
             tiered_kv_.active ? tiered_kv_.total_phys_slots : kv_plan_.num_blocks;
         arena_kv_handles_.assign(
-            static_cast<std::size_t>(cfg_.num_hidden_layers) * arena_kv_slots_per_layer_, -1);
+            static_cast<std::size_t>(kv_layers()) * arena_kv_slots_per_layer_, -1);
         phys_blk_refcnt_.assign(arena_kv_slots_per_layer_, 0);
         slot_bound_highwater_.assign(max_seqs, 0U);
         slot_bound_blocks_.assign(
@@ -1027,12 +1101,12 @@ public:
                 cfg_.head_dim * sizeof(std::uint16_t);
             const std::size_t meta_offload_b =
                 (tiered_kv_.cfg.sparse_mode == core::KvSparseOffloadMode::Int8)
-                    ? (static_cast<std::size_t>(cfg_.num_hidden_layers) *
+                    ? (static_cast<std::size_t>(kv_layers()) *
                        tiered_kv_.mgr.page_meta_bytes_per_block())
                     : 0ULL;
             const std::size_t bounce_kv_b =
                 static_cast<std::size_t>(std::max<std::uint32_t>(
-                    cfg_.num_hidden_layers, tiered_kv_.stage_slots_total)) *
+                    kv_layers(), tiered_kv_.stage_slots_total)) *
                 kv_block_bytes;
             h_kv_bounce_bytes_ = align_up(bounce_kv_b, 256ULL) + align_up(q_read_b, 256ULL) +
                                  align_up(meta_offload_b, 256ULL);
@@ -1055,7 +1129,7 @@ public:
                     d_page_meta_stride_ = tiered_kv_.mgr.page_meta_bytes_per_block();
                     d_page_meta_total_uids_ = tiered_kv_.mgr.total_uids();
                     const std::size_t total_meta_b =
-                        static_cast<std::size_t>(cfg_.num_hidden_layers) *
+                        static_cast<std::size_t>(kv_layers()) *
                         d_page_meta_total_uids_ * d_page_meta_stride_;
                     if (total_meta_b > 0ULL) {
                         d_page_meta_ = static_cast<std::uint8_t*>(alloc_device_bytes(total_meta_b));
@@ -1072,7 +1146,7 @@ public:
                 meta_host_ptr(meta_layout_.arena_kv_off256_off));
             for (std::uint32_t s = 0; s < tiered_kv_.stage_slots_total; ++s) {
                 const std::int32_t phys = tiered_kv_.stage_phys_slots[s];
-                for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+                for (std::uint32_t l = 0; l < kv_layers(); ++l) {
                     auto bres = arena_.alloc_kv_block();
                     if (!bres.ok()) {
                         return bres.status();
@@ -1299,6 +1373,10 @@ public:
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {
             return core::Status::InternalError("CUDA init memset stream sync failed");
         }
+        offload_info_.active = false;
+        offload_info_.gpu_layers = cfg.num_hidden_layers;
+        offload_info_.total_layers = cfg.num_hidden_layers;
+        offload_info_.ram_weights_mb = 0.0;
         return core::Status::Ok();
     }
 
@@ -1320,12 +1398,39 @@ public:
         reset_device_resources_only();
         active_loader_ = nullptr;
         active_gguf_loader_ = &loader;
+        hybrid_gpu_layers_ = cfg.num_hidden_layers;
+        hybrid_active_ = false;
+        if (opts_.gpu_layers >= 0) {
+            hybrid_gpu_layers_ = std::min<std::uint32_t>(
+                static_cast<std::uint32_t>(opts_.gpu_layers), cfg.num_hidden_layers);
+            hybrid_active_ = hybrid_gpu_layers_ < cfg.num_hidden_layers;
+        }
+        if (hybrid_active_ && (!loader.loads_embed() || !loader.loads_lm_head())) {
+            active_gguf_loader_ = nullptr;
+            return core::Status::NotSupported(
+                "Hybrid GGUF offload requires a full model with embeddings and LM head");
+        }
         if (progress_cb_) progress_cb_(0);
         if (auto st = prepare_runtime(cfg, max_batch_tokens); !st.ok()) {
             active_gguf_loader_ = nullptr;
             return st;
         }
-        allocate_gemm_staging(cfg);
+        if (hybrid_active_) {
+            hybrid_ = std::make_unique<CudaGgufHybridWorker>();
+            if (auto st = hybrid_->prepare(cfg, hybrid_gpu_layers_, max_batch_tokens,
+                                           opts_.max_seqs, scratch_plan_.total_bytes,
+                                           scratch_plan_, kv_plan_,
+                                           opts_.cpu_threads_override);
+                !st.ok()) {
+                active_gguf_loader_ = nullptr;
+                return st;
+            }
+        } else {
+            allocate_gemm_staging(cfg);
+        }
+        if (hybrid_active_ && hybrid_gpu_layers_ > 0U) {
+            allocate_gemm_staging(cfg);
+        }
         std::size_t load_total_bytes = 0;
         for (const auto& t : loader.reader().tensors()) load_total_bytes += t.byte_size;
         if (load_total_bytes == 0) load_total_bytes = 1;
@@ -1466,46 +1571,63 @@ public:
         };
 
         if (loader.loads_embed()) {
-            if (auto st = load_tensor("model.embed_tokens.weight", cfg.hidden_size, gguf_embed_);
-                !st.ok()) return st;
-            if (gguf_embed_->rows != cfg.vocab_size)
-                return core::Status::InvalidArgument("GGUF embedding vocab mismatch");
-            handles_.embed_tokens.ptr = gguf_embed_->d_data;
-            handles_.embed_tokens.byte_size =
-                static_cast<std::size_t>(gguf_embed_->row_stride_bytes) * gguf_embed_->rows;
+            if (hybrid_active_ && hybrid_gpu_layers_ == 0U) {
+                if (auto st = hybrid_->load_embed(cfg, loader, handles_.embed_tokens); !st.ok())
+                    return st;
+            } else {
+                if (auto st =
+                        load_tensor("model.embed_tokens.weight", cfg.hidden_size, gguf_embed_);
+                    !st.ok()) return st;
+                if (gguf_embed_->rows != cfg.vocab_size)
+                    return core::Status::InvalidArgument("GGUF embedding vocab mismatch");
+                handles_.embed_tokens.ptr = gguf_embed_->d_data;
+                handles_.embed_tokens.byte_size =
+                    static_cast<std::size_t>(gguf_embed_->row_stride_bytes) * gguf_embed_->rows;
+            }
         }
         if (loader.loads_lm_head()) {
-            if (auto st = load_f32("model.norm.weight", handles_.final_norm_w); !st.ok()) return st;
-            if (loader.find_tensor("lm_head.weight") != nullptr) {
-                auto w = std::make_unique<CudaGgufLinearWeight>();
-                if (auto st = load_raw("lm_head.weight", cfg.hidden_size, w->type,
-                                       w->block_elems, w->block_bytes, w->row_stride_bytes,
-                                       w->d_w); !st.ok()) return st;
-                w->in_features = cfg.hidden_size;
-                w->out_features = cfg.vocab_size;
-                handles_.lm_head_w.ptr = w->d_w;
-                handles_.lm_head_w.byte_size =
-                    static_cast<std::size_t>(w->row_stride_bytes) * w->out_features;
-                gguf_lm_head_ = std::move(w);
-            } else if (cfg.tie_word_embeddings) {
-                if (!gguf_embed_) return core::Status::NotFound("Tied lm_head needs embedding");
-                auto w = std::make_unique<CudaGgufLinearWeight>();
-                w->type = gguf_embed_->type;
-                w->in_features = cfg.hidden_size;
-                w->out_features = cfg.vocab_size;
-                w->block_elems = gguf_embed_->block_elems;
-                w->block_bytes = gguf_embed_->block_bytes;
-                w->row_stride_bytes = gguf_embed_->row_stride_bytes;
-                w->d_w = gguf_embed_->d_data;
-                handles_.lm_head_w.ptr = w->d_w;
-                handles_.lm_head_w.byte_size = handles_.embed_tokens.byte_size;
-                gguf_lm_head_ = std::move(w);
+            if (hybrid_active_) {
+                std::uint64_t head_bytes = 0;
+                if (auto st = hybrid_->load_head(cfg, loader, handles_, head_bytes); !st.ok())
+                    return st;
+                stats_.total_resident_weight_bytes += head_bytes;
+                stats_.active_decode_weight_bytes += head_bytes;
+                report_weight_progress(static_cast<std::size_t>(head_bytes));
             } else {
-                return core::Status::NotFound("Untied GGUF is missing output.weight");
+                if (auto st = load_f32("model.norm.weight", handles_.final_norm_w); !st.ok())
+                    return st;
+                if (loader.find_tensor("lm_head.weight") != nullptr) {
+                    auto w = std::make_unique<CudaGgufLinearWeight>();
+                    if (auto st = load_raw("lm_head.weight", cfg.hidden_size, w->type,
+                                           w->block_elems, w->block_bytes, w->row_stride_bytes,
+                                           w->d_w); !st.ok()) return st;
+                    w->in_features = cfg.hidden_size;
+                    w->out_features = cfg.vocab_size;
+                    handles_.lm_head_w.ptr = w->d_w;
+                    handles_.lm_head_w.byte_size =
+                        static_cast<std::size_t>(w->row_stride_bytes) * w->out_features;
+                    gguf_lm_head_ = std::move(w);
+                } else if (cfg.tie_word_embeddings) {
+                    if (!gguf_embed_)
+                        return core::Status::NotFound("Tied lm_head needs embedding");
+                    auto w = std::make_unique<CudaGgufLinearWeight>();
+                    w->type = gguf_embed_->type;
+                    w->in_features = cfg.hidden_size;
+                    w->out_features = cfg.vocab_size;
+                    w->block_elems = gguf_embed_->block_elems;
+                    w->block_bytes = gguf_embed_->block_bytes;
+                    w->row_stride_bytes = gguf_embed_->row_stride_bytes;
+                    w->d_w = gguf_embed_->d_data;
+                    handles_.lm_head_w.ptr = w->d_w;
+                    handles_.lm_head_w.byte_size = handles_.embed_tokens.byte_size;
+                    gguf_lm_head_ = std::move(w);
+                } else {
+                    return core::Status::NotFound("Untied GGUF is missing output.weight");
+                }
+                stats_.active_decode_weight_bytes =
+                    static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
+                    handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
             }
-            stats_.active_decode_weight_bytes =
-                static_cast<std::uint64_t>(cfg.hidden_size) * sizeof(std::uint16_t) +
-                handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
         }
 
         const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -1513,6 +1635,15 @@ public:
         for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const std::string lp = "model.layers." + std::to_string(l);
             auto& lw = handles_.layers[l];
+            if (hybrid_active_ && l >= hybrid_gpu_layers_) {
+                std::uint64_t host_bytes = 0;
+                if (auto st = hybrid_->load_layer(l, cfg, loader, lw, host_bytes); !st.ok())
+                    return st;
+                stats_.total_resident_weight_bytes += host_bytes;
+                stats_.active_decode_weight_bytes += host_bytes;
+                report_weight_progress(static_cast<std::size_t>(host_bytes));
+                continue;
+            }
             std::uint64_t b_q = 0, b_k = 0, b_v = 0, b_o = 0;
             if (auto st = load_f32(lp + ".input_layernorm.weight", lw.input_layernorm_w);
                 !st.ok()) return st;
@@ -1595,6 +1726,10 @@ public:
         if (progress_cb_) progress_cb_(100);
         if (cudaStreamSynchronize(stream_) != cudaSuccess)
             return core::Status::InternalError("CUDA GGUF upload sync failed");
+        offload_info_.active = hybrid_active_ && hybrid_gpu_layers_ > 0U;
+        offload_info_.gpu_layers = hybrid_active_ ? hybrid_gpu_layers_ : cfg.num_hidden_layers;
+        offload_info_.total_layers = cfg.num_hidden_layers;
+        offload_info_.ram_weights_mb = hybrid_ ? hybrid_->ram_weights_mb() : 0.0;
         active_gguf_loader_ = nullptr;
         return core::Status::Ok();
     }
@@ -1603,9 +1738,18 @@ public:
     WeightMemoryStats weight_stats() const noexcept override { return stats_; }
 
     core::Status copy_last_step_logits(float* dst, std::size_t num_floats) const override {
+        if (hybrid_active_) {
+            if (!dst || !hybrid_last_logits_host_ || num_floats == 0 ||
+                hybrid_last_logits_floats_ < num_floats) {
+                return core::Status::InvalidArgument(
+                    "No valid hybrid logits snapshot available");
+            }
+            std::memcpy(dst, hybrid_last_logits_host_, num_floats * sizeof(float));
+            return core::Status::Ok();
+        }
         if (!dst || !d_scratch_ || num_floats == 0 ||
             last_lm_logits_floats_ < num_floats ||
-            last_lm_logits_off_ + num_floats * sizeof(float) > scratch_plan_.total_bytes) {
+            last_lm_logits_off_ + num_floats * sizeof(float) > d_scratch_bytes_) {
             return core::Status::InvalidArgument("No valid CUDA logits snapshot available");
         }
         if (cudaMemcpy(dst, d_scratch_ + last_lm_logits_off_, num_floats * sizeof(float),
@@ -1623,11 +1767,33 @@ public:
                                   void* out_hidden,
                                   std::uint32_t num_tokens,
                                   std::uint32_t hidden_size) override {
-        if (!device_ready_ || !d_scratch_) {
+        if (!device_ready_) {
             return core::Status::NotSupported("CudaExecutionSession not initialized");
         }
         if (num_tokens == 0 || num_tokens > scratch_plan_.max_tokens) {
             return core::Status::InvalidArgument("num_tokens exceeds CUDA scratchpad capacity");
+        }
+        if (hybrid_active_ && hybrid_gpu_layers_ == 0U) {
+            abort_active_step();
+            host_scratch_base_ = static_cast<const std::uint8_t*>(out_hidden);
+            step_active_ = true;
+            ++hetero_step_id_;
+            if (tiered_kv_.active) ++tiered_kv_.step_id;
+            step_num_tokens_ = num_tokens;
+            cur_layer_idx_ = 0;
+            pending_embed_residual_mirror_ = false;
+            kv_meta_copied_this_step_ = false;
+            pending_fuse_.reset();
+            if (auto st = hybrid_->cpu_embed(token_ids, num_tokens, hidden_size); !st.ok()) {
+                return abort_with(st);
+            }
+            hybrid_cpu_phase_ = true;
+            hybrid_final_stage_ = false;
+            hybrid_cur_layer_ = 0;
+            return core::Status::Ok();
+        }
+        if (!d_scratch_) {
+            return core::Status::NotSupported("CudaExecutionSession not initialized");
         }
         if (!embed_table.ptr) {
             return core::Status::InvalidArgument("Null embed_tokens DeviceSlice");
@@ -1645,6 +1811,11 @@ public:
         cur_layer_idx_ = 0;
         xq_valid_ = false;
         kv_meta_copied_this_step_ = false;
+        if (hybrid_active_) {
+            hybrid_cpu_phase_ = false;
+            hybrid_final_stage_ = false;
+            hybrid_cur_layer_ = hybrid_gpu_layers_;
+        }
         if (!host_kv_latched_) {
             // Will be latched by ensure_arena_kv_for_step on layer 0.
         }
@@ -1657,6 +1828,7 @@ public:
             std::fprintf(stderr, "[gdbg] embed tok=%u hint=%u\n", num_tokens, decode_hint_tokens_);
         const bool graph_bucket = decode_hint_tokens_ == num_tokens &&
                                   !tiered_kv_.active && !partial_stage_ &&
+                                  !hybrid_active_ &&
                                   hetero_plan_.full_gpu_resident &&
                                   opts_.enable_cuda_graphs && is_decode_bucket(num_tokens);
         step_decode_shape_ = graph_bucket;
@@ -1819,6 +1991,47 @@ public:
         if (!step_active_) {
             return core::Status::NotSupported("Standalone rmsnorm outside MvpEngine::step");
         }
+        if (hybrid_active_) {
+            if (!hybrid_cpu_phase_ &&
+                cur_layer_idx_ == hybrid_gpu_layers_ && residual_io_ptr == nullptr) {
+                const std::size_t bytes =
+                    static_cast<std::size_t>(rows) * hidden_size * sizeof(std::uint16_t);
+                if (!h_hybrid_bridge_ || bytes > h_hybrid_bridge_bytes_ || !d_scratch_) {
+                    return abort_with(core::Status::InternalError(
+                        "Hybrid activation bridge buffer unavailable"));
+                }
+                if (cudaStreamSynchronize(stream_) != cudaSuccess ||
+                    cudaMemcpy(h_hybrid_bridge_, d_scratch_ + scratch_plan_.residual, bytes,
+                               cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return abort_with(core::Status::InternalError(
+                        "Hybrid GPU->CPU residual bridge copy failed"));
+                }
+                if (auto st = hybrid_->load_residual_f16(
+                        static_cast<const std::uint16_t*>(h_hybrid_bridge_), rows, hidden_size);
+                    !st.ok()) {
+                    return abort_with(st);
+                }
+                hybrid_cpu_phase_ = true;
+                hybrid_final_stage_ = false;
+                hybrid_cur_layer_ = hybrid_gpu_layers_;
+            }
+            if (hybrid_cpu_phase_) {
+                if (!weight.ptr) {
+                    return abort_with(core::Status::InvalidArgument(
+                        "Null hybrid RMSNorm weight"));
+                }
+                const auto* w = static_cast<const float*>(weight.ptr);
+                core::Status st = core::Status::Ok();
+                if (hybrid_final_stage_) {
+                    st = hybrid_->cpu_rmsnorm_final(rows, hidden_size, w, eps);
+                } else if (residual_io_ptr != nullptr) {
+                    st = hybrid_->cpu_rmsnorm_post(rows, hidden_size, w, eps);
+                } else {
+                    st = hybrid_->cpu_rmsnorm_input(rows, hidden_size, w, eps);
+                }
+                return st.ok() ? st : abort_with(st);
+            }
+        }
         if (replaying_body_ || replaying_head_) {
             return core::Status::Ok();
         }
@@ -1863,6 +2076,22 @@ public:
                               const core::QuantLinearHandle& weight,
                               void* out_ptr,
                               std::uint32_t batch_rows) override {
+        if (hybrid_ && hybrid_->owns_linear(weight.impl)) {
+            if (!hybrid_cpu_phase_) {
+                return abort_with(core::Status::InvalidArgument(
+                    "Hybrid CPU linear invoked before GPU->CPU layer transition"));
+            }
+            const auto* entry = hybrid_->find_linear(weight.impl);
+            if (!entry) {
+                return abort_with(core::Status::InvalidArgument("Unknown hybrid linear weight"));
+            }
+            (void)x_ptr;
+            (void)out_ptr;
+            if (auto st = hybrid_->cpu_linear(*entry, batch_rows); !st.ok()) {
+                return abort_with(st);
+            }
+            return core::Status::Ok();
+        }
         if (weight.layout == core::QuantLinearLayout::GgufBlocks) {
             const auto* gw = static_cast<const CudaGgufLinearWeight*>(weight.impl);
             if (!gw || !gw->d_w) {
@@ -2110,6 +2339,21 @@ public:
                                             float rope_theta,
                                             float rms_eps,
                                             const float* rope_inv_freq = nullptr) override {
+        if (hybrid_active_ && hybrid_cpu_phase_) {
+            if (hybrid_cur_layer_ < hybrid_gpu_layers_) {
+                return abort_with(core::Status::InvalidArgument(
+                    "Hybrid CPU RoPE layer index out of range"));
+            }
+            if (auto st = hybrid_->cpu_qk_norm_rope(
+                    q_norm_w, k_norm_w, block_table, positions, token_seq_slots, num_tokens,
+                    num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                    rope_theta, rms_eps, rope_inv_freq,
+                    hybrid_cur_layer_ - hybrid_gpu_layers_);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            return core::Status::Ok();
+        }
         if (!step_active_) {
             return core::Status::NotSupported("Standalone qk_norm_rope outside step");
         }
@@ -2210,6 +2454,17 @@ public:
                                          std::uint32_t num_rows,
                                          void* hidden,
                                          std::uint32_t hidden_size) override {
+        if (hybrid_active_ && hybrid_gpu_layers_ == 0U) {
+            if (!step_active_ || !features || !rows || num_rows == 0 || hidden_size == 0) {
+                return abort_with(core::Status::InvalidArgument(
+                    "Invalid CUDA embedding injection args"));
+            }
+            if (auto st = hybrid_->cpu_inject_vision(features, rows, num_rows, hidden_size);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            return core::Status::Ok();
+        }
         if (!step_active_ || !d_scratch_ || !features || !rows || num_rows == 0 ||
             hidden_size == 0) {
             return abort_with(core::Status::InvalidArgument("Invalid CUDA embedding injection args"));
@@ -2256,6 +2511,22 @@ public:
         float rms_eps, const float* rope_inv_freq, const std::int32_t* positions_t,
         const std::int32_t* positions_h, const std::int32_t* positions_w,
         std::uint32_t mrope_s0, std::uint32_t mrope_s1) override {
+        if (hybrid_active_ && hybrid_cpu_phase_ && positions_t && positions_h && positions_w) {
+            if (hybrid_cur_layer_ < hybrid_gpu_layers_) {
+                return abort_with(core::Status::InvalidArgument(
+                    "Hybrid CPU M-RoPE layer index out of range"));
+            }
+            if (auto st = hybrid_->cpu_qk_norm_rope(
+                    q_norm_w, k_norm_w, block_table, positions, token_seq_slots, num_tokens,
+                    num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                    rope_theta, rms_eps, rope_inv_freq,
+                    hybrid_cur_layer_ - hybrid_gpu_layers_, positions_t, positions_h,
+                    positions_w, mrope_s0, mrope_s1);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            return core::Status::Ok();
+        }
         if (!positions_t || !positions_h || !positions_w) {
             return qk_norm_rope_and_append_kv(
                 q_buf_ptr, k_buf_ptr, v_buf_ptr, q_norm_w, k_norm_w, kv_cache_k_ptr, kv_cache_v_ptr,
@@ -2366,7 +2637,7 @@ public:
     core::Status paged_attention(const void* q_buf_ptr,
                                  const void* kv_cache_k_ptr,
                                  const void* kv_cache_v_ptr,
-                                 const std::int32_t* /*block_table*/,
+                                 const std::int32_t* block_table,
                                  const std::int32_t* seq_lens,
                                  const std::int32_t* positions,
                                  const std::int32_t* token_seq_slots,
@@ -2377,6 +2648,20 @@ public:
                                  std::uint32_t head_dim,
                                  std::uint32_t block_size,
                                  std::uint32_t max_blocks_per_seq) override {
+        if (hybrid_active_ && hybrid_cpu_phase_) {
+            if (hybrid_cur_layer_ < hybrid_gpu_layers_) {
+                return abort_with(core::Status::InvalidArgument(
+                    "Hybrid CPU attention layer index out of range"));
+            }
+            if (auto st = hybrid_->cpu_paged_attention(
+                    block_table, seq_lens, positions, token_seq_slots, num_tokens,
+                    num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                    hybrid_cur_layer_ - hybrid_gpu_layers_);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            return core::Status::Ok();
+        }
         if (!step_active_) {
             return core::Status::NotSupported("Standalone paged_attention outside step");
         }
@@ -2570,7 +2855,7 @@ public:
                     }
                 }
                 if (!tiered_kv_.restore_lbs_tmp.empty()) {
-                    if (cur_layer_idx_ + 1U < cfg_.num_hidden_layers) {
+                    if (cur_layer_idx_ + 1U < kv_layers()) {
                         if (auto st = tiered_kv_.mgr.submit_layer_restore_prefetch(
                                 seq_slot, cur_layer_idx_ + 1U, tiered_kv_.restore_lbs_tmp.data(),
                                 tiered_kv_.restore_lbs_tmp.size(), (cur_layer_idx_ + 1U) & 1U);
@@ -2663,6 +2948,15 @@ public:
         if (!step_active_) {
             return core::Status::NotSupported("Standalone swiglu outside step");
         }
+        if (hybrid_active_ && hybrid_cpu_phase_) {
+            (void)gate_ptr;
+            (void)up_ptr;
+            (void)out_ptr;
+            if (auto st = hybrid_->cpu_swiglu(rows, inter_dim); !st.ok()) {
+                return abort_with(st);
+            }
+            return core::Status::Ok();
+        }
         if (replaying_body_ || replaying_head_) {
             return core::Status::Ok();
         }
@@ -2684,6 +2978,15 @@ public:
                               std::uint32_t count) override {
         if (!step_active_) {
             return core::Status::NotSupported("Standalone add_residual outside step");
+        }
+        if (hybrid_active_ && hybrid_cpu_phase_) {
+            (void)addend_ptr;
+            (void)accum_io_ptr;
+            if (auto st = hybrid_->cpu_add_residual(count); !st.ok()) {
+                return abort_with(st);
+            }
+            ++hybrid_cur_layer_;
+            return core::Status::Ok();
         }
         if (replaying_body_ || replaying_head_) {
             return core::Status::Ok();
@@ -3191,6 +3494,16 @@ public:
         if (!step_active_) {
             return core::Status::NotSupported("Standalone gather_rows outside step");
         }
+        if (hybrid_active_ && hybrid_cpu_phase_) {
+            (void)src_ptr;
+            (void)dst_ptr;
+            if (auto st = hybrid_->cpu_gather_rows(row_indices, num_rows, row_elems);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            hybrid_final_stage_ = true;
+            return core::Status::Ok();
+        }
         if (num_rows == 0 || num_rows > std::max<std::uint32_t>(8U, opts_.max_seqs)) {
             return abort_with(core::Status::InvalidArgument("gather_rows num_rows out of bounds"));
         }
@@ -3285,6 +3598,23 @@ public:
                                 std::uint32_t num_seqs,
                                 std::uint32_t hidden_size,
                                 std::uint32_t vocab_size) override {
+        if (hybrid_active_) {
+            (void)hidden_ptr;
+            (void)lm_head_w;
+            if (!hybrid_cpu_phase_) {
+                return abort_with(core::Status::InvalidArgument(
+                    "Hybrid LM head invoked before CPU suffix"));
+            }
+            if (auto st = hybrid_->cpu_lm_head(logits_out, num_seqs, hidden_size, vocab_size);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            hybrid_last_logits_host_ = logits_out;
+            hybrid_last_logits_floats_ =
+                static_cast<std::size_t>(num_seqs) * vocab_size;
+            last_lm_logits_floats_ = hybrid_last_logits_floats_;
+            return core::Status::Ok();
+        }
         if (!lm_head_w.ptr) {
             return abort_with(core::Status::InvalidArgument("Null lm_head DeviceSlice"));
         }
@@ -3489,6 +3819,17 @@ public:
         if (!step_active_) {
             return core::Status::NotSupported("Standalone sample_batch outside step");
         }
+        if (hybrid_active_) {
+            if (auto st = hybrid_->cpu_sample_batch(logits, num_seqs, vocab_size,
+                                                    history_ptrs, history_lens, params,
+                                                    rng_states, sampled_ids_out);
+                !st.ok()) {
+                return abort_with(st);
+            }
+            unpin_step_pages();
+            step_active_ = false;
+            return core::Status::Ok();
+        }
         std::size_t logits_off = 0;
         if (!resolve_scratch_offset(logits, logits_off)) {
             return abort_with(core::Status::InvalidArgument("Out-of-bounds logits ptr"));
@@ -3659,6 +4000,10 @@ public:
                                        std::uint32_t snapshot_slot, core::DeviceSlice& out,
                                        float& sampled_probability, std::int32_t& sampled_id,
                                        std::uint64_t& rng) override {
+        if (hybrid_active_) {
+            return core::Status::NotSupported(
+                "Distribution snapshots are not supported with hybrid GGUF offload");
+        }
         const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
         std::size_t offset = 0;
         if (snapshot_slot >= spec_snapshots_.size() || vocab != cfg_.vocab_size || !vocab ||
@@ -3710,6 +4055,10 @@ public:
                                     const std::int32_t* history, std::uint32_t history_len,
                                     const core::SamplingParams& params, std::uint64_t& rng,
                                     std::uint32_t& accepted, std::int32_t& correction) override {
+        if (hybrid_active_) {
+            return core::Status::NotSupported(
+                "Speculative verification is not supported with hybrid GGUF offload");
+        }
         const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
         std::size_t offset = 0;
         if (!vocab || vocab != cfg_.vocab_size || draft_count > 6U || rows != draft_count + 1U ||
@@ -4819,7 +5168,7 @@ private:
             return false;
         }
         const std::size_t off = static_cast<std::size_t>(p - host_scratch_base_);
-        if (off >= scratch_plan_.total_bytes) {
+        if (off >= d_scratch_bytes_ || d_scratch_bytes_ == 0) {
             return false;
         }
         out_off = off;
@@ -4832,7 +5181,7 @@ private:
         const std::size_t half_b = kv_plan_.k_or_v_block_bytes;
         const std::size_t pair_b = 2ULL * half_b;
         auto* h_kv_pin = static_cast<std::uint8_t*>(h_kv_bounce_pinned_);
-        for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        for (std::uint32_t l = 0; l < kv_layers(); ++l) {
             const std::size_t idx =
                 static_cast<std::size_t>(l) * arena_kv_slots_per_layer_ +
                 static_cast<std::uint32_t>(phys_slot);
@@ -4861,7 +5210,7 @@ private:
                 static_cast<std::size_t>(seq_slot) * tiered_kv_.cfg.max_blocks_per_seq + lb;
             auto* h_meta_stg =
                 static_cast<std::uint8_t*>(h_kv_bounce_pinned_) + h_meta_offload_offset_;
-            for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+            for (std::uint32_t l = 0; l < kv_layers(); ++l) {
                 const std::uint8_t* src_m =
                     tiered_kv_.mgr.layer_page_meta_ptr(l) + uid * mb;
                 std::memcpy(h_meta_stg + static_cast<std::size_t>(l) * mb, src_m, mb);
@@ -4881,7 +5230,7 @@ private:
         }
         auto* off_ptr = reinterpret_cast<std::uint32_t*>(
             meta_host_ptr(meta_layout_.arena_kv_off256_off));
-        for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        for (std::uint32_t l = 0; l < kv_layers(); ++l) {
             const std::size_t idx =
                 static_cast<std::size_t>(l) * arena_kv_slots_per_layer_ +
                 static_cast<std::uint32_t>(phys_slot);
@@ -4896,7 +5245,7 @@ private:
     core::Status alloc_phys_block_arena_handles(std::int32_t phys_slot) noexcept {
         auto* off_ptr = reinterpret_cast<std::uint32_t*>(
             meta_host_ptr(meta_layout_.arena_kv_off256_off));
-        for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        for (std::uint32_t l = 0; l < kv_layers(); ++l) {
             auto bres = arena_.alloc_kv_block();
             if (!bres.ok()) {
                 for (std::uint32_t rl = 0; rl < l; ++rl) {
@@ -4928,7 +5277,7 @@ private:
                             ? reinterpret_cast<std::uint32_t*>(
                                   meta_host_ptr(meta_layout_.arena_kv_off256_off))
                             : nullptr;
-        for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        for (std::uint32_t l = 0; l < kv_layers(); ++l) {
             for (std::uint32_t b = 0; b < clear_limit; ++b) {
                 const std::size_t idx =
                     static_cast<std::size_t>(l) * arena_kv_slots_per_layer_ + b;
@@ -5269,6 +5618,20 @@ private:
             cudaFreeHost(h_meta_scores_pinned_);
             h_meta_scores_pinned_ = nullptr;
         }
+        if (h_hybrid_bridge_) {
+            cudaFreeHost(h_hybrid_bridge_);
+            h_hybrid_bridge_ = nullptr;
+        }
+        h_hybrid_bridge_bytes_ = 0;
+        hybrid_.reset();
+        hybrid_active_ = false;
+        hybrid_cpu_phase_ = false;
+        hybrid_final_stage_ = false;
+        hybrid_gpu_layers_ = 0;
+        hybrid_cur_layer_ = 0;
+        hybrid_last_logits_host_ = nullptr;
+        hybrid_last_logits_floats_ = 0;
+        offload_info_ = OffloadTelemetry{};
         h_kv_bounce_bytes_ = 0;
         h_q_readback_offset_ = 0;
         h_meta_offload_offset_ = 0;
@@ -5309,6 +5672,7 @@ private:
             stream_xfer_ = nullptr;
         }
         d_scratch_ = nullptr;
+        d_scratch_bytes_ = 0;
         d_xq_ = nullptr;
         d_xq_bytes_ = 0;
         xq_valid_ = false;
@@ -5355,6 +5719,7 @@ private:
         slot_bound_blocks_.clear();
         slot_bound_highwater_.clear();
         allocated_vram_bytes_ = 0;
+        handles_ = core::ModelWeightHandles{};
         host_kv_latched_ = false;
         last_lm_logits_off_ = 0;
         last_lm_logits_floats_ = 0;
@@ -5401,6 +5766,9 @@ private:
         step_decode_shape_ = false;
         step_active_ = false;
         pending_embed_residual_mirror_ = false;
+        hybrid_cpu_phase_ = false;
+        hybrid_final_stage_ = false;
+        hybrid_cur_layer_ = 0;
         pending_fuse_.reset();
     }
 
@@ -5458,6 +5826,18 @@ private:
     std::vector<void*> owned_dev_ptrs_;
 
     std::uint8_t* d_scratch_ = nullptr;
+    std::size_t d_scratch_bytes_ = 0;
+    std::unique_ptr<CudaGgufHybridWorker> hybrid_;
+    bool hybrid_active_ = false;
+    bool hybrid_cpu_phase_ = false;
+    bool hybrid_final_stage_ = false;
+    std::uint32_t hybrid_gpu_layers_ = 0;
+    std::uint32_t hybrid_cur_layer_ = 0;
+    void* h_hybrid_bridge_ = nullptr;
+    std::size_t h_hybrid_bridge_bytes_ = 0;
+    OffloadTelemetry offload_info_{};
+    const float* hybrid_last_logits_host_ = nullptr;
+    std::size_t hybrid_last_logits_floats_ = 0;
     std::uint8_t* d_int8_wire_ = nullptr;
     float* d_rope_inv_freq_ = nullptr;
     const float* cached_rope_inv_host_ = nullptr;

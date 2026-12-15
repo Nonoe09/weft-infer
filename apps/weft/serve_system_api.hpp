@@ -67,6 +67,10 @@ struct SystemTelemetry {
     bool radix_enabled = false;
     bool vision = false;
     bool thinking = false;
+    bool offload_active = false;
+    std::uint32_t offload_gpu_layers = 0;
+    std::uint32_t offload_total_layers = 0;
+    double offload_ram_weights_mb = 0.0;
     std::string vision_model;
     std::string vision_backend;
     double vision_encode_ms = 0.0;

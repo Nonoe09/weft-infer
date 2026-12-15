@@ -3,8 +3,12 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
+#include <string>
+#include <vector>
 
 #include "udf/core/paged_kv_layout.hpp"
+#include "udf/core/scratchpad.hpp"
 
 namespace weft {
 
@@ -103,6 +107,312 @@ ContextWindowPlan plan_context_window(const udf::core::ModelConfig& cfg,
             std::max<std::uint32_t>(1U, blocks_per_seq * std::max<std::uint32_t>(1U, max_seqs));
         plan.kv_tier0_blocks = std::max<std::uint32_t>(32U, total / 4U);
     }
+    return plan;
+}
+
+namespace {
+
+constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+constexpr std::uint64_t kHybridVramReserve = 256ULL * kMiB;
+constexpr std::uint64_t kHostRuntimeOverhead = 512ULL * kMiB;
+
+std::uint64_t align_up_u64(std::uint64_t v, std::uint64_t a) noexcept {
+    return a == 0ULL ? v : ((v + a - 1ULL) & ~(a - 1ULL));
+}
+
+struct HybridFixedCosts {
+    std::uint64_t scratch2_total = 0;
+    std::uint64_t scratch_trim = 0;
+    std::uint64_t shadow4 = 0;
+    std::uint64_t xq = 0;
+    std::uint64_t attn_partial = 0;
+    std::uint64_t int8_wire = 0;
+    std::uint64_t meta = 0;
+    std::uint64_t gemm = 0;
+    std::uint64_t spec = 0;
+    std::uint64_t full_fixed = 0;
+    std::uint64_t hybrid_gpu_fixed = 0;
+    std::uint64_t hybrid_host_fixed = 0;
+};
+
+HybridFixedCosts compute_fixed_costs(const udf::core::ModelConfig& cfg,
+                                     std::uint32_t max_batch_tokens,
+                                     std::uint32_t max_seqs) {
+    HybridFixedCosts c;
+    const std::uint32_t t = std::max<std::uint32_t>(8U, max_batch_tokens);
+    const std::uint32_t s = std::max<std::uint32_t>(8U, max_seqs);
+    auto p2 = udf::core::ActivationScratchpadPlan::build(cfg, t, s, sizeof(std::uint16_t));
+    auto p4 = udf::core::ActivationScratchpadPlan::build(cfg, t, s, sizeof(float));
+    const std::size_t n = (p2.ok() && p4.ok()) ? 1U : 0U;
+    const std::uint64_t end_a2 = p2.ok() ? p2.value().o_proj_out + static_cast<std::uint64_t>(t) * cfg.hidden_size * 2ULL : 0;
+    const std::uint64_t end_b2 = p2.ok() ? p2.value().mlp_down + static_cast<std::uint64_t>(t) * cfg.hidden_size * 2ULL : 0;
+    const std::uint64_t shared_base4 = p4.ok() ? p4.value().q_buf : 0;
+    const std::uint64_t end_a4 = p4.ok() ? p4.value().o_proj_out + static_cast<std::uint64_t>(t) * cfg.hidden_size * 4ULL : 0;
+    const std::uint64_t end_b4 = p4.ok() ? p4.value().mlp_down + static_cast<std::uint64_t>(t) * cfg.hidden_size * 4ULL : 0;
+    const std::uint64_t S = std::max<std::uint64_t>(t, s);
+    const std::uint64_t end_lh4 = shared_base4 + align_up_u64(S * cfg.hidden_size * 4ULL, 256ULL);
+    (void)n;
+    c.scratch2_total = p2.ok() ? p2.value().total_bytes : 0;
+    c.scratch_trim = align_up_u64(std::max(end_a2, end_b2), 256ULL);
+    c.shadow4 = align_up_u64(std::max({end_a4, end_b4, end_lh4}), 256ULL);
+    const std::uint32_t xq_rows = std::max(t, s);
+    std::uint64_t max_in = std::max<std::uint64_t>(cfg.hidden_size, cfg.intermediate_size);
+    max_in = std::max<std::uint64_t>(max_in, cfg.moe_intermediate_size);
+    max_in = std::max<std::uint64_t>(max_in, cfg.shared_expert_intermediate_size);
+    if (max_in >= 32ULL) {
+        c.xq = static_cast<std::uint64_t>(xq_rows) * (max_in / 32ULL) * 96ULL;
+    }
+    c.attn_partial = 8ULL * cfg.num_attention_heads * 8ULL * (cfg.head_dim + 2ULL) * 4ULL;
+    c.int8_wire = static_cast<std::uint64_t>(t) * (cfg.hidden_size + 2ULL);
+    c.meta = 4ULL * kMiB;
+    const std::uint64_t q_dim = static_cast<std::uint64_t>(cfg.num_attention_heads) * cfg.head_dim;
+    const std::uint64_t max_elems =
+        std::max({q_dim * cfg.hidden_size, cfg.hidden_size * q_dim,
+                  static_cast<std::uint64_t>(cfg.intermediate_size) * cfg.hidden_size,
+                  static_cast<std::uint64_t>(cfg.hidden_size) * cfg.intermediate_size});
+    c.gemm = align_up_u64(max_elems * 2ULL, 256ULL);
+    c.spec = 64ULL * kMiB;
+    c.full_fixed = c.scratch2_total + c.xq + c.attn_partial + c.int8_wire + c.meta + c.gemm + c.spec;
+    c.hybrid_gpu_fixed = c.scratch_trim + c.xq + c.attn_partial + c.meta + c.gemm + 8ULL * kMiB;
+    c.hybrid_host_fixed = c.scratch2_total + c.shadow4 + kHostRuntimeOverhead;
+    return c;
+}
+
+}  // namespace
+
+GgufWeightLayout gguf_weight_layout(const udf::core::GgufModelLoader& loader) {
+    GgufWeightLayout out;
+    const auto& cfg = loader.config();
+    const std::uint32_t layers = cfg.num_hidden_layers;
+    out.layer_bytes.assign(layers, 0U);
+    auto add = [&](const std::string& name, std::uint64_t& acc, bool as_f32) {
+        bool found = false;
+        const auto info = loader.tensor_info_or(name, &found);
+        if (!found) return;
+        acc += as_f32 ? info.element_count * 4ULL : info.byte_size;
+    };
+    add("model.embed_tokens.weight", out.embed_bytes, false);
+    add("model.norm.weight", out.final_norm_bytes, true);
+    const bool has_output = loader.find_tensor("lm_head.weight") != nullptr;
+    if (has_output) {
+        add("lm_head.weight", out.lm_head_bytes, false);
+    } else if (cfg.tie_word_embeddings) {
+        out.tied_lm_head = true;
+        out.lm_head_bytes = out.embed_bytes;
+    }
+    if (has_output) out.tied_lm_head = false;
+    const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
+    const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    (void)q_dim;
+    (void)kv_dim;
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        const std::string lp = "model.layers." + std::to_string(l);
+        std::uint64_t b = 0;
+        add(lp + ".input_layernorm.weight", b, true);
+        add(lp + ".post_attention_layernorm.weight", b, true);
+        if (cfg.use_qk_norm) {
+            add(lp + ".self_attn.q_norm.weight", b, true);
+            add(lp + ".self_attn.k_norm.weight", b, true);
+        }
+        auto add_lin = [&](const std::string& prefix, bool opt_bias) {
+            add(prefix + ".weight", b, false);
+            if (opt_bias) add(prefix + ".bias", b, true);
+        };
+        add_lin(lp + ".self_attn.q_proj", cfg.use_qkv_bias);
+        add_lin(lp + ".self_attn.k_proj", cfg.use_qkv_bias);
+        add_lin(lp + ".self_attn.v_proj", cfg.use_qkv_bias);
+        add_lin(lp + ".self_attn.o_proj", false);
+        if (cfg.arch == udf::core::ModelArchKind::Dense) {
+            add_lin(lp + ".mlp.gate_proj", false);
+            add_lin(lp + ".mlp.up_proj", false);
+            add_lin(lp + ".mlp.down_proj", false);
+        } else {
+            add(lp + ".mlp.gate.weight", b, true);
+            for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
+                const std::string ep = lp + ".mlp.experts." + std::to_string(e);
+                add_lin(ep + ".gate_proj", false);
+                add_lin(ep + ".up_proj", false);
+                add_lin(ep + ".down_proj", false);
+            }
+        }
+        out.layer_bytes[l] = b;
+    }
+    out.total_bytes = out.embed_bytes + out.final_norm_bytes + out.lm_head_bytes;
+    for (const auto b : out.layer_bytes) out.total_bytes += b;
+    return out;
+}
+
+GgufOffloadPlan plan_gguf_offload(
+    const udf::core::ModelConfig& cfg, const GgufWeightLayout& layout,
+    std::uint32_t requested_max_seq_len, std::uint64_t device_budget_bytes,
+    std::uint64_t host_ram_total_bytes, std::uint64_t host_ram_available_bytes,
+    bool kv_tiered, std::uint64_t ram_kv_budget_bytes, std::uint32_t max_seqs,
+    std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers) {
+    GgufOffloadPlan plan;
+    const std::uint32_t L = cfg.num_hidden_layers;
+    plan.total_layers = L;
+    plan.device_budget_bytes = device_budget_bytes;
+    const std::uint32_t model_max = std::clamp<std::uint32_t>(
+        cfg.max_position_embeddings, 512U, 1U << 20);
+    const std::uint32_t seqs = std::max<std::uint32_t>(1U, max_seqs);
+    const auto fixed = compute_fixed_costs(cfg, max_batch_tokens, seqs);
+    const std::uint64_t usable_host_total = (host_ram_total_bytes / 10ULL) * 8ULL;
+    const std::uint64_t usable_host_avail =
+        host_ram_available_bytes > 0
+            ? (host_ram_available_bytes * 85ULL) / 100ULL
+            : usable_host_total;
+    const std::uint64_t host_budget =
+        usable_host_total > 0 ? std::min(usable_host_total, usable_host_avail) : usable_host_avail;
+    plan.host_ram_budget_bytes = host_budget;
+
+    std::vector<std::uint64_t> layer_prefix(L + 1, 0);
+    for (std::uint32_t i = 0; i < L; ++i) layer_prefix[i + 1] = layer_prefix[i] + layout.layer_bytes[i];
+    const std::uint64_t layers_total = layer_prefix[L];
+    const std::uint64_t full_gpu_weights =
+        layout.embed_bytes + layout.final_norm_bytes +
+        (layout.tied_lm_head ? 0ULL : layout.lm_head_bytes) + layers_total;
+    const std::uint64_t vram_reserve =
+        device_budget_bytes > kHybridVramReserve
+            ? kHybridVramReserve
+            : (device_budget_bytes * 15ULL) / 100ULL;
+    const std::uint64_t hybrid_vram_budget =
+        device_budget_bytes > 0 && device_budget_bytes > vram_reserve
+            ? device_budget_bytes - vram_reserve
+            : device_budget_bytes;
+
+    const bool force_hybrid =
+        requested_gpu_layers >= 0 && static_cast<std::uint32_t>(requested_gpu_layers) < L;
+    // Full-GPU fast path is preserved verbatim when weights + fixed + reserve fit.
+    if (!force_hybrid && device_budget_bytes > 0 &&
+        full_gpu_weights + fixed.full_fixed <= hybrid_vram_budget) {
+        plan.hybrid = false;
+        plan.gpu_layers = L;
+        ContextWindowPlan ctx = plan_context_window(
+            cfg, requested_max_seq_len, device_budget_bytes, layout.total_bytes, kv_tiered,
+            ram_kv_budget_bytes, seqs);
+        plan.max_seq_len = ctx.max_seq_len;
+        plan.auto_selected = ctx.auto_selected;
+        plan.gpu_weights_bytes = full_gpu_weights;
+        plan.host_weights_bytes = 0;
+        return plan;
+    }
+
+    if (requested_gpu_layers >= 0 && static_cast<std::uint32_t>(requested_gpu_layers) >= L) {
+        plan.feasible = false;
+        plan.error =
+            "Requested gpu_layers exceeds the VRAM budget for a full-GPU load; omit it for automatic hybrid offload";
+        return plan;
+    }
+    if (force_hybrid && requested_gpu_layers < 0) {
+        plan.feasible = false;
+        plan.error = "Invalid gpu_layers";
+        return plan;
+    }
+    if (kv_tiered) {
+        plan.feasible = false;
+        plan.error =
+            "Hybrid GGUF offload does not support tiered KV; disable kv_tiered / kv_cache_dir";
+        return plan;
+    }
+
+    auto try_build = [&](std::uint32_t gpu, std::uint32_t ctx, GgufOffloadPlan& out) -> bool {
+        const std::uint32_t kv_max_seq =
+            std::max<std::uint32_t>(ctx, std::max<std::uint32_t>(8U, max_batch_tokens) + 64U);
+        auto kvp = udf::core::PagedKvPoolPlan::build(cfg, kv_max_seq, seqs, 0, sizeof(std::uint16_t));
+        if (!kvp.ok()) return false;
+        const auto& kv = kvp.value();
+        const std::uint64_t kv_block_bytes = 2ULL * kv.k_or_v_block_bytes;
+        const std::uint64_t gpu_kv =
+            gpu > 0U
+                ? ([&]() -> std::uint64_t {
+                      const std::uint64_t needed_blocks =
+                          static_cast<std::uint64_t>(gpu) * kv.num_blocks;
+                      const std::uint64_t page_bytes =
+                          std::max<std::uint64_t>(2ULL * kMiB,
+                                                  align_up_u64(kv_block_bytes, 256ULL));
+                      const std::uint64_t blocks_per_page =
+                          std::max<std::uint64_t>(1ULL, page_bytes / kv_block_bytes);
+                      const std::uint64_t pages =
+                          (needed_blocks + blocks_per_page - 1ULL) / blocks_per_page;
+                      return pages * page_bytes;
+                  })()
+                : 0ULL;
+        const std::uint64_t gpu_weights =
+            gpu > 0U ? layout.embed_bytes + layer_prefix[gpu] : 0ULL;
+        const std::uint64_t fixed_gpu = gpu > 0U ? fixed.hybrid_gpu_fixed : 0ULL;
+        const std::uint64_t total_gpu = gpu_weights + gpu_kv + fixed_gpu;
+        if (hybrid_vram_budget > 0ULL && total_gpu > hybrid_vram_budget) return false;
+
+        const std::uint32_t suffix = L - gpu;
+        const std::uint64_t host_layer_weights = layers_total - layer_prefix[gpu];
+        const std::uint64_t host_embed =
+            (gpu == 0U || layout.tied_lm_head) ? layout.embed_bytes : 0ULL;
+        const std::uint64_t host_head =
+            layout.final_norm_bytes + (layout.tied_lm_head ? 0ULL : layout.lm_head_bytes);
+        const std::uint64_t host_weights = host_layer_weights + host_embed + host_head;
+        const std::uint64_t host_kv =
+            static_cast<std::uint64_t>(suffix) * kv.num_blocks * kv_block_bytes;
+        const std::uint64_t total_host =
+            host_weights + host_kv + fixed.hybrid_host_fixed;
+        if (host_budget > 0ULL && total_host > host_budget) return false;
+        out.feasible = true;
+        out.hybrid = gpu < L;
+        out.gpu_layers = gpu;
+        out.max_seq_len = ctx;
+        out.gpu_weights_bytes = gpu_weights;
+        out.host_weights_bytes = host_weights;
+        out.gpu_kv_bytes = gpu_kv;
+        out.host_kv_bytes = host_kv;
+        return true;
+    };
+
+    std::vector<std::uint32_t> candidates;
+    auto push_candidate = [&](std::uint32_t c) {
+        if (c < 64U) return;
+        c = std::min(c, model_max);
+        if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
+            candidates.push_back(c);
+        }
+    };
+    if (requested_max_seq_len >= 64U) {
+        push_candidate(requested_max_seq_len);
+        for (const std::uint32_t step : kLadder) {
+            if (step < requested_max_seq_len) push_candidate(step);
+        }
+        std::uint32_t c = std::min(requested_max_seq_len, model_max);
+        while (c > 64U) {
+            c /= 2U;
+            if (c >= 64U) push_candidate(c);
+        }
+    } else {
+        push_candidate(kMinimumContext);
+        std::uint32_t c = kMinimumContext;
+        while (c > 64U) {
+            c /= 2U;
+            if (c >= 64U) push_candidate(c);
+        }
+    }
+
+    for (std::uint32_t ctx : candidates) {
+        if (force_hybrid) {
+            const std::uint32_t gpu =
+                std::min<std::uint32_t>(static_cast<std::uint32_t>(requested_gpu_layers), L);
+            if (try_build(gpu, ctx, plan)) {
+                plan.auto_selected = requested_max_seq_len < 64U || ctx != std::min(requested_max_seq_len, model_max);
+                return plan;
+            }
+        } else {
+            for (std::uint32_t gpu = L; gpu-- > 0U;) {
+                if (try_build(gpu, ctx, plan)) {
+                    plan.auto_selected = requested_max_seq_len < 64U || ctx != std::min(requested_max_seq_len, model_max);
+                    return plan;
+                }
+            }
+        }
+    }
+    plan.feasible = false;
+    plan.error =
+        "VRAM + Host RAM cannot hold this GGUF checkpoint (weights + KV exceed joint budget)";
     return plan;
 }
 

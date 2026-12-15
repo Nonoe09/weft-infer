@@ -645,3 +645,6 @@ export type MessageKey =
   | 'This architecture or quantization is not supported by the current backend. Choose a supported GGUF or 4-bit AWQ/GPTQ checkpoint.'
   | 'Adjust the load options in Models (lower max_seq_len, enable tiered KV) or pick a smaller model, then retry.'
   | 'The model weights alone exceed the VRAM budget. Raise the budget or free GPU memory, or choose a smaller/quantized checkpoint.'
+  | 'Hybrid offload: {gpu}/{total} layers on GPU · {ram} layers in RAM'
+  | 'hybrid'
+  | 'HybridOffload'

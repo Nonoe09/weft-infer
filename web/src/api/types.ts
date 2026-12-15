@@ -101,6 +101,13 @@ export interface ContextInfo {
   radix_enabled: boolean
 }
 
+export interface OffloadInfo {
+  active: boolean
+  gpu_layers: number
+  total_layers: number
+  ram_weights_mb: number
+}
+
 export interface Telemetry {
   status: string
   backend: string
@@ -123,6 +130,7 @@ export interface Telemetry {
   perf: PerfInfo
   perf_history: PerfPoint[]
   loading?: LoadingInfo
+  offload?: OffloadInfo
 }
 
 export interface LocalModel {
@@ -241,6 +249,7 @@ export interface Health {
   spec_mean_accepted_len: number
   spec_acceptance_rate: number
   loading?: LoadingInfo
+  offload?: OffloadInfo
 }
 
 // ---- GET /v1/system/cluster : build_cluster_json in serve/api_cluster.cpp

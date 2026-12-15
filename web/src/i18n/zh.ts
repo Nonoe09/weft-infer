@@ -643,4 +643,7 @@ export const zh: Record<string, string> = {
   'k8am': '当前后端不支持该模型架构或量化格式。请选择受支持的 GGUF 或 4-bit AWQ/GPTQ 权重。',
   'zy2g': '请在模型页调整加载选项（降低 max_seq_len、启用 KV 分层）或换用更小模型后重试。',
   'b4l2': '仅模型权重就已超过显存预算。请提高显存预算、释放 GPU 显存，或选择更小/量化版本权重。',
+  'z9v8': '混合运行：{gpu}/{total} 层在 GPU · {ram} 层在内存',
+  'edlv': '混合',
+  'kud8': 'GPU+CPU 混合',
 }
