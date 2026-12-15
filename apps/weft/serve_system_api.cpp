@@ -119,6 +119,10 @@ std::string build_health_json(const SystemTelemetry& t) {
     out += ',';
     append_kv(out, "model", t.model);
     out += ',';
+    append_kv(out, "models_dir", t.models_dir);
+    out += ',';
+    append_u64(out, "models_disk_free_bytes", t.models_disk_free_bytes);
+    out += ',';
     append_kv(out, "kv_quant", t.kv_quant);
     out += ',';
     append_num(out, "vram_used_mb", t.vram_used_mb, 1);
@@ -213,6 +217,12 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_kv(out, "backend", t.backend);
     out += ',';
     append_kv(out, "model", t.model);
+    out += ',';
+    append_kv(out, "models_dir", t.models_dir);
+    out += ',';
+    append_u64(out, "disk_free_bytes", t.models_disk_free_bytes);
+    out += ',';
+    append_u64(out, "models_disk_free_bytes", t.models_disk_free_bytes);
     out += ',';
     append_kv(out, "template", t.chat_template);
     out += ',';

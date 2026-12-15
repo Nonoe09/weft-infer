@@ -20,6 +20,7 @@
 #include "serve/api_responses.hpp"
 #include "serve/http_wire.hpp"
 #include "serve/json_util.hpp"
+#include "serve/model_downloader.hpp"
 #include "serve/model_supervisor.hpp"
 #include "serve/protocol_openai.hpp"
 #include "serve/text_tool_salvage.hpp"
@@ -45,8 +46,11 @@ namespace weft {
 class WeftServeHandler final : public udf::pal::IHttpServerHandler {
 public:
     WeftServeHandler(ModelSupervisor& supervisor, udf::pal::IHttpServer* server,
-                     std::string api_key = {})
-        : supervisor_(supervisor), server_(server), api_key_(std::move(api_key)) {}
+                     std::string api_key = {});
+    ~WeftServeHandler() override;
+
+    /// Stops any active remote download and removes its temporary files.
+    void shutdown();
 
     void on_http_request(const udf::pal::HttpRequest& req) override;
     void on_connection_closed(std::uint64_t conn_id) override;
@@ -141,6 +145,8 @@ private:
     udf::pal::IHttpServer* server_ = nullptr;
     udf::core::ToolWaitPolicy tool_wait_;
     std::string api_key_;
+    std::string models_dir_;
+    std::unique_ptr<ModelDownloader> downloader_;
     std::uint64_t next_req_id_ = 1;
     std::unordered_map<std::uint64_t, ActiveRequest> active_reqs_;
     std::unordered_map<std::uint64_t, std::uint64_t> conn_to_req_;

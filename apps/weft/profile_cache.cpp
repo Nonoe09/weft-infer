@@ -174,12 +174,17 @@ std::string resolve_or_auto_profile_uncached(bool verbose) {
 
     const std::string cache_path = default_cache_profile_path();
     const std::string cur_fp = compute_current_hardware_fingerprint();
+    const std::string rev_path = cache_path + ".rev";
+    auto cache_revision_ok = [&]() {
+        std::string rev;
+        return read_text_file(rev_path, rev) && rev.find("probe-rev=2") != std::string::npos;
+    };
     {
         std::string txt;
         if (read_text_file(cache_path, txt)) {
             const std::string cached_fp =
                 udf::core::extract_json_string_field(txt, "hardware_fingerprint");
-            if (!cached_fp.empty() && cached_fp == cur_fp) {
+            if (!cached_fp.empty() && cached_fp == cur_fp && cache_revision_ok()) {
                 return cache_path;
             }
             if (verbose) {
@@ -225,6 +230,10 @@ std::string resolve_or_auto_profile_uncached(bool verbose) {
         std::ofstream ofs(cp, std::ios::binary | std::ios::trunc);
         if (ofs.is_open()) {
             ofs << udf::core::serialize_profile_to_json(prof, true) << "\n";
+            {
+                std::ofstream rev(rev_path, std::ios::binary | std::ios::trunc);
+                rev << "probe-rev=2\n";
+            }
             const double ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                     .count();

@@ -646,4 +646,8 @@ export const zh: Record<string, string> = {
   'z9v8': '混合运行：{gpu}/{total} 层在 GPU · {ram} 层在内存',
   'edlv': '混合',
   'kud8': 'GPU+CPU 混合',
+  'aood': '场景推荐',
+  'yfm8': '全部适配模型',
+  '56nd': '目录更新暂不可用，已保留内置目录',
+  'elfr': '服务端模型目录',
 }

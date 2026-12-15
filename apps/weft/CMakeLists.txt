@@ -35,6 +35,8 @@ add_library(weft_cli STATIC
     serve/stream_pump.cpp
     serve/stream_finalize.cpp
     serve/api_control.cpp
+    serve/api_download.cpp
+    serve/model_downloader.cpp
     serve/api_openai.cpp
     serve/api_anthropic.cpp
     serve/api_responses.cpp

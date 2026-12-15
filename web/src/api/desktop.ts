@@ -395,6 +395,7 @@ export interface CatalogView {
   scenes: SceneAdvice[]
   mirror: string
   models_dir: string
+  disk_free_bytes?: number
 }
 
 export interface CatalogUpdateResult {

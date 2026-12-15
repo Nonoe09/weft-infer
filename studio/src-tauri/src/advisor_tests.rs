@@ -198,3 +198,35 @@ fn moe_hybrid_keeps_context_floor_and_hot_experts_on_12gb() {
     assert!(adv.hot_experts > 0, "hot={}", adv.hot_experts);
     assert_eq!(adv.hot_experts, 2_304, "aligned with C++ GGUF planner capacity");
 }
+
+#[test]
+fn thirty_b_moe_full_gpu_estimate_tracks_measured_3090_speed() {
+    for (calibrated, efficiency) in [(false, 0.0), (true, 0.56)] {
+        let mut h = hw(24.0, 1, false, 64.0);
+        h.bw_gbps = 792.8;
+        h.calibrated = calibrated;
+        h.efficiency = efficiency;
+        let adv = advise(&h, &entry("qwen3-30b-a3b-q4_k_m"), false);
+        assert_eq!(adv.fit, "recommended", "{}", adv.note);
+        assert!(
+            adv.tok_per_s >= 40.0 && adv.tok_per_s <= 48.0,
+            "30B estimate {} outside measured 40-48 tok/s band (cal={calibrated})",
+            adv.tok_per_s
+        );
+    }
+}
+
+#[test]
+fn scenes_do_not_collapse_general_and_reasoning_on_24gb() {
+    let h = hw(24.0, 1, false, 64.0);
+    let list = rank(&h, &builtin(), |_| false);
+    let scenes = select_scenes(&list);
+    let general = scenes.iter().find(|s| s.scene == "general").unwrap();
+    let reasoning = scenes.iter().find(|s| s.scene == "reasoning").unwrap();
+    let coding = scenes.iter().find(|s| s.scene == "coding").unwrap();
+    let gid = general.model.as_ref().unwrap().id.as_str();
+    let rid = reasoning.model.as_ref().unwrap().id.as_str();
+    let cid = coding.model.as_ref().unwrap().id.as_str();
+    assert_ne!(gid, rid, "general and reasoning picked the same model: {gid}");
+    assert!(cid.contains("coder"), "coding scene should prefer a coder model, got {cid}");
+}

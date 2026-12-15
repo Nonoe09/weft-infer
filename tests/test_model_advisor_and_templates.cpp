@@ -610,6 +610,20 @@ void test_advisor() {
                q30_hyb.hot_experts == 2304U,
            "advisor: context-first MoE planner aligns hot_experts with the GGUF loader");
 
+    // Short-check calibration must not be the only place this lands: 30B-A3B full GPU.
+    {
+        AdvisorHardware h = server;
+        h.calibrated = true;
+        h.empirical_bw_efficiency = 0.56;
+        h.device_bw_gbps = 792.8;
+        h.device_budget_bytes = 24ULL * GiB;
+        const auto q30_full = advise_model(*q30, h);
+        expect(q30_full.mode == AdvisorMode::FullResident,
+               "advisor: Qwen3-30B-A3B is fully resident on 24 GB");
+        expect(q30_full.decode_tok_s >= 40.0 && q30_full.decode_tok_s <= 48.0,
+               "advisor: Qwen3-30B-A3B full-GPU speed aligns with measured ~47 tok/s");
+    }
+
     const auto report = advise(laptop);
     expect(report.has_recommendation, "advisor: laptop report has picks");
     expect(report.all[report.most_capable].mode != AdvisorMode::NeedsCluster,
@@ -777,6 +791,23 @@ void test_advisor() {
                "advisor: 24GB fastest pick is not a 0.5B toy");
         expect(advisor_model_catalog()[r24.longest_context].id != "qwen2.5-0.5b",
                "advisor: 24GB longest-context pick prefers the larger tied model");
+        const auto& reasoning24 = [&]() -> const AdvisorScenePick& {
+            for (const auto& s : r24.scenes) {
+                if (s.scene == "reasoning") return s;
+            }
+            return r24.scenes.at(0);
+        }();
+        expect(general24.model_id != reasoning24.model_id,
+               "advisor: 24GB general and reasoning scenes do not collapse to one model");
+        const auto& coding24 = [&]() -> const AdvisorScenePick& {
+            for (const auto& s : r24.scenes) {
+                if (s.scene == "coding") return s;
+            }
+            return r24.scenes.at(0);
+        }();
+        expect(coding24.model_id == "qwen2.5-coder-14b" ||
+                   coding24.model_id == "qwen2.5-coder-7b",
+               "advisor: 24GB coding scene prefers a coder checkpoint");
     }
 }
 

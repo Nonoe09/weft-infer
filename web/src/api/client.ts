@@ -10,6 +10,9 @@ import type {
   LoadRequest,
   LoadResponse,
   LocalModelsResponse,
+  RemoteDownloadRequest,
+  RemoteDownloadsResponse,
+  RemoteDownloadTask,
   Telemetry,
   UnloadResponse,
 } from './types'
@@ -210,6 +213,20 @@ export const api = {
 
   localModels: (signal?: AbortSignal): Promise<LocalModelsResponse> =>
     request<LocalModelsResponse>('/v1/models/local', { signal }),
+
+  remoteDownloads: (signal?: AbortSignal): Promise<RemoteDownloadsResponse> =>
+    request<RemoteDownloadsResponse>('/v1/models/downloads', { signal }),
+
+  startRemoteDownload: (body: RemoteDownloadRequest): Promise<RemoteDownloadTask> =>
+    request<RemoteDownloadTask>('/v1/models/download', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  cancelRemoteDownload: (id: string): Promise<RemoteDownloadTask> =>
+    request<RemoteDownloadTask>(`/v1/models/downloads/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   loadModel: (body: LoadRequest): Promise<LoadResponse> =>
     request<LoadResponse>('/v1/models/load', { method: 'POST', body: JSON.stringify(body) }),

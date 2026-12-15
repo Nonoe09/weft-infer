@@ -204,6 +204,8 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
     }
     if (t.model.empty() && lp.active && !lp.target_model.empty()) t.model = lp.target_model;
     t.auth_required = !api_key_.empty();
+    t.models_dir = models_dir_;
+    t.models_disk_free_bytes = downloader_ ? downloader_->disk_free_bytes() : 0;
     {
         const double now = now_ms();
         double live = 0.0;

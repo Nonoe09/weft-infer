@@ -1,0 +1,998 @@
+#include "serve/model_downloader.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <system_error>
+#include <utility>
+
+#include "serve/json_util.hpp"
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
+
+namespace weft {
+
+namespace {
+
+constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+constexpr std::uint64_t kMinFreeReserve = 16ULL * kMiB;
+
+std::int64_t monotonic_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::string lower_copy(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+std::string trim_ws(std::string s) {
+    std::size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a])) != 0) ++a;
+    std::size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1])) != 0) --b;
+    return s.substr(a, b - a);
+}
+
+std::uint64_t parse_u64(std::string_view text) {
+    std::string t;
+    t.reserve(text.size());
+    bool started = false;
+    for (const char c : text) {
+        if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
+            started = true;
+            t.push_back(c);
+        } else if (started) {
+            break;
+        }
+    }
+    if (t.empty()) return 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(t.c_str(), &end, 10);
+    return end == t.c_str() ? 0 : static_cast<std::uint64_t>(v);
+}
+
+/// Extracts the total size from curl's `--dump-header` file (last redirect wins).
+std::uint64_t parse_header_total(const std::filesystem::path& headers_path) {
+    std::ifstream in(headers_path, std::ios::binary);
+    if (!in) return 0;
+    std::string line;
+    std::uint64_t content_length = 0;
+    std::uint64_t range_total = 0;
+    while (std::getline(in, line)) {
+        const std::string low = lower_copy(line);
+        if (low.rfind("content-range:", 0) == 0) {
+            const auto slash = line.rfind('/');
+            if (slash != std::string::npos) {
+                const std::uint64_t total = parse_u64(line.substr(slash + 1));
+                if (total > 0) range_total = total;
+            }
+        } else if (low.rfind("content-length:", 0) == 0) {
+            const std::uint64_t len = parse_u64(line.substr(15));
+            if (len > 0) content_length = len;
+        }
+    }
+    return range_total > 0 ? range_total : content_length;
+}
+
+std::string sanitized_failure(std::int64_t exit_code, const std::filesystem::path& log_path) {
+    std::string log;
+    if (std::ifstream in(log_path, std::ios::binary); in) {
+        char buf[4096];
+        in.read(buf, sizeof(buf));
+        log.assign(buf, static_cast<std::size_t>(in.gcount()));
+    }
+    const std::string low = lower_copy(log);
+    if (low.find("404") != std::string::npos || low.find("not found") != std::string::npos) {
+        return "download failed: file not found";
+    }
+    if (low.find("403") != std::string::npos || low.find("forbidden") != std::string::npos) {
+        return "download failed: access denied";
+    }
+    if (low.find("401") != std::string::npos || low.find("unauthorized") != std::string::npos) {
+        return "download failed: authentication failed";
+    }
+    if (low.find("could not resolve") != std::string::npos ||
+        low.find("failed to connect") != std::string::npos ||
+        low.find("network is unreachable") != std::string::npos) {
+        return "download failed: network unavailable";
+    }
+    if (exit_code == 28 || low.find("timed out") != std::string::npos) {
+        return "download timed out";
+    }
+    if (exit_code == 22) return "download failed: server rejected the request";
+    if (exit_code == 33) return "download resumed range not supported";
+    if (exit_code == 47) return "download failed: too many redirects";
+    return "download failed";
+}
+
+void remove_file_quiet(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+void append_json_string(std::string& out, const char* key, const std::string& value) {
+    out += '"';
+    out += key;
+    out += "\":\"";
+    out += json_escape(value);
+    out += '"';
+}
+
+void append_json_u64(std::string& out, const char* key, std::uint64_t value) {
+    out += '"';
+    out += key;
+    out += "\":";
+    out += std::to_string(value);
+}
+
+void append_json_i64(std::string& out, const char* key, std::int64_t value) {
+    out += '"';
+    out += key;
+    out += "\":";
+    out += std::to_string(value);
+}
+
+void append_json_double(std::string& out, const char* key, double value) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.1f", value);
+    out += '"';
+    out += key;
+    out += "\":";
+    out += buf;
+}
+
+}  // namespace
+
+ModelDownloader::ModelDownloader(std::string models_dir, std::string test_base_url)
+    : models_dir_(std::move(models_dir)),
+      test_base_url_(std::move(test_base_url)),
+      allow_http_(!test_base_url_.empty()) {
+    if (!models_dir_.empty()) {
+        std::error_code ec;
+        const auto canon = std::filesystem::weakly_canonical(models_dir_, ec);
+        if (!ec) models_dir_ = canon.string();
+    }
+    worker_ = std::thread([this]() { worker_loop(); });
+}
+
+ModelDownloader::~ModelDownloader() { shutdown(); }
+
+void ModelDownloader::shutdown() { shutdown_impl(); }
+
+void ModelDownloader::shutdown_impl() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stopping_ = true;
+        for (auto& [id, task] : tasks_) {
+            if (task->snap.status == "queued" || task->snap.status == "downloading") {
+                task->cancel_requested.store(true);
+                if (task->snap.status == "queued") {
+                    task->snap.status = "cancelled";
+                    task->snap.speed_bps = 0.0;
+                    task->snap.updated_ms = monotonic_ms();
+                }
+            }
+        }
+        queue_.clear();
+        if (active_pid_ > 0) kill_child(active_pid_);
+        cv_.notify_all();
+    }
+    if (worker_.joinable()) worker_.join();
+    std::lock_guard<std::mutex> lk(mu_);
+    joined_ = true;
+    active_pid_ = 0;
+}
+
+std::uint64_t ModelDownloader::disk_free_for(const std::string& dir) const {
+    if (dir.empty()) return 0;
+    std::error_code ec;
+    const auto info = std::filesystem::space(dir, ec);
+    if (ec) return 0;
+    return static_cast<std::uint64_t>(info.available);
+}
+
+std::uint64_t ModelDownloader::disk_free_bytes() const { return disk_free_for(models_dir_); }
+
+bool ModelDownloader::disk_space_sufficient(std::uint64_t free_bytes,
+                                            std::uint64_t required_bytes) {
+    const std::uint64_t margin = std::max<std::uint64_t>(256ULL * kMiB, required_bytes / 10ULL);
+    if (required_bytes > UINT64_MAX - margin) return false;
+    return free_bytes >= required_bytes + margin;
+}
+
+bool ModelDownloader::valid_mirror(const std::string& mirror) {
+    return mirror == "hf" || mirror == "hf-mirror" || mirror == "modelscope";
+}
+
+bool ModelDownloader::valid_model_id(const std::string& model_id) {
+    if (model_id.empty()) return true;
+    if (model_id.size() > 128) return false;
+    for (const char c : model_id) {
+        const bool ok = std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' ||
+                        c == '_' || c == '-' || c == ':' || c == '/';
+        if (!ok) return false;
+    }
+    return model_id.find("..") == std::string::npos && model_id.front() != '/' &&
+           model_id.back() != '/';
+}
+
+bool ModelDownloader::valid_repo_id(const std::string& repo) {
+    if (repo.empty() || repo.size() > 200) return false;
+    if (repo.front() == '/' || repo.back() == '/') return false;
+    const auto slash = repo.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= repo.size()) return false;
+    if (repo.find('/', slash + 1) != std::string::npos) return false;
+    for (std::size_t i = 0; i < repo.size(); ++i) {
+        if (i == slash) continue;
+        const char c = repo[i];
+        const bool ok = std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' ||
+                        c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    const std::string owner = repo.substr(0, slash);
+    const std::string name = repo.substr(slash + 1);
+    if (owner == "." || owner == ".." || name == "." || name == "..") return false;
+    const std::string owner_low = lower_copy(owner);
+    if (owner_low == "localhost") return false;
+    // Reject literal IPv4 owners (e.g. 127.0.0.1/model) as a defensive SSRF guard even
+    // though the request host itself is pinned to the mirror whitelist.
+    {
+        int parts = 0;
+        std::size_t start = 0;
+        bool ipv4 = true;
+        while (start <= owner.size()) {
+            const std::size_t dot = owner.find('.', start);
+            const std::string_view piece =
+                std::string_view(owner).substr(start, dot == std::string::npos ? std::string::npos
+                                                                             : dot - start);
+            if (piece.empty() || piece.size() > 3U) {
+                ipv4 = false;
+                break;
+            }
+            unsigned value = 0;
+            for (const char c : piece) {
+                if (c < '0' || c > '9') {
+                    ipv4 = false;
+                    break;
+                }
+                value = value * 10U + static_cast<unsigned>(c - '0');
+            }
+            if (!ipv4 || value > 255U) {
+                ipv4 = false;
+                break;
+            }
+            ++parts;
+            if (dot == std::string::npos) break;
+            start = dot + 1;
+        }
+        if (ipv4 && parts == 4) return false;
+    }
+    return true;
+}
+
+bool ModelDownloader::valid_filename(const std::string& filename) {
+    if (filename.empty() || filename.size() > 200) return false;
+    if (filename != trim_ws(filename)) return false;
+    if (filename.find("..") != std::string::npos || filename.find('/') != std::string::npos ||
+        filename.find('\\') != std::string::npos || filename.find(':') != std::string::npos) {
+        return false;
+    }
+    if (filename.front() == '.') return false;
+    for (const char c : filename) {
+        const bool ok = std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' ||
+                        c == '_' || c == '-' || c == '+';
+        if (!ok) return false;
+    }
+    const std::string low = lower_copy(filename);
+    auto ends_with = [&low](const char* suffix) {
+        const auto n = std::strlen(suffix);
+        return low.size() > n && low.compare(low.size() - n, n, suffix) == 0;
+    };
+    return ends_with(".gguf") || ends_with(".safetensors") || ends_with(".json");
+}
+
+std::string ModelDownloader::build_url(const std::string& repo_id, const std::string& filename,
+                                       const std::string& mirror,
+                                       const std::string& test_base_url) {
+    if (!valid_repo_id(repo_id) || !valid_filename(filename) || !valid_mirror(mirror)) return {};
+    if (!test_base_url.empty()) {
+        std::string base = test_base_url;
+        while (!base.empty() && base.back() == '/') base.pop_back();
+        return base + "/" + repo_id + "/" + filename;
+    }
+    if (mirror == "hf") {
+        return "https://huggingface.co/" + repo_id + "/resolve/main/" + filename;
+    }
+    if (mirror == "hf-mirror") {
+        return "https://hf-mirror.com/" + repo_id + "/resolve/main/" + filename;
+    }
+    return "https://modelscope.cn/api/v1/models/" + repo_id +
+           "/repo?Revision=master&FilePath=" + filename;
+}
+
+std::string ModelDownloader::task_json(const DownloadTaskSnapshot& task) {
+    std::string out = "{";
+    append_json_string(out, "id", task.id);
+    out += ',';
+    append_json_string(out, "task_id", task.id);
+    out += ',';
+    append_json_string(out, "model_id", task.model_id);
+    out += ',';
+    append_json_string(out, "repo_id", task.repo_id);
+    out += ',';
+    append_json_string(out, "filename", task.filename);
+    out += ',';
+    append_json_string(out, "mmproj_filename", task.mmproj_filename);
+    out += ',';
+    append_json_string(out, "mirror", task.mirror);
+    out += ',';
+    append_json_string(out, "status", task.status);
+    out += ',';
+    append_json_u64(out, "downloaded_bytes", task.downloaded_bytes);
+    out += ',';
+    append_json_u64(out, "done_bytes", task.downloaded_bytes);
+    out += ',';
+    append_json_u64(out, "total_bytes", task.total_bytes);
+    out += ',';
+    append_json_double(out, "speed_bps", task.speed_bps);
+    out += ',';
+    append_json_string(out, "error", task.error);
+    out += ',';
+    append_json_string(out, "models_dir", task.models_dir);
+    out += ',';
+    append_json_string(out, "path", task.path);
+    out += ',';
+    append_json_i64(out, "created_ms", task.created_ms);
+    out += ',';
+    append_json_i64(out, "updated_ms", task.updated_ms);
+    out += '}';
+    return out;
+}
+
+std::string ModelDownloader::list_json(const std::vector<DownloadTaskSnapshot>& tasks,
+                                       const std::string& models_dir,
+                                       std::uint64_t disk_free_bytes) {
+    std::string out = "{\"object\":\"list\",";
+    append_json_string(out, "models_dir", models_dir);
+    out += ',';
+    append_json_u64(out, "disk_free_bytes", disk_free_bytes);
+    out += ",\"data\":[";
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+        if (i != 0U) out += ',';
+        out += task_json(tasks[i]);
+    }
+    out += "]}";
+    return out;
+}
+
+DownloadStartResult ModelDownloader::start(const DownloadStartRequest& raw_req) {
+    DownloadStartResult res;
+    DownloadStartRequest req = raw_req;
+    if (req.mirror.empty()) req.mirror = "hf-mirror";
+    if (!valid_repo_id(req.repo_id)) {
+        res.code = 400;
+        res.error = "invalid repo_id";
+        return res;
+    }
+    if (!valid_filename(req.filename)) {
+        res.code = 400;
+        res.error = "invalid filename";
+        return res;
+    }
+    if (!req.mmproj_filename.empty()) {
+        if (!valid_filename(req.mmproj_filename) || req.mmproj_filename == req.filename) {
+            res.code = 400;
+            res.error = "invalid mmproj_filename";
+            return res;
+        }
+    }
+    if (!valid_mirror(req.mirror)) {
+        res.code = 400;
+        res.error = "invalid mirror (expected hf, hf-mirror or modelscope)";
+        return res;
+    }
+    if (!valid_model_id(req.model_id)) {
+        res.code = 400;
+        res.error = "invalid model_id";
+        return res;
+    }
+    if (models_dir_.empty()) {
+        res.code = 500;
+        res.error = "models directory is not configured";
+        return res;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(models_dir_, ec);
+    if (ec) {
+        res.code = 500;
+        res.error = "cannot create models directory";
+        return res;
+    }
+    const auto canon_root = std::filesystem::weakly_canonical(models_dir_, ec);
+    if (!ec) models_dir_ = canon_root.string();
+    const std::uint64_t free_bytes = disk_free_for(models_dir_);
+    if (free_bytes > 0 && free_bytes < kMinFreeReserve) {
+        res.code = 507;
+        res.error = "insufficient disk space";
+        return res;
+    }
+
+    const std::filesystem::path final_path =
+        std::filesystem::path(models_dir_) / std::filesystem::path(req.filename);
+    const auto final_canon = std::filesystem::weakly_canonical(final_path, ec);
+    const std::string root_prefix = models_dir_.back() == '/' ? models_dir_ : models_dir_ + "/";
+    if (ec || final_canon.string().rfind(root_prefix, 0) != 0 ||
+        final_canon.parent_path() != std::filesystem::path(models_dir_)) {
+        res.code = 400;
+        res.error = "filename escapes models directory";
+        return res;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& [id, task] : tasks_) {
+        if (task->snap.filename == req.filename &&
+            task->snap.mmproj_filename == req.mmproj_filename) {
+            if (task->snap.status == "queued" || task->snap.status == "downloading") {
+                res.ok = true;
+                res.code = 202;
+                res.task = task->snap;
+                res.task.deduplicated = true;
+                return res;
+            }
+        }
+    }
+    const bool main_exists = std::filesystem::is_regular_file(final_path, ec);
+    bool mmproj_exists = true;
+    std::filesystem::path mmproj_path;
+    if (!req.mmproj_filename.empty()) {
+        mmproj_path = std::filesystem::path(models_dir_) / req.mmproj_filename;
+        mmproj_exists = std::filesystem::is_regular_file(mmproj_path, ec);
+    }
+    if (main_exists && (req.mmproj_filename.empty() || mmproj_exists)) {
+        res.code = 409;
+        res.error = "file already exists";
+        return res;
+    }
+    if (std::filesystem::exists(final_path, ec) &&
+        !std::filesystem::is_regular_file(final_path, ec)) {
+        res.code = 409;
+        res.error = "target path exists and is not a file";
+        return res;
+    }
+
+    const std::int64_t now = monotonic_ms();
+    auto task = std::make_shared<Task>();
+    task->snap.id = "dl_" + std::to_string(++seq_);
+    task->snap.model_id = req.model_id.empty() ? req.filename : req.model_id;
+    task->snap.repo_id = req.repo_id;
+    task->snap.filename = req.filename;
+    task->snap.mmproj_filename = req.mmproj_filename;
+    task->snap.mirror = req.mirror;
+    task->snap.status = "queued";
+    task->snap.models_dir = models_dir_;
+    task->snap.path = final_path.string();
+    task->snap.created_ms = now;
+    task->snap.updated_ms = now;
+    const std::string id = task->snap.id;
+    tasks_[id] = task;
+    order_.push_back(id);
+    // Keep the task table bounded: drop the oldest terminal records first.
+    if (order_.size() > 64) {
+        for (auto it = order_.begin(); it != order_.end() && order_.size() > 48;) {
+            const auto found = tasks_.find(*it);
+            if (found != tasks_.end()) {
+                const std::string st = found->second->snap.status;
+                if (st == "completed" || st == "failed" || st == "cancelled") {
+                    tasks_.erase(found);
+                    it = order_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+    queue_.push_back(id);
+    res.ok = true;
+    res.code = 202;
+    res.task = task->snap;
+    cv_.notify_all();
+    return res;
+}
+
+std::vector<DownloadTaskSnapshot> ModelDownloader::list() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<DownloadTaskSnapshot> out;
+    out.reserve(order_.size());
+    for (const auto& id : order_) {
+        const auto it = tasks_.find(id);
+        if (it != tasks_.end()) out.push_back(it->second->snap);
+    }
+    return out;
+}
+
+bool ModelDownloader::find(const std::string& id, DownloadTaskSnapshot* out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = tasks_.find(id);
+    if (it == tasks_.end()) return false;
+    if (out) *out = it->second->snap;
+    return true;
+}
+
+bool ModelDownloader::cancel(const std::string& id, DownloadTaskSnapshot* out) {
+    std::int64_t pid = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = tasks_.find(id);
+        if (it == tasks_.end()) return false;
+        auto& task = *it->second;
+        if (out) *out = task.snap;
+        if (task.snap.status == "completed" || task.snap.status == "failed" ||
+            task.snap.status == "cancelled") {
+            return true;
+        }
+        task.cancel_requested.store(true);
+        if (task.snap.status == "queued") {
+            task.snap.status = "cancelled";
+            task.snap.speed_bps = 0.0;
+            task.snap.updated_ms = monotonic_ms();
+            queue_.erase(std::remove(queue_.begin(), queue_.end(), id), queue_.end());
+            cv_.notify_all();
+            if (out) *out = task.snap;
+            return true;
+        }
+        if (active_task_id_ == id && active_pid_ > 0) pid = active_pid_;
+        cv_.notify_all();
+    }
+    if (pid > 0) kill_child(pid);
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait_for(lk, std::chrono::seconds(5), [&]() {
+        const auto it = tasks_.find(id);
+        if (it == tasks_.end()) return true;
+        const auto& st = it->second->snap.status;
+        return st == "completed" || st == "failed" || st == "cancelled";
+    });
+    const auto it = tasks_.find(id);
+    if (it != tasks_.end() && out) *out = it->second->snap;
+    return true;
+}
+
+void ModelDownloader::update_progress(const std::shared_ptr<Task>& task,
+                                      std::uint64_t downloaded, std::uint64_t total,
+                                      double speed) {
+    std::lock_guard<std::mutex> lk(mu_);
+    task->snap.downloaded_bytes = downloaded;
+    if (total > 0) task->snap.total_bytes = std::max(task->snap.total_bytes, total);
+    task->snap.speed_bps = speed;
+    task->snap.updated_ms = monotonic_ms();
+}
+
+void ModelDownloader::kill_child(std::int64_t pid) {
+#if !defined(_WIN32)
+    if (pid <= 0) return;
+    ::kill(-static_cast<pid_t>(pid), SIGTERM);
+    ::kill(static_cast<pid_t>(pid), SIGTERM);
+#else
+    (void)pid;
+#endif
+}
+
+bool ModelDownloader::spawn_curl(std::vector<std::string> args, const std::string& log_path,
+                                 std::int64_t* pid_out, const std::shared_ptr<Task>& task) {
+#if !defined(_WIN32)
+    std::string curl = "/usr/bin/curl";
+    if (::access(curl.c_str(), X_OK) != 0) curl = "curl";
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(const_cast<char*>(curl.c_str()));
+    for (auto& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) return false;
+    const int open_rc = posix_spawn_file_actions_addopen(
+        &actions, STDOUT_FILENO, log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (open_rc != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return false;
+    }
+    (void)posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return false;
+    }
+    short flags = POSIX_SPAWN_SETPGROUP;
+    (void)posix_spawnattr_setflags(&attr, flags);
+    (void)posix_spawnattr_setpgroup(&attr, 0);
+
+    const bool have_slash = curl.find('/') != std::string::npos;
+    pid_t pid = 0;
+    const int rc = have_slash
+                       ? ::posix_spawn(&pid, curl.c_str(), &actions, &attr, argv.data(), environ)
+                       : ::posix_spawnp(&pid, curl.c_str(), &actions, &attr, argv.data(), environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0) return false;
+    *pid_out = static_cast<std::int64_t>(pid);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        active_pid_ = *pid_out;
+    }
+    if (task->cancel_requested.load()) kill_child(*pid_out);
+    return true;
+#else
+    (void)args;
+    (void)log_path;
+    (void)pid_out;
+    (void)task;
+    return false;
+#endif
+}
+
+bool ModelDownloader::wait_child(std::int64_t pid, int* exit_code, bool* cancelled,
+                                 const std::shared_ptr<Task>& task) {
+    *cancelled = false;
+    *exit_code = -1;
+#if !defined(_WIN32)
+    for (;;) {
+        bool want_cancel = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            want_cancel = stopping_ || task->cancel_requested.load();
+        }
+        if (want_cancel) {
+            *cancelled = true;
+            ::kill(-static_cast<pid_t>(pid), SIGTERM);
+            ::kill(static_cast<pid_t>(pid), SIGTERM);
+        }
+        int status = 0;
+        const pid_t rc = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+        if (rc == static_cast<pid_t>(pid)) {
+            *exit_code = WIFEXITED(status) ? WEXITSTATUS(status)
+                                           : (128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0));
+            return true;
+        }
+        if (rc < 0 && errno != EINTR) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+#else
+    (void)pid;
+    (void)task;
+    return false;
+#endif
+}
+
+void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        active_task_id_ = task->snap.id;
+        active_pid_ = 0;
+        task->snap.status = "downloading";
+        task->snap.updated_ms = monotonic_ms();
+    }
+    const std::filesystem::path root(task->snap.models_dir);
+    std::vector<std::pair<std::string, std::string>> files;
+    files.push_back({task->snap.filename,
+                     build_url(task->snap.repo_id, task->snap.filename, task->snap.mirror,
+                               test_base_url_)});
+    if (!task->snap.mmproj_filename.empty()) {
+        files.push_back({task->snap.mmproj_filename,
+                         build_url(task->snap.repo_id, task->snap.mmproj_filename,
+                                   task->snap.mirror, test_base_url_)});
+    }
+    std::vector<std::filesystem::path> finalized;
+    std::uint64_t base_done = 0;
+    std::uint64_t base_total = 0;
+    bool failed = false;
+    bool cancelled = false;
+    std::string error;
+
+    auto is_cancelled = [&]() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return stopping_ || task->cancel_requested.load();
+    };
+    auto cleanup_temps = [&](const std::filesystem::path& final_path) {
+        const std::string name = final_path.filename().string();
+        remove_file_quiet(final_path.parent_path() / (name + ".part"));
+        remove_file_quiet(final_path.parent_path() / (name + ".hdr"));
+        remove_file_quiet(final_path.parent_path() / (name + ".log"));
+    };
+    auto cleanup_all = [&]() {
+        for (const auto& final_path : finalized) remove_file_quiet(final_path);
+        for (const auto& [name, url] : files) {
+            (void)url;
+            cleanup_temps(root / name);
+        }
+    };
+
+    for (const auto& [name, url] : files) {
+        if (is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+        if (url.empty()) {
+            error = "invalid download URL";
+            failed = true;
+            break;
+        }
+        const std::filesystem::path final_path = root / name;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(final_path, ec)) {
+            base_done += static_cast<std::uint64_t>(std::filesystem::file_size(final_path, ec));
+            base_total = std::max(base_total, base_done);
+            continue;
+        }
+        const std::filesystem::path part_path = root / (name + ".part");
+        const std::filesystem::path hdr_path = root / (name + ".hdr");
+        const std::filesystem::path log_path = root / (name + ".log");
+        remove_file_quiet(hdr_path);
+        remove_file_quiet(log_path);
+
+        std::vector<std::string> proto_args;
+        if (allow_http_) {
+            proto_args = {"--proto", "=http,https", "--proto-redir", "=http,https"};
+        } else {
+            proto_args = {"--proto", "=https", "--proto-redir", "=https"};
+        }
+
+        // HEAD preflight: learns total size for the disk-space gate without writing data.
+        // Servers that reject HEAD simply fail this probe; the GET below handles errors.
+        {
+            std::vector<std::string> args = {"--head", "--silent", "--show-error", "--location",
+                                             "--max-redirs", "5", "--connect-timeout", "8",
+                                             "--max-time", "15"};
+            args.insert(args.end(), proto_args.begin(), proto_args.end());
+            args.insert(args.end(), {"--dump-header", hdr_path.string(), "--output", "/dev/null",
+                                     url});
+            std::int64_t pid = 0;
+            if (spawn_curl(std::move(args), log_path.string(), &pid, task)) {
+                int exit_code = -1;
+                bool head_cancelled = false;
+                (void)wait_child(pid, &exit_code, &head_cancelled, task);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    active_pid_ = 0;
+                }
+                if (head_cancelled) {
+                    cancelled = true;
+                    break;
+                }
+                if (exit_code == 0) {
+                    const std::uint64_t total = parse_header_total(hdr_path);
+                    if (total > 0) {
+                        const std::uint64_t part_existing =
+                            std::filesystem::is_regular_file(part_path, ec)
+                                ? static_cast<std::uint64_t>(std::filesystem::file_size(part_path, ec))
+                                : 0;
+                        const std::uint64_t remaining =
+                            total > part_existing ? total - part_existing : 0;
+                        if (!disk_space_sufficient(disk_free_for(task->snap.models_dir), remaining)) {
+                            error = "insufficient disk space";
+                            failed = true;
+                            break;
+                        }
+                        base_total += total;
+                        update_progress(task, base_done, base_total, 0.0);
+                    }
+                }
+            }
+            remove_file_quiet(hdr_path);
+            remove_file_quiet(log_path);
+        }
+        if (is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+
+        std::uint64_t part_existing =
+            std::filesystem::is_regular_file(part_path, ec)
+                ? static_cast<std::uint64_t>(std::filesystem::file_size(part_path, ec))
+                : 0;
+        bool completed_file = false;
+        for (int attempt = 0; attempt < 2 && !completed_file; ++attempt) {
+            std::vector<std::string> args = {"--silent", "--show-error", "--location", "--fail",
+                                             "--retry", "2", "--retry-delay", "1",
+                                             "--connect-timeout", "20", "--speed-limit", "1024",
+                                             "--speed-time", "120"};
+            args.insert(args.end(), proto_args.begin(), proto_args.end());
+            if (part_existing > 0) args.push_back("--continue-at");
+            if (part_existing > 0) args.push_back("-");
+            args.insert(args.end(), {"--dump-header", hdr_path.string(), "--output",
+                                     part_path.string(), url});
+            std::int64_t pid = 0;
+            if (!spawn_curl(std::move(args), log_path.string(), &pid, task)) {
+                error = "download failed: cannot start curl";
+                failed = true;
+                break;
+            }
+            const auto started = std::chrono::steady_clock::now();
+            std::uint64_t last_bytes = part_existing;
+            double last_speed_ms = 0.0;
+            double current_speed = 0.0;
+            bool disk_ok = true;
+            bool cancel_seen = false;
+            int exit_code = -1;
+            for (;;) {
+                bool want_cancel = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    want_cancel = stopping_ || task->cancel_requested.load();
+                }
+                if (want_cancel) {
+                    cancel_seen = true;
+                    kill_child(pid);
+                }
+                int status = 0;
+                const pid_t rc =
+#if !defined(_WIN32)
+                    ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+#else
+                    0;
+#endif
+                if (rc == static_cast<pid_t>(pid)) {
+                    exit_code =
+#if !defined(_WIN32)
+                        WIFEXITED(status)
+                            ? WEXITSTATUS(status)
+                            : (128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0));
+#else
+                        -1;
+#endif
+                    break;
+                }
+                std::error_code sz_ec;
+                const std::uint64_t psize =
+                    std::filesystem::is_regular_file(part_path, sz_ec)
+                        ? static_cast<std::uint64_t>(std::filesystem::file_size(part_path, sz_ec))
+                        : 0;
+                const std::uint64_t file_total = parse_header_total(hdr_path);
+                const std::uint64_t agg_total =
+                    base_total > 0 ? base_total : (file_total > 0 ? file_total : 0);
+                if (file_total > 0 && !disk_space_sufficient(disk_free_for(task->snap.models_dir),
+                                                             file_total > psize ? file_total - psize
+                                                                                : 0)) {
+                    disk_ok = false;
+                    kill_child(pid);
+                }
+                const double now_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              started)
+                        .count();
+                double speed = current_speed;
+                if (now_ms - last_speed_ms >= 400.0) {
+                    const double seconds = (now_ms - last_speed_ms) / 1000.0;
+                    if (seconds > 0.0 && psize >= last_bytes) {
+                        current_speed = static_cast<double>(psize - last_bytes) / seconds;
+                    }
+                    last_bytes = psize;
+                    last_speed_ms = now_ms;
+                }
+                update_progress(task, base_done + psize, agg_total, speed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                active_pid_ = 0;
+            }
+            if (cancel_seen) {
+                cancelled = true;
+                break;
+            }
+            if (!disk_ok) {
+                error = "insufficient disk space";
+                failed = true;
+                break;
+            }
+            if (exit_code == 0) {
+                const std::uint64_t final_size =
+                    std::filesystem::is_regular_file(part_path, ec)
+                        ? static_cast<std::uint64_t>(std::filesystem::file_size(part_path, ec))
+                        : 0;
+                std::filesystem::rename(part_path, final_path, ec);
+                if (ec) {
+                    error = "failed to finalize download";
+                    failed = true;
+                    break;
+                }
+                finalized.push_back(final_path);
+                base_done += final_size;
+                base_total =
+                    std::max(base_total, base_done);
+                update_progress(task, base_done, base_total, 0.0);
+                completed_file = true;
+            } else if (exit_code == 33 && part_existing > 0 && attempt == 0) {
+                // The server ignored Range; restart from zero once.
+                remove_file_quiet(part_path);
+                part_existing = 0;
+                continue;
+            } else {
+                error = sanitized_failure(exit_code, log_path);
+                failed = true;
+                break;
+            }
+        }
+        remove_file_quiet(hdr_path);
+        remove_file_quiet(log_path);
+        if (failed || cancelled) break;
+        if (!completed_file) {
+            error = "download failed";
+            failed = true;
+            break;
+        }
+    }
+
+    if (failed || cancelled) cleanup_all();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        active_task_id_.clear();
+        active_pid_ = 0;
+        if (cancelled) {
+            task->snap.status = "cancelled";
+            task->snap.error.clear();
+            task->snap.speed_bps = 0.0;
+            task->snap.downloaded_bytes = 0;
+        } else if (failed) {
+            task->snap.status = "failed";
+            task->snap.error = error.empty() ? "download failed" : error;
+            task->snap.speed_bps = 0.0;
+            task->snap.downloaded_bytes = 0;
+        } else {
+            task->snap.status = "completed";
+            task->snap.error.clear();
+            task->snap.speed_bps = 0.0;
+            task->snap.downloaded_bytes = task->snap.total_bytes > 0 ? task->snap.total_bytes
+                                                                     : base_done;
+            if (task->snap.total_bytes == 0) task->snap.total_bytes = base_done;
+        }
+        task->snap.updated_ms = monotonic_ms();
+        cv_.notify_all();
+    }
+}
+
+void ModelDownloader::worker_loop() {
+    for (;;) {
+        std::shared_ptr<Task> task;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&]() { return stopping_ || !queue_.empty(); });
+            if (stopping_ && queue_.empty()) break;
+            if (queue_.empty()) continue;
+            const std::string id = queue_.front();
+            queue_.pop_front();
+            const auto it = tasks_.find(id);
+            if (it == tasks_.end()) continue;
+            task = it->second;
+            if (task->cancel_requested.load()) {
+                task->snap.status = "cancelled";
+                task->snap.speed_bps = 0.0;
+                task->snap.updated_ms = monotonic_ms();
+                cv_.notify_all();
+                continue;
+            }
+        }
+        run_task(task);
+    }
+}
+
+}  // namespace weft

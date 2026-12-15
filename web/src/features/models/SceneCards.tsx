@@ -14,6 +14,12 @@ const SCENES: Record<string, { label: MessageKey; en: string; icon: typeof Spark
   long_context: { label: 'Scene long context', en: 'Long context', icon: BookOpen },
 }
 
+function splitQuant(name: string, fallback: string): { base: string; quant: string } {
+  const match = name.match(/^(.*?)\s*\(([^)]+)\)\s*$/)
+  if (match) return { base: match[1], quant: match[2] }
+  return { base: name, quant: fallback }
+}
+
 export function SceneCards({
   scenes,
   busy,
@@ -33,6 +39,9 @@ export function SceneCards({
         const meta = SCENES[scene.scene] ?? { label: 'Scene general', en: 'General', icon: Sparkles }
         const Icon = meta.icon
         const model = scene.model
+        const { base, quant } = model
+          ? splitQuant(model.name, model.quant)
+          : { base: '', quant: '' }
         return (
           <div
             key={scene.scene}
@@ -57,9 +66,16 @@ export function SceneCards({
               </p>
             ) : (
               <>
-                <p className="truncate text-[12px] font-medium text-[var(--text-primary)]" title={model.name}>
-                  {model.name}
-                </p>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <p className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--text-primary)]" title={model.name}>
+                    {base}
+                  </p>
+                  {quant ? (
+                    <Badge tone="neutral" className="flex-none whitespace-nowrap px-1.5 py-0 text-[9px]">
+                      {quant}
+                    </Badge>
+                  ) : null}
+                </div>
                 <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[var(--text-secondary)]">
                   <span className="tnum">{model.tok_per_s.toFixed(1)} tok/s</span>
                   <span className="tnum">{Math.round(model.recommended_ctx / 1024)}K ctx</span>

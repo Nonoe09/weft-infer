@@ -75,6 +75,7 @@ int run_serve(const ServeCliOptions& opts_in) {
     (void)http_server->run_loop(&handler);
 
     g_active_http_server = nullptr;
+    handler.shutdown();
     supervisor.join_background();
     std::string err;
     (void)supervisor.unload(err);

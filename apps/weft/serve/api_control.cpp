@@ -317,52 +317,67 @@ std::string model_entry_json(const std::filesystem::path& dir, const std::string
     return out;
 }
 
+std::vector<LocalModelRef> scan_local_model_refs(const ModelSupervisor& sup) {
+    std::vector<LocalModelRef> out;
+    const std::string root = sup.models_root();
+    if (root.empty()) return out;
+    std::error_code ec;
+    std::vector<std::pair<std::string, std::filesystem::path>> entries;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (ec) break;
+        if (entry.is_directory()) {
+            if (std::filesystem::exists(entry.path() / "config.json")) {
+                entries.push_back({entry.path().filename().string(), entry.path()});
+            } else {
+                std::error_code sub_ec;
+                for (const auto& sub : std::filesystem::directory_iterator(entry.path(), sub_ec)) {
+                    if (sub_ec) break;
+                    if (!sub.is_regular_file()) continue;
+                    if (sub.path().extension() != ".gguf") continue;
+                    if (lower_ascii_copy(sub.path().filename().string()).find("mmproj") !=
+                        std::string::npos)
+                        continue;
+                    entries.push_back({entry.path().filename().string() + "/" +
+                                           sub.path().filename().string(),
+                                       sub.path()});
+                }
+            }
+            continue;
+        }
+        if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
+            if (lower_ascii_copy(entry.path().filename().string()).find("mmproj") !=
+                std::string::npos)
+                continue;
+            entries.push_back({entry.path().filename().string(), entry.path()});
+        }
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    out.reserve(entries.size());
+    for (const auto& [id, path] : entries) {
+        LocalModelRef ref;
+        ref.id = id;
+        ref.path = path.string();
+        ref.is_gguf = path.extension() == ".gguf";
+        ref.mmproj = find_mmproj_name(ref.is_gguf ? path.parent_path() : path);
+        out.push_back(std::move(ref));
+    }
+    return out;
+}
+
 std::string list_local_models(const ModelSupervisor& sup) {
     const std::string root = sup.models_root();
     const std::string loaded = sup.current_model_id();
     std::string out = "{\"object\":\"list\",\"root\":\"" + json_escape(root) + "\",\"data\":[";
-    if (!root.empty()) {
-        std::error_code ec;
-        std::vector<std::pair<std::string, std::filesystem::path>> entries;
-        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-            if (ec) break;
-            if (entry.is_directory()) {
-                if (std::filesystem::exists(entry.path() / "config.json")) {
-                    entries.push_back({entry.path().filename().string(), entry.path()});
-                } else {
-                    std::error_code sub_ec;
-                    for (const auto& sub : std::filesystem::directory_iterator(entry.path(), sub_ec)) {
-                        if (sub_ec) break;
-                        if (!sub.is_regular_file()) continue;
-                        if (sub.path().extension() != ".gguf") continue;
-                        if (lower_ascii_copy(sub.path().filename().string()).find("mmproj") !=
-                            std::string::npos)
-                            continue;
-                        entries.push_back({entry.path().filename().string() + "/" +
-                                               sub.path().filename().string(),
-                                           sub.path()});
-                    }
-                }
-                continue;
-            }
-            if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
-                if (lower_ascii_copy(entry.path().filename().string()).find("mmproj") !=
-                    std::string::npos)
-                    continue;
-                entries.push_back({entry.path().filename().string(), entry.path()});
-            }
-        }
-        std::sort(entries.begin(), entries.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-        bool first = true;
-        for (const auto& [id, path] : entries) {
-            if (!first) out += ',';
-            first = false;
-            if (path.extension() == ".gguf") {
-                out += gguf_entry_json(path, id, loaded);
-            } else {
-                out += model_entry_json(path, id, loaded);
-            }
+    const auto refs = scan_local_model_refs(sup);
+    bool first = true;
+    for (const auto& ref : refs) {
+        if (!first) out += ',';
+        first = false;
+        if (ref.is_gguf) {
+            out += gguf_entry_json(ref.path, ref.id, loaded);
+        } else {
+            out += model_entry_json(ref.path, ref.id, loaded);
         }
     }
     out += "]}";
@@ -370,6 +385,10 @@ std::string list_local_models(const ModelSupervisor& sup) {
 }
 
 }  // namespace
+
+std::vector<LocalModelRef> list_local_model_refs(const ModelSupervisor& sup) {
+    return scan_local_model_refs(sup);
+}
 
 ControlResult handle_control_request(const udf::pal::HttpRequest& req,
                                      ModelSupervisor& supervisor) {

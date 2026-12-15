@@ -4,8 +4,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <vector>
 
+#include "serve/api_download.hpp"
 #include "serve/calibration.hpp"
 #include "udf/core/vision.hpp"
 
@@ -106,6 +108,24 @@ const char* priority_name(udf::core::RequestPriority p) {
 }
 
 }  // namespace
+
+WeftServeHandler::WeftServeHandler(ModelSupervisor& supervisor, udf::pal::IHttpServer* server,
+                                   std::string api_key)
+    : supervisor_(supervisor), server_(server), api_key_(std::move(api_key)) {
+    models_dir_ = supervisor_.models_root();
+    if (models_dir_.empty()) {
+        std::error_code ec;
+        const auto cwd = std::filesystem::current_path(ec);
+        if (!ec) models_dir_ = cwd.string();
+    }
+    downloader_ = std::make_unique<ModelDownloader>(models_dir_);
+}
+
+WeftServeHandler::~WeftServeHandler() { shutdown(); }
+
+void WeftServeHandler::shutdown() {
+    if (downloader_) downloader_->shutdown();
+}
 
 void WeftServeHandler::send_json(std::uint64_t conn_id, int code, std::string_view status_text,
                                  const std::string& body, bool keep_alive) {
@@ -212,16 +232,38 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
         std::uint32_t max_model_len = 0;
         bool vision = false;
         bool thinking = false;
+        const std::string loaded_id = supervisor_.current_model_id();
         if (auto rt = supervisor_.current()) {
             context_length = rt->context().max_seq_len;
             max_model_len = rt->context().model_max_context;
             vision = rt->has_vision();
             thinking = rt->has_thinking();
         }
-        send_json(req.conn_id, 200, "OK",
-                  openai_models_json(supervisor_.current_model_id(), context_length,
-                                     max_model_len, vision, thinking),
-                  req.keep_alive);
+        std::string out = "{\"object\":\"list\",\"models_dir\":\"" +
+                          json_escape(models_dir_) + "\",\"disk_free_bytes\":" +
+                          std::to_string(downloader_ ? downloader_->disk_free_bytes() : 0) +
+                          ",\"data\":[";
+        bool first = true;
+        if (!loaded_id.empty()) {
+            out += "{\"id\":\"" + json_escape(loaded_id) +
+                   "\",\"object\":\"model\",\"owned_by\":\"weft\",\"context_length\":" +
+                   std::to_string(context_length) + ",\"max_model_len\":" +
+                   std::to_string(max_model_len) + ",\"vision\":" +
+                   (vision ? "true" : "false") + ",\"thinking\":" +
+                   (thinking ? "true" : "false") + "}";
+            first = false;
+        }
+        for (const auto& ref : list_local_model_refs(supervisor_)) {
+            if (ref.id == loaded_id) continue;
+            if (!first) out += ',';
+            first = false;
+            out += "{\"id\":\"" + json_escape(ref.id) +
+                   "\",\"object\":\"model\",\"owned_by\":\"weft\",\"path\":\"" +
+                   json_escape(ref.path) + "\",\"vision\":" +
+                   (ref.mmproj.empty() ? "false" : "true") + ",\"downloaded\":true}";
+        }
+        out += "]}";
+        send_json(req.conn_id, 200, "OK", out, req.keep_alive);
         return;
     }
 
@@ -250,6 +292,13 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
     if (req.method == "POST" && path == "/v1/tokenize") {
         handle_tokenize(req);
         return;
+    }
+
+    if (downloader_) {
+        if (const auto dl = handle_download_request(req, *downloader_); dl.handled) {
+            send_json(req.conn_id, dl.code, dl.status_text, dl.body, req.keep_alive);
+            return;
+        }
     }
 
     if (const auto cluster = handle_cluster_request(req, supervisor_); cluster.handled) {

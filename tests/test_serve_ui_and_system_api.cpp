@@ -88,6 +88,8 @@ weft::SystemTelemetry sample_telemetry() {
     t.last_achieved_bw_gbps = 48.52;
     t.last_eta_bw = 0.6333;
     t.thinking = true;
+    t.models_dir = "/tmp/models";
+    t.models_disk_free_bytes = 123456789ULL;
     return t;
 }
 
@@ -214,6 +216,8 @@ void test_payloads() {
     expect(has(tel, "\"thinking\":true"), "telemetry json: thinking flag");
     expect(has(tel, "\"eta_bw\":0.6333"), "telemetry json: bandwidth efficiency");
     expect(has(tel, "\"kind\":\"metal\""), "telemetry json: device kind");
+    expect(has(tel, "\"models_dir\":\"/tmp/models\""), "telemetry json: models_dir exposed");
+    expect(has(tel, "\"disk_free_bytes\":123456789"), "telemetry json: models disk free exposed");
 
     const auto report = udf::core::advise(udf::core::advisor_hardware_from_profile_json("{}"));
     const std::string rec_json = udf::core::advisor_report_to_json(report, false);

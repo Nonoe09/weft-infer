@@ -16,6 +16,7 @@ pub mod attachments;
 pub mod cancel;
 pub mod cancel_api;
 pub mod catalog;
+pub mod catalog_update;
 pub mod commands;
 pub mod commands_agent;
 pub mod commands_export;

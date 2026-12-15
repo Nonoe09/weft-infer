@@ -648,3 +648,7 @@ export type MessageKey =
   | 'Hybrid offload: {gpu}/{total} layers on GPU · {ram} layers in RAM'
   | 'hybrid'
   | 'HybridOffload'
+  | 'Scene Picks'
+  | 'All Compatible Models'
+  | 'Catalog offline; built-in catalog kept'
+  | 'Server models dir'

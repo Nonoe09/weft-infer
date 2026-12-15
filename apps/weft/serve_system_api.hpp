@@ -71,6 +71,9 @@ struct SystemTelemetry {
     std::uint64_t pooled_kv_tokens = 0;
     std::uint64_t disk_free_bytes = 0;
     std::uint64_t disk_cache_budget_bytes = 0;
+    /// Effective model storage root and its free space (models-dir, not KV cache dir).
+    std::string models_dir;
+    std::uint64_t models_disk_free_bytes = 0;
     /// False when tiered KV forced the Radix prefix cache off.
     bool radix_enabled = false;
     bool vision = false;

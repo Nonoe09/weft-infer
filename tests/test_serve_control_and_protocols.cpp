@@ -11,7 +11,9 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +33,7 @@
 #include "serve/protocol_openai.hpp"
 #include "serve/text_tool_salvage.hpp"
 #include "serve/http_handler.hpp"
+#include "serve/model_downloader.hpp"
 #include "serve/model_supervisor.hpp"
 #include "udf/core/scheduler.hpp"
 #include "udf/pal/http_server.hpp"
@@ -305,12 +308,179 @@ std::string chat_body(const char* priority = nullptr) {
     return body;
 }
 
+/// Minimal loopback HTTP server for exercising the real curl-backed downloader.
+struct LoopbackDownloadServer {
+    int listen_fd = -1;
+    std::uint16_t port = 0;
+    std::atomic<bool> stop{false};
+    std::thread thread;
+
+    LoopbackDownloadServer() {
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listen_fd < 0) return;
+        int one = 1;
+        (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(listen_fd, 16) != 0) {
+            return;
+        }
+        socklen_t len = sizeof(addr);
+        (void)::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+        port = ntohs(addr.sin_port);
+        thread = std::thread([this]() { serve(); });
+    }
+
+    ~LoopbackDownloadServer() {
+        stop.store(true);
+        if (listen_fd >= 0 && port != 0) {
+            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(port);
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            (void)::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+            if (fd >= 0) ::close(fd);
+        }
+        if (thread.joinable()) thread.join();
+        if (listen_fd >= 0) ::close(listen_fd);
+    }
+
+    void serve() {
+        while (!stop.load()) {
+            const int fd = ::accept(listen_fd, nullptr, nullptr);
+            if (fd < 0) {
+                if (stop.load()) break;
+                continue;
+            }
+            std::string req;
+            char buf[2048];
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                const auto n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<std::size_t>(n));
+                if (req.size() > 8192) break;
+            }
+            const bool is_head = req.rfind("HEAD ", 0) == 0;
+            const bool slow = req.find("slow.gguf") != std::string::npos;
+            const std::size_t body_size = slow ? 1048576U : 262144U;
+            const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Length: " +
+                                    std::to_string(body_size) +
+                                    "\r\nConnection: close\r\n\r\n";
+            (void)::send(fd, hdr.data(), hdr.size(), 0);
+            if (!is_head) {
+                const std::string chunk(16384, 'x');
+                std::size_t sent = 0;
+                while (sent < body_size && !stop.load()) {
+                    const std::size_t take = std::min(chunk.size(), body_size - sent);
+                    const auto n = ::send(fd, chunk.data(), take, 0);
+                    if (n <= 0) break;
+                    sent += static_cast<std::size_t>(n);
+                    if (slow) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                }
+            }
+            ::close(fd);
+        }
+    }
+};
+
+void test_remote_downloader_lifecycle(const fs::path& base) {
+    std::signal(SIGPIPE, SIG_IGN);
+    LoopbackDownloadServer server;
+    expect(server.port != 0, "dl: loopback server bound");
+    const fs::path root = base / "dl_lifecycle";
+    fs::remove_all(root);
+    fs::create_directories(root);
+    weft::ModelDownloader dl(root.string(),
+                             "http://127.0.0.1:" + std::to_string(server.port));
+
+    expect(!weft::ModelDownloader::valid_repo_id("../repo"), "dl: traversal repo rejected");
+    expect(!weft::ModelDownloader::valid_repo_id("https://evil.example/x"),
+           "dl: arbitrary URL repo rejected");
+    expect(!weft::ModelDownloader::valid_repo_id("127.0.0.1/models"),
+           "dl: internal IPv4 repo owner rejected");
+    expect(!weft::ModelDownloader::valid_repo_id("localhost/models"),
+           "dl: localhost repo owner rejected");
+    expect(!weft::ModelDownloader::valid_filename("../../etc/passwd"),
+           "dl: traversal filename rejected");
+    expect(!weft::ModelDownloader::valid_filename("evil.sh"), "dl: unsafe suffix rejected");
+    expect(weft::ModelDownloader::valid_filename("Model-Q4_K_M.gguf"),
+           "dl: gguf filename accepted");
+    expect(!weft::ModelDownloader::valid_mirror("evil"), "dl: mirror whitelist rejects unknown");
+    expect(weft::ModelDownloader::valid_mirror("hf-mirror") &&
+               weft::ModelDownloader::valid_mirror("modelscope"),
+           "dl: known mirrors accepted");
+    expect(!weft::ModelDownloader::disk_space_sufficient(1000, 5000),
+           "dl: disk-space precheck rejects insufficient space");
+    expect(weft::ModelDownloader::disk_space_sufficient(10ULL * 1024ULL * 1024ULL * 1024ULL,
+                                                        1000),
+           "dl: disk-space precheck accepts ample space");
+
+    weft::DownloadStartRequest req;
+    req.repo_id = "org/repo";
+    req.filename = "fast.gguf";
+    req.mirror = "hf-mirror";
+    req.model_id = "fast";
+    const auto started = dl.start(req);
+    expect(started.ok && started.code == 202 && !started.task.id.empty(),
+           "dl: valid task accepted with task id");
+    weft::DownloadTaskSnapshot snap;
+    for (int i = 0; i < 100; ++i) {
+        (void)dl.find(started.task.id, &snap);
+        if (snap.status == "completed" || snap.status == "failed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    expect(snap.status == "completed", "dl: task completes and hides temp files");
+    expect(fs::is_regular_file(root / "fast.gguf") &&
+               fs::file_size(root / "fast.gguf") == 262144U,
+           "dl: atomically renamed final file has full size");
+    expect(!fs::exists(root / "fast.gguf.part"), "dl: .part renamed away on completion");
+
+    const auto dup = dl.start(req);
+    expect(!dup.ok && dup.code == 409, "dl: existing file rejected with 409");
+
+    req.filename = "slow.gguf";
+    req.model_id = "slow";
+    const auto slow = dl.start(req);
+    expect(slow.ok && slow.code == 202, "dl: slow task accepted");
+    bool saw_part = false;
+    for (int i = 0; i < 100; ++i) {
+        (void)dl.find(slow.task.id, &snap);
+        if (fs::exists(root / "slow.gguf.part")) {
+            saw_part = true;
+            break;
+        }
+        if (snap.status == "failed" || snap.status == "completed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    expect(saw_part, "dl: in-flight download writes a .part file");
+    weft::DownloadTaskSnapshot cancelled;
+    expect(dl.cancel(slow.task.id, &cancelled), "dl: cancel finds active task");
+    expect(cancelled.status == "cancelled", "dl: cancel reports cancelled state");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    expect(!fs::exists(root / "slow.gguf.part") && !fs::exists(root / "slow.gguf") &&
+               !fs::exists(root / "slow.gguf.hdr") && !fs::exists(root / "slow.gguf.log"),
+           "dl: cancel removes .part and temp files");
+    const std::string list_json =
+        weft::ModelDownloader::list_json(dl.list(), root.string(), dl.disk_free_bytes());
+    expect(has(list_json, "\"models_dir\":") && has(list_json, "\"disk_free_bytes\":") &&
+               has(list_json, "\"downloaded_bytes\":") && has(list_json, "\"speed_bps\":"),
+           "dl: list payload exposes dir, free disk and progress fields");
+    dl.shutdown();
+}
+
 }  // namespace
 
 int main() {
     const fs::path tmp = fs::temp_directory_path() / "weft_serve_control_test";
     fs::remove_all(tmp);
     write_model_dir(tmp / "m1");
+    test_remote_downloader_lifecycle(tmp);
 
     auto server = udf::pal::create_http_server();
     assert(server != nullptr);
@@ -984,6 +1154,62 @@ int main() {
             "GET /v1/models/local HTTP/1.1\r\nHost: x\r\nx-api-key: s3cret\r\n"
             "Connection: close\r\n\r\n";
         expect(has(status_of(http_raw(auth_port, xkey)), "200"), "x-api-key accepted");
+
+        expect(has(status_of(http_post(auth_port, "/v1/models/download",
+                                       R"({"repo_id":"org/repo","filename":"x.gguf"})")),
+                       "401"),
+               "download start requires api key");
+        expect(has(status_of(http_get(auth_port, "/v1/models/downloads")), "401"),
+               "download list requires api key");
+        expect(has(status_of(http_raw(auth_port,
+                                       "DELETE /v1/models/downloads/dl_1 HTTP/1.1\r\nHost: x\r\n"
+                                       "Connection: close\r\n\r\n")),
+                       "401"),
+               "download cancel requires api key");
+
+        auto auth_post = [&](const std::string& path, const std::string& body) {
+            return http_raw(auth_port, "POST " + path +
+                                           " HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n"
+                                           "Content-Type: application/json\r\nConnection: close\r\n"
+                                           "Content-Length: " +
+                                           std::to_string(body.size()) + "\r\n\r\n" + body);
+        };
+        auto auth_get = [&](const std::string& path) {
+            return http_raw(auth_port, "GET " + path +
+                                           " HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n"
+                                           "Connection: close\r\n\r\n");
+        };
+        auto auth_delete = [&](const std::string& path) {
+            return http_raw(auth_port, "DELETE " + path +
+                                           " HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n"
+                                           "Connection: close\r\n\r\n");
+        };
+        const auto dlist = auth_get("/v1/models/downloads");
+        expect(has(status_of(dlist), "200") && has(body_of(dlist), "\"models_dir\":") &&
+                   has(body_of(dlist), "\"data\":["),
+               "download list returns models_dir and tasks");
+        expect(has(status_of(auth_post("/v1/models/download",
+                                       R"({"repo_id":"../escape","filename":"x.gguf"})")),
+                       "400"),
+               "download rejects traversal repo_id");
+        expect(has(status_of(auth_post("/v1/models/download",
+                                       R"({"repo_id":"org/repo","filename":"../evil.gguf"})")),
+                       "400"),
+               "download rejects traversal filename");
+        expect(has(status_of(auth_post("/v1/models/download",
+                                       R"({"repo_id":"org/repo","filename":"evil.sh"})")),
+                       "400"),
+               "download rejects unsafe suffix");
+        expect(has(status_of(auth_post("/v1/models/download",
+                                       R"({"repo_id":"org/repo","filename":"x.gguf","mirror":"evil"})")),
+                       "400"),
+               "download rejects non-whitelisted mirror");
+        expect(has(status_of(auth_post("/v1/models/download",
+                                       R"({"repo_id":"https://evil.example/x","filename":"x.gguf"})")),
+                       "400"),
+               "download rejects arbitrary absolute URL");
+        expect(has(status_of(auth_delete("/v1/models/downloads/does_not_exist")), "404"),
+               "cancel of unknown task answers 404");
 
         auth_server->stop();
         auth_loop.join();

@@ -132,12 +132,31 @@ pub fn save_user(data_dir: &Path, raw: &str) -> Result<usize, String> {
 
 /// Download URL for a file, honouring the mirror preference.
 pub fn url(entry: &CatalogEntry, mirror: bool) -> String {
-    let host = if mirror { "hf-mirror.com" } else { "huggingface.co" };
+    url_for_mirror(entry, if mirror { "hf-mirror" } else { "hf" })
+}
+
+/// Download URL for the explicit mirror setting (`hf`, `hf-mirror`/`mirror`, `modelscope`).
+pub fn url_for_mirror(entry: &CatalogEntry, mirror: &str) -> String {
+    if mirror == "modelscope" {
+        return format!(
+            "https://modelscope.cn/api/v1/models/{}/repo?Revision=master&FilePath={}",
+            entry.hf_repo, entry.filename
+        );
+    }
+    let host = match mirror {
+        "hf" => "huggingface.co",
+        _ => "hf-mirror.com",
+    };
     format!("https://{host}/{}/resolve/main/{}", entry.hf_repo, entry.filename)
 }
 
 /// Hosts the downloader may talk to; anything else is refused before a byte is fetched.
-pub const ALLOWED_HOSTS: [&str; 2] = ["huggingface.co", "hf-mirror.com"];
+pub const ALLOWED_HOSTS: [&str; 4] = [
+    "huggingface.co",
+    "hf-mirror.com",
+    "modelscope.cn",
+    "www.modelscope.cn",
+];
 
 pub fn host_allowed(url: &str) -> bool {
     url.split("://").nth(1).and_then(|rest| rest.split('/').next()).map(|host| {
@@ -217,7 +236,11 @@ mod tests {
 
         assert!(host_allowed("https://huggingface.co/x/y/resolve/main/z.gguf"));
         assert!(host_allowed("https://hf-mirror.com/x/y/resolve/main/z.gguf"));
+        assert!(host_allowed("https://modelscope.cn/api/v1/models/x/y/repo?FilePath=z.gguf"));
         assert!(!host_allowed("https://evil.example/x.gguf"));
         assert!(!host_allowed("file:///etc/passwd"));
+        let entry = builtin().into_iter().next().unwrap();
+        assert!(!url_for_mirror(&entry, "modelscope").is_empty());
+        assert!(host_allowed(&url_for_mirror(&entry, "modelscope")));
     }
 }

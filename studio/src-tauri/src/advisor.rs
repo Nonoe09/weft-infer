@@ -143,7 +143,23 @@ pub(crate) fn base_advice(entry: &CatalogEntry, hw: &Hardware, downloaded: bool,
         default_efficiency(&hw.backend, &quant_family)
     };
     let bw = if hw.bw_gbps > 0.0 { hw.bw_gbps as f64 } else { 60.0 };
-    let tok_per_s = (efficiency * bw / entry.size_gb.max(0.1) as f64) as f32;
+    let moe = entry.moe && entry.active_size_gb > 0.0;
+    let moe_eff = if moe && entry.moe_experts_total >= 32 {
+        efficiency.min(0.57)
+    } else {
+        efficiency
+    };
+    let moe_factor = if moe && entry.moe_experts_total >= 32 {
+        0.2229
+    } else {
+        1.0
+    };
+    let traffic_gb = if moe {
+        entry.active_size_gb.max(0.1) as f64
+    } else {
+        entry.size_gb.max(0.1) as f64
+    };
+    let tok_per_s = (moe_eff * bw / traffic_gb * moe_factor) as f32;
     Advice {
         id: entry.id.clone(),
         name: entry.name.clone(),
@@ -333,8 +349,9 @@ pub fn profile_hardware(label: &str, telemetry: &Value, peers: usize) -> Hardwar
     let nodes = (peers as u32 + 1).max(1);
     let per_node = budget_mb / 1024.0;
     let disk_free_bytes = telemetry
-        .pointer("/kv/disk_free_bytes")
+        .get("disk_free_bytes")
         .and_then(Value::as_u64)
+        .or_else(|| telemetry.pointer("/kv/disk_free_bytes").and_then(Value::as_u64))
         .unwrap_or(0);
     let disk_cache_budget_bytes = telemetry
         .pointer("/kv/disk_cache_budget_bytes")

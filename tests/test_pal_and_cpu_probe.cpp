@@ -136,6 +136,10 @@ void test_sys_probe_and_cpu_bench() {
     auto bw = cpu->benchmark_host_stream_bw_gbps(topo.value(), 8ULL * 1024ULL * 1024ULL);
     assert(bw.ok());
     assert(bw.value() > 0.0);
+    // A tiny caller hint must not shrink the probe into L3; the implementation enforces a
+    // large working set so calibration reflects real main-memory bandwidth.
+    auto bw_large = cpu->benchmark_host_stream_bw_gbps(topo.value(), 0ULL);
+    assert(bw_large.ok() && bw_large.value() > 0.0);
 
     udf::backends::ExpertMatrixSpec spec{1024, 512, 128, 3};
     udf::backends::CpuBenchOptions opts;

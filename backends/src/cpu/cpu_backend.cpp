@@ -1433,7 +1433,7 @@ void stream_triad_avx2_range(const float* a,
         const std::size_t min_ws = std::max<std::size_t>(
             256ULL * 1024ULL * 1024ULL,
             std::max(topo.l3_cache_bytes * 8ULL, topo.l2_cache_bytes * 8ULL));
-        const std::size_t total_bytes = (working_set_bytes > 0) ? working_set_bytes : min_ws;
+        const std::size_t total_bytes = std::max(min_ws, working_set_bytes);
         const std::size_t num_floats = std::max<std::size_t>(1024, total_bytes / sizeof(float));
 
         auto a = make_aligned_array<float>(num_floats, 128);
@@ -1617,14 +1617,12 @@ private:
         const std::size_t bytes_per_matrix =
             static_cast<std::size_t>(rows) * (cols / 2) +
             static_cast<std::size_t>(rows) * (cols / gs) * sizeof(std::uint16_t);
-        const std::size_t min_ws = (override_ws_bytes > 0)
-                                       ? override_ws_bytes
-                                       : std::max<std::size_t>(
-                                             64ULL * 1024ULL * 1024ULL,
-                                             std::max(topo.l3_cache_bytes * 4ULL,
-                                                      topo.l2_cache_bytes * 4ULL));
+        const std::size_t min_ws = std::max<std::size_t>(
+            256ULL * 1024ULL * 1024ULL,
+            std::max(topo.l3_cache_bytes * 8ULL, topo.l2_cache_bytes * 8ULL));
+        const std::size_t target_ws = std::max(min_ws, override_ws_bytes);
         const std::size_t num_slots =
-            std::clamp<std::size_t>((min_ws + bytes_per_matrix - 1) / bytes_per_matrix, 2, 16);
+            std::clamp<std::size_t>((target_ws + bytes_per_matrix - 1) / bytes_per_matrix, 2, 128);
 
         std::vector<AlignedBuf<std::uint8_t>> w_pool;
         std::vector<AlignedBuf<std::uint16_t>> s_pool;

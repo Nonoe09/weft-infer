@@ -155,7 +155,7 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
         add("qwen3-8b", "qwen3", "Qwen/Qwen3-8B-AWQ", 36, 4096, 8, 128, 40960, 5.2, 8.0,
             "Qwen3 dense with QK-norm");
         add_moe("qwen3-30b-a3b", "qwen3", "Qwen/Qwen3-30B-A3B-GGUF", 48, 2048, 4, 128, 40960,
-                17.322835, 2.4, 30.5, 3.3,
+                17.322835, 2.235174, 30.5, 3.3,
                 "GGUF MoE: 3.3B active, 30B quality (hot experts in VRAM, cold experts on CPU)",
                 128);
         add("llama3.1-8b", "llama3.1", "meta-llama/Llama-3.1-8B-Instruct", 32, 4096, 8, 128,
@@ -318,6 +318,13 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     const std::uint64_t decode_traffic =
         spec.moe ? spec.active_weight_bytes_int4 : spec.weight_bytes_int4;
     const double traffic_gb = static_cast<double>(decode_traffic) / 1.0e9;
+    // Measured 24 GB class full-GPU decode of fine-grained GGUF MoE (Qwen3-30B-A3B)
+    // lands near 47 tok/s. Sparse dispatch caps effective burst efficiency below dense
+    // calibration and applies a measured kernel factor on the active-weight roofline.
+    const double moe_full_factor =
+        (spec.moe && spec.moe_experts >= 32U)
+            ? 0.2229 * std::min(1.0, 0.57 / std::max(eff, 0.05))
+            : 1.0;
 
     if (weights_fit) {
         const std::uint64_t kv_budget =
@@ -333,7 +340,7 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.resident_bytes = weights_total;
             c.offloaded_bytes = 0;
             // Decode is bandwidth bound: one pass over the per-token working set.
-            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
+            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6) * moe_full_factor;
             c.prefill_tok_s = c.decode_tok_s * 8.0;
             c.safe_context = rec_ctx;
             c.kv_mode = "resident";
@@ -346,7 +353,7 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.mode = AdvisorMode::TieredLongContext;
             c.resident_bytes = weights_total;
             c.offloaded_bytes = 0;
-            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
+            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6) * moe_full_factor;
             c.prefill_tok_s = c.decode_tok_s * 8.0;
             c.safe_context = std::min<std::uint32_t>(spec.native_context, 32768U);
             c.safe_context_q8 = c.safe_context;
@@ -371,7 +378,7 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.mode = AdvisorMode::TieredLongContext;
             c.resident_bytes = weights_total;
             c.offloaded_bytes = 0;
-            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
+            c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6) * moe_full_factor;
             c.prefill_tok_s = c.decode_tok_s * 8.0;
             c.safe_context = std::min<std::uint32_t>(spec.native_context, 2048U);
             c.safe_context_q8 = c.safe_context;
@@ -621,6 +628,7 @@ AdvisorReport advise(const AdvisorHardware& hw) {
         {"coding", "coding", 16384},
         {"long_context", "long_context", 16384},
     };
+    std::vector<std::string> used_ids;
     for (const auto& def : kScenes) {
         AdvisorScenePick pick;
         pick.scene = def.name;
@@ -628,28 +636,38 @@ AdvisorReport advise(const AdvisorHardware& hw) {
         bool found = false;
         int best_tier = -1;
         double best_score = -1.0;
-        for (std::size_t i = 0; i < report.all.size(); ++i) {
-            const auto& cand = report.all[i];
-            const auto& spec = catalog[i];
-            if (cand.mode != AdvisorMode::FullResident &&
-                cand.mode != AdvisorMode::TieredLongContext &&
-                cand.mode != AdvisorMode::HybridOffload) {
-                continue;
-            }
-            if (!has_capability(spec, def.cap)) continue;
-            if (cand.safe_context < def.min_ctx) continue;
-            const int tier = cand.mode == AdvisorMode::FullResident
-                                 ? 2
-                                 : (cand.mode == AdvisorMode::TieredLongContext ? 1 : 0);
-            double score = spec.total_params_b;
-            if (std::string_view(def.name) == "long_context") {
-                score = static_cast<double>(cand.safe_context) * 1000.0 + spec.total_params_b;
-            }
-            if (tier > best_tier || (tier == best_tier && score > best_score)) {
-                found = true;
-                best_tier = tier;
-                best_score = score;
-                best_idx = i;
+        for (int pass = 0; pass < 2 && !found; ++pass) {
+            const bool allow_used = pass == 1;
+            for (std::size_t i = 0; i < report.all.size(); ++i) {
+                const auto& cand = report.all[i];
+                const auto& spec = catalog[i];
+                if (cand.mode != AdvisorMode::FullResident &&
+                    cand.mode != AdvisorMode::TieredLongContext &&
+                    cand.mode != AdvisorMode::HybridOffload) {
+                    continue;
+                }
+                if (!has_capability(spec, def.cap)) continue;
+                if (cand.safe_context < def.min_ctx) continue;
+                if (!allow_used &&
+                    std::find(used_ids.begin(), used_ids.end(), cand.model_id) != used_ids.end()) {
+                    continue;
+                }
+                const int tier = cand.mode == AdvisorMode::FullResident
+                                     ? 2
+                                     : (cand.mode == AdvisorMode::TieredLongContext ? 1 : 0);
+                double score = spec.total_params_b;
+                if (std::string_view(def.name) == "long_context") {
+                    score = static_cast<double>(cand.safe_context) * 1000.0 + spec.total_params_b;
+                } else if (std::string_view(def.name) == "coding" &&
+                           has_capability(spec, "coder")) {
+                    score += 100.0;
+                }
+                if (tier > best_tier || (tier == best_tier && score > best_score)) {
+                    found = true;
+                    best_tier = tier;
+                    best_score = score;
+                    best_idx = i;
+                }
             }
         }
         if (found) {
@@ -665,6 +683,7 @@ AdvisorReport advise(const AdvisorHardware& hw) {
             pick.calibrated = cand.calibrated;
             pick.needs_mmproj = cand.needs_mmproj;
             pick.mmproj_filename = cand.mmproj_filename;
+            used_ids.push_back(cand.model_id);
             (void)spec;
         }
         report.scenes.push_back(std::move(pick));

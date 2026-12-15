@@ -441,7 +441,9 @@ udf::core::HardwareProfile collect_hardware_profile(const std::string& probe_dir
         profile.host_memory = mem.value();
     }
 
-    const std::size_t host_stream_ws = quick ? (16ULL * 1024ULL * 1024ULL) : 0ULL;
+    // Host-stream and GEMV bandwidth must exceed the last-level cache by a wide margin;
+    // quick mode keeps iterations small but never shrinks the working set into L3.
+    const std::size_t host_stream_ws = 0ULL;
     if (auto bw = cpu_backend->benchmark_host_stream_bw_gbps(
             profile.cpu_topology, host_stream_ws);
         bw.ok()) {
@@ -450,7 +452,7 @@ udf::core::HardwareProfile collect_hardware_profile(const std::string& probe_dir
 
     udf::backends::ExpertMatrixSpec expert_spec;
     udf::backends::CpuBenchOptions cpu_opts;
-    cpu_opts.working_set_bytes = quick ? (16ULL * 1024ULL * 1024ULL) : 0ULL;
+    cpu_opts.working_set_bytes = 0ULL;
     cpu_opts.iterations = quick ? 2U : 5U;
     if (auto cpu_bench = cpu_backend->benchmark_cpu_group_int4(
             profile.cpu_topology, expert_spec, cpu_opts);

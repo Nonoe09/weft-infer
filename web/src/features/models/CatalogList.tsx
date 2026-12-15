@@ -1,11 +1,12 @@
 // Compact ranked catalog list with resumable downloads and recommended-config loading.
 import { useState } from 'react'
 
-import type { CatalogAdvice, DownloadProgress, Fit } from '../../api/desktop'
+import type { CatalogAdvice, Fit } from '../../api/desktop'
 import { desktop } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { useI18n } from '../../i18n'
 import { fmtBytes } from '../../lib/format'
+import type { CatalogJob } from './useCatalogDownloads'
 
 const FIT_TONE: Record<Fit, 'exact' | 'accent' | 'neutral'> = {
   recommended: 'exact',
@@ -29,12 +30,14 @@ export function CatalogList({
   busy,
   onApply,
   onDownload,
+  onCancel,
 }: {
   models: CatalogAdvice[]
-  jobs: Record<string, DownloadProgress>
+  jobs: Record<string, CatalogJob>
   busy: string
   onApply: (model: CatalogAdvice) => void
   onDownload: (model: CatalogAdvice) => void
+  onCancel: (id: string) => void
 }) {
   const { t } = useI18n()
   const [all, setAll] = useState(false)
@@ -48,7 +51,7 @@ export function CatalogList({
         className="flex w-full min-w-0 items-center gap-2 text-left"
         title={t('Toggle models this target cannot run')}
       >
-        <span className="text-[11px] font-medium text-[var(--text-primary)]">{t('Recommended')}</span>
+        <span className="text-[11px] font-medium text-[var(--text-primary)]">{t('All Compatible Models')}</span>
         <span className="ml-auto shrink-0 text-[10px] text-[var(--text-tertiary)]">
           {all ? t('hide too-big') : t('{n} too big', { n: tooBig })}
         </span>
@@ -56,7 +59,8 @@ export function CatalogList({
       <div className="scroll-y mt-1 max-h-[280px]">
         {rows.slice(0, all ? 40 : 10).map((model) => {
           const job = jobs[model.id]
-          const active = job && job.status !== 'done' && job.status !== 'canceled'
+          const active =
+            job && !['done', 'canceled', 'cancelled', 'error', 'failed'].includes(job.status)
           const pct = job && job.total_bytes > 0 ? Math.round((job.done_bytes / job.total_bytes) * 100) : 0
           return (
             <div key={model.id} className="loom-catalog-row">
@@ -79,7 +83,7 @@ export function CatalogList({
                     </span>
                   </div>
                 ) : null}
-                {job?.status === 'error' && job.error ? (
+                {job?.error ? (
                   <p className="truncate text-[10px] text-[var(--error-text)]">{job.error}</p>
                 ) : null}
               </div>
@@ -89,17 +93,19 @@ export function CatalogList({
                 </Badge>
                 {active && job ? (
                   <>
-                    <Button
-                      variant="ghost"
-                      onClick={() =>
-                        void (job.status === 'paused'
-                          ? desktop.models.download(model.id)
-                          : desktop.models.pauseDownload(model.id))
-                      }
-                    >
-                      {job.status === 'paused' ? t('Resume') : t('Pause')}
-                    </Button>
-                    <Button variant="ghost" onClick={() => void desktop.models.cancelDownload(model.id)}>
+                    {job.remote ? null : (
+                      <Button
+                        variant="ghost"
+                        onClick={() =>
+                          void (job.status === 'paused'
+                            ? desktop.models.download(model.id)
+                            : desktop.models.pauseDownload(model.id))
+                        }
+                      >
+                        {job.status === 'paused' ? t('Resume') : t('Pause')}
+                      </Button>
+                    )}
+                    <Button variant="ghost" onClick={() => onCancel(model.id)}>
                       {t('Cancel')}
                     </Button>
                   </>

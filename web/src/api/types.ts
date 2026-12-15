@@ -114,6 +114,9 @@ export interface Telemetry {
   model: string
   template: string
   auth_required: boolean
+  models_dir?: string
+  disk_free_bytes?: number
+  models_disk_free_bytes?: number
   vision?: boolean
   thinking?: boolean
   vision_backend?: string
@@ -158,6 +161,41 @@ export interface LocalModelsResponse {
   data: LocalModel[]
 }
 
+export type RemoteDownloadStatus = 'queued' | 'downloading' | 'completed' | 'failed' | 'cancelled'
+
+export interface RemoteDownloadTask {
+  id: string
+  task_id?: string
+  model_id?: string
+  repo_id?: string
+  filename: string
+  mmproj_filename?: string
+  mirror?: string
+  status: string
+  downloaded_bytes?: number
+  done_bytes?: number
+  total_bytes: number
+  speed_bps: number
+  error: string
+  models_dir: string
+  path?: string
+}
+
+export interface RemoteDownloadsResponse {
+  object?: string
+  models_dir: string
+  disk_free_bytes: number
+  data: RemoteDownloadTask[]
+}
+
+export interface RemoteDownloadRequest {
+  repo_id: string
+  filename: string
+  mmproj_filename?: string
+  mirror?: 'hf' | 'hf-mirror' | 'modelscope'
+  model_id?: string
+}
+
 export interface AdvisorHardware {
   backend: string
   device: string
@@ -169,6 +207,8 @@ export interface AdvisorHardware {
   nvme_hot_kv: boolean
   disk_free_bytes?: number
   disk_cache_budget_bytes?: number
+  calibrated?: boolean
+  empirical_bw_efficiency?: number
 }
 
 export interface AdvisorModel {
@@ -177,6 +217,7 @@ export interface AdvisorModel {
   mode: string
   safe_context: number
   safe_context_q8?: number
+  max_seq_len?: number
   recommended_ctx?: number
   kv_mode?: string
   kv_type?: string
@@ -223,6 +264,7 @@ export interface AdvisorPick {
 
 export interface AdvisorReport {
   hardware: AdvisorHardware
+  calibration?: { calibrated?: boolean; efficiency?: number }
   models: AdvisorModel[]
   scenes?: AdvisorScene[]
   picks: {
