@@ -1,7 +1,7 @@
 // Message log. Two roles are special: `summary` rows are compaction checkpoints, and
 // `tool` rows carry the tool_call_id that pairs them with the assistant's tool call.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use super::Db;
 use crate::models::{Message, ToolCall};
@@ -167,6 +167,47 @@ pub fn count(db: &Db, session_id: &str) -> rusqlite::Result<i64> {
             params![session_id],
             |row| row.get(0),
         )
+    })
+}
+
+/// Delete a message and every message that follows it in the session (used by edit and
+/// resend). Returns the number of rows removed; 0 means the message was not in the session.
+pub fn truncate_from(db: &Db, session_id: &str, message_id: &str) -> rusqlite::Result<usize> {
+    db.with(|conn| {
+        let seq: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2",
+                params![session_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(seq) = seq else { return Ok(0) };
+        let removed = conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2",
+            params![session_id, seq],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+            params![session_id, now_ms()],
+        )?;
+        Ok(removed)
+    })
+}
+
+/// Delete exactly one message owned by the session.
+pub fn delete_one(db: &Db, session_id: &str, message_id: &str) -> rusqlite::Result<usize> {
+    db.with(|conn| {
+        let removed = conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+            params![session_id, message_id],
+        )?;
+        if removed > 0 {
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                params![session_id, now_ms()],
+            )?;
+        }
+        Ok(removed)
     })
 }
 

@@ -7,9 +7,11 @@ import { useEffect, useState } from 'react'
 import { desktop, type McpInput, type McpServer, type McpTestReport } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
+import { useI18n } from '../../i18n'
 import { EMPTY_MCP_FORM, McpForm, parsePairs, type McpFormState } from './McpForm'
 
 export function McpDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { t } = useI18n()
   const [servers, setServers] = useState<McpServer[]>([])
   const [form, setForm] = useState<McpFormState>(EMPTY_MCP_FORM)
   const [busy, setBusy] = useState(false)
@@ -93,13 +95,12 @@ export function McpDialog({ open, onClose }: { open: boolean; onClose: () => voi
   }
 
   return (
-    <Modal open={open} title="MCP servers" onClose={onClose} width={640}>
+    <Modal open={open} title={t('MCP servers')} onClose={onClose} width={640}>
       <div className="space-y-3">
         <ul className="space-y-1">
           {servers.length === 0 ? (
             <li className="text-[11px] text-[var(--text-tertiary)]">
-              No servers yet. A stdio server runs a command; an http server is a Streamable
-              HTTP URL.
+              {t('No servers yet. A stdio server runs a command; an http server is a Streamable HTTP URL.')}
             </li>
           ) : null}
           {servers.map((server) => (
@@ -115,8 +116,8 @@ export function McpDialog({ open, onClose }: { open: boolean; onClose: () => voi
                 <span className="flex items-center gap-1.5">
                   <span className="truncate text-[12px]">{server.name}</span>
                   <Badge tone="neutral">{server.transport}</Badge>
-                  {server.has_secrets ? <Badge tone="approx">secrets</Badge> : null}
-                  {!server.enabled ? <Badge tone="error">off</Badge> : null}
+                  {server.has_secrets ? <Badge tone="approx">{t('secrets')}</Badge> : null}
+                  {!server.enabled ? <Badge tone="error">{t('off')}</Badge> : null}
                 </span>
                 <span className="block truncate font-mono text-[10px] text-[var(--text-tertiary)]">
                   {server.transport === 'stdio'
@@ -125,13 +126,13 @@ export function McpDialog({ open, onClose }: { open: boolean; onClose: () => voi
                 </span>
               </button>
               <Button variant="ghost" disabled={busy} onClick={() => void test(server.id)}>
-                Test
+                {t('Test')}
               </Button>
               <Button variant="ghost" onClick={() => void toggle(server)}>
-                {server.enabled ? 'Disable' : 'Enable'}
+                {server.enabled ? t('Disable') : t('Enable')}
               </Button>
-              <Button variant="ghost" onClick={() => void remove(server.id)} title="Delete server">
-                Delete
+              <Button variant="ghost" onClick={() => void remove(server.id)} title={t('Delete server')}>
+                {t('Delete')}
               </Button>
             </li>
           ))}
@@ -141,11 +142,11 @@ export function McpDialog({ open, onClose }: { open: boolean; onClose: () => voi
           <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[11px]">
             <div className="flex items-center gap-2">
               <Badge tone={report.ok ? 'exact' : 'error'}>
-                {report.ok ? 'connected' : 'failed'}
+                {report.ok ? t('connected') : t('failed')}
               </Badge>
               <span className="tnum text-[var(--text-secondary)]">{report.latency_ms} ms</span>
               <span className="truncate text-[var(--text-tertiary)]">
-                {report.ok ? `${report.tools.length} tools` : report.error}
+                {report.ok ? t('{n} tools', { n: report.tools.length }) : report.error}
               </span>
             </div>
             {report.ok && report.tools.length > 0 ? (

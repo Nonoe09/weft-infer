@@ -4,6 +4,7 @@ import { useStore } from '../../stores/createStore'
 import { desktopStore } from '../../stores/desktop'
 import { DesktopChat } from './DesktopChat'
 import { LoomDock } from '../loom/LoomDock'
+import { DropOverlay } from '../loom/DropOverlay'
 
 export function DesktopWorkspace() {
   const { booted, error } = useStore(desktopStore)
@@ -20,6 +21,7 @@ export function DesktopWorkspace() {
         <>
           <DesktopChat />
           <LoomDock />
+          <DropOverlay />
         </>
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center">

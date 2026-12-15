@@ -10,6 +10,7 @@ import { caps, desktopStore, updateActiveSession } from '../../stores/desktop'
 import { catalogStore, loadModel, refreshCatalog } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
 import { fmtBytes } from '../../lib/format'
+import { isImeComposing } from '../../lib/ime'
 
 export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { models, remote, loading, busyModel } = useStore(catalogStore)
@@ -99,6 +100,7 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
             value={manual}
             onChange={(event) => setManual(event.target.value)}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) return
               if (event.key === 'Enter') use(manual)
             }}
           />
@@ -115,6 +117,7 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
       <div
         className="mb-2 flex items-center gap-2"
         onKeyDown={(event) => {
+          if (isImeComposing(event)) return
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault()
             if (filtered.length === 0) return

@@ -2,6 +2,8 @@
 // everything privileged lives behind typed IPC commands.
 
 pub mod agent;
+pub mod agent_breaker;
+mod agent_loop;
 pub mod agent_mcp;
 pub mod agent_media;
 pub mod agent_policy;
@@ -12,17 +14,21 @@ mod agent_turn;
 pub mod approval;
 pub mod attachments;
 pub mod cancel;
+pub mod cancel_api;
 pub mod catalog;
 pub mod commands;
 pub mod commands_agent;
+pub mod commands_export;
 pub mod commands_mcp;
 pub mod commands_host;
 pub mod commands_media;
 pub mod commands_models;
+pub mod commands_session;
 pub mod commands_sidecar;
 pub mod commands_skills;
 pub mod context;
 pub mod context_docs;
+mod context_fit;
 pub mod context_inspect;
 pub mod context_wire;
 pub mod doc_budget;
@@ -53,9 +59,11 @@ pub mod salvage;
 pub mod sandbox;
 pub mod sidecar;
 pub mod skills;
+pub mod title;
 pub mod token_cache;
 pub mod tools;
 pub mod tray;
+pub mod turn_guard;
 pub mod turn_prep;
 pub mod util;
 pub mod workspace_view;
@@ -119,6 +127,7 @@ macro_rules! build_app {
             })
             .invoke_handler(tauri::generate_handler![
                 commands_host::host_info,
+                commands_host::open_external_url,
                 commands_mcp::tool_catalog,
                 commands::profile_http_request,
                 commands::profile_list,
@@ -134,6 +143,9 @@ macro_rules! build_app {
                 commands::session_delete,
                 commands::session_snapshots,
                 commands::session_turn_states,
+                commands_session::session_truncate_from,
+                commands_session::message_delete,
+                commands_export::session_export_markdown,
                 commands::audit_list,
                 commands::workspace_pick,
                 commands::workspace_summary,
@@ -141,6 +153,7 @@ macro_rules! build_app {
                 context_inspect::session_compact_now,
                 workspace_view::session_workspace_details,
                 commands_agent::agent_send,
+                commands_agent::agent_cancel,
                 commands_agent::agent_abort,
                 commands_agent::agent_approve,
                 commands_agent::agent_todos,

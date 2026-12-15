@@ -4,6 +4,7 @@ import type { DesktopSession } from '../../api/desktop'
 import type { AttachmentIntake } from '../desktop/useAttachments'
 import { AttachmentStrip } from '../desktop/AttachmentStrip'
 import { WorkspaceChip } from './WorkspaceChip'
+import { VisionHint } from './VisionHint'
 
 export function LoomDockContext({
   session,
@@ -35,6 +36,11 @@ export function LoomDockContext({
           <AttachmentStrip items={attachments.items} onRemove={attachments.remove} />
         ) : null}
       </div>
+      <VisionHint
+        hasImage={attachments.items.some(
+          (item) => item.kind === 'image' || item.mime.startsWith('image/'),
+        )}
+      />
       {attachments.error ? (
         <p className="mt-1 flex items-center gap-2 text-[10px] text-[var(--error-text)]">
           {attachments.error}

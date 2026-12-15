@@ -128,7 +128,17 @@ async fn context_inspect_reports_buckets_attachments_and_manual_compact() {
         .await
         .expect("inspect after compact");
     assert_eq!(after.compacted_count, 1);
-    assert!(after.total_tokens < before.total_tokens, "{} >= {}", after.total_tokens, before.total_tokens);
+    assert!(
+        after.history_tokens < before.history_tokens,
+        "history {} >= {}",
+        after.history_tokens,
+        before.history_tokens
+    );
+    assert!(
+        after.total_tokens <= weft_studio_lib::context::input_budget(h.context_length),
+        "compacted prompt {} exceeds safe input budget",
+        after.total_tokens
+    );
     assert!(after.attachments.iter().any(|a| a.name == "paper17.pdf"));
     let live = messages::live(&h.db, &h.session_id).unwrap();
     assert_eq!(live[0].role, "summary");

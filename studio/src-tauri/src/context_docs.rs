@@ -220,7 +220,7 @@ fn user_message(
             body.push_str("\n\n");
         }
         body.push_str(&format!(
-            "[Attached document: {} ({}) — full/excerpted text is provided directly below; DO NOT ask the user for a file path]\n<<<DOCUMENT {}>>>\n{}\n<<<END DOCUMENT>>>",
+            "[Attached document: {} ({}) — DO NOT ask the user for a file path; full/excerpted text is provided directly below, use it directly and do NOT call read_file or list_dir for this attachment]\n<<<DOCUMENT {}>>>\n{}\n<<<END DOCUMENT>>>",
             attachment.name,
             meta,
             attachment.name,

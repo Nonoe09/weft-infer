@@ -1,8 +1,11 @@
 import { Eye, EyeOff, ShieldCheck } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
+import { isImeComposing } from '../../lib/ime'
+
 import { Badge, Button, Field, TextInput } from '../../components/controls'
 import { Modal } from '../../components/Modal'
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import {
   authStore,
@@ -13,6 +16,7 @@ import {
 } from '../../stores/auth'
 
 export function AuthModal() {
+  const { t } = useI18n()
   const { open, required, hasKey, checking, rejected, error } = useStore(authStore)
   const [draft, setDraft] = useState('')
   const [visible, setVisible] = useState(false)
@@ -30,19 +34,19 @@ export function AuthModal() {
   return (
     <Modal
       open={open}
-      title="API key"
+      title={t('API key')}
       width={460}
       onClose={closeAuth}
       footer={
         <>
           <Button variant="ghost" disabled={!hasKey} onClick={clearKey}>
-            Clear stored key
+            {t('Clear stored key')}
           </Button>
           <Button variant="ghost" onClick={closeAuth}>
-            {required && !hasKey ? 'Later' : 'Cancel'}
+            {required && !hasKey ? t('Later') : t('Cancel')}
           </Button>
           <Button variant="primary" disabled={checking} onClick={submit}>
-            {checking ? 'Verifying…' : 'Save & verify'}
+            {checking ? t('Verifying…') : t('Save & verify')}
           </Button>
         </>
       }
@@ -56,21 +60,21 @@ export function AuthModal() {
         <div className="min-w-0 flex-1">
           <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
             {required
-              ? 'This server enforces an API key on every /v1/* route. The console sends it as Authorization: Bearer.'
-              : 'This server does not require a key. You can still store one for a server that does.'}
+              ? t('This server enforces an API key on every /v1/* route. The console sends it as Authorization: Bearer.')
+              : t('This server does not require a key. You can still store one for a server that does.')}
           </p>
           <div className="mt-1 flex items-center gap-2">
             <Badge tone={required ? 'approx' : 'neutral'}>
-              {required ? 'auth required' : 'auth optional'}
+              {required ? t('auth required') : t('auth optional')}
             </Badge>
-            <Badge tone={hasKey ? 'exact' : 'neutral'}>{hasKey ? 'key stored' : 'no key'}</Badge>
+            <Badge tone={hasKey ? 'exact' : 'neutral'}>{hasKey ? t('key stored') : t('no key')}</Badge>
             {rejected ? <Badge tone="error">401</Badge> : null}
           </div>
         </div>
       </div>
 
       <div className="mt-3">
-        <Field label="API key" hint="stored in this browser only">
+        <Field label={t('API key')} hint={t('stored in this browser only')}>
           <div className="relative">
             <TextInput
               type={visible ? 'text' : 'password'}
@@ -82,13 +86,14 @@ export function AuthModal() {
               className="pr-8 font-mono"
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
+                if (isImeComposing(event)) return
                 if (event.key === 'Enter') submit()
               }}
             />
             <button
               type="button"
-              aria-label={visible ? 'Hide key' : 'Show key'}
-              title={visible ? 'Hide key' : 'Show key'}
+              aria-label={visible ? t('Hide key') : t('Show key')}
+              title={visible ? t('Hide key') : t('Show key')}
               onClick={() => setVisible((v) => !v)}
               className="absolute right-1 top-1 grid h-5 w-6 place-items-center rounded-[4px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -108,8 +113,7 @@ export function AuthModal() {
       ) : null}
 
       <p className="mt-2 text-[10px] leading-relaxed text-[var(--text-tertiary)]">
-        Saving verifies the key with a real GET /v1/system/telemetry. Only a 200 stores it and
-        resumes the 1 s telemetry poll; a 401 keeps this dialog open.
+        {t('Saving verifies the key with a real GET /v1/system/telemetry. Only a 200 stores it and resumes the 1 s telemetry poll; a 401 keeps this dialog open.')}
       </p>
     </Modal>
   )

@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react'
 import type { ApprovalRequest } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { Modal } from '../../components/Modal'
+import { useI18n } from '../../i18n'
 import { resolveApproval } from '../../stores/agent'
 import { DiffView } from './DiffView'
 
@@ -18,6 +19,7 @@ export function trustPrefix(command: string): string {
 }
 
 export function ApprovalModal({ request }: { request: ApprovalRequest | null }) {
+  const { t } = useI18n()
   const [trust, setTrust] = useState(false)
 
   useEffect(() => {
@@ -37,16 +39,16 @@ export function ApprovalModal({ request }: { request: ApprovalRequest | null }) 
   return (
     <Modal
       open
-      title={`Approve ${request.tool_name}?`}
+      title={t('Approve {tool}?', { tool: request.tool_name })}
       onClose={reject}
       width={620}
       footer={
         <>
           <Button variant="ghost" onClick={reject}>
-            Reject
+            {t('Reject')}
           </Button>
           <Button variant="primary" onClick={approve}>
-            Approve
+            {t('Approve')}
           </Button>
         </>
       }
@@ -55,7 +57,7 @@ export function ApprovalModal({ request }: { request: ApprovalRequest | null }) 
         <div className="flex items-center gap-2">
           <ShieldAlert size={14} strokeWidth={1.5} className="text-[var(--approx)]" />
           <span className="text-[12px] text-[var(--text-secondary)]">
-            The agent wants to run a mutating tool in this workspace.
+            {t('The agent wants to run a mutating tool in this workspace.')}
           </span>
           <Badge tone="approx">{request.tool_name}</Badge>
         </div>
@@ -85,14 +87,13 @@ export function ApprovalModal({ request }: { request: ApprovalRequest | null }) 
               className="mt-0.5 accent-[var(--chart-1)]"
             />
             <span>
-              Trust <span className="font-mono text-[var(--text-primary)]">{prefix}</span> for the rest of
-              this session
+              {t('Trust {prefix} for the rest of this session', { prefix })}
             </span>
           </label>
         ) : null}
 
         <p className="text-[10px] text-[var(--text-tertiary)]">
-          Escape rejects. Every call is written to the audit log either way.
+          {t('Escape rejects. Every call is written to the audit log either way.')}
         </p>
       </div>
     </Modal>

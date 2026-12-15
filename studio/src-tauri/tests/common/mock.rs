@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -98,6 +99,7 @@ pub struct MockEngine {
     pub base_url: String,
     queue: Arc<Mutex<VecDeque<Script>>>,
     pub requests: Arc<Mutex<Vec<Value>>>,
+    hang_tokenize: Arc<AtomicBool>,
 }
 
 impl MockEngine {
@@ -108,13 +110,16 @@ impl MockEngine {
         let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let q = queue.clone();
         let r = requests.clone();
+        let hang_tokenize = Arc::new(AtomicBool::new(false));
+        let ht = hang_tokenize.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((socket, _)) = listener.accept().await else { break };
                 let q = q.clone();
                 let r = r.clone();
+                let ht = ht.clone();
                 tokio::spawn(async move {
-                    serve(socket, q, r, context_length).await;
+                    serve(socket, q, r, context_length, ht).await;
                 });
             }
         });
@@ -122,11 +127,17 @@ impl MockEngine {
             base_url: format!("http://{addr}"),
             queue,
             requests,
+            hang_tokenize,
         }
     }
 
     pub fn push(&self, script: Script) {
         self.queue.lock().unwrap().push_back(script);
+    }
+
+    /// Make the next `/v1/tokenize` request hang for 30s (simulates stuck prep).
+    pub fn hang_tokenize_once(&self) {
+        self.hang_tokenize.store(true, Ordering::SeqCst);
     }
 
     pub fn request_count(&self) -> usize {
@@ -197,6 +208,7 @@ async fn serve(
     queue: Arc<Mutex<VecDeque<Script>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     context_length: usize,
+    hang_tokenize: Arc<AtomicBool>,
 ) {
     let (path, body) = read_request(&mut socket).await;
     if path.starts_with("/health") {
@@ -212,8 +224,17 @@ async fn serve(
         return;
     }
     if path.starts_with("/v1/tokenize") {
+        if hang_tokenize.swap(false, Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            return;
+        }
         let value: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-        let count = |text: &str| -> usize { text.chars().count() };
+        let count = |text: &str| -> usize {
+            let total = text.chars().count();
+            let ascii = text.chars().filter(|ch| ch.is_ascii()).count();
+            let wide = total.saturating_sub(ascii);
+            (ascii / 4 + wide).max(1)
+        };
         let counts: Vec<usize> = if let Some(items) = value.get("texts").and_then(Value::as_array) {
             items
                 .iter()

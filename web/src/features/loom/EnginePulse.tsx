@@ -84,6 +84,11 @@ export function EnginePulse({ compat }: { compat: boolean }) {
         <span className="min-w-0 truncate text-[var(--text-primary)]">
           {shownModel ? shortModel(shownModel) : t('No model loaded')}
         </span>
+        {!connected ? (
+          <span data-testid="engine-offline" className="tnum hidden text-[10px] text-[var(--error-text)] sm:inline">
+            {data ? t('Reconnecting…') : t('Offline')}
+          </span>
+        ) : null}
         {loading ? (
           <span className="tnum hidden text-[10px] text-[var(--amber)] sm:inline">
             {loadStage} {Math.round(loadPct)}%

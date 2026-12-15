@@ -55,7 +55,16 @@ pub fn agent_send(
     if state.runtime.is_running(&session_id) {
         return Err("a turn is already running for this session".into());
     }
-    let attachments = resolve_attachments(&state, &session_id, attachment_ids)?;
+    // Register the cancel channel before any DB/attachment lookup or future network I/O:
+    // a Stop click that lands while the command is still resolving must never be lost.
+    state.runtime.prepare_turn(&session_id);
+    let attachments = match resolve_attachments(&state, &session_id, attachment_ids) {
+        Ok(list) => list,
+        Err(error) => {
+            state.runtime.clear_prepared(&session_id);
+            return Err(error);
+        }
+    };
     let skills: Vec<String> = skill_names
         .unwrap_or_default()
         .into_iter()
@@ -63,7 +72,6 @@ pub fn agent_send(
         .take(8)
         .collect();
     let turn_id = new_id("turn");
-    state.runtime.prepare_turn(&session_id);
     let agent = build_agent(&app, &state);
     let sid = session_id.clone();
     let tid = turn_id.clone();
@@ -74,17 +82,21 @@ pub fn agent_send(
 }
 
 #[tauri::command]
-pub fn agent_abort(state: State<'_, AppState>, session_id: String) {
-    // Stop must also release a parked approval: otherwise the loop keeps waiting on the
-    // oneshot and the modal stays on screen while the turn is already cancelled.
-    state.approvals.cancel_session(&session_id);
-    state.runtime.abort(&session_id);
-    // A generation in flight is part of the turn; cancel it with the same gesture.
-    for job in state.jobs.list(&session_id, 20) {
-        if !job.status.terminal() {
-            state.jobs.cancel(&job.id);
-        }
-    }
+pub fn agent_cancel(app: AppHandle, state: State<'_, AppState>, session_id: String) -> bool {
+    let sink = crate::agent::TauriSink(app);
+    crate::cancel_api::cancel_with_sink(
+        &state.runtime,
+        &state.approvals,
+        Some(&state.jobs),
+        &sink,
+        &session_id,
+    )
+}
+
+/// Backwards-compatible alias for older frontends and tests.
+#[tauri::command]
+pub fn agent_abort(app: AppHandle, state: State<'_, AppState>, session_id: String) -> bool {
+    agent_cancel(app, state, session_id)
 }
 
 #[tauri::command]
@@ -127,19 +139,26 @@ pub fn agent_regenerate(
     if state.runtime.is_running(&session_id) {
         return Err("a turn is already running for this session".into());
     }
-    let rows = crate::db::messages::list(&state.db, &session_id).map_err(err)?;
-    let last_user = rows
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .cloned()
-        .ok_or_else(|| "this session has no prompt to regenerate".to_string())?;
+    state.runtime.prepare_turn(&session_id);
+    let rows = match crate::db::messages::list(&state.db, &session_id) {
+        Ok(rows) => rows,
+        Err(error) => {
+            state.runtime.clear_prepared(&session_id);
+            return Err(error.to_string());
+        }
+    };
+    let last_user = match rows.iter().rev().find(|m| m.role == "user").cloned() {
+        Some(user) => user,
+        None => {
+            state.runtime.clear_prepared(&session_id);
+            return Err("this session has no prompt to regenerate".to_string());
+        }
+    };
     let prompt = last_user.content;
     let attachments = last_user.attachments;
     // Mark the previous tail as superseded so the transcript shows one answer, not two.
     crate::db::messages::mark_tail_superseded(&state.db, &session_id).map_err(err)?;
     let turn_id = new_id("turn");
-    state.runtime.prepare_turn(&session_id);
     let agent = build_agent(&app, &state);
     let sid = session_id.clone();
     let tid = turn_id.clone();

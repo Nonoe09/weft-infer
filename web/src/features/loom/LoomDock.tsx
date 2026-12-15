@@ -7,6 +7,8 @@ import { useStore } from '../../stores/createStore'
 import { abortTurn, sendPrompt, useAgent } from '../../stores/agent'
 import { desktopStore, setPermission, bindWorkspace, unbindWorkspace } from '../../stores/desktop'
 import { useSessionJobs } from '../../stores/media'
+import { isImeComposing } from '../../lib/ime'
+import { ui } from '../../stores/ui'
 import { ATTACH_ACCEPT, clipboardImages, MAX_ATTACHMENTS, useAttachments } from '../desktop/useAttachments'
 import { LoomDockContext } from './LoomDockContext'
 import { LoomToolsMenu } from './LoomToolsMenu'
@@ -55,6 +57,26 @@ export function LoomDock() {
     node.style.height = `${Math.min(180, node.scrollHeight)}px`
   }, [text])
   useEffect(() => {
+    const focus = (): void => {
+      window.requestAnimationFrame(() => field.current?.focus())
+    }
+    window.addEventListener('weft:focus-composer', focus)
+    return () => window.removeEventListener('weft:focus-composer', focus)
+  }, [])
+  useEffect(() => {
+    const receive = (event: Event): void => {
+      const files = (event as CustomEvent<File[]>).detail ?? []
+      if (files.length === 0) return
+      if (!attachments.canAttach) {
+        ui.toast(t('Attach files after the session is ready.'), 'error')
+        return
+      }
+      void attachments.add(files)
+    }
+    window.addEventListener('weft:attach-files', receive)
+    return () => window.removeEventListener('weft:attach-files', receive)
+  }, [attachments, t])
+  useEffect(() => {
     const pick = (): void => picker.current?.click()
     window.addEventListener('weft:pick-image', pick)
     return () => window.removeEventListener('weft:pick-image', pick)
@@ -86,6 +108,7 @@ export function LoomDock() {
   }
   const onDrop = (event: DragEvent<HTMLDivElement>): void => {
     event.preventDefault()
+    event.stopPropagation()
     setDragging(false)
     if (attachments.canAttach) {
       const files = Array.from(event.dataTransfer.files)
@@ -136,7 +159,7 @@ export function LoomDock() {
             onChange={(event) => setText(event.target.value)}
             onPaste={onPaste}
             onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) return
+              if (isImeComposing(event)) return
               if (slash.handleKey(event)) return
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()

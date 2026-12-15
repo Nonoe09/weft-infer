@@ -5,14 +5,17 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::cancel::CancelSignal;
 use crate::models::{Message, Profile};
 use crate::turn_prep::TurnPrep;
 
 /// Tokenize a batch of raw texts in one HTTP round trip (no GPU inference, no KV slot).
-pub async fn tokenize_texts(
+/// Every await is select-able so a Stop click drops the in-flight request immediately.
+pub async fn tokenize_texts_cancellable(
     base_url: &str,
     api_key: &str,
     texts: &[String],
+    cancel: &CancelSignal,
 ) -> Result<Vec<usize>, String> {
     let url = format!("{}/v1/tokenize", base_url.trim_end_matches('/'));
     let client = crate::llm::http();
@@ -23,14 +26,22 @@ pub async fn tokenize_texts(
     if !api_key.trim().is_empty() {
         request = request.header("Authorization", format!("Bearer {api_key}"));
     }
-    let response = request.send().await.map_err(|e| format!("tokenize request failed: {e}"))?;
+    if cancel.is_cancelled() {
+        return Err("aborted".into());
+    }
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("aborted".into()),
+        res = request.send() => res.map_err(|e| format!("tokenize request failed: {e}"))?,
+    };
     if !response.status().is_success() {
         return Err(format!("tokenize returned {}", response.status()));
     }
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|e| format!("tokenize decode failed: {e}"))?;
+    let body: Value = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("aborted".into()),
+        res = response.json() => res.map_err(|e| format!("tokenize decode failed: {e}"))?,
+    };
     let list = body
         .get("counts")
         .and_then(Value::as_array)
@@ -44,8 +55,21 @@ pub async fn tokenize_texts(
         .collect())
 }
 
+pub async fn tokenize_texts(
+    base_url: &str,
+    api_key: &str,
+    texts: &[String],
+) -> Result<Vec<usize>, String> {
+    tokenize_texts_cancellable(base_url, api_key, texts, &CancelSignal::new()).await
+}
+
 /// Best-effort prefetch of the static wire parts into the shared exact-token cache.
-pub(crate) async fn prefetch_context(profile: &Profile, prep: &TurnPrep, live: &[Message]) {
+pub(crate) async fn prefetch_context(
+    profile: &Profile,
+    prep: &TurnPrep,
+    live: &[Message],
+    cancel: &CancelSignal,
+) {
     let mut texts: Vec<String> = Vec::new();
     texts.push(prep.system.clone());
     texts.push(prep.explicit_skills.clone());
@@ -66,7 +90,9 @@ pub(crate) async fn prefetch_context(profile: &Profile, prep: &TurnPrep, live: &
             }
         }
     }
-    if let Ok(counts) = tokenize_texts(&profile.base_url, &profile.api_key, &texts).await {
+    if let Ok(counts) =
+        tokenize_texts_cancellable(&profile.base_url, &profile.api_key, &texts, cancel).await
+    {
         for (text, count) in texts.iter().zip(counts) {
             crate::token_cache::store(text, count);
         }

@@ -139,6 +139,9 @@ export interface LocalModel {
   num_key_value_heads: number
   vocab_size: number
   config_ok: boolean
+  vision?: boolean
+  has_mmproj?: boolean
+  mmproj?: string
 }
 
 export interface LocalModelsResponse {

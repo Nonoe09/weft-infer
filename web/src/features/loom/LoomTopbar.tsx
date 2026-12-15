@@ -1,13 +1,15 @@
 // Single 48px Loom titlebar: identity on the left, one Engine Pulse capsule on the right.
-import { FolderOpen, KeyRound, Menu, Pencil } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { Download, FolderOpen, KeyRound, Menu, Pencil } from 'lucide-react'
+import { useState } from 'react'
 
 import { WeftMark } from '../../components/WeftMark'
 import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
+import { desktop } from '../../api/desktop'
 import { desktopStore, caps, renameSession } from '../../stores/desktop'
 import { chat, chatStore } from '../../stores/chat'
 import { ui, uiStore } from '../../stores/ui'
+import { isImeComposing } from '../../lib/ime'
 import { openAuth } from '../../stores/auth'
 import { EnginePulse } from './EnginePulse'
 
@@ -34,18 +36,21 @@ export function LoomTopbar() {
   const active = profiles.find((profile) => profile.is_active) ?? profiles[0] ?? null
   const browserTitle = browser.sessions.find((entry) => entry.id === browser.activeId)?.title
   const rawTitle = view === 'workspace' ? ((caps.isDesktop ? session?.title : browserTitle) ?? t('New session')) : t(TITLES[view])
-  const title = rawTitle === 'New session' ? t('New session') : rawTitle
+  const title = rawTitle === 'New session' || rawTitle === '新会话' ? t('New session') : rawTitle
+  const [exporting, setExporting] = useState(false)
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault()
-        ui.openSwitcher(!uiStore.get().switcherOpen)
-      }
+  const exportMarkdown = async (): Promise<void> => {
+    if (!session || exporting) return
+    setExporting(true)
+    try {
+      const path = await desktop.sessions.exportMarkdown(session.id)
+      ui.toast(t('Exported to {path}', { path }), 'success')
+    } catch (error) {
+      ui.toast(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setExporting(false)
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }
 
   const saveTitle = (): void => {
     const clean = draft.trim()
@@ -81,8 +86,12 @@ export function LoomTopbar() {
             onChange={(event) => setDraft(event.target.value)}
             onBlur={saveTitle}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) return
               if (event.key === 'Enter') saveTitle()
-              if (event.key === 'Escape') setEditing(false)
+              if (event.key === 'Escape') {
+                event.stopPropagation()
+                setEditing(false)
+              }
             }}
             className="h-7 w-[min(320px,42vw)] rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-wash)] px-2 text-[12px] outline-none"
           />
@@ -120,6 +129,21 @@ export function LoomTopbar() {
       {!caps.isDesktop ? (
         <button type="button" onClick={openAuth} className="loom-iconbtn" aria-label="API key" title={t('Open')}>
           <KeyRound size={14} strokeWidth={1.7} />
+        </button>
+      ) : null}
+
+      {caps.isDesktop && view === 'workspace' && session ? (
+        <button
+          type="button"
+          onClick={() => void exportMarkdown()}
+          disabled={exporting}
+          className="loom-pill px-2 sm:px-2.5"
+          aria-label={t('Export Markdown')}
+          title={t('Export Markdown')}
+          data-testid="export-markdown"
+        >
+          <Download size={12} strokeWidth={1.7} />
+          <span className="hidden sm:inline">{t('Export Markdown')}</span>
         </button>
       ) : null}
 

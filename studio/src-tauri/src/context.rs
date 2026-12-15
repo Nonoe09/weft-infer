@@ -51,8 +51,12 @@ pub const AUTO_COMPACT_THRESHOLD_PCT: f64 = 75.0;
 
 /// Output room kept free for the reply. Bounded so very large windows do not reserve an
 /// unbounded tail and very small windows keep at least a quarter of their budget.
-pub fn reserve_output_tokens(context_length: usize) -> usize {
+pub fn min_output_reserve(context_length: usize) -> usize {
     (context_length / 4).min(2_048)
+}
+
+pub fn reserve_output_tokens(context_length: usize) -> usize {
+    min_output_reserve(context_length)
 }
 
 pub fn input_budget(context_length: usize) -> usize {
@@ -93,6 +97,13 @@ pub fn compaction_split_budgeted(messages: &[Message], context_length: usize) ->
         }
     }
     let mut split = keep_from;
+    // The current user turn (including its attachments and any tool calls it triggered)
+    // is never compacted away; only older history is summarized.
+    if let Some(latest_user) = messages.iter().rposition(|m| m.role == "user") {
+        if split > latest_user {
+            split = latest_user;
+        }
+    }
     // Never summarise only an existing summary row with no new messages, and never leave
     // a tool result orphaned at the front of the kept tail.
     if split <= start || split >= messages.len() {

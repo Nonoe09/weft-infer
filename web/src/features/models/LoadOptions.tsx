@@ -1,3 +1,4 @@
+import { isImeComposing } from '../../lib/ime'
 import { useState } from 'react'
 
 import type { LocalModel } from '../../api/types'
@@ -52,6 +53,7 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
     <div
       className="loom-field-grid rounded-[var(--radius-md)] bg-[var(--bg-wash)] p-3"
       onKeyDown={(event) => {
+              if (isImeComposing(event)) return
         if (event.key === 'Escape') {
           event.stopPropagation()
           onDone()

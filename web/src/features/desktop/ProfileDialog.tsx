@@ -121,7 +121,7 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
                   </span>
                   {profile.is_active ? <Badge tone="exact">{t('active')}</Badge> : null}
                   <Badge tone={profile.kind === 'weft' ? 'accent' : 'neutral'}>
-                    {profile.kind === 'weft' ? 'weft' : 'openai'}
+                    {t(profile.kind === 'weft' ? 'weft' : 'openai')}
                   </Badge>
                   {profile.has_key ? <Badge tone="neutral">{t('key')}</Badge> : <Badge tone="approx">{t('no key')}</Badge>}
                 </span>
@@ -219,7 +219,7 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
               <span className="tnum text-[var(--text-secondary)]">
                 {t('Context')} {probe.context_length.toLocaleString()}
               </span>
-              <span className="min-w-0 flex-1 truncate text-[var(--text-tertiary)]">{probe.health}</span>
+              <span className="min-w-0 flex-1 truncate text-[var(--text-tertiary)]">{probe.health.startsWith('ready') ? t('ready') + probe.health.slice(5) : probe.health.startsWith('v1/models') ? t('available') + probe.health.replace(/^v1\/models\s*·\s*/, ' ').replace(/\s*available$/, '') : probe.health}</span>
             </div>
             {probe.models.length > 0 ? (
               <p className="mt-1 truncate font-mono text-[10px] text-[var(--text-tertiary)]">

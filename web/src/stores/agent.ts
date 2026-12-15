@@ -12,15 +12,18 @@ import {
   type ToolView,
 } from '../api/desktop'
 import { listenHost } from '../api/hostBridge'
+import { currentLocale } from '../i18n'
+import { autoTitle, isDefaultTitle } from '../lib/title'
 import { createStore, useStore } from './createStore'
+import { ui } from './ui'
 import {
   caps,
   desktopStore,
   reloadActive,
+  renameSession,
   scheduleWorkspaceRefresh,
   setActiveMessages,
   setDesktopError,
-  updateActiveSession,
 } from './desktop'
 
 export interface SessionAgent {
@@ -54,6 +57,23 @@ const EMPTY: SessionAgent = {
 }
 
 export const agentStore = createStore<AgentState>({ bySession: {} })
+
+const abortTimers = new Map<string, number>()
+
+function clearAbortTimer(sessionId: string): void {
+  const timer = abortTimers.get(sessionId)
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    abortTimers.delete(sessionId)
+  }
+}
+
+/** Last-resort UI unlock: a Stop click can never leave the composer stuck in Stopping… */
+function forceReset(sessionId: string, error = ''): void {
+  clearAbortTimer(sessionId)
+  setFor(sessionId, () => ({ ...EMPTY, error }))
+  if (desktopStore.get().activeSessionId === sessionId) void reloadActive()
+}
 
 function setFor(sessionId: string, update: (state: SessionAgent) => SessionAgent): void {
   agentStore.set((state) => ({
@@ -115,6 +135,7 @@ function onEvent(event: AgentEvent): void {
       scheduleWorkspaceRefresh()
       break
     case 'turn_end':
+      clearAbortTimer(sessionId)
       setFor(sessionId, (state) => ({
         ...state,
         running: false,
@@ -153,12 +174,17 @@ export async function attachAgent(): Promise<void> {
   window.addEventListener('weft:profile-switched', () => resetAllAgentViews())
 }
 
-async function retitle(prompt: string): Promise<void> {
+async function retitle(sessionId: string, prompt: string): Promise<void> {
   const session = desktopStore.get().session
-  if (!session) return
-  if (session.title !== 'New session' && session.title.trim().length > 0) return
-  const title = prompt.split('\n')[0]?.slice(0, 60).trim()
-  if (title) await updateActiveSession({ title })
+  if (!session || session.id !== sessionId || !isDefaultTitle(session.title)) return
+  const title = autoTitle(prompt)
+  if (title && title !== session.title) {
+    try {
+      await renameSession(sessionId, title)
+    } catch {
+      // Titling is cosmetic; a failure must never stop the turn from sending.
+    }
+  }
 }
 
 let lastAttempt: {
@@ -175,31 +201,34 @@ export async function sendPrompt(
 ): Promise<void> {
   const session = desktopStore.get().session
   if (!session) return
-  if (agentStore.get().bySession[session.id]?.running) return
+  const current = agentStore.get().bySession[session.id]
+  if (current?.running || current?.status === 'aborting') return
   const text = prompt.trim()
   if (!text) return
   lastAttempt = { sessionId: session.id, prompt: text, attachments, skills: skillNames }
   const localId = `local_${Date.now()}`
   setFor(session.id, () => ({ ...EMPTY, running: true, status: 'starting' }))
-  setActiveMessages([
-    ...desktopStore.get().messages,
-    {
-      id: localId,
-      session_id: session.id,
-      turn_id: '',
-      seq: Number.MAX_SAFE_INTEGER,
-      role: 'user',
-      content: text,
-      reasoning_content: '',
-      tool_calls: [],
-      tool_call_id: '',
-      stats_json: '{}',
-      attachments,
-      created_at: Date.now(),
-    },
-  ])
+  if (desktopStore.get().activeSessionId === session.id) {
+    setActiveMessages([
+      ...desktopStore.get().messages,
+      {
+        id: localId,
+        session_id: session.id,
+        turn_id: '',
+        seq: Number.MAX_SAFE_INTEGER,
+        role: 'user',
+        content: text,
+        reasoning_content: '',
+        tool_calls: [],
+        tool_call_id: '',
+        stats_json: '{}',
+        attachments,
+        created_at: Date.now(),
+      },
+    ])
+  }
   try {
-    await retitle(text)
+    await retitle(session.id, text)
     await desktop.agent.send(
       session.id,
       text,
@@ -207,7 +236,9 @@ export async function sendPrompt(
       skillNames,
     )
   } catch (error) {
-    setActiveMessages(desktopStore.get().messages.filter((message) => message.id !== localId))
+    if (desktopStore.get().activeSessionId === session.id) {
+      setActiveMessages(desktopStore.get().messages.filter((message) => message.id !== localId))
+    }
     setFor(session.id, (state) => ({ ...state, running: false, status: 'error', error: describe(error) }))
   }
 }
@@ -251,21 +282,43 @@ export async function regenerate(): Promise<void> {
 export async function abortTurn(): Promise<void> {
   const session = desktopStore.get().session
   if (!session) return
-  const current = agentStore.get().bySession[session.id]
+  const sessionId = session.id
+  const current = agentStore.get().bySession[sessionId]
   if (!current?.running || current.status === 'aborting') return
   // Lock the Stop button immediately so repeated clicks collapse into one request.
-  setFor(session.id, (state) => ({ ...state, status: 'aborting' }))
+  setFor(sessionId, (state) => ({ ...state, status: 'aborting' }))
+  clearAbortTimer(sessionId)
+  const timer = window.setTimeout(() => {
+    abortTimers.delete(sessionId)
+    const now = agentStore.get().bySession[sessionId]
+    if (now?.running && now.status === 'aborting') forceReset(sessionId)
+  }, 1500)
+  abortTimers.set(sessionId, timer)
   try {
-    await desktop.agent.abort(session.id)
-    setFor(session.id, (state) => (state.running ? { ...state, status: 'aborting' } : state))
+    const active = await desktop.agent.abort(sessionId)
+    if (!active) {
+      forceReset(sessionId)
+      return
+    }
+    setFor(sessionId, (state) =>
+      state.running && state.status === 'aborting' ? { ...state, status: 'aborting' } : state,
+    )
   } catch (error) {
-    setFor(session.id, (state) => ({ ...state, error: describe(error) }))
+    forceReset(sessionId, describe(error))
   }
 }
 
 /** Continue a reply that stopped because the model hit max_tokens. */
 export async function continueTurn(): Promise<void> {
-  await sendPrompt('请从中断处继续上一段回答，不要重复已输出的内容。 / Continue the previous answer from where it stopped without repeating.')
+  const session = desktopStore.get().session
+  if (!session) return
+  const current = agentStore.get().bySession[session.id]
+  if (current?.running || current?.status === 'aborting') return
+  const prompt =
+    currentLocale() === 'zh-CN'
+      ? '请从中断处继续上一段回答，不要重复已输出的内容。'
+      : 'Continue the previous answer from where it stopped without repeating.'
+  await sendPrompt(prompt)
 }
 
 /** Delete flow: cancel the turn first, release its approvals, then drop the bucket. */
@@ -307,6 +360,40 @@ export async function revertTurn(turnId: string, force = false): Promise<RevertR
   }
 }
 
+/** Edit a user message: truncate its polluted tail, then resend the edited prompt. */
+export async function editAndResendMessage(
+  messageId: string,
+  text: string,
+  attachments: Attachment[] = [],
+): Promise<void> {
+  const session = desktopStore.get().session
+  const clean = text.trim()
+  if (!session || !clean) return
+  const current = agentStore.get().bySession[session.id]
+  if (current?.running || current?.status === 'aborting') return
+  try {
+    await desktop.sessions.truncateFrom(session.id, messageId)
+    await reloadActive()
+    await sendPrompt(clean, attachments)
+  } catch (error) {
+    ui.toast(describe(error), 'error')
+  }
+}
+
+/** Remove a single persisted message row (orphan or failed bubble). */
+export async function deleteMessage(messageId: string): Promise<void> {
+  const session = desktopStore.get().session
+  if (!session) return
+  const current = agentStore.get().bySession[session.id]
+  if (current?.running || current?.status === 'aborting') return
+  try {
+    await desktop.sessions.deleteMessage(session.id, messageId)
+    await reloadActive()
+  } catch (error) {
+    ui.toast(describe(error), 'error')
+  }
+}
+
 /** Show a persisted plan board when a session is opened (before any new turn). */
 export function seedTodos(sessionId: string, todos: TodoItem[]): void {
   if (todos.length === 0) return
@@ -314,6 +401,7 @@ export function seedTodos(sessionId: string, todos: TodoItem[]): void {
 }
 
 export function resetAgentView(sessionId: string): void {
+  clearAbortTimer(sessionId)
   agentStore.set((state) => {
     const next = { ...state.bySession }
     delete next[sessionId]
@@ -322,6 +410,7 @@ export function resetAgentView(sessionId: string): void {
 }
 
 export function resetAllAgentViews(): void {
+  for (const sessionId of abortTimers.keys()) clearAbortTimer(sessionId)
   agentStore.set(() => ({ bySession: {} }))
 }
 

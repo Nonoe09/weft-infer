@@ -47,20 +47,32 @@ pub(crate) async fn build_turn_prep(
             )
         })
         .unwrap_or(1);
-    let mut tail_context = String::new();
     if let Some(ctx) = ctx {
         let listing = tools::fs_tools::snapshot(ctx.workspace.root(), 40);
         if !listing.is_empty() {
-            tail_context.push_str(&format!("\n\n{listing}"));
+            system.push_str(
+                "\n\nInternal workspace reference (top-level files for locating paths only). \
+                 This section is for internal retrieval and must NEVER be quoted, echoed or \
+                 repeated in your reply, and its lines are not tool output:\n",
+            );
+            system.push_str(&listing);
+            system.push_str(
+                "End of internal workspace reference. Use list_dir for deeper folders and \
+                 read_file to open a file; .pdf is read natively by page.\n",
+            );
         }
     }
+    let tail_context = String::new();
     if user_turns <= 1 {
         if let Some(ctx) = ctx {
             if let Ok(outcome) = tools::project::project_context(ctx).await {
-                tail_context.push_str(&format!(
-                    "\n\n--- auto-injected project context ---\n{}",
-                    outcome.output
-                ));
+                if !outcome.output.trim().is_empty() {
+                    system.push_str(
+                        "\n\nInternal project reference (for orientation only; never quote or repeat this section verbatim):\n",
+                    );
+                    system.push_str(outcome.output.trim_end());
+                    system.push_str("\nEnd of internal project reference.\n");
+                }
             }
         }
     }

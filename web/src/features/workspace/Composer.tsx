@@ -1,3 +1,4 @@
+import { isImeComposing } from '../../lib/ime'
 import { Send, Square } from 'lucide-react'
 import { useState } from 'react'
 
@@ -36,6 +37,7 @@ export function Composer() {
             disabled={!loaded}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) return
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()
                 submit()

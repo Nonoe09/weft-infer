@@ -3,6 +3,7 @@
 import type { Dispatch, SetStateAction } from 'react'
 
 import { Button, Field, TextInput } from '../../components/controls'
+import { useI18n } from '../../i18n'
 
 export interface McpFormState {
   id?: string
@@ -58,39 +59,40 @@ export function McpForm({
   onSave: () => void
   onReset: () => void
 }) {
+  const { t } = useI18n()
   return (
     <div className="space-y-2">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <Field label="Name">
+        <Field label={t('Name')}>
           <TextInput
             value={form.name}
             placeholder="filesystem"
             onChange={(event) => setForm({ ...form, name: event.target.value })}
           />
         </Field>
-        <Field label="Transport">
+        <Field label={t('Transport')}>
           <select
-            aria-label="Transport"
+            aria-label={t('Transport')}
             value={form.transport}
             onChange={(event) =>
               setForm({ ...form, transport: event.target.value === 'http' ? 'http' : 'stdio' })
             }
             className="h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
           >
-            <option value="stdio">stdio (command)</option>
-            <option value="http">http (Streamable)</option>
+            <option value="stdio">{t('stdio (command)')}</option>
+            <option value="http">{t('HTTP (Streamable)')}</option>
           </select>
         </Field>
         {form.transport === 'stdio' ? (
           <>
-            <Field label="Command">
+            <Field label={t('Command')}>
               <TextInput
                 value={form.command}
                 placeholder="npx"
                 onChange={(event) => setForm({ ...form, command: event.target.value })}
               />
             </Field>
-            <Field label="Arguments" hint="space separated">
+            <Field label={t('Arguments')} hint={t('space separated')}>
               <TextInput
                 value={form.args}
                 placeholder="-y @modelcontextprotocol/server-filesystem /tmp"
@@ -100,7 +102,7 @@ export function McpForm({
           </>
         ) : (
           <div className="sm:col-span-2">
-            <Field label="URL" hint="https://host/mcp">
+            <Field label={t('URL')} hint="https://host/mcp">
               <TextInput
                 value={form.url}
                 placeholder="http://127.0.0.1:3001/mcp"
@@ -110,7 +112,7 @@ export function McpForm({
           </div>
         )}
         <div className="sm:col-span-2">
-          <Field label="Environment" hint="KEY=VALUE per line; blank keeps stored values">
+          <Field label={t('Environment')} hint={t('KEY=VALUE per line; blank keeps stored values')}>
             <textarea
               value={form.env}
               rows={2}
@@ -121,7 +123,7 @@ export function McpForm({
           </Field>
         </div>
         <div className="sm:col-span-2">
-          <Field label="Headers" hint="KEY=VALUE per line; http only">
+          <Field label={t('Headers')} hint={t('KEY=VALUE per line; http only')}>
             <textarea
               value={form.headers}
               rows={2}
@@ -137,15 +139,15 @@ export function McpForm({
             checked={form.enabled}
             onChange={(event) => setForm({ ...form, enabled: event.target.checked })}
           />
-          enabled (tools are offered to the agent)
+          {t('enabled (tools are offered to the agent)')}
         </label>
       </div>
       <div className="flex justify-end gap-2">
         <Button variant="ghost" onClick={onReset}>
-          New
+          {t('New')}
         </Button>
         <Button variant="primary" disabled={busy} onClick={onSave}>
-          {form.id ? 'Save changes' : 'Add server'}
+          {form.id ? t('Save changes') : t('Add server')}
         </Button>
       </div>
     </div>

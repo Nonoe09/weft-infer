@@ -64,7 +64,9 @@ async function tick(): Promise<void> {
     if (!data || typeof data !== 'object' || !data.memory || !data.state) {
       throw new ApiError(200, 'the endpoint did not return a telemetry payload')
     }
+    const wasConnected = telemetryStore.get().connected
     telemetryStore.set(() => ({ data, error: '', connected: true, lastAt: Date.now() }))
+    if (!wasConnected) window.dispatchEvent(new Event('weft:engine-reconnected'))
     await refreshCluster()
     schedule(FAST_MS)
   } catch (err) {

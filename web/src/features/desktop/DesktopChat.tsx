@@ -10,7 +10,14 @@ import { Modal } from '../../components/Modal'
 import { useI18n } from '../../i18n'
 import { useAutoScroll } from '../../lib/useAutoScroll'
 import { useStore } from '../../stores/createStore'
-import { regenerate, retryTurn, revertTurn, useAgent } from '../../stores/agent'
+import {
+  deleteMessage,
+  editAndResendMessage,
+  regenerate,
+  retryTurn,
+  revertTurn,
+  useAgent,
+} from '../../stores/agent'
 import { desktopStore } from '../../stores/desktop'
 import { refreshJobs, useSessionJobs } from '../../stores/media'
 import { TodoStrip } from '../agent/TodoStrip'
@@ -95,11 +102,14 @@ export function DesktopChat() {
               tools={toolMap.get(message.id) ?? []}
               turnState={message.turn_id ? turnStates[message.turn_id] : undefined}
               reverting={Boolean(message.turn_id) && reverting === message.turn_id}
+              busy={agent.running}
               canRegenerate={message.id === lastAssistant?.id && !agent.running}
               onRegenerate={() => void regenerate()}
               onRevert={() => {
                 if (message.turn_id) void revert(message.turn_id)
               }}
+              onEditResend={(row, text) => void editAndResendMessage(row.id, text, row.attachments ?? [])}
+              onDelete={(row) => void deleteMessage(row.id)}
             />
           ))}
 

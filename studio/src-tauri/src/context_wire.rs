@@ -122,6 +122,36 @@ fn assemble(
     FittedWire { wire, docs, buckets, over_budget: false }
 }
 
+/// Build the wire with an explicit shared document character budget and mark whether
+/// the estimate still exceeds the safe input budget. Used by the exact-token fitter.
+#[allow(clippy::too_many_arguments)]
+pub fn build_wire_with_budget(
+    live: &[Message],
+    system: &str,
+    explicit: &str,
+    tail: &str,
+    tools: &[Value],
+    image_url: &dyn Fn(&Attachment) -> Option<String>,
+    doc_text: &dyn Fn(&Attachment) -> Option<String>,
+    doc_budget_chars: usize,
+    context_limit: usize,
+) -> FittedWire {
+    let mut fitted = assemble(
+        live,
+        system,
+        explicit,
+        tail,
+        tools,
+        image_url,
+        doc_text,
+        doc_budget_chars,
+        context_limit,
+    );
+    let budget = context::input_budget(context_limit).max(256);
+    fitted.over_budget = fitted.buckets.total_tokens > budget;
+    fitted
+}
+
 /// Raw wire with every document included in full (no truncation), used to decide whether
 /// automatic compaction should run before the budget fit trims attachments.
 #[allow(clippy::too_many_arguments)]

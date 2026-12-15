@@ -8,6 +8,8 @@
   --bg-hover: #21262e;
   --bg-wash: #1b1f25;
   --border-subtle: rgba(255, 255, 255, 0.08);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
   --border-strong: rgba(255, 255, 255, 0.14);
   --hairline: rgba(255, 255, 255, 0.06);
 
@@ -92,6 +94,8 @@
   --bg-hover: #e7e3da;
   --bg-wash: #f1eee8;
   --border-subtle: rgba(26, 30, 36, 0.08);
+  --scrollbar-thumb: rgba(26, 30, 36, 0.18);
+  --scrollbar-thumb-hover: rgba(26, 30, 36, 0.30);
   --border-strong: rgba(26, 30, 36, 0.14);
   --hairline: rgba(26, 30, 36, 0.06);
 

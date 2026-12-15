@@ -213,6 +213,8 @@ impl Harness {
     ) -> Vec<(String, Value)> {
         self.turn += 1;
         let turn_id = format!("turn_{}", self.turn);
+        // Mirror the production command layer: arm the cancel channel before spawning.
+        self.runtime.prepare_turn(&self.session_id);
         let agent = Agent {
             db: self.db.clone(),
             runtime: self.runtime.clone(),

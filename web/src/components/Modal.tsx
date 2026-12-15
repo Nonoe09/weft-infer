@@ -1,6 +1,9 @@
 import { X } from 'lucide-react'
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 
+import { t } from '../i18n'
+import { pushEscape } from '../lib/overlay'
+
 const FOCUSABLE =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
@@ -27,6 +30,7 @@ export function Modal({
 
   useEffect(() => {
     if (!open) return
+    const popEscape = pushEscape(() => closeRef.current())
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const node = dialog.current
     const focusables = (): HTMLElement[] =>
@@ -43,11 +47,6 @@ export function Modal({
     })
 
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        closeRef.current()
-        return
-      }
       if (event.key !== 'Tab') return
       const items = focusables()
       if (items.length === 0) return
@@ -65,6 +64,7 @@ export function Modal({
     return () => {
       window.cancelAnimationFrame(frame)
       window.removeEventListener('keydown', onKey)
+      popEscape()
       previous?.focus()
     }
   }, [open])
@@ -91,8 +91,8 @@ export function Modal({
           </h2>
           <button
             type="button"
-            aria-label="Close dialog"
-            title="Close (Esc)"
+            aria-label={t('Close dialog')}
+            title={t('Close (Esc)')}
             onClick={onClose}
             className="rounded-[4px] p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >

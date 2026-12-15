@@ -520,6 +520,14 @@ export interface SkillSaveInput {
 
 export const desktop = {
   hostInfo: () => invokeHost<HostInfo>('host_info'),
+  openExternal: (url: string) =>
+    invokeHost<void>('open_external_url', { url }).catch((error) => {
+      if (typeof window !== 'undefined' && /^https?:\/\//i.test(url)) {
+        window.open(url, '_blank', 'noopener,noreferrer')
+        return
+      }
+      throw error
+    }),
 
   /** Tool names the next turn would advertise for a permission mode. */
   tools: (mode: PermissionMode) => invokeHost<string[]>('tool_catalog', { mode }),
@@ -543,6 +551,12 @@ export const desktop = {
       invokeHost<TurnState[]>('session_turn_states', { sessionId }),
     snapshots: (sessionId: string, turnId: string) =>
       invokeHost<string[]>('session_snapshots', { sessionId, turnId }),
+    truncateFrom: (sessionId: string, messageId: string) =>
+      invokeHost<number>('session_truncate_from', { sessionId, messageId }),
+    deleteMessage: (sessionId: string, messageId: string) =>
+      invokeHost<void>('message_delete', { sessionId, messageId }),
+    exportMarkdown: (sessionId: string, path?: string) =>
+      invokeHost<string>('session_export_markdown', { sessionId, path: path ?? null }),
   },
 
   workspace: {
@@ -567,7 +581,7 @@ export const desktop = {
         attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : null,
         skillNames: skillNames && skillNames.length > 0 ? skillNames : null,
       }),
-    abort: (sessionId: string) => invokeHost<void>('agent_abort', { sessionId }),
+    abort: (sessionId: string) => invokeHost<boolean>('agent_cancel', { sessionId }),
     approve: (approvalId: string, approved: boolean, trustPrefix?: string) =>
       invokeHost<boolean>('agent_approve', { approvalId, approved, trustPrefix: trustPrefix ?? null }),
     todos: (sessionId: string) => invokeHost<TodoItem[]>('agent_todos', { sessionId }),

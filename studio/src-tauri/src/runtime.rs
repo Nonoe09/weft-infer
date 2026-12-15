@@ -58,6 +58,16 @@ impl SessionRuntime {
         signal
     }
 
+    pub fn is_prepared(&self, session_id: &str) -> bool {
+        let guard = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.contains(session_id)
+    }
+
+    pub fn clear_prepared(&self, session_id: &str) {
+        let mut guard = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(session_id);
+    }
+
     pub fn begin(&self, session_id: &str) -> Arc<AtomicBool> {
         self.begin_signal(session_id).flag()
     }
@@ -89,6 +99,11 @@ impl SessionRuntime {
     fn finish_turn(&self, session_id: &str) {
         let mut guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(session_id);
+    }
+
+    /// Idempotent release used by the RAII turn guard even if a task unwinds early.
+    pub(crate) fn release_turn(&self, session_id: &str) {
+        self.finish_turn(session_id);
     }
 
     pub fn forget(&self, session_id: &str) {

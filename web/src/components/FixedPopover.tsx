@@ -3,6 +3,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 
+import { pushEscape } from '../lib/overlay'
+
 const MARGIN = 8
 
 export interface FixedPopoverProps {
@@ -29,6 +31,8 @@ export function FixedPopover({
   children,
 }: FixedPopoverProps) {
   const panel = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const [pos, setPos] = useState<{ left: number; top: number; width: number; maxHeight: number } | null>(null)
   const [tick, setTick] = useState(0)
 
@@ -84,18 +88,15 @@ export function FixedPopover({
     const down = (event: PointerEvent): void => {
       const target = event.target as Node
       if (panel.current?.contains(target) || anchor.current?.contains(target)) return
-      onClose()
-    }
-    const key = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onClose()
+      onCloseRef.current()
     }
     document.addEventListener('pointerdown', down)
-    window.addEventListener('keydown', key)
+    const popEscape = pushEscape(() => onCloseRef.current())
     return () => {
       document.removeEventListener('pointerdown', down)
-      window.removeEventListener('keydown', key)
+      popEscape()
     }
-  }, [open, anchor, onClose])
+  }, [open, anchor])
 
   if (!open) return null
   return createPortal(

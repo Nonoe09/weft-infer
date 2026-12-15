@@ -9,7 +9,6 @@ import {
   Pencil,
   Plug,
   Plus,
-  Search,
   Sun,
   Trash2,
   X,
@@ -32,6 +31,8 @@ import { caps } from '../../stores/desktop'
 import { ui, uiStore, type ViewId } from '../../stores/ui'
 import { ProfileSwitcher } from '../desktop/ProfileSwitcher'
 import { WeftMark } from '../../components/WeftMark'
+import { isImeComposing } from '../../lib/ime'
+import { SidebarSearch } from './SidebarSearch'
 
 const ITEMS: Array<{ id: ViewId; key: 'Workspace' | 'Models' | 'Cluster' | 'Connect' | 'Monitor'; icon: typeof Cpu }> = [
   { id: 'workspace', key: 'Workspace', icon: MessageSquare },
@@ -91,19 +92,16 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
         ) : null}
       </div>
 
-      <div className="loom-search">
-        <Search size={11} strokeWidth={1.7} />
-        <input
-          aria-label={t('Search sessions and messages')}
-          placeholder={t('Search sessions')}
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-        />
-      </div>
+      <SidebarSearch query={query} onChange={setQuery} />
 
       <div className="scroll-y min-h-0 flex-1 px-2 pb-1" aria-label={t('Sessions')}>
         {sessions.length === 0 ? (
-          <p className="px-2 py-3 text-[11px] text-[var(--text-tertiary)]">{t('No sessions match.')}</p>
+          <div className="px-2 py-3 text-[11px] text-[var(--text-tertiary)]">
+            <p>{query.trim() ? t('No sessions match “{query}”', { query: query.trim() }) : t('No sessions yet.')}</p>
+            <p className="mt-0.5 text-[10px] opacity-80">
+              {query.trim() ? t('Try another keyword or clear the search.') : t('Send a message to start a session.')}
+            </p>
+          </div>
         ) : null}
         {sessions.map((session) => {
           const isActive = session.id === activeSessionId
@@ -118,10 +116,12 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
                   onChange={(event) => setDraft(event.target.value)}
                   onBlur={() => setRenaming('')}
                   onKeyDown={(event) => {
+                    if (isImeComposing(event)) return
                     if (event.key === 'Enter') {
                       void renameSession(session.id, draft)
                       setRenaming('')
                     } else if (event.key === 'Escape') {
+                      event.stopPropagation()
                       setRenaming('')
                     }
                   }}

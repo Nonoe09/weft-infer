@@ -80,7 +80,7 @@ pub fn snapshot(root: &Path, limit: usize) -> String {
         items.push((name, size, is_dir));
     }
     if items.is_empty() {
-        return "--- live workspace listing ---\n(empty folder)\n".to_string();
+        return "- (empty folder)\n".to_string();
     }
     // Sort before truncating: read_dir order is filesystem-dependent and must never leak
     // into the prompt prefix or decide which first 40 entries are shown.
@@ -90,21 +90,14 @@ pub fn snapshot(root: &Path, limit: usize) -> String {
             .then_with(|| a.0.cmp(&b.0))
     });
     items.truncate(limit);
-    let mut out = format!(
-        "--- live workspace listing (top level, {} entries, refreshed every turn) ---\n",
-        items.len()
-    );
+    let mut out = String::new();
     for (name, size, is_dir) in &items {
         if *is_dir {
-            out.push_str(&format!("{name}/\n"));
+            out.push_str(&format!("- {name}/\n"));
         } else {
-            out.push_str(&format!("{name}  {}\n", human_size(*size)));
+            out.push_str(&format!("- {name}  {}\n", human_size(*size)));
         }
     }
-    out.push_str(
-        "--- end listing (use list_dir for deeper folders and read_file to open a file; \
-         .pdf is read natively by page) ---\n",
-    );
     out
 }
 

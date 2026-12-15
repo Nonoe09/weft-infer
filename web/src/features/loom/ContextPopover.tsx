@@ -95,7 +95,7 @@ export function ContextPopover({
               ) : null}
             </div>
             <p className="mt-1.5 font-mono text-[12px] tnum text-[var(--text-primary)]">
-              {fmtInt(total)} / {fmtInt(limit)} tokens ({data.used_pct.toFixed(1)}%)
+              {t('{used} / {limit} tokens ({pct}%)', { used: fmtInt(total), limit: fmtInt(limit), pct: data.used_pct.toFixed(1) })}
             </p>
             <div className="loom-ctx-bar" role="img" aria-label={t('Context share')}>
               {rows.map((row) => (
@@ -103,7 +103,7 @@ export function ContextPopover({
                   key={row.key}
                   className={`loom-ctx-seg ${row.tone}`}
                   style={{ width: `${pctOf(row.value)}%` }}
-                  title={`${row.label}: ${fmtInt(row.value)} tok`}
+                  title={t('{label}: {n} tok', { label: row.label, n: fmtInt(row.value) })}
                 />
               ))}
             </div>

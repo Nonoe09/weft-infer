@@ -106,7 +106,7 @@ fn scaled(n: usize, ratio: Option<f64>) -> usize {
     }
 }
 
-fn exact_bucket_texts(
+pub(crate) fn exact_bucket_texts(
     prep: &crate::turn_prep::TurnPrep,
     fitted: &context_wire::FittedWire,
     live: &[crate::models::Message],

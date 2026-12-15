@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react'
 
 import { WeftMark } from '../../components/WeftMark'
 import { useI18n } from '../../i18n'
+import { isImeComposing } from '../../lib/ime'
 import { fmtRelative } from '../../lib/format'
 import { useStore } from '../../stores/createStore'
 import { chat, chatStore } from '../../stores/chat'
@@ -74,6 +75,7 @@ export function LoomBrowserSidebar({ drawer = false, onClose }: { drawer?: boole
                     setRenaming('')
                   }}
                   onKeyDown={(event) => {
+                    if (isImeComposing(event)) return
                     if (event.key === 'Enter') {
                       chat.rename(session.id, event.currentTarget.value)
                       setRenaming('')

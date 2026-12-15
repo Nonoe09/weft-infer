@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react'
 import { desktop, type MediaProvider, type MediaTestReport } from '../../api/desktop'
 import { Badge, Button, Field, TextInput } from '../../components/controls'
 import { Modal } from '../../components/Modal'
+import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { desktopStore } from '../../stores/desktop'
 import {
@@ -42,6 +43,7 @@ function edit(provider: MediaProvider): MediaFormState {
 }
 
 function QuickGenerate() {
+  const { t } = useI18n()
   const { activeSessionId } = useStore(desktopStore)
   const jobs = useSessionJobs(activeSessionId)
   const [prompt, setPrompt] = useState('')
@@ -50,26 +52,26 @@ function QuickGenerate() {
   return (
     <div className="space-y-1.5">
       <div className="flex items-end gap-1.5">
-        <Field label="Try it">
+        <Field label={t('Try it')}>
           <TextInput
             value={prompt}
-            placeholder="a paper boat on a still pond"
+            placeholder={t('a paper boat on a still pond')}
             onChange={(event) => setPrompt(event.target.value)}
           />
         </Field>
         <Button
           variant="ghost"
           onClick={() => setKind(kind === 'image' ? 'video' : 'image')}
-          title="Switch the output kind"
+          title={t('Switch the output kind')}
         >
-          {kind}
+          {kind === 'image' ? t('image') : t('video')}
         </Button>
         <Button
           variant="primary"
           disabled={busy}
           onClick={() => void generate(activeSessionId, kind, prompt.trim())}
         >
-          Generate
+          {t('Generate')}
         </Button>
       </div>
       {jobs.slice(0, 3).map((job) => (
@@ -80,6 +82,7 @@ function QuickGenerate() {
 }
 
 export function MediaDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { t } = useI18n()
   const { providers, error } = useMedia()
   const { activeSessionId } = useStore(desktopStore)
   const [form, setForm] = useState<MediaFormState>(EMPTY_MEDIA_FORM)
@@ -129,13 +132,12 @@ export function MediaDialog({ open, onClose }: { open: boolean; onClose: () => v
   }
 
   return (
-    <Modal open={open} title="Media providers" onClose={onClose} width={700}>
+    <Modal open={open} title={t('Media providers')} onClose={onClose} width={700}>
       <div className="space-y-3">
         <ul className="space-y-1">
           {providers.length === 0 ? (
             <li className="text-[11px] text-[var(--text-tertiary)]">
-              No media provider yet. A provider is independent of the chat profile: the local
-              engine can stay text-only while images come from ComfyUI on another machine.
+              {t('No media provider yet. A provider is independent of the chat profile: the local engine can stay text-only while images come from ComfyUI on another machine.')}
             </li>
           ) : null}
           {providers.map((provider) => {
@@ -155,29 +157,29 @@ export function MediaDialog({ open, onClose }: { open: boolean; onClose: () => v
                       <span className="truncate text-[12px]">{provider.name}</span>
                       <Badge tone="neutral">{provider.adapter}</Badge>
                       <Badge tone="neutral">{provider.capability}</Badge>
-                      {provider.is_default_image ? <Badge tone="accent">img default</Badge> : null}
-                      {provider.is_default_video ? <Badge tone="accent">video default</Badge> : null}
-                      {!provider.enabled ? <Badge tone="error">off</Badge> : null}
-                      {provider.has_key ? <Badge tone="approx">key</Badge> : null}
+                      {provider.is_default_image ? <Badge tone="accent">{t('img default')}</Badge> : null}
+                      {provider.is_default_video ? <Badge tone="accent">{t('video default')}</Badge> : null}
+                      {!provider.enabled ? <Badge tone="error">{t('off')}</Badge> : null}
+                      {provider.has_key ? <Badge tone="approx">{t('key')}</Badge> : null}
                     </span>
                     <span className="block truncate font-mono text-[10px] text-[var(--text-tertiary)]">
-                      {provider.base_url || provider.binary_path || 'no endpoint configured'}
+                      {provider.base_url || provider.binary_path || t('no endpoint configured')}
                     </span>
                   </button>
                   <Button variant="ghost" disabled={busy} onClick={() => void test(provider.id)}>
-                    Test
+                    {t('Test')}
                   </Button>
                   <Button
                     variant="ghost"
                     onClick={() => void removeProvider(provider.id)}
-                    title="Delete provider"
+                    title={t('Delete provider')}
                   >
-                    Delete
+                    {t('Delete')}
                   </Button>
                 </div>
                 {report ? (
                   <p className="mt-1 flex items-center gap-2 text-[10px]">
-                    <Badge tone={report.ok ? 'exact' : 'error'}>{report.ok ? 'ok' : 'failed'}</Badge>
+                    <Badge tone={report.ok ? 'exact' : 'error'}>{report.ok ? t('ok') : t('failed')}</Badge>
                     <span className="tnum text-[var(--text-secondary)]">{report.latency_ms} ms</span>
                     <span className="truncate text-[var(--text-tertiary)]">
                       {report.ok ? report.detail : report.error}

@@ -20,11 +20,14 @@ import { attachAgent, useAgent } from './stores/agent'
 import { bootDesktop, caps } from './stores/desktop'
 import { attachMedia, refreshProviders } from './stores/media'
 import { refreshAll } from './stores/catalog'
+import { refreshCluster } from './stores/cluster'
 import { bootstrapAuth } from './stores/auth'
 import { startTelemetry } from './stores/telemetry'
 import { applyTheme, ui, uiStore } from './stores/ui'
+import { useGlobalShortcuts } from './features/shell/useGlobalShortcuts'
 
 export function App() {
+  useGlobalShortcuts()
   const { view, theme, railNarrow, railCollapsed, sessionsOpen, switcherOpen } = useStore(uiStore)
   const approval = useAgent().approvals[0] ?? null
 
@@ -52,6 +55,15 @@ export function App() {
   useEffect(() => {
     ui.setSessionsOpen(false)
   }, [view])
+
+  useEffect(() => {
+    const onReconnect = (): void => {
+      void refreshAll()
+      void refreshCluster()
+    }
+    window.addEventListener('weft:engine-reconnected', onReconnect)
+    return () => window.removeEventListener('weft:engine-reconnected', onReconnect)
+  }, [])
 
   useEffect(() => {
     let cancelled = false
