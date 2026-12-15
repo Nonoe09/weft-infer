@@ -34,7 +34,6 @@ export function Recommended() {
   const [view, setView] = useState<CatalogView | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
-  const [showDir, setShowDir] = useState(false)
   const { t } = useI18n()
 
   const load = useCallback(async () => {
@@ -137,14 +136,10 @@ export function Recommended() {
   }
 
   const folder = async (): Promise<void> => {
-    if (scope === 'local_machine' && caps.isDesktop) {
-      const dir = await desktop.models.pickDir()
-      if (dir) {
-        await desktop.models.saveSettings(dir, null)
-        void load()
-      }
-    } else {
-      setShowDir((value) => !value)
+    const dir = await desktop.models.pickDir()
+    if (dir) {
+      await desktop.models.saveSettings(dir, null)
+      void load()
     }
   }
 
@@ -199,13 +194,15 @@ export function Recommended() {
         <Button variant="ghost" title={`${t('Download host')}: ${mirrorHost}`} onClick={() => void toggleMirror()}>
           {mirrorName}
         </Button>
-        <Button variant="ghost" title={view?.models_dir || t('models directory')} onClick={() => void folder()}>
-          {t('Folder')}
-        </Button>
+        {scope === 'local_machine' && caps.isDesktop ? (
+          <Button variant="ghost" title={view?.models_dir || t('models directory')} onClick={() => void folder()}>
+            {t('Folder')}
+          </Button>
+        ) : null}
       </div>
 
-      {showDir && scope === 'active_profile' ? (
-        <div className="mt-1.5 flex min-w-0 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--bg-wash)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
+      {scope === 'active_profile' ? (
+        <div data-testid="remote-models-dir" className="mt-1.5 flex min-w-0 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--bg-wash)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
           <span className="min-w-0 flex-1 truncate" title={view?.models_dir}>
             {t('Server models dir')}: {view?.models_dir || '—'}
             {view?.disk_free_bytes ? ` · ${fmtBytes(view.disk_free_bytes)} ${t('free')}` : ''}
@@ -221,6 +218,7 @@ export function Recommended() {
       {view?.scenes?.length ? (
         <SceneCards
           scenes={view.scenes}
+          jobs={jobs}
           busy={busy}
           onLoad={(model) => void apply(model)}
           onDownload={(model) => void download(model)}

@@ -197,6 +197,43 @@ std::string lower_ascii_copy(std::string s) {
     return s;
 }
 
+/// Adapters (LoRA) and standalone mmproj projection files are not base checkpoints.
+/// Prefer GGUF metadata (`general.type` / `adapter.type`) with a filename fallback.
+bool is_non_base_gguf_file(const std::filesystem::path& path) {
+    const std::string name_low = lower_ascii_copy(path.filename().string());
+    if (name_low.find("mmproj") != std::string::npos ||
+        name_low.find("lora") != std::string::npos ||
+        name_low.find("adapter") != std::string::npos) {
+        return true;
+    }
+    auto region = udf::pal::open_mapped_file_ro(path.string());
+    if (!region.ok()) return false;
+    udf::core::GgufReader reader;
+    if (!reader.open(region.value()->data(), region.value()->size()).ok()) return false;
+    std::string general_type;
+    if (reader.meta_string("general.type", general_type)) {
+        const std::string low = lower_ascii_copy(general_type);
+        if (low == "adapter" || low == "lora" || low == "mmproj" ||
+            low.find("adapter") != std::string::npos ||
+            low.find("projector") != std::string::npos) {
+            return true;
+        }
+    }
+    std::string adapter_type;
+    if (reader.meta_string("adapter.type", adapter_type) && !adapter_type.empty()) {
+        return true;
+    }
+    std::string architecture;
+    if (reader.meta_string("general.architecture", architecture)) {
+        const std::string low = lower_ascii_copy(architecture);
+        if (low == "clip" || low.find("mmproj") != std::string::npos ||
+            low.find("projector") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Scans `dir` for a companion vision projector (filename containing "mmproj").
 std::string find_mmproj_name(const std::filesystem::path& dir) {
     std::error_code ec;
@@ -334,9 +371,7 @@ std::vector<LocalModelRef> scan_local_model_refs(const ModelSupervisor& sup) {
                     if (sub_ec) break;
                     if (!sub.is_regular_file()) continue;
                     if (sub.path().extension() != ".gguf") continue;
-                    if (lower_ascii_copy(sub.path().filename().string()).find("mmproj") !=
-                        std::string::npos)
-                        continue;
+                    if (is_non_base_gguf_file(sub.path())) continue;
                     entries.push_back({entry.path().filename().string() + "/" +
                                            sub.path().filename().string(),
                                        sub.path()});
@@ -345,9 +380,7 @@ std::vector<LocalModelRef> scan_local_model_refs(const ModelSupervisor& sup) {
             continue;
         }
         if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
-            if (lower_ascii_copy(entry.path().filename().string()).find("mmproj") !=
-                std::string::npos)
-                continue;
+            if (is_non_base_gguf_file(entry.path())) continue;
             entries.push_back({entry.path().filename().string(), entry.path()});
         }
     }

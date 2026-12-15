@@ -235,6 +235,36 @@ void write_model_dir(const fs::path& dir) {
     write_dense_awq_fixture(dir / "model.safetensors");
 }
 
+void write_gguf_meta(const fs::path& path,
+                     const std::vector<std::pair<std::string, std::string>>& kvs) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    auto u32 = [&](std::uint32_t v) {
+        const char b[4] = {static_cast<char>(v & 0xFFU), static_cast<char>((v >> 8) & 0xFFU),
+                           static_cast<char>((v >> 16) & 0xFFU),
+                           static_cast<char>((v >> 24) & 0xFFU)};
+        out.write(b, 4);
+    };
+    auto u64 = [&](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.put(static_cast<char>((v >> (8 * i)) & 0xFFU));
+    };
+    auto str = [&](const std::string& s) {
+        u64(s.size());
+        out.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    out.write("GGUF", 4);
+    u32(3);
+    u64(0);
+    u64(kvs.size());
+    for (const auto& [k, v] : kvs) {
+        str(k);
+        u32(8);
+        str(v);
+    }
+    // Pad past the default 32-byte GGUF alignment so the reader accepts the zero-tensor header.
+    char pad[64] = {};
+    out.write(pad, sizeof(pad));
+}
+
 // ---- tiny blocking HTTP client ----
 
 std::string http_raw(std::uint16_t port, const std::string& request) {
@@ -313,6 +343,8 @@ struct LoopbackDownloadServer {
     int listen_fd = -1;
     std::uint16_t port = 0;
     std::atomic<bool> stop{false};
+    std::atomic<int> drop_gets{0};
+    std::atomic<int> flaky_gets{0};
     std::thread thread;
 
     LoopbackDownloadServer() {
@@ -366,19 +398,60 @@ struct LoopbackDownloadServer {
             }
             const bool is_head = req.rfind("HEAD ", 0) == 0;
             const bool slow = req.find("slow.gguf") != std::string::npos;
+            const bool missing = req.find("missing.gguf") != std::string::npos;
+            const bool drop = req.find("drop.gguf") != std::string::npos;
+            const bool flaky = req.find("flaky.gguf") != std::string::npos;
+            if (missing) {
+                const std::string hdr =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                (void)::send(fd, hdr.data(), hdr.size(), 0);
+                ::close(fd);
+                continue;
+            }
+            if (flaky && !is_head && flaky_gets.fetch_add(1) == 0) {
+                const std::string hdr =
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                (void)::send(fd, hdr.data(), hdr.size(), 0);
+                ::close(fd);
+                continue;
+            }
             const std::size_t body_size = slow ? 1048576U : 262144U;
-            const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Length: " +
-                                    std::to_string(body_size) +
-                                    "\r\nConnection: close\r\n\r\n";
+            std::size_t range_start = 0;
+            const std::string range_marker = "Range: bytes=";
+            const auto range_pos = req.find(range_marker);
+            if (range_pos != std::string::npos) {
+                const std::string tail = req.substr(range_pos + range_marker.size());
+                range_start =
+                    static_cast<std::size_t>(std::strtoull(tail.c_str(), nullptr, 10));
+                if (range_start > body_size) range_start = body_size;
+            }
+            bool truncate_first = false;
+            if (drop && !is_head) {
+                const int hit = drop_gets.fetch_add(1);
+                truncate_first = range_start == 0 && hit == 0;
+            }
+            std::string hdr;
+            if (range_start > 0) {
+                hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " +
+                      std::to_string(range_start) + "-" + std::to_string(body_size - 1) + "/" +
+                      std::to_string(body_size) + "\r\nContent-Length: " +
+                      std::to_string(body_size - range_start) +
+                      "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+            } else {
+                hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body_size) +
+                      (drop ? "\r\nAccept-Ranges: bytes" : "") +
+                      "\r\nConnection: close\r\n\r\n";
+            }
             (void)::send(fd, hdr.data(), hdr.size(), 0);
             if (!is_head) {
                 const std::string chunk(16384, 'x');
-                std::size_t sent = 0;
-                while (sent < body_size && !stop.load()) {
-                    const std::size_t take = std::min(chunk.size(), body_size - sent);
+                const std::size_t limit = truncate_first ? 65536U : body_size;
+                std::size_t pos = truncate_first ? 0 : range_start;
+                while (pos < limit && !stop.load()) {
+                    const std::size_t take = std::min(chunk.size(), limit - pos);
                     const auto n = ::send(fd, chunk.data(), take, 0);
                     if (n <= 0) break;
-                    sent += static_cast<std::size_t>(n);
+                    pos += static_cast<std::size_t>(n);
                     if (slow) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     }
@@ -471,6 +544,61 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     expect(has(list_json, "\"models_dir\":") && has(list_json, "\"disk_free_bytes\":") &&
                has(list_json, "\"downloaded_bytes\":") && has(list_json, "\"speed_bps\":"),
            "dl: list payload exposes dir, free disk and progress fields");
+
+    req.filename = "missing.gguf";
+    req.model_id = "missing";
+    const auto missing = dl.start(req);
+    expect(missing.ok && missing.code == 202, "dl: missing task accepted");
+    weft::DownloadTaskSnapshot missing_snap;
+    for (int i = 0; i < 100; ++i) {
+        (void)dl.find(missing.task.id, &missing_snap);
+        if (missing_snap.status == "failed" || missing_snap.status == "completed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    expect(missing_snap.status == "failed", "dl: 404 file task fails");
+    expect(missing_snap.error_code == "mirror_not_found",
+           "dl: 404 maps to mirror_not_found error_code");
+    const std::string missing_json = weft::ModelDownloader::task_json(missing_snap);
+    expect(has(missing_json, "\"error_code\":\"mirror_not_found\""),
+           "dl: task JSON carries error_code");
+    expect(!fs::exists(root / "missing.gguf.part") && !fs::exists(root / "missing.gguf") &&
+               !fs::exists(root / "missing.gguf.log") && !fs::exists(root / "missing.gguf.hdr"),
+           "dl: failed task cleans temp files");
+
+    req.filename = "drop.gguf";
+    req.model_id = "drop";
+    const auto drop = dl.start(req);
+    expect(drop.ok && drop.code == 202, "dl: interrupted task accepted");
+    weft::DownloadTaskSnapshot drop_snap;
+    for (int i = 0; i < 200; ++i) {
+        (void)dl.find(drop.task.id, &drop_snap);
+        if (drop_snap.status == "completed" || drop_snap.status == "failed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    expect(drop_snap.status == "completed", "dl: interrupted transfer resumes and completes");
+    expect(server.drop_gets.load() >= 2, "dl: interrupted transfer retried with Range");
+    expect(fs::is_regular_file(root / "drop.gguf") &&
+               fs::file_size(root / "drop.gguf") == 262144U,
+           "dl: resumed file has full size");
+    expect(!fs::exists(root / "drop.gguf.part") && !fs::exists(root / "drop.gguf.log") &&
+               !fs::exists(root / "drop.gguf.hdr"),
+           "dl: resumed task hides temp files");
+
+    req.filename = "flaky.gguf";
+    req.model_id = "flaky";
+    const auto flaky = dl.start(req);
+    expect(flaky.ok && flaky.code == 202, "dl: flaky task accepted");
+    weft::DownloadTaskSnapshot flaky_snap;
+    for (int i = 0; i < 200; ++i) {
+        (void)dl.find(flaky.task.id, &flaky_snap);
+        if (flaky_snap.status == "completed" || flaky_snap.status == "failed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    expect(flaky_snap.status == "completed", "dl: transient 502 is retried and completes");
+    expect(server.flaky_gets.load() >= 2, "dl: transient 502 triggered another attempt");
+    expect(fs::is_regular_file(root / "flaky.gguf") &&
+               fs::file_size(root / "flaky.gguf") == 262144U,
+           "dl: retried task has full size");
     dl.shutdown();
 }
 
@@ -480,6 +608,13 @@ int main() {
     const fs::path tmp = fs::temp_directory_path() / "weft_serve_control_test";
     fs::remove_all(tmp);
     write_model_dir(tmp / "m1");
+    // Non-base GGUF artifacts: metadata-tagged (neutral filenames) plus filename fallback.
+    write_gguf_meta(tmp / "custom-weights.gguf",
+                    {{"general.type", "adapter"}, {"adapter.type", "lora"}});
+    write_gguf_meta(tmp / "vision-proj.gguf", {{"general.type", "mmproj"}});
+    write_text(tmp / "legacy-LoRA.gguf", "not a real gguf");
+    write_gguf_meta(tmp / "base-mini.gguf",
+                    {{"general.type", "model"}, {"general.architecture", "qwen3"}});
     test_remote_downloader_lifecycle(tmp);
 
     auto server = udf::pal::create_http_server();
@@ -510,6 +645,12 @@ int main() {
         const auto list = http_get(port, "/v1/models/local");
         expect(has(status_of(list), "200") && has(body_of(list), "\"data\":["),
                "local model list works before load");
+        const std::string local_body = body_of(list);
+        expect(has(local_body, "base-mini.gguf"), "local list keeps base GGUF");
+        expect(!has(local_body, "custom-weights.gguf") &&
+                   !has(local_body, "vision-proj.gguf") &&
+                   !has(local_body, "legacy-LoRA.gguf"),
+               "local list hides adapter and mmproj GGUF artifacts");
     }
 
     // 2. Path traversal is rejected before any filesystem work.

@@ -36,8 +36,9 @@ export function EnginePulse({ compat }: { compat: boolean }) {
   const used = data?.memory.vram_used_mb ?? 0
   const budget = data?.memory.vram_budget_mb ?? 0
   const pct = loading ? loadPct : budget > 0 ? Math.min(100, (used / budget) * 100) : 0
-  const tok = data?.perf.live_tok_s || data?.perf.tok_s || 0
-  const history = (data?.perf_history ?? []).slice(-18).map((point) => point.tok_s)
+  const loaded = Boolean(data?.state.loaded && data?.model)
+  const tok = loaded ? data?.perf.live_tok_s || data?.perf.tok_s || 0 : 0
+  const history = loaded ? (data?.perf_history ?? []).slice(-18).map((point) => point.tok_s) : []
   const peak = Math.max(1, ...history)
   const dot = loading
     ? 'warn'
@@ -46,7 +47,6 @@ export function EnginePulse({ compat }: { compat: boolean }) {
       : data.fidelity.mode === 'approx'
         ? 'warn'
         : 'ok'
-
   useEffect(() => {
     if (!open || !caps.isDesktop) return
     void desktop.sidecar.status().then(setSidecar).catch(() => setSidecar(null))

@@ -32,6 +32,7 @@ struct DownloadTaskSnapshot {
     std::uint64_t total_bytes = 0;
     double speed_bps = 0.0;
     std::string error;
+    std::string error_code;
     std::string models_dir;
     std::string path;
     std::int64_t created_ms = 0;

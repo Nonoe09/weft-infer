@@ -11,16 +11,18 @@ import { listenHost } from '../../api/hostBridge'
 import type { RemoteDownloadTask } from '../../api/types'
 import { refreshAll } from '../../stores/catalog'
 import { caps } from '../../stores/desktop'
+import type { MessageKey } from '../../i18n'
 
 export interface CatalogJob {
   status: string
-  done_bytes: number
-  total_bytes: number
-  speed_bps: number
   error: string
+  errorCode?: string
   filename?: string
   taskId?: string
   remote?: boolean
+  done_bytes: number
+  total_bytes: number
+  speed_bps: number
 }
 
 function localStatus(status: string): string {
@@ -45,10 +47,54 @@ export function toRemoteJob(task: RemoteDownloadTask): CatalogJob {
     total_bytes: task.total_bytes,
     speed_bps: task.speed_bps,
     error: task.error ?? '',
+    errorCode: task.error_code ?? '',
     filename: task.filename,
     taskId: task.id,
     remote: true,
   }
+}
+
+/// Maps stable backend error codes and legacy error text to one translatable key.
+export function downloadErrorKey(job: CatalogJob | undefined): MessageKey | null {
+  if (!job?.error) return null
+  const code = job.errorCode ?? ''
+  const low = job.error.toLowerCase()
+  if (code === 'insufficient_disk' || low.includes('insufficient disk') || low.includes('no space'))
+    return 'Insufficient disk space'
+  if (code === 'mirror_timeout' || low.includes('timed out') || low.includes('timeout'))
+    return 'Mirror connection timed out'
+  if (code === 'mirror_not_found' || low.includes('not found') || low.includes('404'))
+    return 'Mirror does not host this file'
+  if (code === 'transfer_interrupted' || low.includes('interrupted') || low.includes('transfer closed') || low.includes('recv failure'))
+    return 'Transfer interrupted'
+  if (code === 'mirror_forbidden' || low.includes('forbidden') || low.includes('403') || low.includes('access denied'))
+    return 'Mirror denied access to this file'
+  if (code === 'mirror_auth' || low.includes('unauthorized') || low.includes('401'))
+    return 'Mirror authentication failed'
+  if (code === 'mirror_unreachable' || low.includes('network unavailable') || low.includes('could not resolve') || low.includes('failed to connect'))
+    return 'Cannot reach mirror'
+  if (code === 'range_not_supported' || low.includes('range not supported'))
+    return 'Mirror does not support resume'
+  if (code === 'redirect_error' || low.includes('too many redirects'))
+    return 'Too many mirror redirects'
+  if (
+    code === 'mirror_unavailable' ||
+    low.includes('temporarily unavailable') ||
+    low.includes('502') ||
+    low.includes('503') ||
+    low.includes('504') ||
+    low.includes('429')
+  )
+    return 'Mirror is temporarily unavailable'
+  return 'Download failed'
+}
+
+export function downloadErrorText(
+  job: CatalogJob | undefined,
+  t: (key: MessageKey) => string,
+): string {
+  const key = downloadErrorKey(job)
+  return key ? t(key) : ''
 }
 
 export function useCatalogDownloads(

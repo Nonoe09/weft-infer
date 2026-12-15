@@ -177,6 +177,7 @@ export interface RemoteDownloadTask {
   total_bytes: number
   speed_bps: number
   error: string
+  error_code?: string
   models_dir: string
   path?: string
 }

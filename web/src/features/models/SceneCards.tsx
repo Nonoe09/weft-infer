@@ -5,6 +5,7 @@ import type { SceneAdvice } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { useI18n } from '../../i18n'
 import type { MessageKey } from '../../i18n'
+import { downloadErrorText, type CatalogJob } from './useCatalogDownloads'
 
 const SCENES: Record<string, { label: MessageKey; en: string; icon: typeof Sparkles }> = {
   general: { label: 'Scene general', en: 'General', icon: Sparkles },
@@ -22,11 +23,13 @@ function splitQuant(name: string, fallback: string): { base: string; quant: stri
 
 export function SceneCards({
   scenes,
+  jobs,
   busy,
   onLoad,
   onDownload,
 }: {
   scenes: SceneAdvice[]
+  jobs: Record<string, CatalogJob>
   busy: string
   onLoad: (advice: SceneAdvice['model']) => void
   onDownload: (advice: SceneAdvice['model']) => void
@@ -42,6 +45,7 @@ export function SceneCards({
         const { base, quant } = model
           ? splitQuant(model.name, model.quant)
           : { base: '', quant: '' }
+        const errorText = model ? downloadErrorText(jobs[model.id], t) : ''
         return (
           <div
             key={scene.scene}
@@ -87,6 +91,9 @@ export function SceneCards({
                     <span className="text-[var(--approx)]">{t('tiered KV')}</span>
                   ) : null}
                 </div>
+                {errorText ? (
+                  <p className="line-clamp-2 break-words text-[10px] text-[var(--error-text)]">{errorText}</p>
+                ) : null}
                 {model.downloaded ? (
                   <Button
                     variant="secondary"

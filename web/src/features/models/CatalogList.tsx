@@ -6,7 +6,7 @@ import { desktop } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { useI18n } from '../../i18n'
 import { fmtBytes } from '../../lib/format'
-import type { CatalogJob } from './useCatalogDownloads'
+import { downloadErrorText, type CatalogJob } from './useCatalogDownloads'
 
 const FIT_TONE: Record<Fit, 'exact' | 'accent' | 'neutral'> = {
   recommended: 'exact',
@@ -59,6 +59,7 @@ export function CatalogList({
       <div className="scroll-y mt-1 max-h-[280px]">
         {rows.slice(0, all ? 40 : 10).map((model) => {
           const job = jobs[model.id]
+          const errorText = downloadErrorText(job, t)
           const active =
             job && !['done', 'canceled', 'cancelled', 'error', 'failed'].includes(job.status)
           const pct = job && job.total_bytes > 0 ? Math.round((job.done_bytes / job.total_bytes) * 100) : 0
@@ -83,8 +84,8 @@ export function CatalogList({
                     </span>
                   </div>
                 ) : null}
-                {job?.error ? (
-                  <p className="truncate text-[10px] text-[var(--error-text)]">{job.error}</p>
+                {errorText ? (
+                  <p className="truncate text-[10px] text-[var(--error-text)]" title={errorText}>{errorText}</p>
                 ) : null}
               </div>
               <div className="loom-catalog-actions">

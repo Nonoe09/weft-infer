@@ -94,7 +94,20 @@ std::uint64_t parse_header_total(const std::filesystem::path& headers_path) {
     return range_total > 0 ? range_total : content_length;
 }
 
-std::string sanitized_failure(std::int64_t exit_code, const std::filesystem::path& log_path) {
+struct TransferFailure {
+    std::string code;
+    std::string message;
+    bool retryable = false;
+};
+
+bool is_retryable_transfer_exit(std::int64_t exit_code) {
+    // Curl: 6/7 resolve/connect, 18 partial transfer, 28 timeout, 35 TLS connect,
+    // 52 empty reply, 56 recv failure, 92 HTTP/2 stream error.
+    return exit_code == 6 || exit_code == 7 || exit_code == 18 || exit_code == 28 ||
+           exit_code == 35 || exit_code == 52 || exit_code == 56 || exit_code == 92;
+}
+
+TransferFailure sanitized_failure(std::int64_t exit_code, const std::filesystem::path& log_path) {
     std::string log;
     if (std::ifstream in(log_path, std::ios::binary); in) {
         char buf[4096];
@@ -103,26 +116,40 @@ std::string sanitized_failure(std::int64_t exit_code, const std::filesystem::pat
     }
     const std::string low = lower_copy(log);
     if (low.find("404") != std::string::npos || low.find("not found") != std::string::npos) {
-        return "download failed: file not found";
+        return {"mirror_not_found", "Mirror does not host this file"};
     }
     if (low.find("403") != std::string::npos || low.find("forbidden") != std::string::npos) {
-        return "download failed: access denied";
+        return {"mirror_forbidden", "Mirror denied access to this file"};
     }
     if (low.find("401") != std::string::npos || low.find("unauthorized") != std::string::npos) {
-        return "download failed: authentication failed";
+        return {"mirror_auth", "Mirror authentication failed"};
     }
     if (low.find("could not resolve") != std::string::npos ||
         low.find("failed to connect") != std::string::npos ||
         low.find("network is unreachable") != std::string::npos) {
-        return "download failed: network unavailable";
+        return {"mirror_unreachable", "Cannot reach mirror"};
     }
-    if (exit_code == 28 || low.find("timed out") != std::string::npos) {
-        return "download timed out";
+    if (exit_code == 28 || low.find("timed out") != std::string::npos ||
+        low.find("operation too slow") != std::string::npos) {
+        return {"mirror_timeout", "Mirror connection timed out"};
     }
-    if (exit_code == 22) return "download failed: server rejected the request";
-    if (exit_code == 33) return "download resumed range not supported";
-    if (exit_code == 47) return "download failed: too many redirects";
-    return "download failed";
+    if (exit_code == 18 || exit_code == 52 || exit_code == 56 || exit_code == 92 ||
+        low.find("transfer closed") != std::string::npos ||
+        low.find("recv failure") != std::string::npos ||
+        low.find("connection reset") != std::string::npos) {
+        return {"transfer_interrupted", "Transfer interrupted"};
+    }
+    if (exit_code == 22) {
+        if (low.find("502") != std::string::npos || low.find("503") != std::string::npos ||
+            low.find("504") != std::string::npos || low.find("500") != std::string::npos ||
+            low.find("429") != std::string::npos || low.find("408") != std::string::npos) {
+            return {"mirror_unavailable", "Mirror is temporarily unavailable", true};
+        }
+        return {"download_rejected", "Mirror rejected the download request", false};
+    }
+    if (exit_code == 33) return {"range_not_supported", "Mirror does not support resume"};
+    if (exit_code == 47) return {"redirect_error", "Too many mirror redirects"};
+    return {"download_failed", "Download failed"};
 }
 
 void remove_file_quiet(const std::filesystem::path& path) {
@@ -357,6 +384,8 @@ std::string ModelDownloader::task_json(const DownloadTaskSnapshot& task) {
     append_json_double(out, "speed_bps", task.speed_bps);
     out += ',';
     append_json_string(out, "error", task.error);
+    out += ',';
+    append_json_string(out, "error_code", task.error_code);
     out += ',';
     append_json_string(out, "models_dir", task.models_dir);
     out += ',';
@@ -707,6 +736,7 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
     bool failed = false;
     bool cancelled = false;
     std::string error;
+    std::string error_code;
 
     auto is_cancelled = [&]() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -732,7 +762,8 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
             break;
         }
         if (url.empty()) {
-            error = "invalid download URL";
+            error = "Invalid download URL";
+            error_code = "invalid_url";
             failed = true;
             break;
         }
@@ -757,11 +788,12 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
         }
 
         // HEAD preflight: learns total size for the disk-space gate without writing data.
-        // Servers that reject HEAD simply fail this probe; the GET below handles errors.
+        // Deliberately no fixed total-duration cap: large files only need connect and
+        // low-speed guards; servers that reject HEAD fail this probe and GET handles errors.
         {
             std::vector<std::string> args = {"--head", "--silent", "--show-error", "--location",
-                                             "--max-redirs", "5", "--connect-timeout", "8",
-                                             "--max-time", "15"};
+                                             "--max-redirs", "5", "--connect-timeout", "20",
+                                             "--speed-limit", "1024", "--speed-time", "90"};
             args.insert(args.end(), proto_args.begin(), proto_args.end());
             args.insert(args.end(), {"--dump-header", hdr_path.string(), "--output", "/dev/null",
                                      url});
@@ -788,7 +820,8 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
                         const std::uint64_t remaining =
                             total > part_existing ? total - part_existing : 0;
                         if (!disk_space_sufficient(disk_free_for(task->snap.models_dir), remaining)) {
-                            error = "insufficient disk space";
+                            error = "Insufficient disk space";
+                            error_code = "insufficient_disk";
                             failed = true;
                             break;
                         }
@@ -805,24 +838,32 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
             break;
         }
 
-        std::uint64_t part_existing =
-            std::filesystem::is_regular_file(part_path, ec)
-                ? static_cast<std::uint64_t>(std::filesystem::file_size(part_path, ec))
-                : 0;
         bool completed_file = false;
-        for (int attempt = 0; attempt < 2 && !completed_file; ++attempt) {
+        bool range_restarted = false;
+        constexpr int kMaxTransferAttempts = 5;
+        int attempt = 0;
+        while (!completed_file && attempt < kMaxTransferAttempts) {
+            const std::uint64_t part_existing =
+                std::filesystem::is_regular_file(part_path, ec)
+                    ? static_cast<std::uint64_t>(std::filesystem::file_size(part_path, ec))
+                    : 0;
+            remove_file_quiet(hdr_path);
+            // No fixed total-duration limit: only connect timeout plus a wide low-speed
+            // guard. Resume with -C - and back off/retry on broken or slow transfers.
             std::vector<std::string> args = {"--silent", "--show-error", "--location", "--fail",
-                                             "--retry", "2", "--retry-delay", "1",
                                              "--connect-timeout", "20", "--speed-limit", "1024",
-                                             "--speed-time", "120"};
+                                             "--speed-time", "90"};
             args.insert(args.end(), proto_args.begin(), proto_args.end());
-            if (part_existing > 0) args.push_back("--continue-at");
-            if (part_existing > 0) args.push_back("-");
+            if (part_existing > 0) {
+                args.push_back("-C");
+                args.push_back("-");
+            }
             args.insert(args.end(), {"--dump-header", hdr_path.string(), "--output",
                                      part_path.string(), url});
             std::int64_t pid = 0;
             if (!spawn_curl(std::move(args), log_path.string(), &pid, task)) {
-                error = "download failed: cannot start curl";
+                error = "Failed to start download process";
+                error_code = "spawn_failed";
                 failed = true;
                 break;
             }
@@ -879,7 +920,6 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                               started)
                         .count();
-                double speed = current_speed;
                 if (now_ms - last_speed_ms >= 400.0) {
                     const double seconds = (now_ms - last_speed_ms) / 1000.0;
                     if (seconds > 0.0 && psize >= last_bytes) {
@@ -888,7 +928,7 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
                     last_bytes = psize;
                     last_speed_ms = now_ms;
                 }
-                update_progress(task, base_done + psize, agg_total, speed);
+                update_progress(task, base_done + psize, agg_total, current_speed);
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             {
@@ -900,7 +940,8 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
                 break;
             }
             if (!disk_ok) {
-                error = "insufficient disk space";
+                error = "Insufficient disk space";
+                error_code = "insufficient_disk";
                 failed = true;
                 break;
             }
@@ -911,32 +952,56 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
                         : 0;
                 std::filesystem::rename(part_path, final_path, ec);
                 if (ec) {
-                    error = "failed to finalize download";
+                    error = "Failed to finalize download";
+                    error_code = "finalize_failed";
                     failed = true;
                     break;
                 }
                 finalized.push_back(final_path);
                 base_done += final_size;
-                base_total =
-                    std::max(base_total, base_done);
+                base_total = std::max(base_total, base_done);
                 update_progress(task, base_done, base_total, 0.0);
                 completed_file = true;
-            } else if (exit_code == 33 && part_existing > 0 && attempt == 0) {
-                // The server ignored Range; restart from zero once.
-                remove_file_quiet(part_path);
-                part_existing = 0;
-                continue;
-            } else {
-                error = sanitized_failure(exit_code, log_path);
-                failed = true;
                 break;
             }
+            if (exit_code == 33 && part_existing > 0 && !range_restarted) {
+                // The server ignored Range; restart from zero once.
+                remove_file_quiet(part_path);
+                range_restarted = true;
+                continue;
+            }
+            const TransferFailure failure = sanitized_failure(exit_code, log_path);
+            if ((is_retryable_transfer_exit(exit_code) || failure.retryable) &&
+                attempt + 1 < kMaxTransferAttempts) {
+                ++attempt;
+                // Keep the .part file and resume from its current length after a backoff.
+                bool cancelled_during_wait = false;
+                const int wait_ms = attempt * 1000;
+                const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+                while (std::chrono::steady_clock::now() < wake) {
+                    if (is_cancelled()) {
+                        cancelled_during_wait = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (cancelled_during_wait) {
+                    cancelled = true;
+                    break;
+                }
+                continue;
+            }
+            error = failure.message;
+            error_code = failure.code;
+            failed = true;
+            break;
         }
         remove_file_quiet(hdr_path);
         remove_file_quiet(log_path);
         if (failed || cancelled) break;
         if (!completed_file) {
-            error = "download failed";
+            error = "Download failed";
+            error_code = "download_failed";
             failed = true;
             break;
         }
@@ -950,16 +1015,19 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
         if (cancelled) {
             task->snap.status = "cancelled";
             task->snap.error.clear();
+            task->snap.error_code.clear();
             task->snap.speed_bps = 0.0;
             task->snap.downloaded_bytes = 0;
         } else if (failed) {
             task->snap.status = "failed";
-            task->snap.error = error.empty() ? "download failed" : error;
+            task->snap.error = error.empty() ? "Download failed" : error;
+            task->snap.error_code = error_code.empty() ? "download_failed" : error_code;
             task->snap.speed_bps = 0.0;
             task->snap.downloaded_bytes = 0;
         } else {
             task->snap.status = "completed";
             task->snap.error.clear();
+            task->snap.error_code.clear();
             task->snap.speed_bps = 0.0;
             task->snap.downloaded_bytes = task->snap.total_bytes > 0 ? task->snap.total_bytes
                                                                      : base_done;
