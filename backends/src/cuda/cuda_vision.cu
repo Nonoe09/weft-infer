@@ -1,7 +1,10 @@
 #include "udf/backends/vision_runtime.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#include "udf/core/gguf_quant.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,56 +35,12 @@ __device__ float vreduce_max(float* sh, float v, std::uint32_t tid) {
     return sh[0];
 }
 
-__global__ void vision_gemm_kernel(const float* __restrict__ a, const half* __restrict__ w,
-                                   const float* __restrict__ bias, float* __restrict__ c,
-                                   std::uint32_t m, std::uint32_t n, std::uint32_t k) {
-    __shared__ float as[64][16];
-    __shared__ float ws[64][16];
-    const std::uint32_t tid = threadIdx.y * 16U + threadIdx.x;
-    const std::uint32_t m0 = blockIdx.y * 64U;
-    const std::uint32_t n0 = blockIdx.x * 64U;
-    float acc[4][4];
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
-    for (std::uint32_t k0 = 0; k0 < k; k0 += 16U) {
-        for (std::uint32_t step = 0; step < 4U; ++step) {
-            const std::uint32_t idx = tid + step * 256U;
-            const std::uint32_t r = idx >> 4U;
-            const std::uint32_t kk = idx & 15U;
-            const std::uint32_t gm = m0 + r;
-            const std::uint32_t gk = k0 + kk;
-            as[r][kk] = (gm < m && gk < k) ? a[static_cast<std::size_t>(gm) * k + gk] : 0.0f;
-        }
-        for (std::uint32_t step = 0; step < 4U; ++step) {
-            const std::uint32_t idx = tid + step * 256U;
-            const std::uint32_t col = idx >> 4U;
-            const std::uint32_t kk = idx & 15U;
-            const std::uint32_t gn = n0 + col;
-            const std::uint32_t gk = k0 + kk;
-            ws[col][kk] = (gn < n && gk < k)
-                              ? __half2float(w[static_cast<std::size_t>(gn) * k + gk])
-                              : 0.0f;
-        }
-        __syncthreads();
-        for (std::uint32_t kk = 0; kk < 16U; ++kk) {
-            float av[4], bv[4];
-            for (int i = 0; i < 4; ++i) av[i] = as[threadIdx.x * 4U + static_cast<std::uint32_t>(i)][kk];
-            for (int j = 0; j < 4; ++j) bv[j] = ws[threadIdx.y * 4U + static_cast<std::uint32_t>(j)][kk];
-            for (int i = 0; i < 4; ++i)
-                for (int j = 0; j < 4; ++j) acc[i][j] += av[i] * bv[j];
-        }
-        __syncthreads();
-    }
-    for (std::uint32_t i = 0; i < 4U; ++i) {
-        const std::uint32_t gm = m0 + threadIdx.x * 4U + i;
-        if (gm >= m) continue;
-        for (std::uint32_t j = 0; j < 4U; ++j) {
-            const std::uint32_t gn = n0 + threadIdx.y * 4U + j;
-            if (gn >= n) continue;
-            float v = acc[i][j];
-            if (bias) v += bias[gn];
-            c[static_cast<std::size_t>(gm) * n + gn] = v;
-        }
+__global__ void vision_bias_add_kernel(float* __restrict__ c, const float* __restrict__ bias,
+                                       std::uint32_t rows, std::uint32_t cols) {
+    const std::size_t total = static_cast<std::size_t>(rows) * cols;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        c[idx] += bias[idx % cols];
     }
 }
 
@@ -243,17 +202,17 @@ __global__ void vision_attention_kernel(const float* __restrict__ q,
 }
 
 struct VisionDevLayer {
-    const half* q = nullptr;
-    const half* k = nullptr;
-    const half* v = nullptr;
-    const half* o = nullptr;
+    const float* q = nullptr;
+    const float* k = nullptr;
+    const float* v = nullptr;
+    const float* o = nullptr;
     const float* bq = nullptr;
     const float* bk = nullptr;
     const float* bv = nullptr;
     const float* bo = nullptr;
-    const half* gate = nullptr;
-    const half* up = nullptr;
-    const half* down = nullptr;
+    const float* gate = nullptr;
+    const float* up = nullptr;
+    const float* down = nullptr;
     const float* bg = nullptr;
     const float* bu = nullptr;
     const float* bd = nullptr;
@@ -271,6 +230,12 @@ public:
         release();
         if (!model.is_valid()) return core::Status::InvalidArgument("Invalid vision model");
         if (cudaSetDevice(0) != cudaSuccess) return core::Status::NotSupported("CUDA unavailable");
+        if (!cublas_) {
+            if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
+                cublas_ = nullptr;
+                return fail_release("Failed to initialize cuBLAS for vision tower");
+            }
+        }
         patch_w_ = upload_matrix(model.patch_w);
         if (!patch_w_) return fail_release("Failed to upload patch embed weights");
         post_ln_ = upload_vec(model.post_ln_w);
@@ -317,6 +282,10 @@ public:
         bufs_.clear();
         weight_bytes_ = 0;
         peak_bytes_ = 0;
+        if (cublas_) {
+            cublasDestroy(cublas_);
+            cublas_ = nullptr;
+        }
         layers_.clear();
         patch_w_ = nullptr;
         post_ln_ = nullptr;
@@ -408,12 +377,32 @@ public:
             free_tmp();
             return core::Status::InternalError("CUDA vision workspace allocation failed");
         }
-        auto gemm = [&](const float* a, const void* w, const float* bias, float* c,
+        bool gemm_ok = true;
+        auto gemm = [&](const float* a, const float* w, const float* bias, float* c,
                         std::uint32_t m, std::uint32_t nn, std::uint32_t kk) {
-            const dim3 grid((nn + 63U) / 64U, (m + 63U) / 64U);
-            const dim3 block(16, 16);
-            vision_gemm_kernel<<<grid, block>>>(a, static_cast<const half*>(w), bias, c, m, nn,
-                                                kk);
+            if (!gemm_ok) return;
+            if (!cublas_ || !a || !w || !c || m == 0 || nn == 0 || kk == 0) {
+                gemm_ok = false;
+                return;
+            }
+            const float alpha = 1.0f;
+            const float beta = 0.0f;
+            const cublasStatus_t st = cublasSgemm(
+                cublas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(nn),
+                static_cast<int>(m), static_cast<int>(kk), &alpha, w,
+                static_cast<int>(kk), a, static_cast<int>(kk), &beta, c,
+                static_cast<int>(nn));
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                gemm_ok = false;
+                return;
+            }
+            if (bias) {
+                const std::size_t total = static_cast<std::size_t>(m) * nn;
+                const std::uint32_t threads = 256;
+                const std::uint32_t blocks = static_cast<std::uint32_t>(
+                    (total + threads - 1U) / threads);
+                vision_bias_add_kernel<<<blocks, threads>>>(c, bias, m, nn);
+            }
         };
         gemm(static_cast<const float*>(d_patch_in), patch_w_, nullptr, d_xin, n, H, Kpatch);
         const std::size_t elems_nh = static_cast<std::size_t>(n) * H;
@@ -464,6 +453,10 @@ public:
                                         4096U),
                                     256U>>>(d_wout, static_cast<const std::uint32_t*>(d_rev),
                                             d_out, units, out_hidden);
+        if (!gemm_ok) {
+            free_tmp();
+            return core::Status::InternalError("CUDA vision cuBLAS GEMM failed");
+        }
         out_features.resize(elems_out);
         const cudaError_t err = cudaMemcpy(out_features.data(), d_out,
                                            elems_out * sizeof(float), cudaMemcpyDeviceToHost);
@@ -489,10 +482,17 @@ private:
         if (weight_bytes_ > peak_bytes_) peak_bytes_ = weight_bytes_;
         return d;
     }
-    const half* upload_matrix(const core::VisionTensorF16& w) {
+    const float* upload_matrix(const core::VisionTensorF16& w) {
         if (w.data.empty()) return nullptr;
-        return static_cast<const half*>(
-            upload_buf(w.data.data(), w.data.size() * sizeof(std::uint16_t)));
+        tmp_f32_.resize(w.data.size());
+        for (std::size_t i = 0; i < w.data.size(); ++i) {
+            tmp_f32_[i] = core::gguf_fp16_to_f32(w.data[i]);
+        }
+        const float* p = static_cast<const float*>(
+            upload_buf(tmp_f32_.data(), tmp_f32_.size() * sizeof(float)));
+        tmp_f32_.clear();
+        tmp_f32_.shrink_to_fit();
+        return p;
     }
     const float* upload_vec(const std::vector<float>& v) {
         if (v.empty()) return nullptr;
@@ -507,12 +507,14 @@ private:
     std::uint64_t weight_bytes_ = 0;
     std::uint64_t peak_bytes_ = 0;
     std::vector<VisionDevLayer> layers_;
-    const half* patch_w_ = nullptr;
+    const float* patch_w_ = nullptr;
     const float* post_ln_ = nullptr;
-    const half* mm0_w_ = nullptr;
+    const float* mm0_w_ = nullptr;
     const float* mm0_b_ = nullptr;
-    const half* mm2_w_ = nullptr;
+    const float* mm2_w_ = nullptr;
     const float* mm2_b_ = nullptr;
+    cublasHandle_t cublas_ = nullptr;
+    std::vector<float> tmp_f32_;
 };
 
 } // namespace

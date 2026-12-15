@@ -104,6 +104,38 @@ inline float dot_q4_k_row(const BlockQ4_K* blocks, const float* x, std::uint32_t
     return sum;
 }
 
+inline float dot_q5_k_row(const BlockQ5_K* blocks, const float* x, std::uint32_t nsuper) noexcept {
+    float sum = 0.0f;
+    for (std::uint32_t s = 0; s < nsuper; ++s) {
+        const BlockQ5_K& blk = blocks[s];
+        const float d = gguf_fp16_to_f32(blk.d);
+        const float dmin = gguf_fp16_to_f32(blk.dmin);
+        const float* xs = x + static_cast<std::size_t>(s) * kGgufQ5_KBlockElems;
+        for (std::uint32_t g = 0; g < 4; ++g) {
+            std::uint8_t sc = 0;
+            std::uint8_t m = 0;
+            unpack_q4_k_scale_min(static_cast<int>(g * 2U), blk.scales, sc, m);
+            const float d1 = d * static_cast<float>(sc);
+            const float m1 = dmin * static_cast<float>(m);
+            unpack_q4_k_scale_min(static_cast<int>(g * 2U + 1U), blk.scales, sc, m);
+            const float d2 = d * static_cast<float>(sc);
+            const float m2 = dmin * static_cast<float>(m);
+            const std::uint8_t bit_lo = static_cast<std::uint8_t>(1U << (2U * g));
+            const std::uint8_t bit_hi = static_cast<std::uint8_t>(1U << (2U * g + 1U));
+            for (std::uint32_t l = 0; l < 32; ++l) {
+                const std::uint8_t byte = blk.qs[g * 32U + l];
+                const int q_lo = static_cast<int>(byte & 0x0FU) +
+                                 ((blk.qh[l] & bit_lo) ? 16 : 0);
+                const int q_hi = static_cast<int>(byte >> 4U) +
+                                 ((blk.qh[l] & bit_hi) ? 16 : 0);
+                sum += (d1 * static_cast<float>(q_lo) - m1) * xs[g * 64U + l];
+                sum += (d2 * static_cast<float>(q_hi) - m2) * xs[g * 64U + 32U + l];
+            }
+        }
+    }
+    return sum;
+}
+
 inline float dot_q6_k_row(const BlockQ6_K* blocks, const float* x, std::uint32_t nsuper) noexcept {
     float sum = 0.0f;
     for (std::uint32_t s = 0; s < nsuper; ++s) {
@@ -331,6 +363,41 @@ bool dequantize_row_q4_k(const void* blocks, float* out, std::size_t elems) noex
     return true;
 }
 
+bool dequantize_row_q5_k(const void* blocks, float* out, std::size_t elems) noexcept {
+    if (!blocks || !out || elems % kGgufQ5_KBlockElems != 0) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockQ5_K*>(blocks);
+    for (std::size_t s = 0; s < elems / kGgufQ5_KBlockElems; ++s) {
+        const BlockQ5_K& blk = src[s];
+        const float d = gguf_fp16_to_f32(blk.d);
+        const float dmin = gguf_fp16_to_f32(blk.dmin);
+        float* y = out + s * kGgufQ5_KBlockElems;
+        for (std::uint32_t g = 0; g < 4; ++g) {
+            std::uint8_t sc = 0;
+            std::uint8_t m = 0;
+            unpack_q4_k_scale_min(static_cast<int>(g * 2U), blk.scales, sc, m);
+            const float d1 = d * static_cast<float>(sc);
+            const float m1 = dmin * static_cast<float>(m);
+            unpack_q4_k_scale_min(static_cast<int>(g * 2U + 1U), blk.scales, sc, m);
+            const float d2 = d * static_cast<float>(sc);
+            const float m2 = dmin * static_cast<float>(m);
+            const std::uint8_t bit_lo = static_cast<std::uint8_t>(1U << (2U * g));
+            const std::uint8_t bit_hi = static_cast<std::uint8_t>(1U << (2U * g + 1U));
+            for (std::uint32_t l = 0; l < 32; ++l) {
+                const std::uint8_t byte = blk.qs[g * 32U + l];
+                const int q_lo = static_cast<int>(byte & 0x0FU) +
+                                 ((blk.qh[l] & bit_lo) ? 16 : 0);
+                const int q_hi = static_cast<int>(byte >> 4U) +
+                                 ((blk.qh[l] & bit_hi) ? 16 : 0);
+                y[g * 64U + l] = d1 * static_cast<float>(q_lo) - m1;
+                y[g * 64U + 32U + l] = d2 * static_cast<float>(q_hi) - m2;
+            }
+        }
+    }
+    return true;
+}
+
 bool dequantize_row_q6_k(const void* blocks, float* out, std::size_t elems) noexcept {
     if (!blocks || !out || elems % kGgufQ6_KBlockElems != 0) {
         return false;
@@ -395,6 +462,7 @@ bool dequantize_row(GgmlType type, const void* blocks, float* out, std::size_t e
         case GgmlType::Q5_0: return dequantize_row_q5_0(blocks, out, elems);
         case GgmlType::Q8_0: return dequantize_row_q8_0(blocks, out, elems);
         case GgmlType::Q4_K: return dequantize_row_q4_k(blocks, out, elems);
+        case GgmlType::Q5_K: return dequantize_row_q5_k(blocks, out, elems);
         case GgmlType::Q6_K: return dequantize_row_q6_k(blocks, out, elems);
         case GgmlType::F32:
         case GgmlType::F16:
@@ -479,6 +547,25 @@ bool gemv_q4_k(const void* blocks, const float* x, float* y, std::uint32_t rows,
     return true;
 }
 
+bool gemv_q5_k(const void* blocks, const float* x, float* y, std::uint32_t rows,
+               std::uint32_t cols, std::uint32_t row_begin, std::uint32_t row_end,
+               const float* bias) noexcept {
+    if (cols % kGgufQ5_KBlockElems != 0 ||
+        !valid_gemv_args(blocks, x, y, rows, row_begin, row_end, kGgufQ5_KBlockElems)) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockQ5_K*>(blocks);
+    const std::uint32_t nsuper = cols / kGgufQ5_KBlockElems;
+    for (std::uint32_t r = row_begin; r < row_end; ++r) {
+        float v = dot_q5_k_row(src + static_cast<std::size_t>(r) * nsuper, x, nsuper);
+        if (bias) {
+            v += bias[r];
+        }
+        y[r] = v;
+    }
+    return true;
+}
+
 bool gemv_q6_k(const void* blocks, const float* x, float* y, std::uint32_t rows,
                std::uint32_t cols, std::uint32_t row_begin, std::uint32_t row_end,
                const float* bias) noexcept {
@@ -506,6 +593,7 @@ bool gguf_gemv(GgmlType type, const void* blocks, const float* x, float* y,
         case GgmlType::Q5_0: return gemv_q5_0(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q8_0: return gemv_q8_0(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q4_K: return gemv_q4_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
+        case GgmlType::Q5_K: return gemv_q5_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q6_K: return gemv_q6_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::F32:
         case GgmlType::F16:

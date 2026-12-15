@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -29,7 +30,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace udf::backends {
@@ -697,6 +697,30 @@ public:
                 "CUDA scratchpad allocation exceeds --vram-budget / safe_working_set_bytes");
         }
         cudaMemsetAsync(d_scratch_, 0, scratch_plan_.total_bytes, stream_);
+
+        {
+            const std::uint32_t xq_rows = std::max(max_batch_tokens, head_capacity);
+            std::uint64_t max_in = cfg.hidden_size;
+            max_in = std::max<std::uint64_t>(max_in, cfg.intermediate_size);
+            max_in = std::max<std::uint64_t>(max_in, cfg.moe_intermediate_size);
+            max_in = std::max<std::uint64_t>(max_in, cfg.shared_expert_intermediate_size);
+            if (max_in >= 32ULL) {
+                const std::size_t xq_bytes =
+                    static_cast<std::size_t>(xq_rows) *
+                    static_cast<std::size_t>(max_in / 32ULL) *
+                    sizeof(cuda_kernels::CudaQ8Block);
+                d_xq_ = static_cast<cuda_kernels::CudaQ8Block*>(alloc_device_bytes(xq_bytes));
+                d_xq_bytes_ = d_xq_ ? xq_bytes : 0U;
+            }
+        }
+
+        {
+            const std::size_t attn_partial_bytes =
+                8ULL * static_cast<std::size_t>(cfg_.num_attention_heads) * 8ULL *
+                (static_cast<std::size_t>(cfg_.head_dim) + 2ULL) * sizeof(float);
+            d_attn_partial_ = static_cast<float*>(alloc_device_bytes(attn_partial_bytes));
+            d_attn_partial_bytes_ = d_attn_partial_ ? attn_partial_bytes : 0U;
+        }
 
         // Threshold-adaptive INT8 wire staging: one FP16 scale + `hidden` int8 per
         // row, capped by the same batch capacity as the FP16 activation scratch.
@@ -1582,6 +1606,7 @@ public:
         step_num_tokens_ = num_tokens;
         pending_embed_residual_mirror_ = true;
         cur_layer_idx_ = 0;
+        xq_valid_ = false;
         kv_meta_copied_this_step_ = false;
         if (!host_kv_latched_) {
             // Will be latched by ensure_arena_kv_for_step on layer 0.
@@ -1760,6 +1785,7 @@ public:
         if (replaying_body_ || replaying_head_) {
             return core::Status::Ok();
         }
+        xq_valid_ = false;
         flush_pending_fuse();
 
         std::size_t out_off = 0;
@@ -1832,6 +1858,29 @@ public:
                         return core::Status::Ok();
                     }
                 }
+                const bool q8_ok =
+                    d_xq_ != nullptr && d_xq_bytes_ > 0U &&
+                    cuda_kernels::gguf_mmvq_supported(p.type) &&
+                    (gw->block_elems == 256U || gw->block_elems == 32U) &&
+                    (gw->in_features % 32U) == 0U &&
+                    static_cast<std::size_t>(batch_rows) *
+                            static_cast<std::size_t>(gw->in_features / 32U) *
+                            sizeof(cuda_kernels::CudaQ8Block) <= d_xq_bytes_;
+                if (q8_ok) {
+                    if (!(xq_valid_ && xq_cached_x_off_ == x_off &&
+                          xq_cached_rows_ == batch_rows &&
+                          xq_cached_in_ == gw->in_features)) {
+                        cuda_kernels::launch_quantize_x_q8(
+                            d_scratch_ + x_off, d_xq_, batch_rows, gw->in_features, stream_);
+                        xq_valid_ = true;
+                        xq_cached_x_off_ = x_off;
+                        xq_cached_rows_ = batch_rows;
+                        xq_cached_in_ = gw->in_features;
+                    }
+                    cuda_kernels::launch_linear_gguf_q8(
+                        gw->d_w, gw->d_bias, d_xq_, d_scratch_ + out_off, p, stream_);
+                    return core::Status::Ok();
+                }
                 cuda_kernels::launch_linear_gguf(gw->d_w, gw->d_bias,
                     d_scratch_ + x_off, d_scratch_ + out_off, p, stream_);
                 return core::Status::Ok();
@@ -1865,6 +1914,31 @@ public:
                         }
                         return core::Status::Ok();
                     }
+                }
+            }
+            const bool q8_ok =
+                cuda_kernels::gguf_mmvq_supported(p.type) &&
+                (gw->block_elems == 256U || gw->block_elems == 32U) &&
+                (gw->in_features % 32U) == 0U;
+            if (q8_ok) {
+                const std::size_t xq_b = static_cast<std::size_t>(batch_rows) *
+                                         static_cast<std::size_t>(gw->in_features / 32U) *
+                                         sizeof(cuda_kernels::CudaQ8Block);
+                cuda_kernels::CudaQ8Block* d_xq = nullptr;
+                if (cudaMalloc(&d_xq, xq_b) == cudaSuccess) {
+                    cuda_kernels::launch_quantize_x_q8(d_x, d_xq, batch_rows, gw->in_features,
+                                                       stream_);
+                    cuda_kernels::launch_linear_gguf_q8(gw->d_w, gw->d_bias, d_xq, d_y, p,
+                                                        stream_);
+                    cudaMemcpyAsync(out_ptr, d_y, out_b, cudaMemcpyDeviceToHost, stream_);
+                    const cudaError_t synced = cudaStreamSynchronize(stream_);
+                    cudaFree(d_xq);
+                    cudaFree(d_x);
+                    cudaFree(d_y);
+                    if (synced != cudaSuccess) {
+                        return core::Status::InternalError("GGUF standalone q8 linear failed");
+                    }
+                    return core::Status::Ok();
                 }
             }
             cuda_kernels::launch_linear_gguf(gw->d_w, gw->d_bias, d_x, d_y, p, stream_);
@@ -2257,8 +2331,8 @@ public:
                                  const void* kv_cache_v_ptr,
                                  const std::int32_t* /*block_table*/,
                                  const std::int32_t* seq_lens,
-                                 const std::int32_t* /*positions*/,
-                                 const std::int32_t* /*token_seq_slots*/,
+                                 const std::int32_t* positions,
+                                 const std::int32_t* token_seq_slots,
                                  void* attn_out_ptr,
                                  std::uint32_t num_tokens,
                                  std::uint32_t num_q_heads,
@@ -2519,12 +2593,27 @@ public:
             }
         }
 
+        bool single_seq_batch = false;
+        if (!tiered_kv_.active && num_tokens > 8U && positions && token_seq_slots &&
+            d_true_seq_lens == nullptr) {
+            single_seq_batch = true;
+            const std::int32_t s0 = token_seq_slots[0];
+            for (std::uint32_t tt = 1U; tt < num_tokens; ++tt) {
+                if (token_seq_slots[tt] != s0) { single_seq_batch = false; break; }
+            }
+        }
+        const bool use_split = !tiered_kv_.active && d_attn_partial_ != nullptr &&
+                               num_tokens <= 8U && d_true_seq_lens == nullptr &&
+                               num_q_heads <= cfg_.num_attention_heads &&
+                               d_attn_partial_bytes_ >=
+                                   8ULL * num_q_heads * 8ULL * (head_dim + 2ULL) * sizeof(float);
         cuda_kernels::launch_paged_attention_f16(
             d_scratch_ + q_off, d_arena_, d_arena_, d_attn_bt, d_attn_seq_lens,
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
             d_scratch_ + out_off, num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
-            attn_bt_stride, inv_sqrt_d, stream_, layer_kv_off256, v_half_elems, d_true_seq_lens);
+            attn_bt_stride, inv_sqrt_d, stream_, layer_kv_off256, v_half_elems, d_true_seq_lens,
+            use_split ? d_attn_partial_ : nullptr, use_split ? 8U : 0U, single_seq_batch);
         ++cur_layer_idx_;
         return core::Status::Ok();
     }
@@ -2540,6 +2629,7 @@ public:
         if (replaying_body_ || replaying_head_) {
             return core::Status::Ok();
         }
+        xq_valid_ = false;
         flush_pending_fuse();
 
         std::size_t g_off = 0, u_off = 0, o_off = 0;
@@ -3181,9 +3271,36 @@ public:
                     return core::Status::InternalError("GGUF lm_head CUDA alloc failed");
                 }
                 cudaMemcpyAsync(d_h, hidden_ptr, in_b, cudaMemcpyHostToDevice, stream_);
-                cuda_kernels::launch_lm_head_gguf(gw.d_w, d_h, d_l, p, stream_);
-                cudaMemcpyAsync(logits_out, d_l, out_b, cudaMemcpyDeviceToHost, stream_);
-                const cudaError_t synced = cudaStreamSynchronize(stream_);
+                const bool q8_ok =
+                    cuda_kernels::gguf_mmvq_supported(p.type) &&
+                    (gw.block_elems == 256U || gw.block_elems == 32U) &&
+                    (hidden_size % 32U) == 0U;
+                cudaError_t synced = cudaSuccess;
+                if (q8_ok) {
+                    const std::size_t xq_b = static_cast<std::size_t>(num_seqs) *
+                                             static_cast<std::size_t>(hidden_size / 32U) *
+                                             sizeof(cuda_kernels::CudaQ8Block);
+                    cuda_kernels::CudaQ8Block* d_xq = nullptr;
+                    if (cudaMalloc(&d_xq, xq_b) == cudaSuccess) {
+                        cuda_kernels::launch_quantize_x_q8(d_h, d_xq, num_seqs, hidden_size,
+                                                           stream_);
+                        cuda_kernels::launch_lm_head_gguf_q8(
+                            gw.d_w, d_xq, d_l, p, stream_);
+                        cudaMemcpyAsync(logits_out, d_l, out_b, cudaMemcpyDeviceToHost,
+                                        stream_);
+                        synced = cudaStreamSynchronize(stream_);
+                        cudaFree(d_xq);
+                    } else {
+                        cuda_kernels::launch_lm_head_gguf(gw.d_w, d_h, d_l, p, stream_);
+                        cudaMemcpyAsync(logits_out, d_l, out_b, cudaMemcpyDeviceToHost,
+                                        stream_);
+                        synced = cudaStreamSynchronize(stream_);
+                    }
+                } else {
+                    cuda_kernels::launch_lm_head_gguf(gw.d_w, d_h, d_l, p, stream_);
+                    cudaMemcpyAsync(logits_out, d_l, out_b, cudaMemcpyDeviceToHost, stream_);
+                    synced = cudaStreamSynchronize(stream_);
+                }
                 cudaFree(d_h);
                 cudaFree(d_l);
                 if (synced != cudaSuccess)
@@ -3206,8 +3323,23 @@ public:
                 ++graph_replays_;
                 return core::Status::Ok();
             }
-            cuda_kernels::launch_lm_head_gguf(gw.d_w, d_scratch_ + h_off,
-                reinterpret_cast<float*>(d_scratch_ + out_off), p, stream_);
+            const bool q8_ok =
+                d_xq_ != nullptr && d_xq_bytes_ > 0U &&
+                cuda_kernels::gguf_mmvq_supported(p.type) &&
+                (gw.block_elems == 256U || gw.block_elems == 32U) &&
+                (hidden_size % 32U) == 0U &&
+                static_cast<std::size_t>(num_seqs) *
+                        static_cast<std::size_t>(hidden_size / 32U) *
+                        sizeof(cuda_kernels::CudaQ8Block) <= d_xq_bytes_;
+            if (q8_ok) {
+                cuda_kernels::launch_quantize_x_q8(
+                    d_scratch_ + h_off, d_xq_, num_seqs, hidden_size, stream_);
+                cuda_kernels::launch_lm_head_gguf_q8(
+                    gw.d_w, d_xq_, reinterpret_cast<float*>(d_scratch_ + out_off), p, stream_);
+            } else {
+                cuda_kernels::launch_lm_head_gguf(gw.d_w, d_scratch_ + h_off,
+                    reinterpret_cast<float*>(d_scratch_ + out_off), p, stream_);
+            }
             if (capturing_head_) {
                 cudaGraph_t raw_graph = nullptr;
                 const cudaError_t head_end = cudaStreamEndCapture(stream_, &raw_graph);
@@ -3671,6 +3803,7 @@ private:
             case core::GgmlType::Q5_0:
             case core::GgmlType::Q8_0:
             case core::GgmlType::Q4_K:
+            case core::GgmlType::Q5_K:
             case core::GgmlType::Q6_K:
                 return true;
             default:
@@ -5131,6 +5264,11 @@ private:
             stream_xfer_ = nullptr;
         }
         d_scratch_ = nullptr;
+        d_xq_ = nullptr;
+        d_xq_bytes_ = 0;
+        xq_valid_ = false;
+        d_attn_partial_ = nullptr;
+        d_attn_partial_bytes_ = 0;
         d_int8_wire_ = nullptr;
         d_rope_inv_freq_ = nullptr;
         cached_rope_inv_host_ = nullptr;
@@ -5330,6 +5468,14 @@ private:
     cuda_kernels::CudaSpecResult* d_spec_result_ = nullptr;
     std::array<SpeculativeDistribution, 6> spec_snapshots_{};
     cuda_kernels::CudaSampleCandidate* d_sample_partials_ = nullptr;
+    cuda_kernels::CudaQ8Block* d_xq_ = nullptr;
+    std::size_t d_xq_bytes_ = 0;
+    std::size_t xq_cached_x_off_ = SIZE_MAX;
+    std::uint32_t xq_cached_rows_ = 0;
+    std::uint32_t xq_cached_in_ = 0;
+    bool xq_valid_ = false;
+    float* d_attn_partial_ = nullptr;
+    std::size_t d_attn_partial_bytes_ = 0;
 
     // Captured CUDA Graphs keyed by Decode bucket B in {1,2,4,8} and num_seqs in {1..8}.
     std::array<cudaGraphExec_t, 9> graph_body_{};

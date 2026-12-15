@@ -73,6 +73,7 @@ bool ggml_type_supported(GgmlType type) noexcept {
         case GgmlType::Q5_0:
         case GgmlType::Q8_0:
         case GgmlType::Q4_K:
+        case GgmlType::Q5_K:
         case GgmlType::Q6_K:
         case GgmlType::BF16: return true;
         default: return false;

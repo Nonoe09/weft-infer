@@ -399,7 +399,7 @@ Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
             return Status::NotSupported(
                 "GGUF tensor '" + info.name + "' uses " + ggml_type_name(info.type) +
                 " (ggml type " + std::to_string(type_raw) + "), which this build does not " +
-                "support; supported types are F32/F16/BF16/Q4_0/Q5_0/Q8_0/Q4_K/Q6_K");
+                "support; supported types are F32/F16/BF16/Q4_0/Q5_0/Q8_0/Q4_K/Q5_K/Q6_K");
         }
         const std::uint64_t block_elems = ggml_type_block_elems(info.type);
         const std::uint64_t block_bytes = ggml_type_block_bytes(info.type);

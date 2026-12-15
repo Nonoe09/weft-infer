@@ -2,6 +2,8 @@
 
 #include <cuda_fp16.h>
 
+#include <type_traits>
+
 namespace udf::backends::cuda_kernels {
 
 namespace {
@@ -108,6 +110,36 @@ __device__ float gguf_block_dot(unsigned int type, const unsigned char* b,
         }
         return acc;
     }
+    if (type == 13u) {
+        const float d = gguf_half_at(b);
+        const float dmin = gguf_half_at(b + 2);
+        const unsigned char* sc = b + 4;
+        const unsigned char* qh = b + 16;
+        const unsigned char* qs = b + 48;
+        float acc = 0.0f;
+        for (unsigned int g = 0; g < 4u; ++g) {
+            unsigned char s0, m0, s1, m1;
+            gguf_q4k_scale_min(static_cast<int>(g * 2u), sc, s0, m0);
+            gguf_q4k_scale_min(static_cast<int>(g * 2u + 1u), sc, s1, m1);
+            const float d1 = d * static_cast<float>(s0);
+            const float m_1 = dmin * static_cast<float>(m0);
+            const float d2 = d * static_cast<float>(s1);
+            const float m_2 = dmin * static_cast<float>(m1);
+            for (unsigned int l = 0; l < 32u; ++l) {
+                const unsigned char byte = qs[g * 32u + l];
+                const unsigned char hb = qh[l];
+                const int qlo = static_cast<int>(byte & 0x0Fu) +
+                                ((hb & (1u << (2u * g))) ? 16 : 0);
+                const int qhi = static_cast<int>(byte >> 4) +
+                                ((hb & (1u << (2u * g + 1u))) ? 16 : 0);
+                acc += (d1 * static_cast<float>(qlo) - m_1) *
+                       __half2float(x[g * 64u + l]);
+                acc += (d2 * static_cast<float>(qhi) - m_2) *
+                       __half2float(x[g * 64u + 32u + l]);
+            }
+        }
+        return acc;
+    }
     if (type == 14u) {
         const float d = gguf_half_at(b + 208);
         const unsigned char* ql = b;
@@ -179,6 +211,39 @@ __device__ __forceinline__ float warp_dot_gguf(unsigned int type,
                 acc += (d * static_cast<float>(s0) * static_cast<float>(byte & 0x0Fu) -
                         dmin * static_cast<float>(m0)) * x0;
                 acc += (d * static_cast<float>(s1) * static_cast<float>(byte >> 4) -
+                        dmin * static_cast<float>(m1)) * x1;
+            }
+        }
+        return warp_reduce_sum(acc);
+    }
+    if (type == 13u && block_elems == 256u && block_bytes == 176u) {
+        const std::uint32_t nblocks = in_features / 256u;
+        float acc = 0.0f;
+        for (std::uint32_t blk = 0; blk < nblocks; ++blk) {
+            const unsigned char* b = row + static_cast<unsigned long long>(blk) * 176ULL;
+            const float d = gguf_half_at(b);
+            const float dmin = gguf_half_at(b + 2);
+            const unsigned char* sc = b + 4;
+            const unsigned char* qh = b + 16;
+            const unsigned char* qs = b + 48;
+            const unsigned long long xbase =
+                static_cast<unsigned long long>(blk) * 256ULL;
+            const unsigned char hb = qh[lane];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                unsigned char s0, m0, s1, m1;
+                gguf_q4k_scale_min(g * 2, sc, s0, m0);
+                gguf_q4k_scale_min(g * 2 + 1, sc, s1, m1);
+                const unsigned int byte = qs[g * 32 + lane];
+                const int q0 = static_cast<int>(byte & 0x0Fu) +
+                               ((hb & (1u << (2 * g))) ? 16 : 0);
+                const int q1 = static_cast<int>(byte >> 4) +
+                               ((hb & (1u << (2 * g + 1))) ? 16 : 0);
+                const float x0 = __half2float(x[xbase + g * 64 + lane]);
+                const float x1 = __half2float(x[xbase + g * 64 + 32 + lane]);
+                acc += (d * static_cast<float>(s0) * static_cast<float>(q0) -
+                        dmin * static_cast<float>(m0)) * x0;
+                acc += (d * static_cast<float>(s1) * static_cast<float>(q1) -
                         dmin * static_cast<float>(m1)) * x1;
             }
         }
@@ -345,6 +410,24 @@ __device__ float gguf_elem(unsigned int type, const unsigned char* b, unsigned i
         const unsigned int q = (l < 32u) ? (byte & 0x0Fu) : (byte >> 4);
         return d * static_cast<float>(s) * static_cast<float>(q) - dmin * static_cast<float>(m);
     }
+    if (type == 13u) {
+        const float d = gguf_half_at(b);
+        const float dmin = gguf_half_at(b + 2);
+        const unsigned char* sc = b + 4;
+        const unsigned char* qh = b + 16;
+        const unsigned char* qs = b + 48;
+        const unsigned int g = idx / 64u;
+        const unsigned int l = idx & 63u;
+        const unsigned int half = (l >= 32u) ? 1u : 0u;
+        const unsigned int l32 = l & 31u;
+        unsigned char s, m;
+        gguf_q4k_scale_min(static_cast<int>(g * 2u + half), sc, s, m);
+        const unsigned char byte = qs[g * 32u + l32];
+        const unsigned int nib = (half == 0u) ? (byte & 0x0Fu) : (byte >> 4);
+        const unsigned int q = nib + ((qh[l32] & (1u << (g * 2u + half))) ? 16u : 0u);
+        return d * static_cast<float>(s) * static_cast<float>(q) -
+               dmin * static_cast<float>(m);
+    }
     if (type == 14u) {
         const float d = gguf_half_at(b + 208);
         const unsigned char* ql = b;
@@ -469,6 +552,32 @@ __global__ void dequant_kquant_f16_kernel(const unsigned char* __restrict__ w,
         }
         return;
     }
+    if (p.type == 13u) {
+        const float d = gguf_half_at(b);
+        const float dmin = gguf_half_at(b + 2);
+        const unsigned char* sc = b + 4;
+        const unsigned char* qh = b + 16;
+        const unsigned char* qs = b + 48;
+        const unsigned char hbits = qh[lane];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            unsigned char s0 = 0, m0 = 0, s1 = 0, m1 = 0;
+            gguf_q4k_scale_min(g * 2, sc, s0, m0);
+            gguf_q4k_scale_min(g * 2 + 1, sc, s1, m1);
+            const unsigned int byte = qs[g * 32 + lane];
+            const unsigned int qlo = (byte & 0x0Fu) +
+                                     ((hbits & (1u << (2 * g))) ? 16u : 0u);
+            const unsigned int qhi = (byte >> 4u) +
+                                     ((hbits & (1u << (2 * g + 1))) ? 16u : 0u);
+            o[g * 64 + lane] = __float2half(
+                d * static_cast<float>(s0) * static_cast<float>(qlo) -
+                dmin * static_cast<float>(m0));
+            o[g * 64 + 32 + lane] = __float2half(
+                d * static_cast<float>(s1) * static_cast<float>(qhi) -
+                dmin * static_cast<float>(m1));
+        }
+        return;
+    }
     if (p.type == 14u) {
         const float d = gguf_half_at(b + 208);
         const unsigned char* ql = b;
@@ -571,6 +680,396 @@ __global__ void bias_add_f16_kernel(__half* __restrict__ y, const float* __restr
     y[idx] = __float2half(__half2float(y[idx]) + bias[c]);
 }
 
+
+// -----------------------------------------------------------------------------
+// Sprint 6F: Online Q8_1x2 activation quantization + __dp4a MMVQ kernels.
+// Two 8-bit levels keep reconstruction error ~1e-5 relative, so outputs stay
+// within 1e-3 of the exact FP32 reference while unlocking packed int8 MACs.
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ unsigned int ld_u32_2a(const unsigned char* p) {
+    // All supported GGUF blocks are even-sized, so p is guaranteed 2-byte aligned.
+    const unsigned short* p16 = reinterpret_cast<const unsigned short*>(p);
+    return static_cast<unsigned int>(p16[0]) |
+           (static_cast<unsigned int>(p16[1]) << 16u);
+}
+
+__device__ __forceinline__ int warp_sum_half16(int v) {
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off, 16);
+    }
+    return v;
+}
+
+__global__ void quantize_x_q8_kernel(const __half* __restrict__ x,
+                                     CudaQ8Block* __restrict__ out,
+                                     std::uint32_t total_chunks,
+                                     std::uint32_t chunks_per_row) {
+    const std::uint32_t warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    if (warp_global >= total_chunks) return;
+    const std::uint32_t row = warp_global / chunks_per_row;
+    const std::uint32_t c = warp_global - row * chunks_per_row;
+    const float v = __half2float(x[(static_cast<std::size_t>(row) * chunks_per_row + c) *
+                                      32ULL + lane]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const float d1 = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    int q1 = 0;
+    if (d1 > 0.0f) {
+        q1 = __float2int_rn(v / d1);
+        q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+    }
+    const float r = v - d1 * static_cast<float>(q1);
+    float rmax = fabsf(r);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, off));
+    }
+    const float d2 = rmax > 0.0f ? (rmax / 127.0f) : 0.0f;
+    int q2 = 0;
+    if (d2 > 0.0f) {
+        q2 = __float2int_rn(r / d2);
+        q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+    }
+    CudaQ8Block* dst = out + warp_global;
+    reinterpret_cast<signed char*>(dst->q1)[lane] = static_cast<signed char>(q1);
+    reinterpret_cast<signed char*>(dst->q2)[lane] = static_cast<signed char>(q2);
+    const int s1 = warp_sum_half16(q1);
+    const int s2 = warp_sum_half16(q2);
+    if (lane == 0u) {
+        dst->d1 = d1;
+        dst->d2 = d2;
+        dst->sum1_lo = s1;
+        dst->sum2_lo = s2;
+    } else if (lane == 16u) {
+        dst->sum1_hi = s1;
+        dst->sum2_hi = s2;
+    }
+}
+
+__device__ __forceinline__ unsigned int spread_high_bit5(unsigned int v) {
+    return ((v & 1u) << 4u) | ((v & 2u) << 11u) | ((v & 4u) << 18u) |
+           ((v & 8u) << 25u);
+}
+
+__device__ __forceinline__ void load_x_words(const CudaQ8Block& xb, int* x1, int* x2) {
+    const uint4 a = *reinterpret_cast<const uint4*>(xb.q1);
+    const uint4 b = *reinterpret_cast<const uint4*>(xb.q1 + 16);
+    const uint4 c = *reinterpret_cast<const uint4*>(xb.q2);
+    const uint4 d = *reinterpret_cast<const uint4*>(xb.q2 + 16);
+    x1[0] = static_cast<int>(a.x); x1[1] = static_cast<int>(a.y);
+    x1[2] = static_cast<int>(a.z); x1[3] = static_cast<int>(a.w);
+    x1[4] = static_cast<int>(b.x); x1[5] = static_cast<int>(b.y);
+    x1[6] = static_cast<int>(b.z); x1[7] = static_cast<int>(b.w);
+    x2[0] = static_cast<int>(c.x); x2[1] = static_cast<int>(c.y);
+    x2[2] = static_cast<int>(c.z); x2[3] = static_cast<int>(c.w);
+    x2[4] = static_cast<int>(d.x); x2[5] = static_cast<int>(d.y);
+    x2[6] = static_cast<int>(d.z); x2[7] = static_cast<int>(d.w);
+}
+
+__device__ __forceinline__ void q4k_chunk_dot(const unsigned char* b, std::uint32_t c,
+                                              const CudaQ8Block& xb, float& acc) {
+    const float d = gguf_half_at(b);
+    const float dmin = gguf_half_at(b + 2);
+    unsigned char s = 0, m = 0;
+    gguf_q4k_scale_min(static_cast<int>(c), b + 4, s, m);
+    const std::uint32_t group = c >> 1u;
+    const bool high = (c & 1u) != 0u;
+    const unsigned char* qs = b + 16 + group * 32u;
+    const uint4 v0 = *reinterpret_cast<const uint4*>(qs);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(qs + 16);
+    const unsigned int wv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    int x1[8], x2[8];
+    load_x_words(xb, x1, x2);
+    int a1 = 0;
+    int a2 = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned int packed =
+            high ? ((wv[j] >> 4) & 0x0F0F0F0Fu) : (wv[j] & 0x0F0F0F0Fu);
+        a1 = __dp4a(static_cast<int>(packed), x1[j], a1);
+        a2 = __dp4a(static_cast<int>(packed), x2[j], a2);
+    }
+    const float sf = d * static_cast<float>(s);
+    const float mf = dmin * static_cast<float>(m);
+    const float sumx = xb.d1 * static_cast<float>(xb.sum1_lo + xb.sum1_hi) +
+                       xb.d2 * static_cast<float>(xb.sum2_lo + xb.sum2_hi);
+    acc += sf * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2)) -
+           mf * sumx;
+}
+
+__device__ __forceinline__ void q5k_chunk_dot(const unsigned char* b, std::uint32_t c,
+                                              const CudaQ8Block& xb, float& acc) {
+    const float d = gguf_half_at(b);
+    const float dmin = gguf_half_at(b + 2);
+    unsigned char s = 0, m = 0;
+    gguf_q4k_scale_min(static_cast<int>(c), b + 4, s, m);
+    const std::uint32_t group = c >> 1u;
+    const bool high = (c & 1u) != 0u;
+    const unsigned char* qs = b + 48 + group * 32u;
+    const unsigned char* qh = b + 16;
+    const uint4 v0 = *reinterpret_cast<const uint4*>(qs);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(qs + 16);
+    const uint4 h0 = *reinterpret_cast<const uint4*>(qh);
+    const uint4 h1 = *reinterpret_cast<const uint4*>(qh + 16);
+    const unsigned int wv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    const unsigned int hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+    int x1[8], x2[8];
+    load_x_words(xb, x1, x2);
+    int a1 = 0;
+    int a2 = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned int nib = high ? ((wv[j] >> 4u) & 0x0F0F0F0Fu)
+                                      : (wv[j] & 0x0F0F0F0Fu);
+        const unsigned int hb = (hv[j] >> c) & 0x01010101u;
+        const int w = static_cast<int>(nib | (hb << 4u));
+        a1 = __dp4a(w, x1[j], a1);
+        a2 = __dp4a(w, x2[j], a2);
+    }
+    const float sf = d * static_cast<float>(s);
+    const float mf = dmin * static_cast<float>(m);
+    const float sumx = xb.d1 * static_cast<float>(xb.sum1_lo + xb.sum1_hi) +
+                       xb.d2 * static_cast<float>(xb.sum2_lo + xb.sum2_hi);
+    acc += sf * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2)) -
+           mf * sumx;
+}
+
+__device__ __forceinline__ void q6k_chunk_dot(const unsigned char* b, std::uint32_t c,
+                                              const CudaQ8Block& xb, float& acc) {
+    const float d = gguf_half_at(b + 208);
+    const std::uint32_t n = (c >> 2u) << 7u;
+    const std::uint32_t g = c & 3u;
+    const unsigned char* ql = b + (n >> 1u) + ((g & 1u) ? 32u : 0u);
+    const unsigned char* qh = b + 128u + (n >> 2u);
+    const std::int8_t* sc = reinterpret_cast<const std::int8_t*>(b + 192u);
+    const std::uint32_t sc_base = ((n >> 7u) << 3u) + g * 2u;
+    const std::uint32_t shift = g * 2u;
+    const bool high_nib = g >= 2u;
+    int x1[8], x2[8];
+    load_x_words(xb, x1, x2);
+    int d1_lo = 0, d2_lo = 0, d1_hi = 0, d2_hi = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned int qlw = ld_u32_2a(ql + j * 4);
+        const unsigned int qhw = ld_u32_2a(qh + j * 4);
+        const unsigned int nib = high_nib ? ((qlw >> 4u) & 0x0F0F0F0Fu)
+                                          : (qlw & 0x0F0F0F0Fu);
+        const unsigned int hb = (qhw >> shift) & 0x03030303u;
+        const int w = static_cast<int>(nib | (hb << 4u));
+        if (j < 4) {
+            d1_lo = __dp4a(w, x1[j], d1_lo);
+            d2_lo = __dp4a(w, x2[j], d2_lo);
+        } else {
+            d1_hi = __dp4a(w, x1[j], d1_hi);
+            d2_hi = __dp4a(w, x2[j], d2_hi);
+        }
+    }
+    const float s_lo = static_cast<float>(sc[sc_base + 0u]);
+    const float s_hi = static_cast<float>(sc[sc_base + 1u]);
+    const float x_lo = xb.d1 * static_cast<float>(xb.sum1_lo) +
+                       xb.d2 * static_cast<float>(xb.sum2_lo);
+    const float x_hi = xb.d1 * static_cast<float>(xb.sum1_hi) +
+                       xb.d2 * static_cast<float>(xb.sum2_hi);
+    const float dot_lo = d * s_lo *
+        (xb.d1 * static_cast<float>(d1_lo) + xb.d2 * static_cast<float>(d2_lo) -
+         32.0f * x_lo);
+    const float dot_hi = d * s_hi *
+        (xb.d1 * static_cast<float>(d1_hi) + xb.d2 * static_cast<float>(d2_hi) -
+         32.0f * x_hi);
+    acc += dot_lo + dot_hi;
+}
+
+__device__ __forceinline__ void q8_0_chunk_dot(const unsigned char* b, const CudaQ8Block& xb,
+                                               float& acc) {
+    const float d = gguf_half_at(b);
+    int x1[8], x2[8];
+    load_x_words(xb, x1, x2);
+    int a1 = 0;
+    int a2 = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int w = static_cast<int>(ld_u32_2a(b + 2u + j * 4u));
+        a1 = __dp4a(w, x1[j], a1);
+        a2 = __dp4a(w, x2[j], a2);
+    }
+    acc += d * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2));
+}
+
+__device__ __forceinline__ void q4_0_chunk_dot(const unsigned char* b, const CudaQ8Block& xb,
+                                               float& acc) {
+    const float d = gguf_half_at(b);
+    int x1[8], x2[8];
+    load_x_words(xb, x1, x2);
+    int a1 = 0;
+    int a2 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned int w = ld_u32_2a(b + 2u + j * 4u);
+        const int lo = static_cast<int>(w & 0x0F0F0F0Fu);
+        const int hi = static_cast<int>((w >> 4u) & 0x0F0F0F0Fu);
+        a1 = __dp4a(lo, x1[j], a1);
+        a1 = __dp4a(hi, x1[j + 4], a1);
+        a2 = __dp4a(lo, x2[j], a2);
+        a2 = __dp4a(hi, x2[j + 4], a2);
+    }
+    const float sumx = xb.d1 * static_cast<float>(xb.sum1_lo + xb.sum1_hi) +
+                       xb.d2 * static_cast<float>(xb.sum2_lo + xb.sum2_hi);
+    acc += d * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2) -
+                8.0f * sumx);
+}
+
+__device__ __forceinline__ void q5_0_chunk_dot(const unsigned char* b, const CudaQ8Block& xb,
+                                               float& acc) {
+    const float d = gguf_half_at(b);
+    const unsigned int qhb = ld_u32_2a(b + 2u);
+    int x1[8], x2[8];
+    load_x_words(xb, x1, x2);
+    int a1 = 0;
+    int a2 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned int w = ld_u32_2a(b + 6u + j * 4u);
+        const int lo = static_cast<int>((w & 0x0F0F0F0Fu) |
+                       spread_high_bit5(qhb >> (4u * j)));
+        const int hi = static_cast<int>(((w >> 4u) & 0x0F0F0F0Fu) |
+                       spread_high_bit5(qhb >> (16u + 4u * j)));
+        a1 = __dp4a(lo, x1[j], a1);
+        a1 = __dp4a(hi, x1[j + 4], a1);
+        a2 = __dp4a(lo, x2[j], a2);
+        a2 = __dp4a(hi, x2[j + 4], a2);
+    }
+    const float sumx = xb.d1 * static_cast<float>(xb.sum1_lo + xb.sum1_hi) +
+                       xb.d2 * static_cast<float>(xb.sum2_lo + xb.sum2_hi);
+    acc += d * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2) -
+                16.0f * sumx);
+}
+
+template <std::uint32_t Type>
+__device__ __forceinline__ float mmvq_chunk_contrib(const unsigned char* b,
+                                                    std::uint32_t chunk,
+                                                    const CudaQ8Block& xb) {
+    float acc = 0.0f;
+    if constexpr (Type == 12u) {
+        q4k_chunk_dot(b, chunk, xb, acc);
+    } else if constexpr (Type == 13u) {
+        q5k_chunk_dot(b, chunk, xb, acc);
+    } else if constexpr (Type == 14u) {
+        q6k_chunk_dot(b, chunk, xb, acc);
+    } else if constexpr (Type == 8u) {
+        q8_0_chunk_dot(b, xb, acc);
+    } else if constexpr (Type == 2u) {
+        q4_0_chunk_dot(b, xb, acc);
+    } else if constexpr (Type == 6u) {
+        q5_0_chunk_dot(b, xb, acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float reduce_row8(float v) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1, 8);
+    return v;
+}
+
+template <std::uint32_t Type, std::uint32_t Tile>
+__global__ void linear_gguf_mmvq_kernel(const unsigned char* __restrict__ w,
+                                        const float* __restrict__ bias,
+                                        const CudaQ8Block* __restrict__ xq,
+                                        __half* __restrict__ y,
+                                        CudaGgufLinearParams p) {
+    constexpr std::uint32_t kWarpsPerBlock = 4u;
+    const std::uint32_t warp = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t row_in_warp = lane >> 3u;
+    const std::uint32_t chunk = lane & 7u;
+    const std::uint32_t row = (blockIdx.x * kWarpsPerBlock + warp) * 4u + row_in_warp;
+    if (row >= p.out_features) return;
+    const std::uint32_t chunks_per_row = p.in_features >> 5u;
+    constexpr std::uint32_t chunks_per_block =
+        (Type == 12u || Type == 13u || Type == 14u) ? 8u : 1u;
+    const std::uint32_t b0 = blockIdx.y * Tile;
+    const unsigned char* row_ptr =
+        w + static_cast<std::uint64_t>(row) * p.row_stride_bytes;
+    float acc[Tile];
+#pragma unroll
+    for (std::uint32_t t = 0; t < Tile; ++t) acc[t] = 0.0f;
+    for (std::uint32_t idx = chunk; idx < chunks_per_row; idx += 8u) {
+        const std::uint32_t blk = idx / chunks_per_block;
+        const std::uint32_t chunk_in_blk = idx % chunks_per_block;
+        const unsigned char* b = row_ptr + static_cast<std::uint64_t>(blk) * p.block_bytes;
+#pragma unroll
+        for (std::uint32_t t = 0; t < Tile; ++t) {
+            const std::uint32_t row_x = b0 + t;
+            if (Tile > 1u && row_x >= p.batch_rows) continue;
+            const CudaQ8Block& xb =
+                xq[static_cast<std::size_t>(row_x) * chunks_per_row + idx];
+            acc[t] += mmvq_chunk_contrib<Type>(b, chunk_in_blk, xb);
+        }
+    }
+    const float bv = p.has_bias ? bias[row] : 0.0f;
+#pragma unroll
+    for (std::uint32_t t = 0; t < Tile; ++t) {
+        const std::uint32_t row_x = b0 + t;
+        if (Tile > 1u && row_x >= p.batch_rows) continue;
+        const float sum = reduce_row8(acc[t]);
+        if (chunk == 0u) {
+            y[static_cast<std::size_t>(row_x) * p.out_features + row] =
+                __float2half(sum + bv);
+        }
+    }
+}
+
+template <std::uint32_t Type, std::uint32_t Tile>
+__global__ void lm_head_gguf_mmvq_kernel(const unsigned char* __restrict__ w,
+                                         const CudaQ8Block* __restrict__ xq,
+                                         float* __restrict__ logits,
+                                         CudaGgufLmHeadParams p) {
+    constexpr std::uint32_t kWarpsPerBlock = 4u;
+    const std::uint32_t warp = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t row_in_warp = lane >> 3u;
+    const std::uint32_t chunk = lane & 7u;
+    const std::uint32_t row = (blockIdx.x * kWarpsPerBlock + warp) * 4u + row_in_warp;
+    if (row >= p.vocab_size) return;
+    const std::uint32_t chunks_per_row = p.hidden_size >> 5u;
+    constexpr std::uint32_t chunks_per_block =
+        (Type == 12u || Type == 13u || Type == 14u) ? 8u : 1u;
+    const std::uint32_t b0 = blockIdx.y * Tile;
+    const unsigned char* row_ptr =
+        w + static_cast<std::uint64_t>(row) * p.row_stride_bytes;
+    float acc[Tile];
+#pragma unroll
+    for (std::uint32_t t = 0; t < Tile; ++t) acc[t] = 0.0f;
+    for (std::uint32_t idx = chunk; idx < chunks_per_row; idx += 8u) {
+        const std::uint32_t blk = idx / chunks_per_block;
+        const std::uint32_t chunk_in_blk = idx % chunks_per_block;
+        const unsigned char* b = row_ptr + static_cast<std::uint64_t>(blk) * p.block_bytes;
+#pragma unroll
+        for (std::uint32_t t = 0; t < Tile; ++t) {
+            const std::uint32_t row_x = b0 + t;
+            if (Tile > 1u && row_x >= p.num_seqs) continue;
+            const CudaQ8Block& xb =
+                xq[static_cast<std::size_t>(row_x) * chunks_per_row + idx];
+            acc[t] += mmvq_chunk_contrib<Type>(b, chunk_in_blk, xb);
+        }
+    }
+#pragma unroll
+    for (std::uint32_t t = 0; t < Tile; ++t) {
+        const std::uint32_t row_x = b0 + t;
+        if (Tile > 1u && row_x >= p.num_seqs) continue;
+        const float sum = reduce_row8(acc[t]);
+        if (chunk == 0u) {
+            logits[static_cast<std::size_t>(row_x) * p.vocab_size + row] = sum;
+        }
+    }
+}
+
 }  // namespace
 
 // Small-batch fallback: one warp per token in an 8-token tile shares the weight row
@@ -631,7 +1130,7 @@ void launch_dequant_gguf_f16(const void* w, void* out_f16, const CudaGgufLinearP
                              cudaStream_t stream) {
     const auto* src = static_cast<const unsigned char*>(w);
     auto* dst = static_cast<__half*>(out_f16);
-    if (p.type == 12u || p.type == 14u) {
+    if (p.type == 12u || p.type == 13u || p.type == 14u) {
         const unsigned long long bpr = p.in_features / p.block_elems;
         const unsigned long long total_blocks =
             static_cast<unsigned long long>(p.out_features) * bpr;
@@ -659,6 +1158,84 @@ void launch_bias_add_f16(void* y_f16, const float* bias, std::uint32_t rows,
     const dim3 grid(static_cast<unsigned int>((total + 255ULL) / 256ULL), 1, 1);
     bias_add_f16_kernel<<<grid, 256, 0, stream>>>(
         static_cast<__half*>(y_f16), bias, total, cols);
+}
+
+
+bool gguf_mmvq_supported(std::uint32_t type) noexcept {
+    return type == 12u || type == 13u || type == 14u || type == 8u || type == 2u || type == 6u;
+}
+
+void launch_quantize_x_q8(const void* x_f16, CudaQ8Block* out, std::uint32_t batch_rows,
+                          std::uint32_t in_features, cudaStream_t stream) {
+    if (!x_f16 || !out || batch_rows == 0u || in_features < 32u || (in_features & 31u) != 0u)
+        return;
+    const std::uint32_t chunks_per_row = in_features >> 5u;
+    const std::uint32_t total_chunks = batch_rows * chunks_per_row;
+    const std::uint32_t threads = 128u;
+    const std::uint32_t warps_per_block = threads / 32u;
+    const std::uint32_t blocks = (total_chunks + warps_per_block - 1u) / warps_per_block;
+    quantize_x_q8_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const __half*>(x_f16), out, total_chunks, chunks_per_row);
+}
+
+void launch_linear_gguf_q8(const void* w, const float* bias, const CudaQ8Block* xq,
+                           void* y_f16, const CudaGgufLinearParams& p,
+                           cudaStream_t stream) {
+    if (!w || !xq || !y_f16 || p.out_features == 0u || p.batch_rows == 0u) return;
+    const auto* wb = static_cast<const unsigned char*>(w);
+    auto* yb = static_cast<__half*>(y_f16);
+    const std::uint32_t warps_per_block = 4u;
+    const std::uint32_t rows_per_block = warps_per_block * 4u;
+    const std::uint32_t gx = (p.out_features + rows_per_block - 1u) / rows_per_block;
+    auto run_type = [&](auto tag_type) {
+        constexpr std::uint32_t Type = decltype(tag_type)::value;
+        if (p.batch_rows == 1u) {
+            linear_gguf_mmvq_kernel<Type, 1u><<<dim3(gx, 1u, 1u), 128u, 0, stream>>>(
+                wb, bias, xq, yb, p);
+        } else {
+            const std::uint32_t gy = (p.batch_rows + 3u) / 4u;
+            linear_gguf_mmvq_kernel<Type, 4u><<<dim3(gx, gy, 1u), 128u, 0, stream>>>(
+                wb, bias, xq, yb, p);
+        }
+    };
+    switch (p.type) {
+        case 12u: run_type(std::integral_constant<std::uint32_t, 12u>{}); break;
+        case 13u: run_type(std::integral_constant<std::uint32_t, 13u>{}); break;
+        case 14u: run_type(std::integral_constant<std::uint32_t, 14u>{}); break;
+        case 8u: run_type(std::integral_constant<std::uint32_t, 8u>{}); break;
+        case 2u: run_type(std::integral_constant<std::uint32_t, 2u>{}); break;
+        case 6u: run_type(std::integral_constant<std::uint32_t, 6u>{}); break;
+        default: break;
+    }
+}
+
+void launch_lm_head_gguf_q8(const void* w, const CudaQ8Block* xq, float* logits,
+                            const CudaGgufLmHeadParams& p, cudaStream_t stream) {
+    if (!w || !xq || !logits || p.vocab_size == 0u || p.num_seqs == 0u) return;
+    const auto* wb = static_cast<const unsigned char*>(w);
+    const std::uint32_t warps_per_block = 4u;
+    const std::uint32_t rows_per_block = warps_per_block * 4u;
+    const std::uint32_t gx = (p.vocab_size + rows_per_block - 1u) / rows_per_block;
+    auto run_type = [&](auto tag_type) {
+        constexpr std::uint32_t Type = decltype(tag_type)::value;
+        if (p.num_seqs == 1u) {
+            lm_head_gguf_mmvq_kernel<Type, 1u><<<dim3(gx, 1u, 1u), 128u, 0, stream>>>(
+                wb, xq, logits, p);
+        } else {
+            const std::uint32_t gy = (p.num_seqs + 3u) / 4u;
+            lm_head_gguf_mmvq_kernel<Type, 4u><<<dim3(gx, gy, 1u), 128u, 0, stream>>>(
+                wb, xq, logits, p);
+        }
+    };
+    switch (p.type) {
+        case 12u: run_type(std::integral_constant<std::uint32_t, 12u>{}); break;
+        case 13u: run_type(std::integral_constant<std::uint32_t, 13u>{}); break;
+        case 14u: run_type(std::integral_constant<std::uint32_t, 14u>{}); break;
+        case 8u: run_type(std::integral_constant<std::uint32_t, 8u>{}); break;
+        case 2u: run_type(std::integral_constant<std::uint32_t, 2u>{}); break;
+        case 6u: run_type(std::integral_constant<std::uint32_t, 6u>{}); break;
+        default: break;
+    }
 }
 
 }  // namespace udf::backends::cuda_kernels

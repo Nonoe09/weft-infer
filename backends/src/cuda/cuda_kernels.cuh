@@ -220,7 +220,10 @@ void launch_paged_attention_f16(const void* q_f16,
                                 cudaStream_t stream,
                                 const std::uint32_t* arena_kv_off256 = nullptr,
                                 std::uint32_t arena_v_half_elems = 0,
-                                const std::int32_t* true_seq_lens = nullptr);
+                                const std::int32_t* true_seq_lens = nullptr,
+                                float* split_partial = nullptr,
+                                std::uint32_t split_count = 0,
+                                bool single_seq_batch = false);
 
 void launch_swiglu_f16(const void* gate_f16,
                        const void* up_f16,

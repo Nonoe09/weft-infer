@@ -121,7 +121,8 @@ void add_tokenizer(gguf_test::Builder& b) {
     b.kv_u32("tokenizer.ggml.eos_token_id", 1);
 }
 
-std::vector<std::uint8_t> build_gguf(const RefModel& m, bool with_output = true) {
+std::vector<std::uint8_t> build_gguf(const RefModel& m, bool with_output = true,
+                                     bool use_q5k = false) {
     gguf_test::Builder b(3);
     b.kv_string("general.architecture", "qwen2");
     b.kv_u32("qwen2.block_count", m.layers);
@@ -150,11 +151,12 @@ std::vector<std::uint8_t> build_gguf(const RefModel& m, bool with_output = true)
         add(p + "attn_q.weight", GgmlType::Q8_0, m.hidden, q_dim, l.q);
         add(p + "attn_k.weight", GgmlType::Q4_0, m.hidden, kv_dim, l.k);
         add(p + "attn_v.weight", GgmlType::Q6_K, m.hidden, kv_dim, l.v);
-        add(p + "attn_o.weight", GgmlType::Q8_0, q_dim, m.hidden, l.o);
+        add(p + "attn_o.weight", use_q5k ? GgmlType::Q5_K : GgmlType::Q8_0, q_dim, m.hidden,
+            l.o);
         b.tensor(p + "ffn_norm.weight", static_cast<std::uint32_t>(GgmlType::F16),
                  {m.hidden}, gguf_test::f16_bytes(l.post_norm));
-        add(p + "ffn_gate.weight", GgmlType::Q8_0, m.hidden, m.inter, l.gate);
-        add(p + "ffn_up.weight", GgmlType::Q5_0, m.hidden, m.inter, l.up);
+        add(p + "ffn_gate.weight", GgmlType::Q5_0, m.hidden, m.inter, l.gate);
+        add(p + "ffn_up.weight", GgmlType::F16, m.hidden, m.inter, l.up);
         add(p + "ffn_down.weight", GgmlType::Q4_K, m.inter, m.hidden, l.down);
     }
     b.tensor("output_norm.weight", static_cast<std::uint32_t>(GgmlType::F16),
@@ -362,7 +364,10 @@ int main() {
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root / "models");
     const RefModel ref = build_ref_model();
-    const auto bytes = build_gguf(ref);
+    const std::string backend = gpu_backend();
+    // CUDA covers Q5_K through its MMVQ kernel; Metal's GGUF kernel does not
+    // implement Q5_K yet, so its O-projection keeps the original Q8_0 weight.
+    const auto bytes = build_gguf(ref, true, backend == "cuda");
     const auto path = root / "models" / "model.gguf";
     {
         std::ofstream ofs(path, std::ios::binary);
@@ -372,7 +377,6 @@ int main() {
         ofs.close();
     }
 
-    const std::string backend = gpu_backend();
     // CPU-only builds still exercise the full single-file serve path.
     test_serve(18090, path, backend.empty() ? "cpu" : backend);
     if (!backend.empty()) {
@@ -388,6 +392,10 @@ int main() {
                          "model.layers.0.self_attn.v_proj.weight");
         check_linear_gpu(*gpu, mapped.loader, layers[0].k_proj,
                          "model.layers.0.self_attn.k_proj.weight");
+        check_linear_gpu(*gpu, mapped.loader, layers[0].o_proj,
+                         "model.layers.0.self_attn.o_proj.weight");
+        check_linear_gpu(*gpu, mapped.loader, layers[0].gate_proj,
+                         "model.layers.0.mlp.gate_proj.weight");
         check_linear_gpu(*gpu, mapped.loader, layers[0].up_proj,
                          "model.layers.0.mlp.up_proj.weight");
         check_linear_gpu(*gpu, mapped.loader, layers[0].down_proj,

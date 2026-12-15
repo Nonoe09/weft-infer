@@ -78,6 +78,16 @@ udf_configure_test(test_cuda_execution)
 udf_allow_malloc_new_delete_hooks(test_cuda_execution)
 udf_add_test(cuda_execution test_cuda_execution)
 
+if(UDF_USE_CUDA)
+    add_executable(test_cuda_ops
+        test_cuda_ops.cpp
+    )
+    target_link_libraries(test_cuda_ops PRIVATE udf::core udf::pal udf::backends CUDA::cudart)
+    target_include_directories(test_cuda_ops PRIVATE ${CMAKE_SOURCE_DIR}/backends/src/cuda)
+    udf_configure_test(test_cuda_ops)
+    udf_add_test(cuda_ops test_cuda_ops)
+endif()
+
 add_executable(test_vram_arena
     test_vram_arena.cpp
 )

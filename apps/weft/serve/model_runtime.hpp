@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "udf/core/fidelity.hpp"
 #include "udf/core/scheduler.hpp"
 #include "udf/core/tokenizer.hpp"
+#include "udf/core/vision.hpp"
 
 namespace udf::backends {
 class IExecutionSession;
@@ -122,6 +124,15 @@ private:
     std::string mmproj_path_;
     std::string vision_backend_;
     std::mutex vision_mu_;
+    struct VisionCacheEntry {
+        std::vector<float> features;
+        udf::core::ImageGrid grid{};
+        std::uint64_t hash = 0;
+        std::uint64_t stamp = 0;
+    };
+    std::unordered_map<std::uint64_t, VisionCacheEntry> vision_cache_;
+    std::size_t vision_cache_bytes_ = 0;
+    std::uint64_t vision_cache_clock_ = 0;
 
     HealthSnapshot health_;
     ContextWindowPlan context_;

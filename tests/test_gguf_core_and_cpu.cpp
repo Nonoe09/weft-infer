@@ -265,7 +265,7 @@ std::vector<std::uint8_t> make_min_model(bool with_output, bool with_experts) {
 }
 
 void test_unsupported_type_is_precise() {
-    // Community GGUFs sometimes mix in formats we do not decode (e.g. Q5_K, id 13).
+    // Community GGUFs sometimes mix in formats we do not decode (e.g. Q2_K, id 10).
     // The loader must name the tensor and the ggml type so the Models panel can point
     // at the exact weight instead of a generic "load failed".
     gguf_test::Builder b(3);
@@ -275,18 +275,18 @@ void test_unsupported_type_is_precise() {
     b.kv_u32("qwen2.attention.head_count", 4);
     b.kv_u32("qwen2.attention.head_count_kv", 2);
     b.kv_u32("qwen2.feed_forward_length", 256);
-    b.tensor("token_embd.weight", static_cast<std::uint32_t>(GgmlType::Q5_K), {256, 2},
-             std::vector<std::uint8_t>(176 * 2, 0));
+    b.tensor("token_embd.weight", static_cast<std::uint32_t>(GgmlType::Q2_K), {256, 2},
+             std::vector<std::uint8_t>(84 * 2, 0));
     const auto bytes = b.build();
     udf::core::GgufReader reader;
     const auto st = reader.open(bytes.data(), bytes.size());
-    expect(!st.ok(), "Q5_K tensor is rejected");
+    expect(!st.ok(), "Q2_K tensor is rejected");
     const std::string msg = st.message();
     expect(msg.find("token_embd.weight") != std::string::npos,
            "unsupported type error names the tensor");
-    expect(msg.find("Q5_K") != std::string::npos,
+    expect(msg.find("Q2_K") != std::string::npos,
            "unsupported type error names the ggml type");
-    expect(msg.find("13") != std::string::npos,
+    expect(msg.find("10") != std::string::npos,
            "unsupported type error carries the ggml type id");
 }
 
@@ -374,7 +374,7 @@ void test_names_and_tied_embedding() {
 void test_quant_kernels() {
     std::uint64_t seed = 1234567;
     for (GgmlType type : {GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::Q4_K,
-                          GgmlType::Q6_K}) {
+                          GgmlType::Q5_K, GgmlType::Q6_K}) {
         const std::uint32_t cols =
             udf::core::ggml_type_block_elems(type) == 256 ? 1024U : 512U;
         const std::uint32_t rows = 4;
@@ -492,6 +492,58 @@ void test_quant_kernels() {
             }
         }
         expect(matches, "Q4_K 6-bit scale/min unpack matches ggml");
+    }
+
+    {
+        // Q5_K 5th bit plane: bit 2g feeds the low half, bit 2g+1 the high half
+        // of each 64-element group; nibbles live in qs, weight = d*s*q - dmin*m.
+        const std::array<std::uint8_t, 8> sc = {1, 2, 3, 4, 5, 6, 7, 63};
+        const std::array<std::uint8_t, 8> mn = {0, 1, 2, 3, 4, 5, 6, 7};
+        std::uint8_t scales[12] = {};
+        for (int k = 0; k < 4; ++k) {
+            scales[k] = static_cast<std::uint8_t>((sc[k] & 63U) | ((sc[k + 4] >> 4) << 6));
+            scales[4 + k] =
+                static_cast<std::uint8_t>((mn[k] & 63U) | ((mn[k + 4] >> 4) << 6));
+            scales[8 + k] = static_cast<std::uint8_t>((sc[k + 4] & 0x0FU) |
+                                                      ((mn[k + 4] & 0x0FU) << 4));
+        }
+        std::vector<std::uint8_t> block(176, 0);
+        gguf_test::store_f16(block, 0, 1.0f);  // d
+        gguf_test::store_f16(block, 2, 1.0f);  // dmin
+        std::memcpy(block.data() + 4, scales, 12);
+        std::uint8_t qh[32] = {};
+        for (int g = 0; g < 4; ++g) {
+            for (int l = 0; l < 32; ++l) {
+                const std::uint8_t lo = static_cast<std::uint8_t>((l + g) % 16);
+                const std::uint8_t hi = static_cast<std::uint8_t>((l * 2 + g) % 16);
+                block[48 + g * 32 + l] = static_cast<std::uint8_t>(lo | (hi << 4));
+                if (((l + g) & 1) != 0) qh[l] |= static_cast<std::uint8_t>(1U << (2 * g));
+                if (((l * 2 + g) & 2) != 0)
+                    qh[l] |= static_cast<std::uint8_t>(1U << (2 * g + 1));
+            }
+        }
+        std::memcpy(block.data() + 16, qh, 32);
+        float out[256];
+        expect(udf::core::dequantize_row_q5_k(block.data(), out, 256),
+               "Q5_K unpack dequant");
+        bool matches = true;
+        for (int g = 0; g < 4; ++g) {
+            for (int half = 0; half < 2; ++half) {
+                const int sub = g * 2 + half;
+                for (int l = 0; l < 32; ++l) {
+                    const int nib = half == 0 ? (l + g) % 16 : (l * 2 + g) % 16;
+                    const bool high_bit =
+                        half == 0 ? (((l + g) & 1) != 0) : (((l * 2 + g) & 2) != 0);
+                    const int q = nib + (high_bit ? 16 : 0);
+                    const float expected = 1.0f * static_cast<float>(sc[sub]) *
+                                               static_cast<float>(q) -
+                                           1.0f * static_cast<float>(mn[sub]);
+                    const int idx = g * 64 + half * 32 + l;
+                    if (std::fabs(out[idx] - expected) > 1e-6f) matches = false;
+                }
+            }
+        }
+        expect(matches, "Q5_K bit plane and scale/min unpack matches ggml");
     }
 }
 

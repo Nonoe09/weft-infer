@@ -398,6 +398,73 @@ inline std::vector<std::uint8_t> pack_q4_k(const std::vector<float>& m,
     return out;
 }
 
+inline std::vector<std::uint8_t> pack_q5_k(const std::vector<float>& m,
+                                           std::size_t rows, std::size_t cols) {
+    std::vector<std::uint8_t> out(rows * (cols / 256) * 176, 0);
+    std::size_t o = 0;
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t s = 0; s < cols / 256; ++s) {
+            const float* x = m.data() + r * cols + s * 256;
+            float xmin = x[0];
+            float xmax = x[0];
+            for (int j = 1; j < 256; ++j) {
+                xmin = std::min(xmin, x[j]);
+                xmax = std::max(xmax, x[j]);
+            }
+            // Distinct per-32 sub-block scales/mins exercise the packed 6-bit
+            // scale/min unpack and the 5th bit plane in qh.
+            std::uint8_t sc[8], mn[8];
+            for (int sub = 0; sub < 8; ++sub) {
+                sc[sub] = static_cast<std::uint8_t>(16 + sub);
+                mn[sub] = static_cast<std::uint8_t>(4 + sub);
+            }
+            for (int k = 0; k < 4; ++k) {
+                out[o + 4 + static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(
+                    (sc[k] & 63U) | ((sc[k + 4] >> 4) << 6));
+                out[o + 8 + static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(
+                    (mn[k] & 63U) | ((mn[k + 4] >> 4) << 6));
+                out[o + 12 + static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(
+                    (sc[k + 4] & 0x0FU) | ((mn[k + 4] & 0x0FU) << 4));
+            }
+            const float dmin = xmin < 0.0f ? -xmin : 0.0f;
+            const float max_m = 4.0f + 7.0f;
+            const float max_n = xmax + dmin * max_m;
+            const float d = max_n <= 0.0f ? 0.0f : max_n / (31.0f * 16.0f);
+            store_f16(out, o, d);
+            store_f16(out, o + 2, dmin);
+            const float inv_d = d == 0.0f ? 0.0f : 1.0f / d;
+            std::uint8_t qh[32] = {};
+            for (std::size_t g = 0; g < 4; ++g) {
+                for (int l = 0; l < 32; ++l) {
+                    for (int half = 0; half < 2; ++half) {
+                        const int sub = static_cast<int>(g) * 2 + half;
+                        const int idx = static_cast<int>(g) * 64 + half * 32 + l;
+                        const float n = x[idx] + dmin * static_cast<float>(mn[sub]);
+                        int q = d == 0.0f ? 0 : static_cast<int>(std::lround(
+                            n * inv_d / static_cast<float>(sc[sub])));
+                        q = std::clamp(q, 0, 31);
+                        if (half == 0) {
+                            out[o + 48 + g * 32 + static_cast<std::size_t>(l)] =
+                                static_cast<std::uint8_t>(q & 0x0F);
+                        } else {
+                            out[o + 48 + g * 32 + static_cast<std::size_t>(l)] |=
+                                static_cast<std::uint8_t>((q & 0x0F) << 4);
+                        }
+                        if ((q >> 4) != 0) {
+                            qh[l] |= static_cast<std::uint8_t>(1U << sub);
+                        }
+                    }
+                }
+            }
+            for (int l = 0; l < 32; ++l) {
+                out[o + 16 + static_cast<std::size_t>(l)] = qh[l];
+            }
+            o += 176;
+        }
+    }
+    return out;
+}
+
 inline std::vector<std::uint8_t> pack_q6_k(const std::vector<float>& m,
                                            std::size_t rows, std::size_t cols) {
     std::vector<std::uint8_t> out(rows * (cols / 256) * 210, 0);
@@ -455,7 +522,9 @@ inline std::vector<std::uint8_t> pack_rows(udf::core::GgmlType type,
         case udf::core::GgmlType::Q5_0: return pack_q5_0(m, rows, cols);
         case udf::core::GgmlType::Q8_0: return pack_q8_0(m, rows, cols);
         case udf::core::GgmlType::Q4_K: return pack_q4_k(m, rows, cols);
+        case udf::core::GgmlType::Q5_K: return pack_q5_k(m, rows, cols);
         case udf::core::GgmlType::Q6_K: return pack_q6_k(m, rows, cols);
+        case udf::core::GgmlType::F16: return f16_bytes(m);
         default: return {};
     }
 }

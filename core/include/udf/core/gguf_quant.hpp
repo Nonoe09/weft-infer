@@ -22,6 +22,8 @@ inline constexpr std::uint32_t kGgufQ8_0BlockElems = 32;
 inline constexpr std::uint32_t kGgufQ8_0BlockBytes = 34;
 inline constexpr std::uint32_t kGgufQ4_KBlockElems = 256;
 inline constexpr std::uint32_t kGgufQ4_KBlockBytes = 144;
+inline constexpr std::uint32_t kGgufQ5_KBlockElems = 256;
+inline constexpr std::uint32_t kGgufQ5_KBlockBytes = 176;
 inline constexpr std::uint32_t kGgufQ6_KBlockElems = 256;
 inline constexpr std::uint32_t kGgufQ6_KBlockBytes = 210;
 
@@ -44,6 +46,13 @@ struct BlockQ4_K {
     std::uint8_t scales[12]; // packed 6-bit scales/mins for 8 sub-blocks
     std::uint8_t qs[128];   // 256 4-bit quants, 64 values per 32-byte group
 };
+struct BlockQ5_K {
+    std::uint16_t d;
+    std::uint16_t dmin;
+    std::uint8_t scales[12];
+    std::uint8_t qh[32];
+    std::uint8_t qs[128];
+};
 struct BlockQ6_K {
     std::uint8_t ql[128];   // low 4 bits
     std::uint8_t qh[64];    // high 2 bits
@@ -55,6 +64,7 @@ static_assert(sizeof(BlockQ4_0) == kGgufQ4_0BlockBytes, "Q4_0 block layout drift
 static_assert(sizeof(BlockQ5_0) == kGgufQ5_0BlockBytes, "Q5_0 block layout drifted");
 static_assert(sizeof(BlockQ8_0) == kGgufQ8_0BlockBytes, "Q8_0 block layout drifted");
 static_assert(sizeof(BlockQ4_K) == kGgufQ4_KBlockBytes, "Q4_K block layout drifted");
+static_assert(sizeof(BlockQ5_K) == kGgufQ5_KBlockBytes, "Q5_K block layout drifted");
 static_assert(sizeof(BlockQ6_K) == kGgufQ6_KBlockBytes, "Q6_K block layout drifted");
 
 /// IEEE-754 binary16 conversions (bit-exact, no FPU flags).
@@ -71,6 +81,7 @@ static_assert(sizeof(BlockQ6_K) == kGgufQ6_KBlockBytes, "Q6_K block layout drift
 [[nodiscard]] bool dequantize_row_q5_0(const void* blocks, float* out, std::size_t elems) noexcept;
 [[nodiscard]] bool dequantize_row_q8_0(const void* blocks, float* out, std::size_t elems) noexcept;
 [[nodiscard]] bool dequantize_row_q4_k(const void* blocks, float* out, std::size_t elems) noexcept;
+[[nodiscard]] bool dequantize_row_q5_k(const void* blocks, float* out, std::size_t elems) noexcept;
 [[nodiscard]] bool dequantize_row_q6_k(const void* blocks, float* out, std::size_t elems) noexcept;
 /// F32 / F16 / BF16 dense rows.
 [[nodiscard]] bool dequantize_row_dense(GgmlType type, const void* data, float* out,
@@ -92,6 +103,9 @@ static_assert(sizeof(BlockQ6_K) == kGgufQ6_KBlockBytes, "Q6_K block layout drift
                              std::uint32_t cols, std::uint32_t row_begin,
                              std::uint32_t row_end, const float* bias = nullptr) noexcept;
 [[nodiscard]] bool gemv_q4_k(const void* blocks, const float* x, float* y, std::uint32_t rows,
+                             std::uint32_t cols, std::uint32_t row_begin,
+                             std::uint32_t row_end, const float* bias = nullptr) noexcept;
+[[nodiscard]] bool gemv_q5_k(const void* blocks, const float* x, float* y, std::uint32_t rows,
                              std::uint32_t cols, std::uint32_t row_begin,
                              std::uint32_t row_end, const float* bias = nullptr) noexcept;
 [[nodiscard]] bool gemv_q6_k(const void* blocks, const float* x, float* y, std::uint32_t rows,

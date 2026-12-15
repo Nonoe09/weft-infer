@@ -74,6 +74,16 @@ std::string find_companion_mmproj(const std::filesystem::path& model_file) {
     return candidates.front().string();
 }
 
+std::uint64_t fnv1a64_bytes(const void* data, std::size_t len) noexcept {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    std::uint64_t h = 1469598103934665603ULL;
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 }  // namespace
 
 LoadedModelRuntime::LoadedModelRuntime()
@@ -121,6 +131,20 @@ udf::core::Status LoadedModelRuntime::encode_image_data_url(const std::string& d
         return udf::core::Status::InvalidArgument("Loaded model has no vision encoder");
     }
     std::lock_guard<std::mutex> lk(vision_mu_);
+    const std::uint64_t url_key = fnv1a64_bytes(data_url.data(), data_url.size());
+    if (auto it = vision_cache_.find(url_key); it != vision_cache_.end()) {
+        auto& entry = it->second;
+        entry.stamp = ++vision_cache_clock_;
+        features = entry.features;
+        grid = entry.grid;
+        hash = entry.hash;
+        encode_ms = 0.0;
+        {
+            std::lock_guard<std::mutex> hlk(health_.mu);
+            health_.vision_encode_ms = 0.0;
+        }
+        return udf::core::Status::Ok();
+    }
     const auto t0 = std::chrono::steady_clock::now();
     auto input = udf::core::preprocess_image_data_url(data_url, vision_model_->cfg);
     if (!input.ok()) return input.status();
@@ -130,6 +154,29 @@ udf::core::Status LoadedModelRuntime::encode_image_data_url(const std::string& d
     if (!st.ok()) return st;
     grid = input.value().grid;
     hash = input.value().hash;
+    {
+        constexpr std::size_t kMaxCacheBytes = 128ULL * 1024ULL * 1024ULL;
+        const std::size_t entry_bytes = features.size() * sizeof(float) + 64U;
+        if (entry_bytes <= kMaxCacheBytes) {
+            while (!vision_cache_.empty() &&
+                   vision_cache_bytes_ + entry_bytes > kMaxCacheBytes) {
+                auto victim = vision_cache_.begin();
+                for (auto it = vision_cache_.begin(); it != vision_cache_.end(); ++it) {
+                    if (it->second.stamp < victim->second.stamp) victim = it;
+                }
+                vision_cache_bytes_ -=
+                    victim->second.features.size() * sizeof(float) + 64U;
+                vision_cache_.erase(victim);
+            }
+            VisionCacheEntry entry;
+            entry.features = features;
+            entry.grid = grid;
+            entry.hash = hash;
+            entry.stamp = ++vision_cache_clock_;
+            vision_cache_bytes_ += entry_bytes;
+            vision_cache_.emplace(url_key, std::move(entry));
+        }
+    }
     {
         std::lock_guard<std::mutex> hlk(health_.mu);
         health_.vision_encode_ms = encode_ms;
@@ -183,13 +230,16 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     // Keep the live-clamped budget in opts so the backend session constructor uses the
     // same ceiling after the old runtime has released its weights and KV arena.
     if (device_budget_bytes > 0) opts.vram_budget_bytes = device_budget_bytes;
+    const std::uint32_t engine_max_seqs = (opts.max_concurrency < 8U)
+                                              ? (opts.max_concurrency + 1U)
+                                              : opts.max_concurrency;
     const auto apply_context_window = [&](const udf::core::ModelConfig& cfg,
                                          std::uint64_t weight_bytes) {
         // A caller-supplied window is honoured verbatim (`max_seq_len_set`) unless it does
         // not fit the live VRAM budget; then plan_context_window converges it downward.
         rt->context_ = plan_context_window(cfg, opts.max_seq_len_set ? opts.max_seq_len : 0U,
                                           device_budget_bytes, weight_bytes, opts.kv_tiered,
-                                          opts.ram_kv_budget_bytes, opts.max_concurrency);
+                                          opts.ram_kv_budget_bytes, engine_max_seqs);
         opts.max_seq_len = rt->context_.max_seq_len;
         if (opts.kv_tiered && !opts.kv_tier0_blocks_set &&
             rt->context_.kv_tier0_blocks > 0U) {
@@ -238,9 +288,6 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             if (!v_ec) gguf_weight_bytes += static_cast<std::uint64_t>(v_sz);
         }
         apply_context_window(cfg, gguf_weight_bytes);
-        const std::uint32_t engine_max_seqs = (opts.max_concurrency < 8U)
-                                                  ? (opts.max_concurrency + 1U)
-                                                  : opts.max_concurrency;
         const std::uint32_t max_batch_tokens =
             std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
         udf::backends::KvTierOptions kv_tier;
@@ -422,9 +469,6 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     for (const auto& t : loader.weights().list_tensors()) hf_weight_bytes += t.byte_size;
     apply_context_window(loader.config(), hf_weight_bytes);
 
-    const std::uint32_t engine_max_seqs = (opts.max_concurrency < 8U)
-                                              ? (opts.max_concurrency + 1U)
-                                              : opts.max_concurrency;
     const std::uint32_t max_batch_tokens =
         std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
 
