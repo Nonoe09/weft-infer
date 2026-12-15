@@ -13,6 +13,7 @@
 
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/model_config.hpp"
+#include "udf/core/paged_kv_layout.hpp"
 
 namespace weft {
 
@@ -27,8 +28,11 @@ struct ContextWindowPlan {
     std::uint32_t kv_tier0_blocks = 0;
 };
 
-/// Bytes of KV state per cached token: two tensors (K and V), every layer, FP16.
-[[nodiscard]] std::uint64_t kv_bytes_per_token(const udf::core::ModelConfig& cfg) noexcept;
+/// Bytes of KV state per cached token: two tensors (K and V), every layer.
+/// `kv_quant` selects FP16 or the aligned Q8_0 block layout.
+[[nodiscard]] std::uint64_t kv_bytes_per_token(const udf::core::ModelConfig& cfg,
+                                               udf::core::KvCacheQuant kv_quant =
+                                                   udf::core::KvCacheQuant::Fp16) noexcept;
 
 /// `requested` of 0 means "auto". `device_budget_bytes` is the safe VRAM / unified
 /// wired limit (0 when unknown); `weight_bytes` is the resident weight footprint.
@@ -44,7 +48,9 @@ struct ContextWindowPlan {
                                                     std::uint64_t weight_bytes,
                                                     bool tiered,
                                                     std::uint64_t ram_kv_budget_bytes,
-                                                    std::uint32_t max_seqs);
+                                                    std::uint32_t max_seqs,
+                                                    udf::core::KvCacheQuant kv_quant =
+                                                        udf::core::KvCacheQuant::Fp16);
 
 /// Measured per-layer GGUF footprint (weights + float norms) used for joint
 /// VRAM + Host-RAM offload planning.
@@ -82,6 +88,7 @@ struct GgufOffloadPlan {
     std::uint32_t requested_max_seq_len, std::uint64_t device_budget_bytes,
     std::uint64_t host_ram_total_bytes, std::uint64_t host_ram_available_bytes,
     bool kv_tiered, std::uint64_t ram_kv_budget_bytes, std::uint32_t max_seqs,
-    std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers);
+    std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers,
+    udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16);
 
 }  // namespace weft

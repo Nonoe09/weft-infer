@@ -12,7 +12,8 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
                              IKernelExecutor* executor,
                              std::uint32_t max_batch_tokens,
                              std::uint32_t max_seqs,
-                             std::uint32_t max_seq_len) {
+                             std::uint32_t max_seq_len,
+                             KvCacheQuant kv_quant) {
     if (auto st = validate_model_config(cfg); !st.ok()) {
         return st;
     }
@@ -27,7 +28,7 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
     if (!sp_res.ok()) {
         return sp_res.status();
     }
-    auto kv_res = PagedKvPoolPlan::build(cfg, max_seq_len, max_seqs, 0, elem_bytes);
+    auto kv_res = PagedKvPoolPlan::build(cfg, max_seq_len, max_seqs, 0, elem_bytes, kv_quant);
     if (!kv_res.ok()) {
         return kv_res.status();
     }

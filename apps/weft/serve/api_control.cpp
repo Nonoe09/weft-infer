@@ -502,6 +502,15 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
             overrides.mmproj_path = ms;
             overridden = true;
         }
+        const std::string kv_type_req = extract_string_field(req.body, {"kv_type", "kv_quant"});
+        if (!kv_type_req.empty()) {
+            if (kv_type_req != "auto" && kv_type_req != "fp16" && kv_type_req != "q8_0" &&
+                kv_type_req != "q8") {
+                return bad_request("Invalid kv_type (expected auto|fp16|q8_0)");
+            }
+            overrides.kv_type = kv_type_req;
+            overridden = true;
+        }
         const std::string kv_dir = extract_string_field(req.body, {"kv_cache_dir"});
         if (!kv_dir.empty()) {
             overrides.kv_cache_dir = kv_dir;

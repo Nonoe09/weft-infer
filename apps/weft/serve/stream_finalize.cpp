@@ -95,6 +95,15 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
     if (ar.rt) ids.model = ar.rt->model_id();
     else if (!ar.model_id_text.empty()) ids.model = ar.model_id_text;
 
+    if (!calls.empty() && ar.rt) {
+        // Tool-wait-aware KV parking: keep fast local tool session suffixes hot;
+        // demote slow build/test suffixes so shared prefixes stay resident.
+        const bool slow = tool_wait_.is_slow(calls.front().name);
+        const auto hint = slow ? udf::core::ToolRetentionHint::DemoteSlow
+                               : udf::core::ToolRetentionHint::ProtectFast;
+        ar.rt->push_tool_hint(ar.request_id, static_cast<std::uint32_t>(hint));
+        ar.rt->wake_engine();
+    }
     if (!calls.empty()) calls_ptr = &calls;
     const char* reason = calls_ptr ? "tool_calls" : protocol_reason(ar.proto, finish_reason);
     const std::uint64_t conn = ar.conn_id;

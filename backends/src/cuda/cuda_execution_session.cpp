@@ -672,6 +672,10 @@ public:
         stats_ = WeightMemoryStats{};
         handles_ = core::ModelWeightHandles{};
         handles_.layers.resize(cfg.num_hidden_layers);
+        if (opts_.kv_quant == core::KvCacheQuant::Q8_0 && hybrid_active_) {
+            return core::Status::NotSupported(
+                "Q8_0 KV cache requires full-GPU residency; disable hybrid gpu_layers");
+        }
 
         // Verification evaluates up to eight rows even for a single live sequence.
         max_batch_tokens = std::max<std::uint32_t>(8U, max_batch_tokens);
@@ -689,7 +693,7 @@ public:
         scratch_plan_ = sp_res.value();
 
         auto kv_res = core::PagedKvPoolPlan::build(
-            cfg_, max_seq_len, max_seqs, 0, sizeof(std::uint16_t));
+            cfg_, max_seq_len, max_seqs, 0, sizeof(std::uint16_t), opts_.kv_quant);
         if (!kv_res.ok()) {
             return kv_res.status();
         }
@@ -752,7 +756,7 @@ public:
 
         {
             const std::size_t attn_partial_bytes =
-                8ULL * static_cast<std::size_t>(cfg_.num_attention_heads) * 8ULL *
+                16ULL * static_cast<std::size_t>(cfg_.num_attention_heads) * 8ULL *
                 (static_cast<std::size_t>(cfg_.head_dim) + 2ULL) * sizeof(float);
             d_attn_partial_ = static_cast<float*>(alloc_device_bytes(attn_partial_bytes));
             d_attn_partial_bytes_ = d_attn_partial_ ? attn_partial_bytes : 0U;
@@ -973,6 +977,10 @@ public:
             !hybrid_active_ && (effective_budget_bytes > 0) &&
             (approx_static_bytes + kv_plan_.total_kv_bytes > effective_budget_bytes);
         const bool enable_kv_tier = !hybrid_active_ && (explicit_kv_tier || kv_overflows_budget);
+        if (opts_.kv_quant == core::KvCacheQuant::Q8_0 && enable_kv_tier) {
+            return core::Status::NotSupported(
+                "Q8_0 KV cache is not supported with tiered KV; use fp16 KV or disable tiering");
+        }
 
         core::HeteroPlannerInput hpi;
         hpi.memory_arch = core::MemoryArchitecture::Discrete;
@@ -2109,7 +2117,7 @@ public:
                     return abort_with(core::Status::InvalidArgument("Out-of-bounds GGUF linear ptr"));
                 }
                 const bool can_gemm =
-                    batch_rows >= 16U && !capturing_body_ && !capturing_head_ &&
+                    batch_rows > 16U && !capturing_body_ && !capturing_head_ &&
                     cublas_ != nullptr && d_gemm_weight_f16_ != nullptr &&
                     gguf_gemm_supported(gw->type);
                 if (can_gemm) {
@@ -2164,7 +2172,7 @@ public:
             }
             cudaMemcpyAsync(d_x, x_ptr, in_b, cudaMemcpyHostToDevice, stream_);
             const bool can_gemm =
-                batch_rows >= 16U && cublas_ != nullptr && d_gemm_weight_f16_ != nullptr &&
+                batch_rows > 16U && cublas_ != nullptr && d_gemm_weight_f16_ != nullptr &&
                 gguf_gemm_supported(gw->type);
             if (can_gemm) {
                 const std::size_t need = static_cast<std::size_t>(gw->out_features) *
@@ -2434,6 +2442,22 @@ public:
         const auto* layer_kv_off256 =
             reinterpret_cast<const std::uint32_t*>(d_meta_ + meta_layout_.arena_kv_off256_off) +
             static_cast<std::size_t>(cur_layer_idx_) * arena_kv_slots_per_layer_;
+        if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
+            cuda_kernels::launch_qk_norm_rope_and_append_kv_q8(
+                d_scratch_ + q_off, d_scratch_ + k_off, d_scratch_ + v_off,
+                static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+                d_arena_,
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.block_table_off),
+                num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps, stream_,
+                layer_kv_off256, static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes),
+                static_cast<std::uint32_t>(
+                    core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
+                upload_rope_inv_freq(rope_inv_freq, head_dim));
+            return core::Status::Ok();
+        }
         const std::uint32_t v_half_elems =
             static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
         cuda_kernels::launch_qk_norm_rope_and_append_kv_f16(
@@ -2615,6 +2639,26 @@ public:
         const auto* layer_kv_off256 =
             reinterpret_cast<const std::uint32_t*>(d_meta_ + meta_layout_.arena_kv_off256_off) +
             static_cast<std::size_t>(cur_layer_idx_) * arena_kv_slots_per_layer_;
+        if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
+            cuda_kernels::launch_qk_norm_rope_and_append_kv_q8(
+                d_scratch_ + q_off, d_scratch_ + k_off, d_scratch_ + v_off,
+                static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+                d_arena_,
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.block_table_off),
+                num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps, stream_,
+                layer_kv_off256, static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes),
+                static_cast<std::uint32_t>(
+                    core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
+                upload_rope_inv_freq(rope_inv_freq, head_dim),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_t_off),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_h_off),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_w_off),
+                mrope_s0, mrope_s1);
+            return core::Status::Ok();
+        }
         const std::uint32_t v_half_elems =
             static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
         cuda_kernels::launch_qk_norm_rope_and_append_kv_mrope_f16(
@@ -2924,11 +2968,27 @@ public:
                 if (token_seq_slots[tt] != s0) { single_seq_batch = false; break; }
             }
         }
+        if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
+            const std::uint32_t q8_split_count =
+                (d_attn_partial_ != nullptr && num_tokens <= 16U) ? 8U : 0U;
+            cuda_kernels::launch_paged_attention_q8(
+                d_scratch_ + q_off, d_arena_, d_attn_bt, d_attn_seq_lens,
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),
+                reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.token_seq_slots_off),
+                d_scratch_ + out_off, num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
+                attn_bt_stride, inv_sqrt_d, stream_, layer_kv_off256,
+                static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes),
+                static_cast<std::uint32_t>(
+                    core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
+                d_attn_partial_, q8_split_count, single_seq_batch);
+            ++cur_layer_idx_;
+            return core::Status::Ok();
+        }
         const bool use_split = !tiered_kv_.active && d_attn_partial_ != nullptr &&
-                               num_tokens <= 8U && d_true_seq_lens == nullptr &&
+                               num_tokens <= 16U && d_true_seq_lens == nullptr &&
                                num_q_heads <= cfg_.num_attention_heads &&
                                d_attn_partial_bytes_ >=
-                                   8ULL * num_q_heads * 8ULL * (head_dim + 2ULL) * sizeof(float);
+                                   16ULL * num_q_heads * 8ULL * (head_dim + 2ULL) * sizeof(float);
         cuda_kernels::launch_paged_attention_f16(
             d_scratch_ + q_off, d_arena_, d_arena_, d_attn_bt, d_attn_seq_lens,
             reinterpret_cast<const std::int32_t*>(d_meta_ + meta_layout_.positions_off),

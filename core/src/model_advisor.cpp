@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "udf/core/paged_kv_layout.hpp"
+
 namespace udf::core {
 
 namespace {
@@ -12,9 +14,20 @@ namespace {
 constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
 constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
 
-std::uint64_t kv_bytes_per_token(const AdvisorModelSpec& s) {
+std::uint64_t kv_bytes_per_token(const AdvisorModelSpec& s,
+                                 KvCacheQuant quant = KvCacheQuant::Fp16) {
+    const std::uint64_t layers = std::max<std::uint32_t>(1U, s.layers);
+    const std::uint64_t kv_heads = std::max<std::uint32_t>(1U, s.kv_heads);
+    const std::uint64_t head_dim = std::max<std::uint32_t>(1U, s.head_dim);
+    if (quant == KvCacheQuant::Q8_0) {
+        const std::size_t half = kv_block_half_bytes(kKvBlockTokens,
+                                                     static_cast<std::uint32_t>(kv_heads),
+                                                     static_cast<std::uint32_t>(head_dim),
+                                                     sizeof(std::uint16_t), quant);
+        return 2ULL * layers * half / kKvBlockTokens;
+    }
     // K and V, FP16, per layer.
-    return 2ULL * 2ULL * static_cast<std::uint64_t>(s.layers) * s.kv_heads * s.head_dim;
+    return 2ULL * 2ULL * layers * kv_heads * head_dim;
 }
 
 std::string fmt_budget(std::uint64_t bytes) {
@@ -246,7 +259,10 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     c.needs_mmproj = spec.vision && !spec.mmproj_filename.empty();
     c.mmproj_filename = c.needs_mmproj ? spec.mmproj_filename : std::string();
 
-    const std::uint64_t kv_per_token = kv_bytes_per_token(spec);
+    const std::uint64_t kv_per_token = kv_bytes_per_token(spec, KvCacheQuant::Fp16);
+    const std::uint64_t kv_per_token_q8 = kv_bytes_per_token(spec, KvCacheQuant::Q8_0);
+    c.kv_bytes_per_token_fp16 = kv_per_token;
+    c.kv_bytes_per_token_q8 = kv_per_token_q8;
     const std::uint64_t budget = hw.device_budget_bytes > 0 ? hw.device_budget_bytes : hw.ram_bytes;
     const double gpu_bw = hw.device_bw_gbps > 0.0 ? hw.device_bw_gbps : 20.0;
     const double cpu_bw = hw.cpu_bw_gbps > 0.0 ? hw.cpu_bw_gbps : 10.0;
@@ -293,6 +309,9 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
                                                       : 0;
         const std::uint32_t rec_ctx =
             recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
+        const std::uint32_t rec_ctx_q8 =
+            recommended_ctx_from_budget(kv_budget, kv_per_token_q8, spec.native_context);
+        c.safe_context_q8 = rec_ctx_q8;
         if (rec_ctx >= 2048U) {
             c.mode = AdvisorMode::FullResident;
             c.resident_bytes = weights_total;
@@ -309,6 +328,7 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
             c.prefill_tok_s = c.decode_tok_s * 8.0;
             c.safe_context = std::min<std::uint32_t>(spec.native_context, 32768U);
+            c.safe_context_q8 = c.safe_context;
             c.kv_mode = "tiered";
             c.note += "; long context via tiered KV";
         } else {
@@ -318,6 +338,7 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
             c.prefill_tok_s = c.decode_tok_s * 8.0;
             c.safe_context = 2048U;
+            c.safe_context_q8 = 2048U;
             c.kv_mode = "tiered";
         }
     } else if (spec.moe && active_fits && ram_feasible) {
@@ -347,6 +368,8 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
                 : 0;
         c.safe_context =
             recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
+        c.safe_context_q8 =
+            recommended_ctx_from_budget(kv_budget, kv_per_token_q8, spec.native_context);
         c.kv_mode = "resident";
         c.note += "; hot experts in VRAM, cold experts streamed";
     } else if (!spec.moe && !hw.unified_memory && hw.ram_bytes > 0 &&
@@ -380,6 +403,10 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
         if (ctx < 2048U) ctx = 2048U;
         c.safe_context = ctx;
+        std::uint32_t ctx_q8 =
+            recommended_ctx_from_budget(kv_budget, kv_per_token_q8, spec.native_context);
+        if (ctx_q8 < ctx) ctx_q8 = ctx;
+        c.safe_context_q8 = ctx_q8;
         c.kv_mode = "hybrid";
         c.note += "; hybrid GPU+CPU offload (prefix layers in VRAM, suffix in host RAM)";
     } else {
@@ -554,6 +581,7 @@ AdvisorReport advise(const AdvisorHardware& hw) {
             pick.mode = advisor_mode_name(cand.mode);
             pick.kv_mode = cand.kv_mode;
             pick.recommended_ctx = cand.safe_context;
+            pick.recommended_ctx_q8 = cand.safe_context_q8;
             pick.decode_tok_s = cand.decode_tok_s;
             pick.calibrated = cand.calibrated;
             pick.needs_mmproj = cand.needs_mmproj;
@@ -753,6 +781,8 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
         out += pad;
         std::snprintf(buf, sizeof(buf),
                       "{\"id\":\"%s\",\"repo\":\"%s\",\"mode\":\"%s\",\"safe_context\":%u,"
+                      "\"safe_context_q8\":%u,"
+                      "\"kv_bytes_per_token_fp16\":%llu,\"kv_bytes_per_token_q8\":%llu,"
                       "\"recommended_ctx\":%u,\"kv_mode\":\"%s\","
                       "\"resident_bytes\":%llu,\"offloaded_bytes\":%llu,"
                       "\"decode_tok_s\":%.2f,\"prefill_tok_s\":%.2f,"
@@ -760,7 +790,10 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
                       "\"vision\":%s,\"needs_mmproj\":%s,\"mmproj_filename\":\"%s\","
                       "\"capabilities\":[",
                       escape_json_field(c.model_id).c_str(), escape_json_field(c.hf_repo).c_str(),
-                      advisor_mode_name(c.mode), c.safe_context, c.safe_context,
+                      advisor_mode_name(c.mode), c.safe_context, c.safe_context_q8,
+                      static_cast<unsigned long long>(c.kv_bytes_per_token_fp16),
+                      static_cast<unsigned long long>(c.kv_bytes_per_token_q8),
+                      c.safe_context,
                       escape_json_field(c.kv_mode).c_str(),
                       static_cast<unsigned long long>(c.resident_bytes),
                       static_cast<unsigned long long>(c.offloaded_bytes), c.decode_tok_s,
@@ -810,12 +843,14 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
         std::snprintf(buf, sizeof(buf),
                       "{\"scene\":\"%s\",\"available\":%s,\"id\":\"%s\",\"model_id\":\"%s\","
                       "\"mode\":\"%s\",\"kv_mode\":\"%s\",\"recommended_ctx\":%u,"
+                      "\"recommended_ctx_q8\":%u,"
                       "\"decode_tok_s\":%.2f,\"calibrated\":%s,"
                       "\"needs_mmproj\":%s,\"mmproj_filename\":\"%s\"}",
                       escape_json_field(s.scene).c_str(), s.available ? "true" : "false",
                       escape_json_field(s.model_id).c_str(), escape_json_field(s.model_id).c_str(),
                       escape_json_field(s.mode).c_str(), escape_json_field(s.kv_mode).c_str(),
-                      s.recommended_ctx, s.decode_tok_s, s.calibrated ? "true" : "false",
+                      s.recommended_ctx, s.recommended_ctx_q8, s.decode_tok_s,
+                      s.calibrated ? "true" : "false",
                       s.needs_mmproj ? "true" : "false",
                       escape_json_field(s.mmproj_filename).c_str());
         out += buf;

@@ -989,6 +989,39 @@ int main() {
         auth_loop.join();
     }
 
+    // 9. Cross-protocol tool schema canonicalization: key order cannot perturb prompt bytes.
+    {
+        const char* openai_a =
+            R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"read_file","description":"r","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]})";
+        const char* openai_b =
+            R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"description":"r","name":"read_file","parameters":{"required":["path"],"properties":{"path":{"type":"string"}},"type":"object"}}}]})";
+        weft::ParsedOpenAiRequest oa, ob;
+        expect(weft::parse_openai_request(openai_a, true, udf::core::ChatTemplateKind::ChatML, oa) &&
+                   weft::parse_openai_request(openai_b, true, udf::core::ChatTemplateKind::ChatML, ob) &&
+                   oa.prompt_text == ob.prompt_text,
+               "canonical: openai tool schema key order is deterministic");
+
+        const char* responses_a =
+            R"({"input":"hi","tools":[{"type":"function","name":"read_file","description":"r","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]})";
+        const char* responses_b =
+            R"({"input":"hi","tools":[{"type":"function","name":"read_file","description":"r","parameters":{"required":["path"],"properties":{"path":{"type":"string"}},"type":"object"}}]})";
+        weft::ParsedOpenAiRequest ra, rb;
+        expect(weft::parse_responses_request(responses_a, udf::core::ChatTemplateKind::ChatML, ra, false) &&
+                   weft::parse_responses_request(responses_b, udf::core::ChatTemplateKind::ChatML, rb, false) &&
+                   ra.prompt_text == rb.prompt_text,
+               "canonical: responses tool schema key order is deterministic");
+
+        const char* anth_a =
+            R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"read_file","description":"r","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]})";
+        const char* anth_b =
+            R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"read_file","description":"r","input_schema":{"required":["path"],"properties":{"path":{"type":"string"}},"type":"object"}}]})";
+        weft::ParsedOpenAiRequest aa, ab;
+        expect(weft::parse_anthropic_request(anth_a, udf::core::ChatTemplateKind::ChatML, aa) &&
+                   weft::parse_anthropic_request(anth_b, udf::core::ChatTemplateKind::ChatML, ab) &&
+                   aa.prompt_text == ab.prompt_text,
+               "canonical: anthropic tool schema key order is deterministic");
+    }
+
     server->stop();
     running.store(false);
     loop.join();

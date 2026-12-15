@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "udf/core/model_config.hpp"
@@ -11,6 +12,28 @@ namespace udf::core {
 
 /// Fixed token count per paged KV physical block (16 tokens = 16-64 KiB on typical GQA).
 inline constexpr std::uint32_t kKvBlockTokens = 16;
+inline constexpr std::size_t kKvQ8ScaleAlignBytes = 256;
+
+/// KV cache storage precision. Q8_0 stores symmetric int8 vectors with one FP16
+/// scale per (kv_head, token) in a 256-byte-aligned block layout.
+enum class KvCacheQuant : std::uint8_t {
+    Fp16 = 0,
+    Q8_0 = 1,
+};
+
+[[nodiscard]] const char* kv_cache_quant_name(KvCacheQuant quant) noexcept;
+[[nodiscard]] Result<KvCacheQuant> parse_kv_cache_quant_string(const std::string& raw);
+
+/// Scale region bytes at the start of one K/V half-block for Q8_0 (padded to 256 B).
+[[nodiscard]] std::size_t kv_q8_scale_region_bytes(std::uint32_t block_size,
+                                                   std::uint32_t num_kv_heads) noexcept;
+
+/// Exact byte size of one K half or one V half for one Block=16 KV block.
+[[nodiscard]] std::size_t kv_block_half_bytes(std::uint32_t block_size,
+                                              std::uint32_t num_kv_heads,
+                                              std::uint32_t head_dim,
+                                              std::size_t elem_bytes,
+                                              KvCacheQuant quant) noexcept;
 
 /// Memory layout specification for a paged KV cache across all transformer layers.
 struct PagedKvPoolPlan {
@@ -22,16 +45,19 @@ struct PagedKvPoolPlan {
     std::uint32_t max_seqs = 0;
     std::uint32_t max_blocks_per_seq = 0;
     std::size_t elem_bytes = sizeof(float);
+    KvCacheQuant kv_quant = KvCacheQuant::Fp16;
 
     std::size_t k_or_v_block_bytes = 0;
     std::size_t k_or_v_layer_bytes = 0;
     std::size_t total_kv_bytes = 0;
 
-    [[nodiscard]] static Result<PagedKvPoolPlan> build(const ModelConfig& cfg,
-                                                       std::uint32_t max_seq_len,
-                                                       std::uint32_t max_seqs,
-                                                       std::uint32_t extra_blocks = 0,
-                                                       std::size_t elem_bytes = sizeof(float));
+    [[nodiscard]] static Result<PagedKvPoolPlan> build(
+        const ModelConfig& cfg,
+        std::uint32_t max_seq_len,
+        std::uint32_t max_seqs,
+        std::uint32_t extra_blocks = 0,
+        std::size_t elem_bytes = sizeof(float),
+        KvCacheQuant kv_quant = KvCacheQuant::Fp16);
 };
 
 /// Zero-allocation runtime paged KV block table manager (pre-allocated at init).

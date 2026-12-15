@@ -68,6 +68,7 @@ public:
     [[nodiscard]] InboundPayloadSlot& payload(std::size_t slot);
     [[nodiscard]] bool push_enqueue(std::uint64_t rid, std::uint32_t slot);
     void push_abort(std::uint64_t rid);
+    void push_tool_hint(std::uint64_t rid, std::uint32_t hint);
     void wake_engine();
     [[nodiscard]] bool pop_event(ServeOutboundEv& ev);
 

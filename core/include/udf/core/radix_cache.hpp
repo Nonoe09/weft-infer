@@ -54,8 +54,23 @@ public:
     void detach_sequence(std::int32_t tail_node) noexcept;
 
     /// Evicts the least-recently-used inactive leaf block (`active_seq_refcount==0 && child_count==0`).
+    /// Protected nodes (from a fast-tool retention hint) are skipped while an unprotected leaf exists.
     /// Returns true and writes `out_freed_phys_block` if an evictable leaf existed.
-    bool evict_lru_one(std::int32_t& out_freed_phys_block) noexcept;
+    bool evict_lru_one(std::int32_t& out_freed_phys_block, std::uint64_t now_step = 0) noexcept;
+
+    /// Identity of a node (0 when untouched) used to validate deferred retention hints.
+    [[nodiscard]] std::uint64_t node_serial(std::int32_t node_idx) const noexcept;
+    [[nodiscard]] bool node_alive(std::int32_t node_idx, std::uint64_t serial) const noexcept;
+
+    /// Fast-tool hint: protects up to `max_blocks` nodes at the tail from LRU eviction
+    /// until `until_step` (monotonic scheduler step). Shared ancestors are unchanged.
+    void protect_sequence_tail(std::int32_t tail_node,
+                               std::uint32_t max_blocks,
+                               std::uint64_t until_step) noexcept;
+
+    /// Slow-tool hint: moves up to `max_blocks` evictable tail nodes to the LRU front so
+    /// they are reclaimed first while shared prefix ancestors stay resident.
+    void demote_sequence_tail(std::int32_t tail_node, std::uint32_t max_blocks) noexcept;
 
     [[nodiscard]] std::uint32_t free_node_count() const noexcept { return free_top_; }
     [[nodiscard]] RadixCacheStats stats() const noexcept { return stats_; }
@@ -71,6 +86,8 @@ private:
         std::int32_t lru_prev = -1;
         std::int32_t lru_next = -1;
         std::int32_t hash_next = -1;
+        std::uint64_t serial = 0;
+        std::uint64_t protect_until_step = 0;
         bool in_use = false;
         bool in_lru = false;
     };
@@ -84,9 +101,11 @@ private:
     void hash_remove(std::int32_t node_idx) noexcept;
     void lru_push_back(std::int32_t node_idx) noexcept;
     void lru_remove(std::int32_t node_idx) noexcept;
+    void lru_move_to_front(std::int32_t node_idx) noexcept;
 
     std::uint32_t max_nodes_ = 0;
     std::uint32_t hash_mask_ = 0;
+    std::uint64_t next_serial_ = 1;
     std::vector<Node> nodes_;         // [0] is permanent Root; [1..max_nodes_] are cached blocks
     std::vector<std::int32_t> free_stack_;
     std::uint32_t free_top_ = 0;

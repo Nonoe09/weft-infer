@@ -18,10 +18,32 @@ struct SchedulerConfig {
     std::uint32_t max_seq_len = 2048;
     std::uint32_t prefill_chunk_size = 512;
     std::uint32_t decode_steps_per_prefill_chunk = 4;
+    /// Token cap for a Prefill slice interleaved with active Decode. Keeps max ITL stall
+    /// bounded under an incoming 4K-16K cold prompt while pure prefill keeps the full chunk.
+    std::uint32_t interleave_prefill_tokens = 64;
     bool align_decode_buckets = true;
     bool enable_radix_cache = true;
+    /// Strata-style Delay Hit: hold a same-prefix waiter briefly while an active PrefillChunk
+    /// predecessor computes the shared prefix, then reuse its promoted blocks.
+    bool enable_delay_hit = true;
+    std::uint32_t delay_hit_min_tokens = 64;
+    std::uint32_t delay_hit_timeout_steps = 256;
+    /// Agent-native thinking-aware KV: exclude generated thinking blocks from Radix and
+    /// optionally shadow-prefill the compact visible suffix in the idle window.
+    bool enable_thinking_kv = false;
+    std::int32_t think_open_token_id = -1;
+    std::int32_t think_close_token_id = -1;
+    bool enable_shadow_prefill = false;
+    std::uint32_t shadow_max_visible_tokens = 512;
+    std::uint32_t shadow_reserve_blocks = 32;
     std::int32_t eos_token_id = -1;
     std::int32_t im_end_token_id = -1;
+};
+
+/// Tool-wait-aware KV parking hint classification.
+enum class ToolRetentionHint : std::uint8_t {
+    ProtectFast = 0,
+    DemoteSlow = 1,
 };
 
 /// Request classes for admission ordering (RFC-007 section 4). Lower value wins.
@@ -94,6 +116,14 @@ struct SchedulerStats {
     std::uint32_t waiting_interactive = 0;
     std::uint32_t waiting_agent = 0;
     std::uint32_t waiting_background = 0;
+    std::uint64_t delay_hit_waits = 0;
+    std::uint64_t delay_hit_attaches = 0;
+    std::uint64_t delay_hit_timeouts = 0;
+    std::uint64_t delay_hit_reused_tokens = 0;
+    std::uint64_t shadow_prefills_started = 0;
+    std::uint64_t shadow_prefills_completed = 0;
+    std::uint64_t shadow_prefills_aborted = 0;
+    std::uint64_t thinking_blocks_withheld = 0;
     double mean_accepted = 0.0;
     double acceptance = 0.0;
     RadixCacheStats radix;
@@ -114,6 +144,9 @@ public:
 
     /// Requests graceful cancellation of an in-flight or waiting request (frees KV/Radix on step).
     bool abort_request(std::uint64_t request_id);
+
+    /// Applies a tool-wait-aware retention hint to a recently finished request's Radix tail.
+    void apply_tool_retention_hint(std::uint64_t request_id, ToolRetentionHint hint) noexcept;
 
     /// Executes one scheduler tick: admits waiting requests (with Radix prefix matching),
     /// runs either one pure Decode batch or one pure Prefill chunk, promotes full 16-token blocks,
@@ -142,10 +175,23 @@ private:
         std::uint32_t promoted_blocks = 0;
         std::int32_t radix_tail_node = 0;
         std::int32_t pending_token = -1;
+        RequestPriority priority = RequestPriority::Agent;
+        std::uint64_t submit_tick = 0;
+        std::uint32_t prefill_age_ticks = 0;
+        bool is_shadow = false;
+        bool track_thinking = false;
+        std::uint8_t think_state = 0; // 0=pre/none, 1=inside think, 2=after close
+        bool think_started = false;
+        bool think_closed = false;
+        std::uint32_t think_start_pos = 0;
+        std::uint32_t promotion_block_cap = 0xFFFFFFFFU;
+        std::uint32_t withheld_counted = 0;
+        std::int32_t last_stop_token = -1;
         SamplingParams sampling;
         std::vector<std::int32_t> stop_tokens;
         std::vector<std::int32_t> all_tokens;
         std::vector<std::int32_t> radix_tokens;
+        std::vector<std::int32_t> visible_tokens;
         std::vector<float> vision_features;
         std::uint32_t vision_feature_dim = 0;
         std::vector<std::int32_t> vision_token_positions;
@@ -158,9 +204,12 @@ private:
     struct WaitingEntry {
         bool occupied = false;
         bool aborted = false;
+        bool delayed_once = false;
         std::uint64_t request_id = 0;
         RequestPriority priority = RequestPriority::Agent;
         std::uint64_t enqueue_tick = 0;
+        std::uint64_t submit_tick = 0;
+        std::uint32_t delay_wait_steps = 0;
         std::uint32_t max_new_tokens = 128;
         SamplingParams sampling;
         std::vector<std::int32_t> prompt_tokens;
@@ -175,9 +224,30 @@ private:
         std::int32_t mrope_delta = 0;
     };
 
+    struct ShadowJob {
+        bool pending = false;
+        std::uint64_t origin_request_id = 0;
+        std::vector<std::int32_t> tokens;
+    };
+
+    struct FinishedRadixRecord {
+        bool valid = false;
+        std::uint64_t request_id = 0;
+        std::int32_t tail_node = 0;
+        std::uint64_t tail_serial = 0;
+        std::uint32_t chain_blocks = 0;
+    };
+
     bool is_stop_token(const SeqSlotState& slot, std::int32_t tok) const noexcept;
+    void reset_slot(SeqSlotState& sl) noexcept;
     bool ensure_kv_headroom(std::uint32_t needed_blocks) noexcept;
     void promote_completed_blocks(std::uint32_t seq_slot) noexcept;
+    void record_generated_token(std::uint32_t seq_slot, std::int32_t tok) noexcept;
+    void queue_shadow_from_slot(std::uint32_t seq_slot) noexcept;
+    bool try_start_shadow_slot() noexcept;
+    void cancel_shadow_for_real_traffic() noexcept;
+    bool waiting_should_delay(const WaitingEntry& w) const noexcept;
+    std::int32_t pick_prefill_slot() const noexcept;
     void release_slot_and_emit(std::uint32_t seq_slot,
                                StepEventKind kind,
                                bool stopped_by_eos,
@@ -199,6 +269,7 @@ private:
                             std::uint32_t max_events,
                             std::uint32_t& out_count);
     Status run_prefill_chunk(std::uint32_t seq_slot,
+                             std::uint32_t max_chunk_tokens,
                              StepEvent* out_events,
                              std::uint32_t max_events,
                              std::uint32_t& out_count);
@@ -216,12 +287,22 @@ private:
     std::int32_t dedicated_pad_slot_ = -1;
     std::uint32_t consecutive_decode_steps_ = 0;
     std::uint32_t rr_prefill_cursor_ = 0;
+    bool shadow_job_ever = false;
 
     std::vector<SeqSlotState> slots_;
     // Occupancy-flagged pool (not a ring): priority admission needs random access.
     std::vector<WaitingEntry> waiting_pool_;
     std::uint32_t wait_count_ = 0;
     std::uint64_t enqueue_counter_ = 0;
+    std::vector<ShadowJob> shadow_pool_;
+    std::uint32_t next_shadow_index_ = 0;
+    std::vector<FinishedRadixRecord> finished_radix_;
+    std::uint32_t next_finished_radix_ = 0;
+    std::uint64_t delay_hit_waits_ = 0, delay_hit_attaches_ = 0, delay_hit_timeouts_ = 0;
+    std::uint64_t delay_hit_reused_tokens_ = 0;
+    std::uint64_t shadow_prefills_started_ = 0, shadow_prefills_completed_ = 0;
+    std::uint64_t shadow_prefills_aborted_ = 0;
+    std::uint64_t thinking_blocks_withheld_ = 0;
 
     // Pre-allocated scratch arrays for 0-malloc step_once().
     std::vector<std::int32_t> matched_phys_tmp_;

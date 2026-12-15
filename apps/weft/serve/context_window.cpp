@@ -41,10 +41,17 @@ std::uint32_t clamp_to_model(std::uint64_t tokens, std::uint32_t model_max) noex
 
 }  // namespace
 
-std::uint64_t kv_bytes_per_token(const udf::core::ModelConfig& cfg) noexcept {
+std::uint64_t kv_bytes_per_token(const udf::core::ModelConfig& cfg,
+                                 udf::core::KvCacheQuant kv_quant) noexcept {
     const std::uint64_t layers = std::max<std::uint32_t>(1U, cfg.num_hidden_layers);
     const std::uint64_t kv_heads = std::max<std::uint32_t>(1U, cfg.num_key_value_heads);
     const std::uint64_t head_dim = std::max<std::uint32_t>(1U, cfg.head_dim);
+    if (kv_quant == udf::core::KvCacheQuant::Q8_0) {
+        const std::uint64_t half_block = udf::core::kv_block_half_bytes(
+            udf::core::kKvBlockTokens, static_cast<std::uint32_t>(kv_heads),
+            static_cast<std::uint32_t>(head_dim), sizeof(std::uint16_t), kv_quant);
+        return 2ULL * layers * half_block / udf::core::kKvBlockTokens;
+    }
     // K and V, FP16.
     return 2ULL * layers * kv_heads * head_dim * sizeof(std::uint16_t);
 }
@@ -55,11 +62,12 @@ ContextWindowPlan plan_context_window(const udf::core::ModelConfig& cfg,
                                       std::uint64_t weight_bytes,
                                       bool tiered,
                                       std::uint64_t ram_kv_budget_bytes,
-                                      std::uint32_t max_seqs) {
+                                      std::uint32_t max_seqs,
+                                      udf::core::KvCacheQuant kv_quant) {
     ContextWindowPlan plan;
     plan.model_max_context = std::clamp<std::uint32_t>(cfg.max_position_embeddings, 512U,
                                                        1U << 20);
-    const std::uint64_t per_token = kv_bytes_per_token(cfg);
+    const std::uint64_t per_token = kv_bytes_per_token(cfg, kv_quant);
     const std::uint64_t seqs = std::max<std::uint32_t>(1U, max_seqs);
     std::uint64_t usable_budget = device_budget_bytes;
     if (tiered) {
@@ -247,7 +255,8 @@ GgufOffloadPlan plan_gguf_offload(
     std::uint32_t requested_max_seq_len, std::uint64_t device_budget_bytes,
     std::uint64_t host_ram_total_bytes, std::uint64_t host_ram_available_bytes,
     bool kv_tiered, std::uint64_t ram_kv_budget_bytes, std::uint32_t max_seqs,
-    std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers) {
+    std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers,
+    udf::core::KvCacheQuant kv_quant) {
     GgufOffloadPlan plan;
     const std::uint32_t L = cfg.num_hidden_layers;
     plan.total_layers = L;
@@ -289,7 +298,7 @@ GgufOffloadPlan plan_gguf_offload(
         plan.gpu_layers = L;
         ContextWindowPlan ctx = plan_context_window(
             cfg, requested_max_seq_len, device_budget_bytes, layout.total_bytes, kv_tiered,
-            ram_kv_budget_bytes, seqs);
+            ram_kv_budget_bytes, seqs, kv_quant);
         plan.max_seq_len = ctx.max_seq_len;
         plan.auto_selected = ctx.auto_selected;
         plan.gpu_weights_bytes = full_gpu_weights;
@@ -318,7 +327,8 @@ GgufOffloadPlan plan_gguf_offload(
     auto try_build = [&](std::uint32_t gpu, std::uint32_t ctx, GgufOffloadPlan& out) -> bool {
         const std::uint32_t kv_max_seq =
             std::max<std::uint32_t>(ctx, std::max<std::uint32_t>(8U, max_batch_tokens) + 64U);
-        auto kvp = udf::core::PagedKvPoolPlan::build(cfg, kv_max_seq, seqs, 0, sizeof(std::uint16_t));
+        auto kvp = udf::core::PagedKvPoolPlan::build(
+            cfg, kv_max_seq, seqs, 0, sizeof(std::uint16_t), kv_quant);
         if (!kvp.ok()) return false;
         const auto& kv = kvp.value();
         const std::uint64_t kv_block_bytes = 2ULL * kv.k_or_v_block_bytes;

@@ -17,6 +17,12 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
     std::uint32_t max_batch_tokens,
     std::string& err,
     const std::function<void(int)>& progress) {
+    const bool use_cuda = opts.backend == "cuda" ||
+                          (opts.backend == "auto" && udf::backends::is_cuda_device_available());
+    if (opts.kv_quant == udf::core::KvCacheQuant::Q8_0 && !use_cuda) {
+        err = "Q8_0 KV cache requires the CUDA backend";
+        return nullptr;
+    }
     std::unique_ptr<udf::backends::IExecutionSession> session;
     auto init_cpu = [&]() -> bool {
         udf::backends::CpuSessionOptions copts;
@@ -45,6 +51,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         copts.hetero_mode = opts.hetero_mode;
         copts.cpu_threads_override = opts.threads;
         copts.gpu_layers = opts.gpu_layers;
+        copts.kv_quant = opts.kv_quant;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cuda_execution_session(copts);
         if (session) session->set_progress_callback(progress);
@@ -99,6 +106,12 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
     std::uint32_t max_batch_tokens,
     std::string& err,
     const std::function<void(int)>& progress) {
+    const bool use_cuda = opts.backend == "cuda" ||
+                          (opts.backend == "auto" && udf::backends::is_cuda_device_available());
+    if (opts.kv_quant == udf::core::KvCacheQuant::Q8_0 && !use_cuda) {
+        err = "Q8_0 KV cache requires the CUDA backend";
+        return nullptr;
+    }
     std::unique_ptr<udf::backends::IExecutionSession> session;
     auto init_cpu = [&]() -> bool {
         udf::backends::CpuSessionOptions copts;
@@ -123,6 +136,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         copts.hetero_mode = opts.hetero_mode;
         copts.cpu_threads_override = opts.threads;
         copts.gpu_layers = opts.gpu_layers;
+        copts.kv_quant = opts.kv_quant;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cuda_execution_session(copts);
         if (session) session->set_progress_callback(progress);

@@ -970,6 +970,223 @@ __device__ __forceinline__ float mmvq_chunk_contrib(const unsigned char* b,
     return acc;
 }
 
+template <std::uint32_t Type, std::uint32_t Tile>
+__device__ __forceinline__ void mmvq_chunk_multi(const unsigned char* b,
+                                                 std::uint32_t c,
+                                                 const CudaQ8Block* xbase,
+                                                 std::uint32_t x_stride,
+                                                 std::uint32_t valid_rows,
+                                                 float* acc) {
+    if constexpr (Type == 12u) {
+        const float d = gguf_half_at(b);
+        const float dmin = gguf_half_at(b + 2);
+        unsigned char s = 0, m = 0;
+        gguf_q4k_scale_min(static_cast<int>(c), b + 4, s, m);
+        const std::uint32_t group = c >> 1u;
+        const bool high = (c & 1u) != 0u;
+        const unsigned char* qs = b + 16 + group * 32u;
+        const uint4 v0 = *reinterpret_cast<const uint4*>(qs);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(qs + 16);
+        const unsigned int wv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        const float sf = d * static_cast<float>(s);
+        const float mf = dmin * static_cast<float>(m);
+        unsigned int packed[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            packed[j] = high ? ((wv[j] >> 4) & 0x0F0F0F0Fu) : (wv[j] & 0x0F0F0F0Fu);
+        }
+#pragma unroll
+        for (std::uint32_t t = 0; t < Tile; ++t) {
+            if (t >= valid_rows) break;
+            const CudaQ8Block& xb = xbase[t * x_stride];
+            int x1[8], x2[8];
+            load_x_words(xb, x1, x2);
+            int a1 = 0, a2 = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                a1 = __dp4a(static_cast<int>(packed[j]), x1[j], a1);
+                a2 = __dp4a(static_cast<int>(packed[j]), x2[j], a2);
+            }
+            const float sumx = xb.d1 * static_cast<float>(xb.sum1_lo + xb.sum1_hi) +
+                               xb.d2 * static_cast<float>(xb.sum2_lo + xb.sum2_hi);
+            acc[t] += sf * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2)) -
+                      mf * sumx;
+        }
+    } else if constexpr (Type == 13u) {
+        const float d = gguf_half_at(b);
+        const float dmin = gguf_half_at(b + 2);
+        unsigned char s = 0, m = 0;
+        gguf_q4k_scale_min(static_cast<int>(c), b + 4, s, m);
+        const std::uint32_t group = c >> 1u;
+        const bool high = (c & 1u) != 0u;
+        const unsigned char* qs = b + 48 + group * 32u;
+        const unsigned char* qh = b + 16;
+        const uint4 v0 = *reinterpret_cast<const uint4*>(qs);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(qs + 16);
+        const uint4 h0 = *reinterpret_cast<const uint4*>(qh);
+        const uint4 h1 = *reinterpret_cast<const uint4*>(qh + 16);
+        const unsigned int wv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        const unsigned int hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+        const float sf = d * static_cast<float>(s);
+        const float mf = dmin * static_cast<float>(m);
+        int w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned int nib = high ? ((wv[j] >> 4u) & 0x0F0F0F0Fu)
+                                          : (wv[j] & 0x0F0F0F0Fu);
+            const unsigned int hb = (hv[j] >> c) & 0x01010101u;
+            w[j] = static_cast<int>(nib | (hb << 4u));
+        }
+#pragma unroll
+        for (std::uint32_t t = 0; t < Tile; ++t) {
+            if (t >= valid_rows) break;
+            const CudaQ8Block& xb = xbase[t * x_stride];
+            int x1[8], x2[8];
+            load_x_words(xb, x1, x2);
+            int a1 = 0, a2 = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                a1 = __dp4a(w[j], x1[j], a1);
+                a2 = __dp4a(w[j], x2[j], a2);
+            }
+            const float sumx = xb.d1 * static_cast<float>(xb.sum1_lo + xb.sum1_hi) +
+                               xb.d2 * static_cast<float>(xb.sum2_lo + xb.sum2_hi);
+            acc[t] += sf * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2)) -
+                      mf * sumx;
+        }
+    } else if constexpr (Type == 14u) {
+        const float d = gguf_half_at(b + 208);
+        const std::uint32_t n = (c >> 2u) << 7u;
+        const std::uint32_t g = c & 3u;
+        const unsigned char* ql = b + (n >> 1u) + ((g & 1u) ? 32u : 0u);
+        const unsigned char* qh = b + 128u + (n >> 2u);
+        const std::int8_t* sc = reinterpret_cast<const std::int8_t*>(b + 192u);
+        const std::uint32_t sc_base = ((n >> 7u) << 3u) + g * 2u;
+        const std::uint32_t shift = g * 2u;
+        const bool high_nib = g >= 2u;
+        int w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned int qlw = ld_u32_2a(ql + j * 4);
+            const unsigned int qhw = ld_u32_2a(qh + j * 4);
+            const unsigned int nib = high_nib ? ((qlw >> 4u) & 0x0F0F0F0Fu)
+                                              : (qlw & 0x0F0F0F0Fu);
+            const unsigned int hb = (qhw >> shift) & 0x03030303u;
+            w[j] = static_cast<int>(nib | (hb << 4u));
+        }
+        const float s_lo = static_cast<float>(sc[sc_base + 0u]);
+        const float s_hi = static_cast<float>(sc[sc_base + 1u]);
+        const float d_lo = d * s_lo;
+        const float d_hi = d * s_hi;
+#pragma unroll
+        for (std::uint32_t t = 0; t < Tile; ++t) {
+            if (t >= valid_rows) break;
+            const CudaQ8Block& xb = xbase[t * x_stride];
+            int x1[8], x2[8];
+            load_x_words(xb, x1, x2);
+            int d1_lo = 0, d2_lo = 0, d1_hi = 0, d2_hi = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (j < 4) {
+                    d1_lo = __dp4a(w[j], x1[j], d1_lo);
+                    d2_lo = __dp4a(w[j], x2[j], d2_lo);
+                } else {
+                    d1_hi = __dp4a(w[j], x1[j], d1_hi);
+                    d2_hi = __dp4a(w[j], x2[j], d2_hi);
+                }
+            }
+            const float x_lo = xb.d1 * static_cast<float>(xb.sum1_lo) +
+                               xb.d2 * static_cast<float>(xb.sum2_lo);
+            const float x_hi = xb.d1 * static_cast<float>(xb.sum1_hi) +
+                               xb.d2 * static_cast<float>(xb.sum2_hi);
+            acc[t] += d_lo * (xb.d1 * static_cast<float>(d1_lo) +
+                              xb.d2 * static_cast<float>(d2_lo) - 32.0f * x_lo) +
+                      d_hi * (xb.d1 * static_cast<float>(d1_hi) +
+                              xb.d2 * static_cast<float>(d2_hi) - 32.0f * x_hi);
+        }
+    } else if constexpr (Type == 8u) {
+        const float d = gguf_half_at(b);
+        int w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            w[j] = static_cast<int>(ld_u32_2a(b + 2u + j * 4u));
+        }
+#pragma unroll
+        for (std::uint32_t t = 0; t < Tile; ++t) {
+            if (t >= valid_rows) break;
+            const CudaQ8Block& xb = xbase[t * x_stride];
+            int x1[8], x2[8];
+            load_x_words(xb, x1, x2);
+            int a1 = 0, a2 = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                a1 = __dp4a(w[j], x1[j], a1);
+                a2 = __dp4a(w[j], x2[j], a2);
+            }
+            acc[t] += d * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2));
+        }
+    } else if constexpr (Type == 2u) {
+        const float d = gguf_half_at(b);
+        int w_lo[4], w_hi[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned int w = ld_u32_2a(b + 2u + j * 4u);
+            w_lo[j] = static_cast<int>(w & 0x0F0F0F0Fu);
+            w_hi[j] = static_cast<int>((w >> 4u) & 0x0F0F0F0Fu);
+        }
+#pragma unroll
+        for (std::uint32_t t = 0; t < Tile; ++t) {
+            if (t >= valid_rows) break;
+            const CudaQ8Block& xb = xbase[t * x_stride];
+            int x1[8], x2[8];
+            load_x_words(xb, x1, x2);
+            int a1 = 0, a2 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                a1 = __dp4a(w_lo[j], x1[j], a1);
+                a1 = __dp4a(w_hi[j], x1[j + 4], a1);
+                a2 = __dp4a(w_lo[j], x2[j], a2);
+                a2 = __dp4a(w_hi[j], x2[j + 4], a2);
+            }
+            const float sumx = xb.d1 * static_cast<float>(xb.sum1_lo + xb.sum1_hi) +
+                               xb.d2 * static_cast<float>(xb.sum2_lo + xb.sum2_hi);
+            acc[t] += d * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2) -
+                          8.0f * sumx);
+        }
+    } else if constexpr (Type == 6u) {
+        const float d = gguf_half_at(b);
+        const unsigned int qhb = ld_u32_2a(b + 2u);
+        int w_lo[4], w_hi[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned int w = ld_u32_2a(b + 6u + j * 4u);
+            w_lo[j] = static_cast<int>((w & 0x0F0F0F0Fu) |
+                                       spread_high_bit5(qhb >> (4u * j)));
+            w_hi[j] = static_cast<int>(((w >> 4u) & 0x0F0F0F0Fu) |
+                                       spread_high_bit5(qhb >> (16u + 4u * j)));
+        }
+#pragma unroll
+        for (std::uint32_t t = 0; t < Tile; ++t) {
+            if (t >= valid_rows) break;
+            const CudaQ8Block& xb = xbase[t * x_stride];
+            int x1[8], x2[8];
+            load_x_words(xb, x1, x2);
+            int a1 = 0, a2 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                a1 = __dp4a(w_lo[j], x1[j], a1);
+                a1 = __dp4a(w_hi[j], x1[j + 4], a1);
+                a2 = __dp4a(w_lo[j], x2[j], a2);
+                a2 = __dp4a(w_hi[j], x2[j + 4], a2);
+            }
+            const float sumx = xb.d1 * static_cast<float>(xb.sum1_lo + xb.sum1_hi) +
+                               xb.d2 * static_cast<float>(xb.sum2_lo + xb.sum2_hi);
+            acc[t] += d * (xb.d1 * static_cast<float>(a1) + xb.d2 * static_cast<float>(a2) -
+                          16.0f * sumx);
+        }
+    }
+}
+
 __device__ __forceinline__ float reduce_row8(float v) {
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 4, 8);
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 2, 8);
@@ -1066,6 +1283,92 @@ __global__ void lm_head_gguf_mmvq_kernel(const unsigned char* __restrict__ w,
         const float sum = reduce_row8(acc[t]);
         if (chunk == 0u) {
             logits[static_cast<std::size_t>(row_x) * p.vocab_size + row] = sum;
+        }
+    }
+}
+
+template <std::uint32_t Type, std::uint32_t Tile>
+__global__ void linear_gguf_mmvq_multi_kernel(const unsigned char* __restrict__ w,
+                                              const float* __restrict__ bias,
+                                              const CudaQ8Block* __restrict__ xq,
+                                              __half* __restrict__ y,
+                                              CudaGgufLinearParams p) {
+    constexpr std::uint32_t kWarpsPerBlock = 4u;
+    const std::uint32_t warp = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t row_in_warp = lane >> 3u;
+    const std::uint32_t chunk = lane & 7u;
+    const std::uint32_t row = (blockIdx.x * kWarpsPerBlock + warp) * 4u + row_in_warp;
+    if (row >= p.out_features) return;
+    const std::uint32_t chunks_per_row = p.in_features >> 5u;
+    constexpr std::uint32_t chunks_per_block =
+        (Type == 12u || Type == 13u || Type == 14u) ? 8u : 1u;
+    const std::uint32_t b0 = blockIdx.y * Tile;
+    if (b0 >= p.batch_rows) return;
+    const std::uint32_t valid_rows =
+        min(Tile, p.batch_rows - b0);
+    const unsigned char* row_ptr =
+        w + static_cast<std::uint64_t>(row) * p.row_stride_bytes;
+    const CudaQ8Block* xq_b0 = xq + static_cast<std::size_t>(b0) * chunks_per_row;
+    float acc[Tile];
+#pragma unroll
+    for (std::uint32_t t = 0; t < Tile; ++t) acc[t] = 0.0f;
+    for (std::uint32_t idx = chunk; idx < chunks_per_row; idx += 8u) {
+        const std::uint32_t blk = idx / chunks_per_block;
+        const std::uint32_t chunk_in_blk = idx % chunks_per_block;
+        const unsigned char* b = row_ptr + static_cast<std::uint64_t>(blk) * p.block_bytes;
+        mmvq_chunk_multi<Type, Tile>(b, chunk_in_blk, xq_b0 + idx, chunks_per_row,
+                                     valid_rows, acc);
+    }
+    const float bv = p.has_bias ? bias[row] : 0.0f;
+#pragma unroll
+    for (std::uint32_t t = 0; t < Tile; ++t) {
+        if (t >= valid_rows) break;
+        const float sum = reduce_row8(acc[t]);
+        if (chunk == 0u) {
+            y[static_cast<std::size_t>(b0 + t) * p.out_features + row] =
+                __float2half(sum + bv);
+        }
+    }
+}
+
+template <std::uint32_t Type, std::uint32_t Tile>
+__global__ void lm_head_gguf_mmvq_multi_kernel(const unsigned char* __restrict__ w,
+                                               const CudaQ8Block* __restrict__ xq,
+                                               float* __restrict__ logits,
+                                               CudaGgufLmHeadParams p) {
+    constexpr std::uint32_t kWarpsPerBlock = 4u;
+    const std::uint32_t warp = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t row_in_warp = lane >> 3u;
+    const std::uint32_t chunk = lane & 7u;
+    const std::uint32_t row = (blockIdx.x * kWarpsPerBlock + warp) * 4u + row_in_warp;
+    if (row >= p.vocab_size) return;
+    const std::uint32_t chunks_per_row = p.hidden_size >> 5u;
+    constexpr std::uint32_t chunks_per_block =
+        (Type == 12u || Type == 13u || Type == 14u) ? 8u : 1u;
+    const std::uint32_t b0 = blockIdx.y * Tile;
+    if (b0 >= p.num_seqs) return;
+    const std::uint32_t valid_rows = min(Tile, p.num_seqs - b0);
+    const unsigned char* row_ptr =
+        w + static_cast<std::uint64_t>(row) * p.row_stride_bytes;
+    const CudaQ8Block* xq_b0 = xq + static_cast<std::size_t>(b0) * chunks_per_row;
+    float acc[Tile];
+#pragma unroll
+    for (std::uint32_t t = 0; t < Tile; ++t) acc[t] = 0.0f;
+    for (std::uint32_t idx = chunk; idx < chunks_per_row; idx += 8u) {
+        const std::uint32_t blk = idx / chunks_per_block;
+        const std::uint32_t chunk_in_blk = idx % chunks_per_block;
+        const unsigned char* b = row_ptr + static_cast<std::uint64_t>(blk) * p.block_bytes;
+        mmvq_chunk_multi<Type, Tile>(b, chunk_in_blk, xq_b0 + idx, chunks_per_row,
+                                     valid_rows, acc);
+    }
+#pragma unroll
+    for (std::uint32_t t = 0; t < Tile; ++t) {
+        if (t >= valid_rows) break;
+        const float sum = reduce_row8(acc[t]);
+        if (chunk == 0u) {
+            logits[static_cast<std::size_t>(b0 + t) * p.vocab_size + row] = sum;
         }
     }
 }
@@ -1187,15 +1490,24 @@ void launch_linear_gguf_q8(const void* w, const float* bias, const CudaQ8Block* 
     const std::uint32_t warps_per_block = 4u;
     const std::uint32_t rows_per_block = warps_per_block * 4u;
     const std::uint32_t gx = (p.out_features + rows_per_block - 1u) / rows_per_block;
+    auto run_multi = [&](auto tag_type, auto tag_tile) {
+        constexpr std::uint32_t Type = decltype(tag_type)::value;
+        constexpr std::uint32_t Tile = decltype(tag_tile)::value;
+        const std::uint32_t gy = (p.batch_rows + Tile - 1u) / Tile;
+        linear_gguf_mmvq_multi_kernel<Type, Tile><<<dim3(gx, gy, 1u), 128u, 0, stream>>>(
+            wb, bias, xq, yb, p);
+    };
     auto run_type = [&](auto tag_type) {
         constexpr std::uint32_t Type = decltype(tag_type)::value;
         if (p.batch_rows == 1u) {
             linear_gguf_mmvq_kernel<Type, 1u><<<dim3(gx, 1u, 1u), 128u, 0, stream>>>(
                 wb, bias, xq, yb, p);
+        } else if (p.batch_rows <= 4u) {
+            run_multi(tag_type, std::integral_constant<std::uint32_t, 4u>{});
+        } else if (p.batch_rows <= 8u) {
+            run_multi(tag_type, std::integral_constant<std::uint32_t, 8u>{});
         } else {
-            const std::uint32_t gy = (p.batch_rows + 3u) / 4u;
-            linear_gguf_mmvq_kernel<Type, 4u><<<dim3(gx, gy, 1u), 128u, 0, stream>>>(
-                wb, bias, xq, yb, p);
+            run_multi(tag_type, std::integral_constant<std::uint32_t, 16u>{});
         }
     };
     switch (p.type) {
@@ -1216,15 +1528,24 @@ void launch_lm_head_gguf_q8(const void* w, const CudaQ8Block* xq, float* logits,
     const std::uint32_t warps_per_block = 4u;
     const std::uint32_t rows_per_block = warps_per_block * 4u;
     const std::uint32_t gx = (p.vocab_size + rows_per_block - 1u) / rows_per_block;
+    auto run_multi = [&](auto tag_type, auto tag_tile) {
+        constexpr std::uint32_t Type = decltype(tag_type)::value;
+        constexpr std::uint32_t Tile = decltype(tag_tile)::value;
+        const std::uint32_t gy = (p.num_seqs + Tile - 1u) / Tile;
+        lm_head_gguf_mmvq_multi_kernel<Type, Tile><<<dim3(gx, gy, 1u), 128u, 0, stream>>>(
+            wb, xq, logits, p);
+    };
     auto run_type = [&](auto tag_type) {
         constexpr std::uint32_t Type = decltype(tag_type)::value;
         if (p.num_seqs == 1u) {
             lm_head_gguf_mmvq_kernel<Type, 1u><<<dim3(gx, 1u, 1u), 128u, 0, stream>>>(
                 wb, xq, logits, p);
+        } else if (p.num_seqs <= 4u) {
+            run_multi(tag_type, std::integral_constant<std::uint32_t, 4u>{});
+        } else if (p.num_seqs <= 8u) {
+            run_multi(tag_type, std::integral_constant<std::uint32_t, 8u>{});
         } else {
-            const std::uint32_t gy = (p.num_seqs + 3u) / 4u;
-            lm_head_gguf_mmvq_kernel<Type, 4u><<<dim3(gx, gy, 1u), 128u, 0, stream>>>(
-                wb, xq, logits, p);
+            run_multi(tag_type, std::integral_constant<std::uint32_t, 16u>{});
         }
     };
     switch (p.type) {
@@ -1237,5 +1558,6 @@ void launch_lm_head_gguf_q8(const void* w, const CudaQ8Block* xq, float* logits,
         default: break;
     }
 }
+
 
 }  // namespace udf::backends::cuda_kernels

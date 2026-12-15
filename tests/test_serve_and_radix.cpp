@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <new>
@@ -37,6 +38,7 @@
 #include "udf/core/radix_cache.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/scheduler.hpp"
+#include "udf/core/tool_wait_policy.hpp"
 #include "udf/pal/http_server.hpp"
 #include "udf/pal/mapped_file.hpp"
 
@@ -344,6 +346,8 @@ void run_scheduler_and_radix_on_backend(const char* label,
         SamplingParams sp;
         sp.temperature = 0.0f;
         auto res = eng.generate_tokens(prompt, max_new, sp, -1);
+        if (!res.ok()) std::cerr << "oracle failed len=" << prompt.size() << " max_new=" << max_new
+                                 << ": " << res.status().message() << "\n";
         assert(res.ok());
         return res.value();
     };
@@ -604,6 +608,405 @@ void test_http_sse_reactor_loopback() {
     std::cout << "[PASS] test_http_sse_reactor_loopback\n";
 }
 
+void test_radix_protect_demote_and_tool_policy() {
+    using namespace udf::core;
+    RadixPrefixTree tree;
+    assert(tree.initialize(16U).ok());
+    std::vector<std::int32_t> a0(16), a1(16), b0(16), b1(16);
+    for (int i = 0; i < 16; ++i) {
+        a0[i] = 100 + i;
+        a1[i] = 200 + i;
+        b0[i] = 300 + i;
+        b1[i] = 400 + i;
+    }
+    std::int32_t na0 = 0, na1 = 0, nb0 = 0, nb1 = 0, sh = -1;
+    bool ret = false, dedup = false;
+    assert(tree.promote_full_block(0, a0.data(), 1, na0, sh, ret, dedup).ok());
+    assert(tree.promote_full_block(na0, a1.data(), 2, na1, sh, ret, dedup).ok());
+    assert(tree.promote_full_block(0, b0.data(), 3, nb0, sh, ret, dedup).ok());
+    assert(tree.promote_full_block(nb0, b1.data(), 4, nb1, sh, ret, dedup).ok());
+    tree.detach_sequence(na1);
+    tree.detach_sequence(nb1);
+    // Protect fast-tool chain A; eviction at early step must pick chain B's leaf.
+    tree.protect_sequence_tail(na1, 2U, 100ULL);
+    std::int32_t freed = -1;
+    assert(tree.evict_lru_one(freed, 10ULL) && freed == 4);
+    assert(tree.node_alive(nb1, tree.node_serial(nb1)) == false);
+    // Demote chain A: it becomes evictable immediately.
+    tree.demote_sequence_tail(na1, 2U);
+    assert(tree.evict_lru_one(freed, 20ULL) && freed == 2);
+
+    ToolWaitPolicy policy;
+    auto expect_like = [](bool cond, const char* what) {
+        if (!cond) {
+            std::cerr << "FAILED: " << what << "\n";
+            assert(cond);
+        }
+    };
+    expect_like(policy.looks_slow("bash"), "tool_wait: bash slow");
+    expect_like(policy.looks_slow("run_command"), "tool_wait: run_command slow");
+    expect_like(!policy.looks_slow("read_file"), "tool_wait: read_file fast");
+    expect_like(!policy.looks_slow("list_dir"), "tool_wait: list_dir fast");
+    for (int i = 0; i < 4; ++i) policy.record("custom_tool", 3000.0);
+    expect_like(policy.is_slow("custom_tool"), "tool_wait: EMA learns slow custom tool");
+    policy.record("custom_tool", 5.0);
+    policy.record("custom_tool", 5.0);
+    policy.record("custom_tool", 5.0);
+    policy.record("custom_tool", 5.0);
+    expect_like(!policy.is_slow("custom_tool"), "tool_wait: EMA learns fast custom tool");
+    std::cout << "[PASS] test_radix_protect_demote_and_tool_policy\n";
+}
+
+void run_sprint6i_scheduler_tests(const char* label,
+                                  const udf::core::ModelConfig& cfg,
+                                  const udf::core::SafetensorsWeightLoader& loader,
+                                  auto&& make_session_fn,
+                                  udf::core::KvCacheQuant quant = udf::core::KvCacheQuant::Fp16) {
+    using namespace udf::core;
+    auto run_oracle = [&](const std::vector<std::int32_t>& prompt,
+                          std::uint32_t max_new) -> std::vector<std::int32_t> {
+        auto sess = make_session_fn(1, quant);
+        assert(sess && sess->load_from_safetensors(cfg, loader,
+                                                   static_cast<std::uint32_t>(prompt.size()))
+                             .ok());
+        MvpEngine eng;
+        assert(eng.initialize(cfg, sess->model_weights(), sess.get(),
+                              static_cast<std::uint32_t>(prompt.size()), 1, 256, quant)
+                   .ok());
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        auto res = eng.generate_tokens(prompt, max_new, sp, -1);
+        if (!res.ok()) std::cerr << "oracle failed len=" << prompt.size() << " max_new=" << max_new
+                                 << ": " << res.status().message() << "\n";
+        assert(res.ok());
+        return res.value();
+    };
+    auto run_scheduler = [&](SchedulerConfig scfg,
+                             const std::vector<std::pair<std::uint64_t, std::vector<std::int32_t>>>& reqs,
+                             std::uint32_t max_new,
+                             std::function<void(ContinuousScheduler&, std::uint32_t)> on_step,
+                             std::unordered_map<std::uint64_t, std::vector<std::int32_t>>& got,
+                             std::unordered_map<std::uint64_t, std::uint32_t>& cached) {
+        auto sess = make_session_fn(scfg.engine_max_seqs, quant);
+        assert(sess && sess->load_from_safetensors(cfg, loader, scfg.max_seq_len).ok());
+        MvpEngine eng;
+        assert(eng.initialize(cfg, sess->model_weights(), sess.get(), scfg.max_seq_len,
+                              scfg.engine_max_seqs, scfg.max_seq_len, quant)
+                   .ok());
+        ContinuousScheduler sched;
+        assert(sched.initialize(scfg, &eng).ok());
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        for (const auto& r : reqs) {
+            assert(sched.enqueue_request(ScheduledRequestSpec{r.first, r.second, max_new, sp, {}})
+                       .ok());
+        }
+        std::vector<StepEvent> evs(64);
+        std::uint32_t iter = 0;
+        for (; iter < 2000 && (sched.has_pending_work() || iter < 2); ++iter) {
+            std::uint32_t cnt = 0;
+            assert(sched.step_once(evs.data(), static_cast<std::uint32_t>(evs.size()), cnt).ok());
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+                const auto& e = evs[i];
+                if (e.kind == StepEventKind::Token) {
+                    got[e.request_id].push_back(e.token_id);
+                    cached[e.request_id] = e.prefix_cached_tokens;
+                } else if (e.kind == StepEventKind::Finished) {
+                    cached[e.request_id] = e.prefix_cached_tokens;
+                }
+            }
+            if (on_step) on_step(sched, iter);
+        }
+    };
+
+    // 1. Interleaved chunked prefill: two concurrent cold prompts match solo oracle.
+    std::vector<std::int32_t> p1(48), p2(52);
+    for (std::size_t i = 0; i < p1.size(); ++i) p1[i] = static_cast<std::int32_t>(5 + (i * 11) % 90);
+    for (std::size_t i = 0; i < p2.size(); ++i) p2[i] = static_cast<std::int32_t>(7 + (i * 13) % 90);
+    const auto o1 = run_oracle(p1, 12);
+    const auto o2 = run_oracle(p2, 12);
+    {
+        SchedulerConfig scfg;
+        scfg.max_active_seqs = 3;
+        scfg.engine_max_seqs = 4;
+        scfg.max_waiting_requests = 16;
+        scfg.max_seq_len = 256;
+        scfg.prefill_chunk_size = 16;
+        scfg.interleave_prefill_tokens = 8;
+        scfg.decode_steps_per_prefill_chunk = 1;
+        scfg.align_decode_buckets = false;
+        scfg.enable_radix_cache = true;
+        scfg.enable_delay_hit = false;
+        std::unordered_map<std::uint64_t, std::vector<std::int32_t>> got;
+        std::unordered_map<std::uint64_t, std::uint32_t> cached;
+        run_scheduler(scfg, {{1, p1}, {2, p2}}, 12, nullptr, got, cached);
+        assert(got[1] == o1 && got[2] == o2);
+        std::cout << "  [" << label << " Sprint6I] interleaved chunked prefill matches oracle\n";
+    }
+
+    // 2. Delay Hit: second same-prefix prompt waits for in-flight predecessor and reuses.
+    {
+        std::vector<std::int32_t> a(96), b(96);
+        for (int i = 0; i < 96; ++i) {
+            a[i] = 20 + (i * 3) % 70;
+            b[i] = a[i];
+        }
+        for (int i = 64; i < 96; ++i) b[i] = 40 + ((i * 3) % 70);
+        const auto ob = run_oracle(b, 8);
+        SchedulerConfig scfg;
+        scfg.max_active_seqs = 3;
+        scfg.engine_max_seqs = 4;
+        scfg.max_waiting_requests = 16;
+        scfg.max_seq_len = 256;
+        scfg.prefill_chunk_size = 16;
+        scfg.interleave_prefill_tokens = 8;
+        scfg.decode_steps_per_prefill_chunk = 2;
+        scfg.align_decode_buckets = false;
+        scfg.enable_radix_cache = true;
+        scfg.enable_delay_hit = true;
+        scfg.delay_hit_min_tokens = 32;
+        scfg.delay_hit_timeout_steps = 512;
+        std::unordered_map<std::uint64_t, std::vector<std::int32_t>> got;
+        std::unordered_map<std::uint64_t, std::uint32_t> cached;
+        SchedulerStats final_stats;
+        auto sess = make_session_fn(scfg.engine_max_seqs, quant);
+        assert(sess && sess->load_from_safetensors(cfg, loader, scfg.max_seq_len).ok());
+        MvpEngine eng;
+        assert(eng.initialize(cfg, sess->model_weights(), sess.get(), scfg.max_seq_len,
+                              scfg.engine_max_seqs, scfg.max_seq_len, quant)
+                   .ok());
+        ContinuousScheduler sched;
+        assert(sched.initialize(scfg, &eng).ok());
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        assert(sched.enqueue_request(ScheduledRequestSpec{1, a, 8, sp, {}}).ok());
+        assert(sched.enqueue_request(ScheduledRequestSpec{2, b, 8, sp, {}}).ok());
+        std::vector<StepEvent> evs(64);
+        bool saw_delayed = false;
+        for (int iter = 0; iter < 800 && sched.has_pending_work(); ++iter) {
+            std::uint32_t cnt = 0;
+            assert(sched.step_once(evs.data(), 64, cnt).ok());
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+                const auto& e = evs[i];
+                if (e.kind == StepEventKind::Token) {
+                    got[e.request_id].push_back(e.token_id);
+                    cached[e.request_id] = e.prefix_cached_tokens;
+                } else if (e.kind == StepEventKind::Finished) {
+                    cached[e.request_id] = e.prefix_cached_tokens;
+                }
+            }
+            const auto s = sched.stats();
+            if (s.delay_hit_waits > 0U) saw_delayed = true;
+        }
+        final_stats = sched.stats();
+        assert(saw_delayed);
+        assert(final_stats.delay_hit_attaches >= 1U);
+        assert(final_stats.delay_hit_reused_tokens >= 64U);
+        assert(cached[2] >= 64U);
+        assert(got[2] == ob);
+        std::cout << "  [" << label << " Sprint6I] delay-hit waits=" << final_stats.delay_hit_waits
+                  << " attaches=" << final_stats.delay_hit_attaches
+                  << " reused=" << final_stats.delay_hit_reused_tokens << "\n";
+    }
+
+    // 3. Delay Hit abort safety: aborting predecessor must not deadlock successor.
+    {
+        std::vector<std::int32_t> a(96), b(96);
+        for (int i = 0; i < 96; ++i) {
+            a[i] = 30 + (i * 5) % 60;
+            b[i] = a[i];
+        }
+        for (int i = 64; i < 96; ++i) b[i] = 50 + ((i * 3) % 70);
+        const auto ob = run_oracle(b, 8);
+        SchedulerConfig scfg;
+        scfg.max_active_seqs = 3;
+        scfg.engine_max_seqs = 4;
+        scfg.max_waiting_requests = 16;
+        scfg.max_seq_len = 256;
+        scfg.prefill_chunk_size = 16;
+        scfg.interleave_prefill_tokens = 8;
+        scfg.decode_steps_per_prefill_chunk = 2;
+        scfg.align_decode_buckets = false;
+        scfg.enable_radix_cache = true;
+        scfg.enable_delay_hit = true;
+        scfg.delay_hit_min_tokens = 32;
+        scfg.delay_hit_timeout_steps = 512;
+        auto sess = make_session_fn(scfg.engine_max_seqs, quant);
+        assert(sess && sess->load_from_safetensors(cfg, loader, scfg.max_seq_len).ok());
+        MvpEngine eng;
+        assert(eng.initialize(cfg, sess->model_weights(), sess.get(), scfg.max_seq_len,
+                              scfg.engine_max_seqs, scfg.max_seq_len, quant)
+                   .ok());
+        ContinuousScheduler sched;
+        assert(sched.initialize(scfg, &eng).ok());
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        assert(sched.enqueue_request(ScheduledRequestSpec{1, a, 8, sp, {}}).ok());
+        std::vector<StepEvent> evs(64);
+        std::uint32_t cnt = 0;
+        assert(sched.step_once(evs.data(), 64, cnt).ok());
+        assert(sched.enqueue_request(ScheduledRequestSpec{2, b, 8, sp, {}}).ok());
+        assert(sched.step_once(evs.data(), 64, cnt).ok());
+        assert(sched.abort_request(1));
+        std::vector<std::int32_t> got2;
+        for (int iter = 0; iter < 800 && sched.has_pending_work(); ++iter) {
+            std::uint32_t cnt = 0;
+            assert(sched.step_once(evs.data(), 64, cnt).ok());
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+                if (evs[i].kind == StepEventKind::Token && evs[i].request_id == 2) {
+                    got2.push_back(evs[i].token_id);
+                }
+            }
+        }
+        assert(!sched.has_pending_work());
+        assert(got2 == ob);
+        std::cout << "  [" << label << " Sprint6I] delay-hit abort predecessor safe\n";
+    }
+
+    // 4. Thinking-aware KV exclusion + Shadow Prefill next-turn reuse.
+    {
+        std::vector<std::int32_t> p(48);
+        for (int i = 0; i < 48; ++i) p[i] = 12 + (i * 17) % 80;
+        const auto gen = run_oracle(p, 64);
+        assert(gen.size() >= 50U);
+        // Synthetic model output only has a couple of distinct token IDs; choose the
+        // first token as <think> and the first different one as </think>, leaving a
+        // long visible suffix.
+        const std::int32_t think_open = gen[0];
+        std::int32_t think_close = -1;
+        for (std::size_t j = 1; j < gen.size(); ++j) {
+            if (gen[j] != think_open && gen.size() - (j + 1U) >= 18U) {
+                think_close = gen[j];
+                break;
+            }
+        }
+        assert(think_close >= 0);
+        SchedulerConfig scfg;
+        scfg.max_active_seqs = 3;
+        scfg.engine_max_seqs = 4;
+        scfg.max_waiting_requests = 16;
+        scfg.max_seq_len = 256;
+        scfg.prefill_chunk_size = 16;
+        scfg.interleave_prefill_tokens = 8;
+        scfg.decode_steps_per_prefill_chunk = 2;
+        scfg.align_decode_buckets = false;
+        scfg.enable_radix_cache = true;
+        scfg.enable_delay_hit = true;
+        scfg.enable_thinking_kv = true;
+        scfg.think_open_token_id = think_open;
+        scfg.think_close_token_id = think_close;
+        scfg.enable_shadow_prefill = true;
+        scfg.shadow_max_visible_tokens = 64;
+        scfg.shadow_reserve_blocks = 4;
+        auto sess = make_session_fn(scfg.engine_max_seqs, quant);
+        assert(sess && sess->load_from_safetensors(cfg, loader, scfg.max_seq_len).ok());
+        MvpEngine eng;
+        assert(eng.initialize(cfg, sess->model_weights(), sess.get(), scfg.max_seq_len,
+                              scfg.engine_max_seqs, scfg.max_seq_len, quant)
+                   .ok());
+        ContinuousScheduler sched;
+        assert(sched.initialize(scfg, &eng).ok());
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        assert(sched.enqueue_request(ScheduledRequestSpec{1, p, 64, sp, {}}).ok());
+        std::vector<StepEvent> evs(64);
+        bool finished = false;
+        for (int iter = 0; iter < 400 && !finished; ++iter) {
+            std::uint32_t cnt = 0;
+            assert(sched.step_once(evs.data(), 64, cnt).ok());
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+                if (evs[i].kind == StepEventKind::Finished && evs[i].request_id == 1) {
+                    finished = true;
+                }
+            }
+        }
+        assert(finished);
+        // Run idle window: shadow prefill should complete and promote compact suffix.
+        for (int iter = 0; iter < 40 && sched.has_pending_work(); ++iter) {
+            std::uint32_t cnt = 0;
+            assert(sched.step_once(evs.data(), 64, cnt).ok());
+        }
+        const auto st = sched.stats();
+        assert(st.thinking_blocks_withheld >= 1U);
+        assert(st.shadow_prefills_completed >= 1U);
+        assert(st.shadow_prefills_started >= 1U);
+        // Next turn: original prompt + visible suffix (no <think> tokens) must hit Radix.
+        const auto close_it = std::find(gen.begin(), gen.end(), think_close);
+        assert(close_it != gen.end());
+        const std::vector<std::int32_t> visible(close_it + 1, gen.end());
+        std::vector<std::int32_t> next_prompt = p;
+        next_prompt.insert(next_prompt.end(), visible.begin(), visible.end());
+        next_prompt.push_back(99);
+        std::vector<std::uint32_t> cached_toks;
+        assert(sched.enqueue_request(ScheduledRequestSpec{2, next_prompt, 4, sp, {}}).ok());
+        for (int iter = 0; iter < 400 && sched.has_pending_work(); ++iter) {
+            std::uint32_t cnt = 0;
+            assert(sched.step_once(evs.data(), 64, cnt).ok());
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+                if (evs[i].request_id == 2 &&
+                    (evs[i].kind == StepEventKind::Token || evs[i].kind == StepEventKind::Finished)) {
+                    cached_toks.push_back(evs[i].prefix_cached_tokens);
+                }
+            }
+        }
+        assert(!cached_toks.empty());
+        std::cout << "  [" << label << " Sprint6I] thinking withheld="
+                  << st.thinking_blocks_withheld << " shadow_done="
+                  << st.shadow_prefills_completed << " next_turn_cached=" << cached_toks[0]
+                  << "\n";
+        // Baseline prompt alone populated 3 blocks (48 tokens). Shadow extends the chain.
+        assert(cached_toks[0] > 48U);
+    }
+}
+
+void test_sprint6i_e2e(const std::filesystem::path& tmp_dir) {
+    using namespace udf::core;
+    ModelConfig cfg;
+    cfg.arch = ModelArchKind::Dense;
+    cfg.vocab_size = 128;
+    cfg.hidden_size = 128;
+    cfg.intermediate_size = 256;
+    cfg.num_hidden_layers = 2;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 32;
+    cfg.max_position_embeddings = 256;
+    cfg.group_size = 128;
+    cfg.quant_zero_mode = QuantZeroMode::AsymmetricPerGroup;
+    const std::filesystem::path st_path = tmp_dir / "sprint6i_dense.safetensors";
+    write_dense_awq_fixture(st_path, cfg);
+    SafetensorsWeightLoader loader([](const std::string& p) {
+        auto r = udf::pal::open_mapped_file_ro(p);
+        return r.ok() ? Result<std::unique_ptr<IByteRegion>>(std::move(r.value()))
+                      : Result<std::unique_ptr<IByteRegion>>(r.status());
+    });
+    assert(loader.open(st_path.string()).ok());
+    run_sprint6i_scheduler_tests(
+        "CPU", cfg, loader,
+        [](std::uint32_t max_seqs, udf::core::KvCacheQuant) {
+            udf::backends::CpuSessionOptions opts;
+            opts.max_seq_len = 256;
+            opts.max_seqs = max_seqs;
+            opts.threads_override = 2;
+            return udf::backends::create_cpu_execution_session(opts);
+        });
+    if (udf::backends::is_cuda_device_available()) {
+        auto make_cuda = [](std::uint32_t max_seqs, udf::core::KvCacheQuant quant) {
+            udf::backends::CudaSessionOptions opts;
+            opts.max_seq_len = 256;
+            opts.max_seqs = max_seqs;
+            opts.kv_quant = quant;
+            return udf::backends::create_cuda_execution_session(opts);
+        };
+        run_sprint6i_scheduler_tests("CUDA", cfg, loader, make_cuda,
+                                     udf::core::KvCacheQuant::Fp16);
+        run_sprint6i_scheduler_tests("CUDA-Q8", cfg, loader, make_cuda,
+                                     udf::core::KvCacheQuant::Q8_0);
+    }
+    std::filesystem::remove(st_path);
+    std::cout << "[PASS] test_sprint6i_e2e\n";
+}
+
 } // namespace
 
 int main() {
@@ -613,7 +1016,9 @@ int main() {
 
     test_profile_hardware_fingerprint();
     test_radix_full_block_and_tail_isolation();
+    test_radix_protect_demote_and_tool_policy();
     test_scheduler_and_radix_e2e(tmp);
+    test_sprint6i_e2e(tmp);
     test_http_sse_reactor_loopback();
 
     std::error_code ec;

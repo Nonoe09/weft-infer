@@ -6,6 +6,7 @@
 
 #include "serve/json_util.hpp"
 #include "serve/tool_choice.hpp"
+#include "udf/core/json_canonical.hpp"
 #include "serve/sse_codec.hpp"
 
 namespace weft {
@@ -409,6 +410,9 @@ bool parse_responses_request(std::string_view body, udf::core::ChatTemplateKind 
         return false;
     }
     out.tools_requested = !out.tools.empty() && !out.tool_choice_none;
+    for (auto& def : out.tools) {
+        def.input_schema = udf::core::canonicalize_tool_schema(def.input_schema);
+    }
     if (out.max_tokens == 0U) out.max_tokens = 512U;
 
     std::vector<udf::core::ChatMessage> rendered;

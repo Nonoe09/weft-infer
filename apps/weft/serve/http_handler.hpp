@@ -32,6 +32,7 @@
 #include "udf/core/model_advisor.hpp"
 #include "udf/core/scheduler.hpp"
 #include "udf/core/tool_call_stream.hpp"
+#include "udf/core/tool_wait_policy.hpp"
 #include "udf/core/reasoning_stream.hpp"
 #include "udf/pal/http_server.hpp"
 
@@ -138,6 +139,7 @@ private:
 
     ModelSupervisor& supervisor_;
     udf::pal::IHttpServer* server_ = nullptr;
+    udf::core::ToolWaitPolicy tool_wait_;
     std::string api_key_;
     std::uint64_t next_req_id_ = 1;
     std::unordered_map<std::uint64_t, ActiveRequest> active_reqs_;

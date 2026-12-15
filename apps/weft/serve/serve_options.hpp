@@ -37,6 +37,9 @@ struct ServeCliOptions {
     std::uint32_t max_seq_len = 0;
     bool max_seq_len_set = false;
     std::uint32_t prefill_chunk = 512;
+    /// KV cache storage precision: "auto" | "fp16" | "q8_0".
+    std::string kv_type = "auto";
+    udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16;
     std::uint32_t threads = 0;
     std::uint64_t vram_budget_bytes = 0;
     /// GGUF dense hybrid offload: -1 = auto (full GPU when it fits), 0..L = explicit GPU layers.

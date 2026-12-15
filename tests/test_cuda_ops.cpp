@@ -19,6 +19,7 @@
 #include "gguf_test_support.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/core/gguf_quant.hpp"
+#include "udf/core/kv_q8.hpp"
 
 namespace {
 
@@ -107,7 +108,7 @@ void test_gguf_mmvq() {
         float* d_bias = dev_alloc<float>(out);
         upload(d_bias, bias);
 
-        for (std::uint32_t batch : {1U, 4U, 17U, 64U, 256U}) {
+        for (std::uint32_t batch : {1U, 2U, 4U, 8U, 16U, 17U, 64U, 256U}) {
             std::vector<std::uint16_t> x(static_cast<std::size_t>(batch) * in);
             for (std::uint32_t b = 0; b < batch; ++b) {
                 for (std::uint32_t j = 0; j < in; ++j) {
@@ -334,6 +335,323 @@ void run_attention_case(std::uint32_t head_dim, std::uint32_t gqa, std::uint32_t
     cudaFree(d_pos);
     cudaFree(d_slots);
     if (d_partial) cudaFree(d_partial);
+}
+
+void run_q8_kv_attention_case(std::uint32_t head_dim, std::uint32_t gqa, std::uint32_t kv_heads,
+                              std::uint32_t block_size, std::uint32_t ctx,
+                              std::uint32_t num_tokens, bool single_seq_batch) {
+    const std::uint32_t q_heads = gqa * kv_heads;
+    const std::uint32_t phys_blocks = (ctx + block_size - 1U) / block_size;
+    const std::uint32_t max_blocks = phys_blocks;
+    const std::uint64_t kv_elems =
+        static_cast<std::uint64_t>(phys_blocks) * kv_heads * block_size * head_dim;
+    std::uint64_t seed = 0x9817A110ULL + head_dim * 37U + ctx * 11U + num_tokens * 5U;
+    std::vector<std::uint16_t> kv_k(kv_elems), kv_v(kv_elems);
+    for (std::uint64_t i = 0; i < kv_elems; ++i) {
+        kv_k[i] = gguf_f32_to_fp16(deterministic_float(seed, 0.2f));
+        kv_v[i] = gguf_f32_to_fp16(deterministic_float(seed, 0.2f));
+    }
+    const udf::core::KvQ8Layout layout =
+        udf::core::KvQ8Layout::build(block_size, kv_heads, head_dim);
+    const std::uint64_t pair_bytes = 2ULL * layout.half_bytes;
+    // Exercise the arena offset path (256-byte offset table) with non-identity mapping.
+    const std::uint32_t arena_extra = 3U;
+    std::vector<std::uint32_t> arena_off256(phys_blocks, 0);
+    for (std::uint32_t phys = 0; phys < phys_blocks; ++phys) {
+        const std::uint32_t lane = (phys * 7U + 1U) % phys_blocks;
+        arena_off256[phys] = static_cast<std::uint32_t>((lane + arena_extra) * pair_bytes >> 8);
+    }
+    std::vector<std::uint8_t> kv_q8(static_cast<std::size_t>(phys_blocks + arena_extra) * pair_bytes, 0);
+    for (std::uint32_t lb = 0; lb < max_blocks; ++lb) {
+        const std::uint32_t phys =
+            static_cast<std::uint32_t>(max_blocks - 1U - lb);
+        std::vector<float> tmp(static_cast<std::size_t>(block_size) * kv_heads * head_dim);
+        for (std::uint32_t kh = 0; kh < kv_heads; ++kh) {
+            for (std::uint32_t off = 0; off < block_size; ++off) {
+                const std::uint64_t base =
+                    ((static_cast<std::uint64_t>(phys) * kv_heads + kh) * block_size + off) *
+                    head_dim;
+                for (std::uint32_t d = 0; d < head_dim; ++d) {
+                    tmp[(static_cast<std::size_t>(kh) * block_size + off) * head_dim + d] =
+                        gguf_fp16_to_f32(kv_k[base + d]);
+                }
+            }
+        }
+        const std::size_t blob_off =
+            static_cast<std::size_t>(arena_off256[phys]) << 8;
+        udf::core::kv_q8_quantize_half_block(
+            tmp.data(), block_size, kv_heads, head_dim,
+            kv_q8.data() + blob_off);
+        for (std::uint32_t kh = 0; kh < kv_heads; ++kh) {
+            for (std::uint32_t off = 0; off < block_size; ++off) {
+                const std::uint64_t base =
+                    ((static_cast<std::uint64_t>(phys) * kv_heads + kh) * block_size + off) *
+                    head_dim;
+                for (std::uint32_t d = 0; d < head_dim; ++d) {
+                    tmp[(static_cast<std::size_t>(kh) * block_size + off) * head_dim + d] =
+                        gguf_fp16_to_f32(kv_v[base + d]);
+                }
+            }
+        }
+        udf::core::kv_q8_quantize_half_block(
+            tmp.data(), block_size, kv_heads, head_dim,
+            kv_q8.data() + blob_off + layout.half_bytes);
+    }
+    const std::uint64_t q_elems =
+        static_cast<std::uint64_t>(num_tokens) * q_heads * head_dim;
+    std::vector<std::uint16_t> q(q_elems);
+    for (std::uint64_t i = 0; i < q_elems; ++i) {
+        q[i] = gguf_f32_to_fp16(deterministic_float(seed, 0.22f));
+    }
+    std::vector<std::int32_t> block_table(max_blocks);
+    for (std::uint32_t lb = 0; lb < max_blocks; ++lb) {
+        block_table[lb] = static_cast<std::int32_t>(max_blocks - 1U - lb);
+    }
+    std::vector<std::int32_t> seq_len = {static_cast<std::int32_t>(ctx)};
+    std::vector<std::int32_t> positions(num_tokens);
+    std::vector<std::int32_t> slots(num_tokens, 0);
+    for (std::uint32_t t = 0; t < num_tokens; ++t) {
+        positions[t] = static_cast<std::int32_t>(ctx - num_tokens + t);
+    }
+    auto* d_q = dev_alloc<std::uint16_t>(q_elems);
+    auto* d_kv = dev_alloc<std::uint8_t>(kv_q8.size());
+    auto* d_out = dev_alloc<std::uint16_t>(q_elems);
+    auto* d_bt = dev_alloc<std::int32_t>(max_blocks);
+    auto* d_sl = dev_alloc<std::int32_t>(1);
+    auto* d_pos = dev_alloc<std::int32_t>(num_tokens);
+    auto* d_slots = dev_alloc<std::int32_t>(num_tokens);
+    auto* d_off = dev_alloc<std::uint32_t>(phys_blocks);
+    upload(d_q, q);
+    upload(d_kv, kv_q8);
+    upload(d_bt, block_table);
+    upload(d_sl, seq_len);
+    upload(d_pos, positions);
+    upload(d_slots, slots);
+    upload(d_off, arena_off256);
+    const std::uint32_t split_count = num_tokens <= 16U ? 8U : 0U;
+    float* d_partial = nullptr;
+    if (split_count > 0U) {
+        d_partial = dev_alloc<float>(
+            static_cast<std::size_t>(num_tokens) * q_heads * split_count * (head_dim + 2U));
+    }
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    udf::backends::cuda_kernels::launch_paged_attention_q8(
+        d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_out, num_tokens, q_heads, kv_heads, head_dim,
+        block_size, max_blocks, inv_sqrt_d, 0, d_off,
+        static_cast<std::uint32_t>(layout.half_bytes),
+        static_cast<std::uint32_t>(layout.scale_region_bytes), d_partial, split_count,
+        single_seq_batch);
+    check_cuda(cudaDeviceSynchronize(), "sync q8 attention");
+    std::vector<std::uint16_t> out(q_elems);
+    download(out, d_out);
+    // CPU reference over dequantized Q8 KV (exact kernel math check, tight bound).
+    std::vector<float> kdq(kv_elems), vdq(kv_elems);
+    for (std::uint32_t lb = 0; lb < max_blocks; ++lb) {
+        const std::uint32_t phys = static_cast<std::uint32_t>(block_table[lb]);
+        std::vector<float> hk(static_cast<std::size_t>(block_size) * kv_heads * head_dim);
+        std::vector<float> hv(static_cast<std::size_t>(block_size) * kv_heads * head_dim);
+        const std::size_t blob_off =
+            static_cast<std::size_t>(arena_off256[phys]) << 8;
+        udf::core::kv_q8_dequantize_half_block(
+            kv_q8.data() + blob_off, block_size, kv_heads,
+            head_dim, hk.data());
+        udf::core::kv_q8_dequantize_half_block(
+            kv_q8.data() + blob_off + layout.half_bytes,
+            block_size, kv_heads, head_dim, hv.data());
+        for (std::uint32_t off = 0; off < block_size; ++off) {
+            const std::uint32_t gpos = lb * block_size + off;
+            if (gpos >= ctx) break;
+            for (std::uint32_t kh = 0; kh < kv_heads; ++kh) {
+                for (std::uint32_t d = 0; d < head_dim; ++d) {
+                    const std::size_t dst = (static_cast<std::size_t>(gpos) * kv_heads + kh) *
+                                                head_dim + d;
+                    const std::size_t src =
+                        (static_cast<std::size_t>(kh) * block_size + off) * head_dim + d;
+                    kdq[dst] = hk[src];
+                    vdq[dst] = hv[src];
+                }
+            }
+        }
+    }
+    float max_err = 0.0f;
+    std::vector<float> scores(ctx);
+    for (std::uint32_t t = 0; t < num_tokens; ++t) {
+        const std::int32_t pos = positions[t];
+        for (std::uint32_t qh = 0; qh < q_heads; ++qh) {
+            const std::uint32_t kvh = qh / gqa;
+            const std::uint16_t* qrow =
+                q.data() + (static_cast<std::size_t>(t) * q_heads + qh) * head_dim;
+            float mx = -1e30f;
+            for (std::int32_t p = 0; p <= pos; ++p) {
+                const std::uint64_t base =
+                    (static_cast<std::uint64_t>(p) * kv_heads + kvh) * head_dim;
+                float dot = 0.0f;
+                for (std::uint32_t d = 0; d < head_dim; ++d) {
+                    dot += gguf_fp16_to_f32(qrow[d]) * kdq[base + d];
+                }
+                scores[static_cast<std::size_t>(p)] = dot * inv_sqrt_d;
+                mx = std::max(mx, scores[static_cast<std::size_t>(p)]);
+            }
+            float sum = 0.0f;
+            for (std::int32_t p = 0; p <= pos; ++p) {
+                const float e = std::exp(scores[static_cast<std::size_t>(p)] - mx);
+                scores[static_cast<std::size_t>(p)] = e;
+                sum += e;
+            }
+            for (std::uint32_t d = 0; d < head_dim; ++d) {
+                float acc = 0.0f;
+                for (std::int32_t p = 0; p <= pos; ++p) {
+                    const std::uint64_t base =
+                        (static_cast<std::uint64_t>(p) * kv_heads + kvh) * head_dim;
+                    acc += scores[static_cast<std::size_t>(p)] / sum * vdq[base + d];
+                }
+                const float got = gguf_fp16_to_f32(
+                    out[(static_cast<std::size_t>(t) * q_heads + qh) * head_dim + d]);
+                max_err = std::max(max_err, std::fabs(acc - got));
+            }
+        }
+    }
+    if (max_err >= 2e-3f) {
+        std::cerr << "q8 attention dim=" << head_dim << " gqa=" << gqa << " ctx=" << ctx
+                  << " M=" << num_tokens << " max_err=" << max_err << "\n";
+    }
+    expect(max_err < 2e-3f, "q8 paged attention matches dequantized reference < 2e-3");
+    cudaFree(d_q);
+    cudaFree(d_kv);
+    cudaFree(d_out);
+    cudaFree(d_bt);
+    cudaFree(d_sl);
+    cudaFree(d_pos);
+    cudaFree(d_slots);
+    cudaFree(d_off);
+    if (d_partial) cudaFree(d_partial);
+}
+
+void test_q8_kv_attention() {
+    // Covers ctx 1 / 64 / 1024 / 4096 and GQA 1 / 4 / 7 / 8.
+    run_q8_kv_attention_case(64U, 4U, 2U, 16U, 1U, 1U, false);
+    run_q8_kv_attention_case(64U, 4U, 2U, 16U, 64U, 4U, false);
+    run_q8_kv_attention_case(64U, 4U, 2U, 16U, 1024U, 8U, false);
+    run_q8_kv_attention_case(64U, 4U, 2U, 16U, 4096U, 1U, false);
+    run_q8_kv_attention_case(64U, 1U, 4U, 16U, 65U, 4U, false);
+    run_q8_kv_attention_case(64U, 8U, 1U, 16U, 64U, 16U, false);
+    run_q8_kv_attention_case(64U, 4U, 1U, 16U, 64U, 17U, true);
+    run_q8_kv_attention_case(64U, 4U, 1U, 16U, 4096U, 17U, true);
+    run_q8_kv_attention_case(128U, 7U, 4U, 16U, 1024U, 4U, false);
+    run_q8_kv_attention_case(128U, 7U, 4U, 16U, 64U, 17U, true);
+    run_q8_kv_attention_case(128U, 8U, 2U, 16U, 1024U, 8U, false);
+
+    // Quantized append kernel: rope K + store quantized K/V vs CPU reference.
+    const std::uint32_t head_dim = 64U;
+    const std::uint32_t q_heads = 4U;
+    const std::uint32_t kv_heads = 2U;
+    const std::uint32_t block_size = 16U;
+    const udf::core::KvQ8Layout layout =
+        udf::core::KvQ8Layout::build(block_size, kv_heads, head_dim);
+    std::vector<std::uint16_t> q(q_heads * head_dim), k(kv_heads * head_dim),
+        v(kv_heads * head_dim);
+    std::uint64_t seed = 0xABC123ULL;
+    for (auto& x : q) x = gguf_f32_to_fp16(deterministic_float(seed, 0.25f));
+    for (auto& x : k) x = gguf_f32_to_fp16(deterministic_float(seed, 0.25f));
+    for (auto& x : v) x = gguf_f32_to_fp16(deterministic_float(seed, 0.25f));
+    const std::uint32_t phys_blocks = 2U;
+    const std::uint64_t pair_bytes = 2ULL * layout.half_bytes;
+    const std::uint32_t append_extra = 2U;
+    std::vector<std::uint32_t> append_off256(phys_blocks, 0);
+    for (std::uint32_t p = 0; p < phys_blocks; ++p) {
+        append_off256[p] = static_cast<std::uint32_t>((p + append_extra) * pair_bytes >> 8);
+    }
+    std::vector<std::uint8_t> kv_buf(
+        static_cast<std::size_t>(phys_blocks + append_extra) * pair_bytes, 0);
+    std::vector<std::int32_t> bt = {1, 0};
+    std::vector<std::int32_t> pos = {3};
+    std::vector<std::int32_t> slots = {0};
+    auto* d_q = dev_alloc<std::uint16_t>(q.size());
+    auto* d_k = dev_alloc<std::uint16_t>(k.size());
+    auto* d_v = dev_alloc<std::uint16_t>(v.size());
+    auto* d_kv = dev_alloc<std::uint8_t>(kv_buf.size());
+    auto* d_bt = dev_alloc<std::int32_t>(bt.size());
+    auto* d_pos = dev_alloc<std::int32_t>(1);
+    auto* d_slots = dev_alloc<std::int32_t>(1);
+    auto* d_off = dev_alloc<std::uint32_t>(phys_blocks);
+    upload(d_q, q);
+    upload(d_k, k);
+    upload(d_v, v);
+    upload(d_kv, kv_buf);
+    upload(d_bt, bt);
+    upload(d_pos, pos);
+    upload(d_slots, slots);
+    upload(d_off, append_off256);
+    udf::backends::cuda_kernels::launch_qk_norm_rope_and_append_kv_q8(
+        d_q, d_k, d_v, nullptr, nullptr, d_kv, d_pos, d_slots, d_bt, 1U, q_heads, kv_heads,
+        head_dim, block_size, 2U, false, false, 1000000.0f, 1e-6f, 0, d_off,
+        static_cast<std::uint32_t>(layout.half_bytes),
+        static_cast<std::uint32_t>(layout.scale_region_bytes));
+    check_cuda(cudaDeviceSynchronize(), "sync q8 append");
+    download(kv_buf, d_kv);
+    // Compare stored K/V against CPU rope + quantize reference.
+    const std::uint32_t phys = 1U; // block_table[logical 0]=1 for pos 3
+    const std::uint32_t off = 3U;
+    const std::size_t half_dim = head_dim / 2;
+    std::vector<float> ref_k(kv_heads * head_dim), ref_v(kv_heads * head_dim);
+    for (std::uint32_t kh = 0; kh < kv_heads; ++kh) {
+        for (std::uint32_t d = 0; d < head_dim; ++d) {
+            const float x = gguf_fp16_to_f32(k[kh * head_dim + d]);
+            ref_v[kh * head_dim + d] = gguf_fp16_to_f32(v[kh * head_dim + d]);
+            (void)x;
+        }
+    }
+    for (std::uint32_t kh = 0; kh < kv_heads; ++kh) {
+        for (std::uint32_t d = 0; d < half_dim; ++d) {
+            const float freq = 1.0f / std::pow(1000000.0f, static_cast<float>(2U * d) / head_dim);
+            const float s = std::sin(3.0f * freq);
+            const float c = std::cos(3.0f * freq);
+            const float x0 = gguf_fp16_to_f32(k[kh * head_dim + d]);
+            const float x1 = gguf_fp16_to_f32(k[kh * head_dim + d + half_dim]);
+            ref_k[kh * head_dim + d] = x0 * c - x1 * s;
+            ref_k[kh * head_dim + d + half_dim] = x1 * c + x0 * s;
+        }
+    }
+    std::vector<float> got_k(kv_heads * head_dim), got_v(kv_heads * head_dim);
+    const std::uint8_t* kbase =
+        kv_buf.data() + (static_cast<std::size_t>(append_off256[phys]) << 8);
+    const std::uint8_t* vbase = kbase + layout.half_bytes;
+    for (std::uint32_t kh = 0; kh < kv_heads; ++kh) {
+        const std::size_t scale_off = layout.scale_byte_offset(kh, off);
+        const std::uint16_t ks = static_cast<std::uint16_t>(kbase[scale_off] |
+                                                            (kbase[scale_off + 1] << 8));
+        const std::uint16_t vs = static_cast<std::uint16_t>(vbase[scale_off] |
+                                                            (vbase[scale_off + 1] << 8));
+        std::vector<std::int8_t> kq(head_dim), vq(head_dim);
+        for (std::uint32_t d = 0; d < head_dim; ++d) {
+            kq[d] = static_cast<std::int8_t>(kbase[layout.data_byte_offset(kh, off) + d]);
+            vq[d] = static_cast<std::int8_t>(vbase[layout.data_byte_offset(kh, off) + d]);
+        }
+        std::vector<float> dk(head_dim), dv(head_dim);
+        udf::core::kv_q8_dequantize_vector(kq.data(), ks, head_dim, dk.data());
+        udf::core::kv_q8_dequantize_vector(vq.data(), vs, head_dim, dv.data());
+        for (std::uint32_t d = 0; d < head_dim; ++d) {
+            got_k[kh * head_dim + d] = dk[d];
+            got_v[kh * head_dim + d] = dv[d];
+        }
+    }
+    float err_k = 0.0f, err_v = 0.0f;
+    for (std::uint32_t i = 0; i < kv_heads * head_dim; ++i) {
+        err_k = std::max(err_k, std::fabs(got_k[i] - ref_k[i]));
+        err_v = std::max(err_v, std::fabs(got_v[i] - ref_v[i]));
+    }
+    // Quantization step is ~amax/127 <= 0.01 plus FP16/RoPE rounding tolerance.
+    expect(err_k < 0.03f, "q8 append K matches rope + quantize reference");
+    expect(err_v < 0.03f, "q8 append V matches quantize reference");
+    cudaFree(d_q);
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFree(d_kv);
+    cudaFree(d_bt);
+    cudaFree(d_pos);
+    cudaFree(d_slots);
+    cudaFree(d_off);
+    std::cout << "[PASS] test_q8_kv_attention\n";
 }
 
 void test_attention() {
@@ -571,6 +889,7 @@ int main() {
     }
     test_gguf_mmvq();
     test_attention();
+    test_q8_kv_attention();
     test_fused_elementwise();
     test_sampling();
     std::cout << "[PASS] test_cuda_ops\n";

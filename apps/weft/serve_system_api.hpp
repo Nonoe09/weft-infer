@@ -44,6 +44,7 @@ struct SystemTelemetry {
     std::string backend;
     std::string model;
     std::string chat_template;
+    std::string kv_quant = "fp16";
     std::string device_name;
     std::string device_kind;  // metal / cuda / cpu
 
@@ -88,6 +89,12 @@ struct SystemTelemetry {
     std::uint64_t decode_steps = 0;
     std::uint32_t prefill_slots = 0;
     std::uint32_t decode_slots = 0;
+    std::uint64_t delay_hit_waits = 0;
+    std::uint64_t delay_hit_attaches = 0;
+    std::uint64_t delay_hit_reused_tokens = 0;
+    std::uint64_t shadow_prefills_started = 0;
+    std::uint64_t shadow_prefills_completed = 0;
+    std::uint64_t shadow_prefills_aborted = 0;
     double spec_mean_accepted = 0.0;
     double spec_acceptance = 0.0;
 

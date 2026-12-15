@@ -9,6 +9,7 @@
 #include "serve/json_util.hpp"
 #include "serve/protocol_openai.hpp"
 #include "serve/sse_codec.hpp"
+#include "udf/core/json_canonical.hpp"
 
 namespace weft {
 
@@ -325,6 +326,9 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
     if (out.max_tokens == 0U) out.max_tokens = 512U;
 
     out.tools_requested = !out.tools.empty();
+    for (auto& def : out.tools) {
+        def.input_schema = udf::core::canonicalize_tool_schema(def.input_schema);
+    }
 
     std::vector<udf::core::ChatMessage> rendered;
     std::string system_text = system;

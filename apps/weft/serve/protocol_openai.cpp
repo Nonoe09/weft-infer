@@ -6,6 +6,7 @@
 
 #include "serve/json_util.hpp"
 #include "serve/tool_choice.hpp"
+#include "udf/core/json_canonical.hpp"
 
 namespace weft {
 
@@ -261,7 +262,7 @@ std::string tools_preamble(udf::core::ChatTemplateKind kind,
             if (i != 0) oss << ", ";
             oss << "{\"type\": \"function\", \"function\": {\"name\": \"" << tools[i].name
                 << "\", \"description\": \"" << tools[i].description << "\", \"parameters\": "
-                << (tools[i].input_schema.empty() ? "{}" : tools[i].input_schema) << "}}";
+                << udf::core::canonicalize_tool_schema(tools[i].input_schema) << "}}";
         }
         oss << "] [/AVAILABLE_TOOLS][INST]";
         return oss.str();
@@ -274,7 +275,7 @@ std::string tools_preamble(udf::core::ChatTemplateKind kind,
         for (const auto& tool : tools) {
             oss << "{\"type\": \"function\", \"function\": {\"name\": \"" << tool.name
                 << "\", \"description\": \"" << tool.description << "\", \"parameters\": "
-                << (tool.input_schema.empty() ? "{}" : tool.input_schema) << "}}\n";
+                << udf::core::canonicalize_tool_schema(tool.input_schema) << "}}\n";
         }
         oss << "</tools>";
         return oss.str();
@@ -286,7 +287,7 @@ std::string tools_preamble(udf::core::ChatTemplateKind kind,
     for (const auto& tool : tools) {
         oss << "{\"type\": \"function\", \"function\": {\"name\": \"" << tool.name
             << "\", \"description\": \"" << tool.description << "\", \"parameters\": "
-            << (tool.input_schema.empty() ? "{}" : tool.input_schema) << "}}\n";
+            << udf::core::canonicalize_tool_schema(tool.input_schema) << "}}\n";
     }
     oss << "</tools>\n\n"
            "For each function call, return a json object with function name and arguments "
@@ -558,6 +559,9 @@ bool parse_openai_request(std::string_view body, bool is_chat,
         return false;
     }
     out.tools_requested = !out.tools.empty() && !out.tool_choice_none;
+    for (auto& tool : out.tools) {
+        tool.input_schema = udf::core::canonicalize_tool_schema(tool.input_schema);
+    }
 
     if (!is_chat) {
         if (completion_prompt.empty()) {

@@ -562,6 +562,11 @@ void test_advisor() {
     expect(server_7b.mode == AdvisorMode::FullResident, "advisor: 7B resident on a 3090");
     expect(server_7b.decode_tok_s > small.decode_tok_s,
            "advisor: faster device yields a higher decode estimate");
+    expect(server_7b.kv_bytes_per_token_q8 > 0U &&
+               server_7b.kv_bytes_per_token_q8 < server_7b.kv_bytes_per_token_fp16 * 55U / 100U,
+           "advisor: Q8_0 KV accounting is ~half of FP16");
+    expect(server_7b.safe_context_q8 >= server_7b.safe_context,
+           "advisor: Q8_0 KV does not reduce the safe context");
 
     // Oversized dense checkpoints use Hybrid GPU+CPU offload when host RAM can hold
     // the suffix layers; otherwise they need a cluster.

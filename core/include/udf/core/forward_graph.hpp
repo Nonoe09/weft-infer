@@ -369,7 +369,8 @@ public:
                       IKernelExecutor* executor,
                       std::uint32_t max_batch_tokens,
                       std::uint32_t max_seqs,
-                      std::uint32_t max_seq_len);
+                      std::uint32_t max_seq_len,
+                      KvCacheQuant kv_quant = KvCacheQuant::Fp16);
 
     /// Executes one Prefill or Decode step with zero heap allocations.
     /// Pipeline split mode. Full = whole model (default, unchanged behaviour).

@@ -43,7 +43,9 @@ void RadixPrefixTree::reset() noexcept {
         nodes_[0].in_use = true;
         nodes_[0].parent = -1;
         nodes_[0].active_seq_refcount = 1U; // Root is immortal
+        nodes_[0].serial = next_serial_++;
     }
+    next_serial_ = std::max<std::uint64_t>(next_serial_, 2ULL);
     for (std::uint32_t i = 0; i < max_nodes_; ++i) {
         free_stack_[i] = static_cast<std::int32_t>(max_nodes_ - i);
     }
@@ -239,6 +241,7 @@ Status RadixPrefixTree::promote_full_block(std::int32_t parent_node,
     std::memcpy(nn.tokens.data(), tokens_16, kKvBlockTokens * sizeof(std::int32_t));
     nn.active_seq_refcount = 1U;
     nn.child_count = 0U;
+    nn.serial = next_serial_++;
     hash_insert(idx);
 
     ++stats_.promotions;
@@ -267,12 +270,89 @@ void RadixPrefixTree::detach_sequence(std::int32_t tail_node) noexcept {
     }
 }
 
-bool RadixPrefixTree::evict_lru_one(std::int32_t& out_freed_phys_block) noexcept {
+void RadixPrefixTree::lru_move_to_front(std::int32_t node_idx) noexcept {
+    if (node_idx <= 0 || node_idx >= static_cast<std::int32_t>(nodes_.size())) {
+        return;
+    }
+    auto& n = nodes_[static_cast<std::size_t>(node_idx)];
+    if (!n.in_lru || lru_head_ == node_idx) {
+        return;
+    }
+    if (n.lru_prev >= 0) {
+        nodes_[static_cast<std::size_t>(n.lru_prev)].lru_next = n.lru_next;
+    }
+    if (n.lru_next >= 0) {
+        nodes_[static_cast<std::size_t>(n.lru_next)].lru_prev = n.lru_prev;
+    } else {
+        lru_tail_ = n.lru_prev;
+    }
+    n.lru_prev = -1;
+    n.lru_next = lru_head_;
+    if (lru_head_ >= 0) {
+        nodes_[static_cast<std::size_t>(lru_head_)].lru_prev = node_idx;
+    } else {
+        lru_tail_ = node_idx;
+    }
+    lru_head_ = node_idx;
+}
+
+std::uint64_t RadixPrefixTree::node_serial(std::int32_t node_idx) const noexcept {
+    if (node_idx < 0 || static_cast<std::size_t>(node_idx) >= nodes_.size()) return 0;
+    const auto& n = nodes_[static_cast<std::size_t>(node_idx)];
+    return n.in_use ? n.serial : 0;
+}
+
+bool RadixPrefixTree::node_alive(std::int32_t node_idx, std::uint64_t serial) const noexcept {
+    if (node_idx < 0 || static_cast<std::size_t>(node_idx) >= nodes_.size() || serial == 0) {
+        return false;
+    }
+    const auto& n = nodes_[static_cast<std::size_t>(node_idx)];
+    return n.in_use && n.serial == serial;
+}
+
+void RadixPrefixTree::protect_sequence_tail(std::int32_t tail_node,
+                                            std::uint32_t max_blocks,
+                                            std::uint64_t until_step) noexcept {
+    std::int32_t cur = tail_node;
+    for (std::uint32_t i = 0; i < max_blocks && cur > 0; ++i) {
+        if (static_cast<std::size_t>(cur) >= nodes_.size()) break;
+        auto& n = nodes_[static_cast<std::size_t>(cur)];
+        if (!n.in_use) break;
+        if (n.protect_until_step < until_step) n.protect_until_step = until_step;
+        cur = n.parent;
+    }
+}
+
+void RadixPrefixTree::demote_sequence_tail(std::int32_t tail_node,
+                                           std::uint32_t max_blocks) noexcept {
+    std::int32_t cur = tail_node;
+    for (std::uint32_t i = 0; i < max_blocks && cur > 0; ++i) {
+        if (static_cast<std::size_t>(cur) >= nodes_.size()) break;
+        auto& n = nodes_[static_cast<std::size_t>(cur)];
+        if (!n.in_use) break;
+        n.protect_until_step = 0;
+        if (n.in_lru) lru_move_to_front(cur);
+        cur = n.parent;
+    }
+}
+
+bool RadixPrefixTree::evict_lru_one(std::int32_t& out_freed_phys_block,
+                                    std::uint64_t now_step) noexcept {
     out_freed_phys_block = -1;
     if (lru_head_ <= 0) {
         return false;
     }
-    const std::int32_t victim = lru_head_;
+    std::int32_t victim = -1;
+    std::int32_t scan = lru_head_;
+    while (scan > 0) {
+        const auto& sn = nodes_[static_cast<std::size_t>(scan)];
+        if (sn.protect_until_step <= now_step) {
+            victim = scan;
+            break;
+        }
+        scan = sn.lru_next;
+    }
+    if (victim <= 0) victim = lru_head_;
     lru_remove(victim);
     hash_remove(victim);
 

@@ -67,6 +67,7 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.backend = h.backend;
         t.model = h.model;
         t.chat_template = h.chat_template;
+        t.kv_quant = h.kv_quant;
         t.device_name = h.device_name;
         t.device_kind = h.device_kind;
         t.device_bw_gbps = h.device_bw_gbps;
@@ -104,6 +105,12 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.decode_steps = h.sched.total_decode_steps;
         t.prefill_slots = h.sched.prefill_slots;
         t.decode_slots = h.sched.decode_slots;
+        t.delay_hit_waits = h.sched.delay_hit_waits;
+        t.delay_hit_attaches = h.sched.delay_hit_attaches;
+        t.delay_hit_reused_tokens = h.sched.delay_hit_reused_tokens;
+        t.shadow_prefills_started = h.sched.shadow_prefills_started;
+        t.shadow_prefills_completed = h.sched.shadow_prefills_completed;
+        t.shadow_prefills_aborted = h.sched.shadow_prefills_aborted;
         t.spec_mean_accepted = h.sched.mean_accepted;
         t.spec_acceptance = h.sched.acceptance;
         t.waiting_interactive = h.sched.waiting_interactive;

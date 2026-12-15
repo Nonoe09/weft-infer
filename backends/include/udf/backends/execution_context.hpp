@@ -191,6 +191,7 @@ struct CudaSessionOptions {
     core::HeteroModePolicy hetero_mode = core::HeteroModePolicy::Auto;
     std::uint32_t cpu_threads_override = 0; // 0 = auto from profile.json / topology
     std::int32_t gpu_layers = -1;          // -1/full = all layers on GPU; 0..L-1 = hybrid offload
+    core::KvCacheQuant kv_quant = core::KvCacheQuant::Fp16; // Paged KV storage precision
     KvTierOptions kv_tier;
 };
 

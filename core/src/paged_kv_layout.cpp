@@ -1,14 +1,70 @@
 #include "udf/core/paged_kv_layout.hpp"
 
 #include <algorithm>
+#include <cctype>
 
 namespace udf::core {
+
+namespace {
+
+constexpr std::size_t align_up_size(std::size_t v, std::size_t a) noexcept {
+    return (a == 0U) ? v : ((v + a - 1ULL) & ~(a - 1ULL));
+}
+
+} // namespace
+
+const char* kv_cache_quant_name(KvCacheQuant quant) noexcept {
+    switch (quant) {
+        case KvCacheQuant::Fp16: return "fp16";
+        case KvCacheQuant::Q8_0: return "q8_0";
+    }
+    return "fp16";
+}
+
+Result<KvCacheQuant> parse_kv_cache_quant_string(const std::string& raw) {
+    std::string s;
+    s.reserve(raw.size());
+    for (char c : raw) {
+        if (c == '_' || c == '-' || std::isspace(static_cast<unsigned char>(c))) continue;
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (s == "fp16" || s == "f16" || s == "float16" || s == "half") {
+        return KvCacheQuant::Fp16;
+    }
+    if (s == "q80" || s == "q8" || s == "int8") {
+        return KvCacheQuant::Q8_0;
+    }
+    return Status::InvalidArgument("Unknown KV quantization type: " + raw);
+}
+
+std::size_t kv_q8_scale_region_bytes(std::uint32_t block_size,
+                                     std::uint32_t num_kv_heads) noexcept {
+    return align_up_size(static_cast<std::size_t>(block_size) * num_kv_heads *
+                             sizeof(std::uint16_t),
+                         kKvQ8ScaleAlignBytes);
+}
+
+std::size_t kv_block_half_bytes(std::uint32_t block_size,
+                                std::uint32_t num_kv_heads,
+                                std::uint32_t head_dim,
+                                std::size_t elem_bytes,
+                                KvCacheQuant quant) noexcept {
+    if (quant == KvCacheQuant::Q8_0) {
+        const std::size_t scale_region = kv_q8_scale_region_bytes(block_size, num_kv_heads);
+        const std::size_t data_region = align_up_size(
+            static_cast<std::size_t>(block_size) * num_kv_heads * head_dim,
+            kKvQ8ScaleAlignBytes);
+        return scale_region + data_region;
+    }
+    return static_cast<std::size_t>(block_size) * num_kv_heads * head_dim * elem_bytes;
+}
 
 Result<PagedKvPoolPlan> PagedKvPoolPlan::build(const ModelConfig& cfg,
                                                std::uint32_t max_seq_len,
                                                std::uint32_t max_seqs,
                                                std::uint32_t extra_blocks,
-                                               std::size_t elem_bytes) {
+                                               std::size_t elem_bytes,
+                                               KvCacheQuant kv_quant) {
     if (auto st = validate_model_config(cfg); !st.ok()) {
         return st;
     }
@@ -25,9 +81,10 @@ Result<PagedKvPoolPlan> PagedKvPoolPlan::build(const ModelConfig& cfg,
     plan.max_blocks_per_seq = (max_seq_len + kKvBlockTokens - 1) / kKvBlockTokens;
     plan.num_blocks = plan.max_blocks_per_seq * max_seqs + extra_blocks;
     plan.elem_bytes = elem_bytes;
+    plan.kv_quant = kv_quant;
 
-    plan.k_or_v_block_bytes =
-        static_cast<std::size_t>(kKvBlockTokens) * cfg.num_key_value_heads * cfg.head_dim * elem_bytes;
+    plan.k_or_v_block_bytes = kv_block_half_bytes(kKvBlockTokens, cfg.num_key_value_heads,
+                                                  cfg.head_dim, elem_bytes, kv_quant);
     plan.k_or_v_layer_bytes = static_cast<std::size_t>(plan.num_blocks) * plan.k_or_v_block_bytes;
     plan.total_kv_bytes = 2ULL * cfg.num_hidden_layers * plan.k_or_v_layer_bytes;
     return plan;

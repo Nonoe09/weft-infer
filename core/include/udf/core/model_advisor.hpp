@@ -75,6 +75,9 @@ struct AdvisorCandidate {
     std::string hf_repo;
     AdvisorMode mode = AdvisorMode::NeedsCluster;
     std::uint32_t safe_context = 0;
+    std::uint32_t safe_context_q8 = 0;
+    std::uint64_t kv_bytes_per_token_fp16 = 0;
+    std::uint64_t kv_bytes_per_token_q8 = 0;
     std::uint64_t resident_bytes = 0;
     std::uint64_t offloaded_bytes = 0;
     double decode_tok_s = 0.0;
@@ -96,6 +99,7 @@ struct AdvisorScenePick {
     std::string mode;
     std::string kv_mode = "resident";
     std::uint32_t recommended_ctx = 0;
+    std::uint32_t recommended_ctx_q8 = 0;
     double decode_tok_s = 0.0;
     bool calibrated = false;
     bool needs_mmproj = false;

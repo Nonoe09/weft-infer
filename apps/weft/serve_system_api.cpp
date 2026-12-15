@@ -107,6 +107,8 @@ std::string build_health_json(const SystemTelemetry& t) {
     out += ',';
     append_kv(out, "model", t.model);
     out += ',';
+    append_kv(out, "kv_quant", t.kv_quant);
+    out += ',';
     append_num(out, "vram_used_mb", t.vram_used_mb, 1);
     out += ',';
     append_num(out, "vram_budget_mb", t.vram_budget_mb, 1);
@@ -150,6 +152,12 @@ std::string build_health_json(const SystemTelemetry& t) {
     append_u64(out, "scheduler_steps", t.scheduler_steps);
     out += ',';
     append_u64(out, "decode_steps", t.decode_steps);
+    out += ',';
+    append_u64(out, "delay_hit_waits", t.delay_hit_waits);
+    out += ',';
+    append_u64(out, "delay_hit_attaches", t.delay_hit_attaches);
+    out += ',';
+    append_u64(out, "shadow_prefills_completed", t.shadow_prefills_completed);
     out += ',';
     append_num(out, "spec_mean_accepted_len", t.spec_mean_accepted, 3);
     out += ',';
@@ -238,6 +246,8 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     out += ",\"context\":{";
     append_u64(out, "max_seq_len", t.max_seq_len);
     out += ',';
+    append_kv(out, "kv_quant", t.kv_quant);
+    out += ',';
     append_u64(out, "model_max_context", t.model_max_context);
     out += ',';
     append_bool(out, "kv_tiered", t.kv_tiering_active);
@@ -249,6 +259,8 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
 
     out += ",\"kv\":{";
     append_u64(out, "blocks_free", t.kv_blocks_free);
+    out += ',';
+    append_kv(out, "quant", t.kv_quant);
     out += ',';
     append_u64(out, "blocks_total", t.kv_blocks_total);
     out += ',';
@@ -283,6 +295,18 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_u64(out, "decode_slots", t.decode_slots);
     out += ',';
     append_u64(out, "active_slots", t.prefill_slots + t.decode_slots);
+    out += ',';
+    append_u64(out, "delay_hit_waits", t.delay_hit_waits);
+    out += ',';
+    append_u64(out, "delay_hit_attaches", t.delay_hit_attaches);
+    out += ',';
+    append_u64(out, "delay_hit_reused_tokens", t.delay_hit_reused_tokens);
+    out += ',';
+    append_u64(out, "shadow_prefills_started", t.shadow_prefills_started);
+    out += ',';
+    append_u64(out, "shadow_prefills_completed", t.shadow_prefills_completed);
+    out += ',';
+    append_u64(out, "shadow_prefills_aborted", t.shadow_prefills_aborted);
     out += ',';
     append_num(out, "spec_mean_accepted", t.spec_mean_accepted, 3);
     out += ',';

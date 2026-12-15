@@ -17,12 +17,14 @@ namespace weft {
 enum class InboundCmdKind : std::uint8_t {
     Enqueue = 0,
     Abort = 1,
+    ToolHint = 2,
 };
 
 struct ServeInboundCmd {
     InboundCmdKind kind = InboundCmdKind::Enqueue;
     std::uint32_t pool_slot = 0;
     std::uint64_t request_id = 0;
+    std::uint32_t aux = 0;
 };
 
 struct InboundPayloadSlot {
@@ -47,6 +49,7 @@ struct HealthSnapshot {
     std::string backend;
     std::string model;
     std::string chat_template;
+    std::string kv_quant = "fp16";
     std::string device_name;
     std::string device_kind;
     double device_bw_gbps = 0.0;
