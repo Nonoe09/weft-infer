@@ -40,17 +40,19 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Keep the head and tail of oversized tool output: the middle of a build log is noise,
-/// the first error and the final verdict are not.
+/// the first error and the final verdict are not. All cuts land on UTF-8 char boundaries.
 pub fn truncate_middle(text: &str, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes {
+    if max_bytes == 0 || text.len() <= max_bytes {
         return (text.to_string(), false);
     }
-    let budget = max_bytes.max(2_000);
-    let mut head_end = budget / 2;
+    let budget = max_bytes.max(64);
+    let head_budget = budget / 2;
+    let tail_budget = budget.saturating_sub(head_budget);
+    let mut head_end = head_budget.min(text.len());
     while head_end > 0 && !text.is_char_boundary(head_end) {
         head_end -= 1;
     }
-    let mut tail_start = text.len() - (budget - head_end);
+    let mut tail_start = text.len().saturating_sub(tail_budget).max(head_end);
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }
@@ -103,6 +105,24 @@ mod tests {
         let (out, truncated) = truncate_middle("hello", 2_000);
         assert!(!truncated);
         assert_eq!(out, "hello");
+    }
+
+    #[test]
+    fn small_budgets_and_cjk_boundaries_never_panic() {
+        for len in 401..2_050usize {
+            let text = "中a".repeat(len / 2 + 1);
+            for budget in [64usize, 400, 1_024, 2_000] {
+                let (out, cut) = truncate_middle(&text, budget);
+                if cut {
+                    assert!(out.starts_with('中') || out.starts_with('a'));
+                    assert!(out.contains("omitted"));
+                }
+            }
+        }
+        let exact = "汉".repeat(800);
+        let (out, cut) = truncate_middle(&exact, 400);
+        assert!(cut);
+        assert!(out.len() < exact.len());
     }
 
     #[test]

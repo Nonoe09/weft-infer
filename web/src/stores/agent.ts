@@ -243,19 +243,27 @@ export async function sendPrompt(
   }
 }
 
-/** Retry after a failed turn: regenerate when the error notice persisted, else resend. */
+/** Retry after a failed turn: reuse a persisted tail user row, else resend the attempt. */
 export async function retryTurn(): Promise<void> {
   const session = desktopStore.get().session
   if (!session) return
-  if (agentStore.get().bySession[session.id]?.running) return
+  const current = agentStore.get().bySession[session.id]
+  if (current?.running || current?.status === 'aborting') return
   const messages = desktopStore.get().messages
   const last = messages[messages.length - 1]
-  if (last?.role === 'assistant' && last.content.startsWith('[agent stopped]')) {
+  const attempt = lastAttempt?.sessionId === session.id ? lastAttempt : null
+  const orphanUser =
+    last?.role === 'user' &&
+    attempt !== null &&
+    last.content.trim() === attempt.prompt.trim()
+  const stoppedNotice =
+    last?.role === 'assistant' && last.content.startsWith('[agent stopped]')
+  if (orphanUser || stoppedNotice) {
     await regenerate()
     return
   }
-  if (lastAttempt?.sessionId === session.id) {
-    await sendPrompt(lastAttempt.prompt, lastAttempt.attachments, lastAttempt.skills)
+  if (attempt) {
+    await sendPrompt(attempt.prompt, attempt.attachments, attempt.skills)
     return
   }
   await regenerate()

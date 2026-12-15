@@ -1,8 +1,10 @@
 // Agent turn commands: start (with attachments), abort, approve, regenerate, revert.
 // Separated from `commands.rs` so the turn surface stays readable on its own.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
@@ -73,10 +75,22 @@ pub fn agent_send(
         .collect();
     let turn_id = new_id("turn");
     let agent = build_agent(&app, &state);
+    let runtimes = (agent.runtime.clone(), agent.sink.clone());
     let sid = session_id.clone();
     let tid = turn_id.clone();
+    let (sid_log, tid_log) = (sid.clone(), tid.clone());
     tauri::async_runtime::spawn(async move {
-        agent.run_with_skills(sid, prompt, tid, attachments, skills).await;
+        let result = AssertUnwindSafe(agent.run_with_skills(sid, prompt, tid, attachments, skills))
+            .catch_unwind()
+            .await;
+        if let Err(payload) = result {
+            let detail = crate::turn_guard::peek_panic_detail()
+                .unwrap_or_else(|| crate::turn_guard::panic_payload_text(payload.as_ref()));
+            eprintln!("[weft] agent_send task panic session={sid_log} turn={tid_log}: {detail}");
+            crate::turn_guard::emit_panic_fallback(
+                &runtimes.1, &runtimes.0, &sid_log, &tid_log, &detail,
+            );
+        }
     });
     Ok(turn_id)
 }
@@ -147,23 +161,32 @@ pub fn agent_regenerate(
             return Err(error.to_string());
         }
     };
-    let last_user = match rows.iter().rev().find(|m| m.role == "user").cloned() {
-        Some(user) => user,
-        None => {
-            state.runtime.clear_prepared(&session_id);
-            return Err("this session has no prompt to regenerate".to_string());
-        }
-    };
-    let prompt = last_user.content;
-    let attachments = last_user.attachments;
-    // Mark the previous tail as superseded so the transcript shows one answer, not two.
-    crate::db::messages::mark_tail_superseded(&state.db, &session_id).map_err(err)?;
+    if !rows.iter().rev().any(|m| m.role == "user") {
+        state.runtime.clear_prepared(&session_id);
+        return Err("this session has no prompt to regenerate".to_string());
+    }
+    // Delete old assistant/tool rows after the last user prompt; the persisted user row
+    // stays and is reused verbatim, so retry/regenerate never stacks another user bubble.
+    if let Err(error) = crate::db::messages::mark_tail_superseded(&state.db, &session_id) {
+        state.runtime.clear_prepared(&session_id);
+        return Err(err(error));
+    }
     let turn_id = new_id("turn");
     let agent = build_agent(&app, &state);
+    let runtimes = (agent.runtime.clone(), agent.sink.clone());
     let sid = session_id.clone();
     let tid = turn_id.clone();
+    let (sid_log, tid_log) = (sid.clone(), tid.clone());
     tauri::async_runtime::spawn(async move {
-        agent.run(sid, prompt, tid, attachments).await;
+        let result = AssertUnwindSafe(agent.run_reuse_last(sid, tid)).catch_unwind().await;
+        if let Err(payload) = result {
+            let detail = crate::turn_guard::peek_panic_detail()
+                .unwrap_or_else(|| crate::turn_guard::panic_payload_text(payload.as_ref()));
+            eprintln!("[weft] agent_regenerate task panic session={sid_log} turn={tid_log}: {detail}");
+            crate::turn_guard::emit_panic_fallback(
+                &runtimes.1, &runtimes.0, &sid_log, &tid_log, &detail,
+            );
+        }
     });
     Ok(turn_id)
 }

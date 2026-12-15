@@ -58,27 +58,19 @@ impl Agent {
         self.emit(json!({ "type": "todos", "session_id": session_id, "todos": todos }));
     }
 
-    pub async fn run(
-        self,
-        session_id: String,
-        prompt: String,
-        turn_id: String,
-        attachments: Vec<Attachment>,
-    ) {
-        self.run_with_skills(session_id, prompt, turn_id, attachments, Vec::new())
-            .await;
-    }
-
-    pub async fn run_with_skills(
+    pub(crate) async fn run_turn(
         self,
         session_id: String,
         prompt: String,
         turn_id: String,
         attachments: Vec<Attachment>,
         skill_names: Vec<String>,
+        reuse_user: bool,
     ) {
         // Arm a fresh cancel channel before anything else can block; the RAII guard emits
         // exactly one turn_end and releases the active slot even on panic or early return.
+        crate::turn_guard::install_panic_hook();
+        crate::turn_guard::clear_panic_detail();
         let cancel = self.runtime.begin_signal(&session_id);
         // Acquire the one-turn-per-session slot before constructing the emitter guard, so
         // a rejected duplicate task can never clear another task's active slot.
@@ -100,9 +92,36 @@ impl Agent {
             turn_id.clone(),
             cancel.clone(),
         );
-        let report = self
-            .drive(&session_id, &prompt, &turn_id, &attachments, &skill_names, &cancel)
-            .await;
+        let report = match crate::turn_guard::catch_panic(self.drive(
+            &session_id,
+            &prompt,
+            &turn_id,
+            &attachments,
+            &skill_names,
+            &cancel,
+            reuse_user,
+        ))
+        .await
+        {
+            Ok(report) => report,
+            Err(detail) => {
+                let cancelled = cancel.is_cancelled();
+                let error = if cancelled {
+                    String::new()
+                } else {
+                    let error =
+                        format!("{} ({detail})", crate::turn_guard::INTERRUPTED_NOTICE);
+                    self.persist_stop_notice(&session_id, &turn_id, &error);
+                    error
+                };
+                Ok(crate::agent_sink::TurnReport {
+                    status: if cancelled { "cancelled" } else { "error" },
+                    steps: 0,
+                    compressed: false,
+                    error,
+                })
+            }
+        };
         let (status, steps, compressed, error) = match report {
             Ok(r) => (r.status, r.steps, r.compressed, r.error),
             Err(e) => {
@@ -123,6 +142,7 @@ impl Agent {
         attachments: &[Attachment],
         skill_names: &[String],
         cancel: &crate::cancel::CancelSignal,
+        reuse_user: bool,
     ) -> Result<TurnReport, String> {
         self.emit(json!({ "type": "turn_start", "session_id": session_id, "turn_id": turn_id }));
         if cancel.is_cancelled() {
@@ -131,7 +151,8 @@ impl Agent {
         let mut session = sessions::get(&self.db, session_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("session {session_id} not found"))?;
-        let (slash_skill, clean_prompt) = crate::skills::parse_slash(prompt);
+        let (slash_skill, clean_prompt) =
+            crate::agent_turn::turn_prompt(&self.db, session_id, prompt, reuse_user)?;
         let prompt = clean_prompt.as_str();
         if prompt.trim().is_empty() {
             return Err("empty prompt".into());
@@ -168,23 +189,26 @@ impl Agent {
         } else {
             Some(Workspace::open(&session.workspace_root).map_err(|e| format!("workspace: {e}"))?)
         };
-        // Auto-title only the very first effective turn of a still-default session.
-        let existing = messages::count(&self.db, session_id).unwrap_or(1);
-        if existing == 0 && crate::title::is_default_title(&session.title) {
-            let title = crate::title::auto_title(prompt);
-            if !title.is_empty() {
-                if let Ok(Some(updated)) = sessions::update(
-                    &self.db,
-                    session_id,
-                    &sessions::SessionPatch { title: Some(title), ..Default::default() },
-                ) {
-                    session = updated;
+        // Auto-title only the very first effective turn of a still-default session. Retry
+        // reuses the persisted tail user row and must never insert a second user bubble.
+        if !reuse_user {
+            let existing = messages::count(&self.db, session_id).unwrap_or(1);
+            if existing == 0 && crate::title::is_default_title(&session.title) {
+                let title = crate::title::auto_title(prompt);
+                if !title.is_empty() {
+                    if let Ok(Some(updated)) = sessions::update(
+                        &self.db,
+                        session_id,
+                        &sessions::SessionPatch { title: Some(title), ..Default::default() },
+                    ) {
+                        session = updated;
+                    }
                 }
             }
+            messages::insert_with(
+                &self.db, session_id, turn_id, "user", prompt, "", &[], "", "{}", attachments,
+            ).map_err(|e| e.to_string())?;
         }
-        messages::insert_with(
-            &self.db, session_id, turn_id, "user", prompt, "", &[], "", "{}", attachments,
-        ).map_err(|e| e.to_string())?;
         if cancel.is_cancelled() {
             return Ok(crate::agent_loop::cancelled(0, false));
         }

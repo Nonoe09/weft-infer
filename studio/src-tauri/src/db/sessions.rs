@@ -227,14 +227,18 @@ pub fn search(db: &Db, query: &str) -> rusqlite::Result<Vec<SearchHit>> {
 
 fn snippet(content: &str, needle: &str, radius: usize) -> String {
     let lower = content.to_lowercase();
-    let Some(pos) = lower.find(needle) else {
+    let Some(found) = lower.find(needle) else {
         return content.chars().take(radius).collect();
     };
-    let start = content[..pos].char_indices().rev().nth(radius).map(|(i, _)| i).unwrap_or(0);
-    let end = content[pos..]
-        .char_indices()
-        .nth(radius * 2)
-        .map(|(i, _)| pos + i)
+    // Lowercasing can change byte/char counts for some Unicode letters, so map through
+    // character ordinals instead of reusing a byte offset from `lower` on `content`.
+    let chars: Vec<(usize, char)> = content.char_indices().collect();
+    let max_chars = chars.len();
+    let pos = (lower[..found].chars().count()).min(max_chars);
+    let start = chars.get(pos.saturating_sub(radius)).map(|(i, _)| *i).unwrap_or(0);
+    let end = chars
+        .get(pos + radius * 2)
+        .map(|(i, _)| *i)
         .unwrap_or(content.len());
     let mut out = String::new();
     if start > 0 {

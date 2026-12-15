@@ -286,19 +286,21 @@ pub fn last_user_prompt(db: &Db, session_id: &str) -> rusqlite::Result<Option<(S
 /// for files that really changed.
 pub fn mark_tail_superseded(db: &Db, session_id: &str) -> rusqlite::Result<usize> {
     db.with(|conn| {
-        let turn: Option<String> = conn
+        let seq: Option<i64> = conn
             .query_row(
-                "SELECT turn_id FROM messages
-                 WHERE session_id = ?1 AND role = 'user' ORDER BY seq DESC LIMIT 1",
+                "SELECT seq FROM messages WHERE session_id = ?1 AND role = 'user'
+                 ORDER BY seq DESC LIMIT 1",
                 params![session_id],
                 |row| row.get(0),
             )
-            .ok();
-        let Some(turn) = turn else { return Ok(0) };
+            .optional()?;
+        let Some(seq) = seq else { return Ok(0) };
+        // Delete every assistant/tool row that follows the last user prompt, even when
+        // earlier retries reused the same user row with a different turn_id.
         conn.execute(
             "DELETE FROM messages
-             WHERE session_id = ?1 AND turn_id = ?2 AND role IN ('assistant','tool')",
-            params![session_id, turn],
+             WHERE session_id = ?1 AND role IN ('assistant','tool') AND seq > ?2",
+            params![session_id, seq],
         )
     })
 }

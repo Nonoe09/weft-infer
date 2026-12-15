@@ -63,6 +63,16 @@ pub fn input_budget(context_length: usize) -> usize {
     context_length.saturating_sub(reserve_output_tokens(context_length))
 }
 
+/// Hard upper bound for prompt tokens before sending: never let the prompt reach the
+/// 98%-100% edge of the window, which would leave no room for a real reply.
+pub const SAFE_INPUT_PERCENT: usize = 85;
+
+pub fn safe_input_budget(context_length: usize) -> usize {
+    input_budget(context_length)
+        .min(context_length.saturating_mul(SAFE_INPUT_PERCENT) / 100)
+        .max(256)
+}
+
 pub fn auto_compact_threshold_tokens(context_length: usize) -> usize {
     context_length.saturating_mul(75) / 100
 }
@@ -81,10 +91,10 @@ pub fn compaction_split_budgeted(messages: &[Message], context_length: usize) ->
         return 0;
     }
     let mut used = 0usize;
-    let mut keep_from = messages.len() - 1;
+    let mut keep_from = messages.len().saturating_sub(1);
     for i in (start..messages.len()).rev() {
         let cost = estimate_messages(&messages[i..=i]);
-        if i == messages.len() - 1 {
+        if i == messages.len().saturating_sub(1) {
             used = cost;
             keep_from = i;
             continue;

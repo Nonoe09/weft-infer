@@ -17,6 +17,35 @@ use crate::util::truncate_middle;
 const COMPACT_SYSTEM: &str = "You compact earlier conversation history for an ongoing coding session. Preserve the user's constraints, decisions, modified file paths, key facts, findings and open tasks. Reply with only a concise factual summary in the conversation's language; do not use tools.";
 
 impl Agent {
+    pub async fn run(
+        self,
+        session_id: String,
+        prompt: String,
+        turn_id: String,
+        attachments: Vec<crate::attachments::Attachment>,
+    ) {
+        self.run_with_skills(session_id, prompt, turn_id, attachments, Vec::new())
+            .await;
+    }
+
+    pub async fn run_with_skills(
+        self,
+        session_id: String,
+        prompt: String,
+        turn_id: String,
+        attachments: Vec<crate::attachments::Attachment>,
+        skill_names: Vec<String>,
+    ) {
+        self.run_turn(session_id, prompt, turn_id, attachments, skill_names, false)
+            .await;
+    }
+
+    /// Retry/regenerate: reuse the last persisted user row instead of inserting a duplicate.
+    pub async fn run_reuse_last(self, session_id: String, turn_id: String) {
+        self.run_turn(session_id, String::new(), turn_id, Vec::new(), Vec::new(), true)
+            .await;
+    }
+
     pub(crate) fn profile_for(&self, session: &Session) -> Result<Profile, String> {
         if !session.profile_id.is_empty() {
             if let Some(p) = profiles::get(&self.db, &session.profile_id).map_err(|e| e.to_string())? {
@@ -176,6 +205,25 @@ impl Agent {
             Err(_) => deterministic,
         }
     }
+}
+
+pub(crate) fn turn_prompt(
+    db: &crate::db::Db,
+    session_id: &str,
+    prompt: &str,
+    reuse_user: bool,
+) -> Result<(Option<String>, String), String> {
+    let raw = if reuse_user {
+        let rows = messages::list(db, session_id).map_err(|e| e.to_string())?;
+        rows.iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.clone())
+            .ok_or_else(|| "this session has no prompt to reuse".to_string())?
+    } else {
+        prompt.to_string()
+    };
+    Ok(crate::skills::parse_slash(&raw))
 }
 
 pub(crate) fn empty_answer_reason(finish: &str, reasoning: &str) -> String {

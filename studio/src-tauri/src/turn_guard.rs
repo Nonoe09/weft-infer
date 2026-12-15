@@ -2,13 +2,99 @@
 // exactly one `turn_end` is emitted and the runtime's active-turn slot is released.
 // This is the last line of defence against a permanently locked Stop button.
 
-use std::sync::Arc;
+use std::any::Any;
+use std::cell::RefCell;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Once};
 
+use futures_util::FutureExt;
 use serde_json::json;
 
 use crate::agent_sink::AgentSink;
 use crate::cancel::CancelSignal;
 use crate::runtime::SessionRuntime;
+
+pub const INTERRUPTED_NOTICE: &str =
+    "回答生成意外中断，请点击「重试」重新生成。 / The response stopped unexpectedly; please retry.";
+
+thread_local! {
+    static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+pub fn panic_payload_text(payload: &(dyn Any + Send)) -> String {
+    panic_message(payload)
+}
+
+/// Install a process-wide hook once: every panic prints and remembers its exact message and
+/// source location so the turn error event/log never hides the real cause.
+pub fn install_panic_hook() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message = panic_message(info.payload());
+            let detail = match info.location() {
+                Some(location) => format!(
+                    "{message} at {}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                ),
+                None => message,
+            };
+            LAST_PANIC.with(|slot| *slot.borrow_mut() = Some(detail.clone()));
+            eprintln!("[weft] panic: {detail}");
+            previous(info);
+        }));
+    });
+}
+
+pub fn clear_panic_detail() {
+    LAST_PANIC.with(|slot| *slot.borrow_mut() = None);
+}
+
+pub fn peek_panic_detail() -> Option<String> {
+    LAST_PANIC.with(|slot| slot.borrow().clone())
+}
+
+pub async fn catch_panic<F: Future>(future: F) -> Result<F::Output, String> {
+    install_panic_hook();
+    match AssertUnwindSafe(future).catch_unwind().await {
+        Ok(value) => Ok(value),
+        Err(payload) => {
+            let detail = peek_panic_detail().unwrap_or_else(|| panic_message(payload.as_ref()));
+            eprintln!("[weft] turn panic caught: {detail}");
+            Err(detail)
+        }
+    }
+}
+
+/// Last-resort cleanup if a spawned task panicked outside the guarded drive loop.
+pub fn emit_panic_fallback(
+    sink: &Arc<dyn AgentSink>,
+    runtime: &SessionRuntime,
+    session_id: &str,
+    turn_id: &str,
+    detail: &str,
+) {
+    if !runtime.is_running(session_id) {
+        return;
+    }
+    runtime.release_turn(session_id);
+    let error = format!("{INTERRUPTED_NOTICE} ({detail})");
+    emit_turn_end(sink, session_id, turn_id, "error", 0, false, &error);
+}
 
 fn emit_turn_end(
     sink: &Arc<dyn AgentSink>,
@@ -87,7 +173,11 @@ impl Drop for TurnEmitGuard {
         let (status, error) = if cancelled {
             ("cancelled", String::new())
         } else {
-            ("error", "turn aborted unexpectedly before turn_end".to_string())
+            let error = match peek_panic_detail() {
+                Some(detail) => format!("{INTERRUPTED_NOTICE} ({detail})"),
+                None => INTERRUPTED_NOTICE.to_string(),
+            };
+            ("error", error)
         };
         emit_turn_end(
             &self.sink,
@@ -142,6 +232,7 @@ mod tests {
         let (_, payload) = rx.try_recv().expect("fallback turn_end");
         assert_eq!(payload["type"], "turn_end");
         assert_eq!(payload["status"], "cancelled");
+        assert!(!payload["error"].as_str().unwrap_or("").contains("unsupported"));
     }
 
     #[test]

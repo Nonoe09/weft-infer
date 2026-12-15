@@ -6,7 +6,7 @@ import { Button } from '../../components/controls'
 import { Markdown } from '../../components/Markdown'
 import { useI18n } from '../../i18n'
 import { copyText } from '../../lib/clipboard'
-import { isImeComposing } from '../../lib/ime'
+import { isImeComposing, markCompositionEnd } from '../../lib/ime'
 import { continueTurn } from '../../stores/agent'
 import { ToolTimeline } from '../agent/ToolTimeline'
 import { MessageAttachments } from './MediaArtifacts'
@@ -66,6 +66,7 @@ export function MessageRow({
               value={draft}
               rows={3}
               onChange={(event) => setDraft(event.target.value)}
+              onCompositionEnd={markCompositionEnd}
               onKeyDown={(event) => {
                 if (isImeComposing(event)) return
                 if (event.key === 'Enter' && !event.shiftKey) {

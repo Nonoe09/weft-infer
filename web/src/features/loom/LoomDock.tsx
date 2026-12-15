@@ -7,7 +7,7 @@ import { useStore } from '../../stores/createStore'
 import { abortTurn, sendPrompt, useAgent } from '../../stores/agent'
 import { desktopStore, setPermission, bindWorkspace, unbindWorkspace } from '../../stores/desktop'
 import { useSessionJobs } from '../../stores/media'
-import { isImeComposing } from '../../lib/ime'
+import { isImeComposing, markCompositionEnd } from '../../lib/ime'
 import { ui } from '../../stores/ui'
 import { ATTACH_ACCEPT, clipboardImages, MAX_ATTACHMENTS, useAttachments } from '../desktop/useAttachments'
 import { LoomDockContext } from './LoomDockContext'
@@ -157,6 +157,7 @@ export function LoomDock() {
             placeholder={placeholder}
             disabled={!ready}
             onChange={(event) => setText(event.target.value)}
+            onCompositionEnd={markCompositionEnd}
             onPaste={onPaste}
             onKeyDown={(event) => {
               if (isImeComposing(event)) return

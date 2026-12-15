@@ -9,7 +9,7 @@ import { desktop } from '../../api/desktop'
 import { desktopStore, caps, renameSession } from '../../stores/desktop'
 import { chat, chatStore } from '../../stores/chat'
 import { ui, uiStore } from '../../stores/ui'
-import { isImeComposing } from '../../lib/ime'
+import { isImeComposing, markCompositionEnd } from '../../lib/ime'
 import { openAuth } from '../../stores/auth'
 import { EnginePulse } from './EnginePulse'
 
@@ -84,6 +84,7 @@ export function LoomTopbar() {
             value={draft}
             aria-label="Session title"
             onChange={(event) => setDraft(event.target.value)}
+            onCompositionEnd={markCompositionEnd}
             onBlur={saveTitle}
             onKeyDown={(event) => {
               if (isImeComposing(event)) return

@@ -256,6 +256,37 @@ impl Harness {
         events
     }
 
+    /// Mirror `agent_regenerate`: drop the answer tail and reuse the persisted last user row.
+    pub async fn run_reuse_last(&mut self) -> Vec<(String, Value)> {
+        self.turn += 1;
+        let turn_id = format!("turn_{}", self.turn);
+        weft_studio_lib::db::messages::mark_tail_superseded(&self.db, &self.session_id).unwrap();
+        self.runtime.prepare_turn(&self.session_id);
+        let agent = Agent {
+            db: self.db.clone(),
+            runtime: self.runtime.clone(),
+            approvals: self.approvals.clone(),
+            sink: Arc::new(ChannelSink(self.tx.clone())),
+            mcp: self.mcp.clone(),
+            store: self.store.clone(),
+            media: self.jobs.clone(),
+        };
+        let session_id = self.session_id.clone();
+        tokio::spawn(async move {
+            agent.run_reuse_last(session_id, turn_id).await;
+        });
+        let mut events = Vec::new();
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(30), self.rx.recv()).await;
+            let Ok(Some((name, payload))) = next else { break };
+            events.push((name, payload.clone()));
+            if payload["type"] == "turn_end" {
+                break;
+            }
+        }
+        events
+    }
+
     pub async fn run_and_abort(&mut self, prompt: &str, after: Duration) -> Vec<(String, Value)> {
         let runtime = self.runtime.clone();
         let session_id = self.session_id.clone();
