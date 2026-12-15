@@ -42,6 +42,7 @@ struct AdvisorModelSpec {
     double total_params_b = 0.0;
     double active_params_b = 0.0;
     bool moe = false;
+    std::uint32_t moe_experts = 0; // routed experts per layer (for hot-slot estimates)
     std::string note;
     std::string quant_family = "q4_k";
     std::vector<std::string> capabilities{"general"};
@@ -68,6 +69,9 @@ struct AdvisorHardware {
     /// Empirical efficiency calibrated from real local generations, or 0 when uncalibrated.
     double empirical_bw_efficiency = 0.0;
     bool calibrated = false;
+    /// Tier-2 NVMe cache disk free space and safe cache budget (10% free, capped 32 GiB).
+    std::uint64_t disk_free_bytes = 0;
+    std::uint64_t disk_cache_budget_bytes = 0;
 };
 
 struct AdvisorCandidate {
@@ -90,6 +94,16 @@ struct AdvisorCandidate {
     bool needs_mmproj = false;
     std::string mmproj_filename;
     double effective_efficiency = 0.0;
+    // Context-First joint planner outputs (single source of truth for recommend -> load).
+    std::string kv_type = "q8_0";
+    std::uint32_t context_floor = 0;
+    bool tiered_kv = false;
+    std::uint32_t tier0_blocks = 0;
+    std::uint32_t hot_experts = 0;
+    std::uint32_t gpu_layers = 0;
+    std::uint64_t pooled_kv_tokens = 0;
+    std::uint64_t ram_kv_mb = 0;
+    std::uint64_t disk_kv_mb = 0;
 };
 
 struct AdvisorScenePick {

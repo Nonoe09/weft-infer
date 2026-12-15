@@ -158,6 +158,11 @@ public:
             desc.probe_path = path;
             wchar_t volume_root[MAX_PATH] = {};
             const std::wstring wpath = utf8_to_wide(path);
+            ULARGE_INTEGER avail{}, total{};
+            if (GetDiskFreeSpaceExW(wpath.c_str(), &avail, &total, nullptr)) {
+                desc.free_bytes = static_cast<std::uint64_t>(avail.QuadPart);
+                desc.total_bytes = static_cast<std::uint64_t>(total.QuadPart);
+            }
             if (GetVolumePathNameW(wpath.c_str(), volume_root, MAX_PATH)) {
                 const UINT dtype = GetDriveTypeW(volume_root);
                 if (dtype == DRIVE_REMOTE) {

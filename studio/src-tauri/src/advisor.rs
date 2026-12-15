@@ -12,7 +12,6 @@ const HEADROOM: f64 = 0.92;
 const RUNTIME_OVERHEAD_GB: f64 = 0.25;
 const MIN_TIER0_BLOCKS: u32 = 32;
 const KV_BLOCK_TOKENS: f64 = 16.0;
-const CTX_LADDER: [u32; 7] = [131_072, 65_536, 32_768, 16_384, 8_192, 4_096, 2_048];
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hardware {
     pub scope: String,
@@ -32,6 +31,10 @@ pub struct Hardware {
     pub calibrated: bool,
     #[serde(default)]
     pub efficiency: f32,
+    #[serde(default)]
+    pub disk_free_bytes: u64,
+    #[serde(default)]
+    pub disk_cache_budget_bytes: u64,
 }
 impl Hardware {
     pub fn budget_per_node(&self) -> f64 {
@@ -74,9 +77,17 @@ pub struct Advice {
     pub calibrated: bool,
     pub needs_mmproj: bool,
     pub mmproj_filename: String,
+    pub kv_type: String,
+    pub context_floor: u32,
+    pub hot_experts: u32,
+    pub gpu_layers: u32,
+    pub pooled_kv_tokens: u64,
+    pub ram_kv_mb: u64,
+    pub disk_kv_mb: u64,
 }
 
 pub use crate::advisor_scenes::{select_scenes, SceneAdvice};
+pub use crate::advisor_hybrid::local_hardware;
 
 pub(crate) fn kv_gb(entry: &CatalogEntry, ctx: u32) -> f64 {
     entry.kv_bytes_per_token as f64 * ctx as f64 / 1e9
@@ -111,18 +122,6 @@ pub fn default_efficiency(backend: &str, quant_family: &str) -> f64 {
         "cpu" => 0.50,
         _ => 0.55,
     }
-}
-
-pub(crate) fn ladder_ctx(room_gb: f64, entry: &CatalogEntry) -> Option<u32> {
-    if entry.kv_bytes_per_token == 0 || room_gb <= 0.0 {
-        return None;
-    }
-    let max_tokens = (room_gb * 1e9 / entry.kv_bytes_per_token as f64).floor() as u32;
-    let cap = max_tokens.min(entry.recommended_ctx);
-    CTX_LADDER
-        .iter()
-        .copied()
-        .find(|step| *step <= cap && *step >= entry.min_ctx)
 }
 
 fn sampling(entry: &CatalogEntry) -> (f32, f32) {
@@ -174,6 +173,13 @@ pub(crate) fn base_advice(entry: &CatalogEntry, hw: &Hardware, downloaded: bool,
         calibrated,
         needs_mmproj: entry.vision && !entry.mmproj_filename.trim().is_empty(),
         mmproj_filename: entry.mmproj_filename.clone(),
+        kv_type: "q8_0".into(),
+        context_floor: entry.context_floor(),
+        hot_experts: 0,
+        gpu_layers: 0,
+        pooled_kv_tokens: entry.context_floor() as u64,
+        ram_kv_mb: 0,
+        disk_kv_mb: (hw.disk_cache_budget_bytes / (1024 * 1024)) as u64,
     }
 }
 
@@ -192,38 +198,46 @@ pub fn advise(hw: &Hardware, entry: &CatalogEntry, downloaded: bool) -> Advice {
 
     let room = per_node - weights - RUNTIME_OVERHEAD_GB;
     if room >= 0.0 {
-        if let Some(ctx) = ladder_ctx(room, entry) {
+        if let Some(ctx) = crate::advisor_hybrid::ladder_ctx_fp16(room, entry) {
             let mut out = base_advice(entry, hw, downloaded, "recommended");
             out.max_seq_len = ctx; out.recommended_ctx = ctx;
-            out.headroom_gb = (room - kv_gb(entry, ctx)).max(0.0) as f32;
-            out.memory_gb = (weights + kv_gb(entry, ctx)) as f32;
+            out.headroom_gb = (room - crate::advisor_hybrid::kv_gb_q8(entry, ctx)).max(0.0) as f32;
+            out.memory_gb = (weights + crate::advisor_hybrid::kv_gb_q8(entry, ctx)) as f32;
+            out.pooled_kv_tokens = ctx as u64;
             return out;
         }
     }
 
-    // Tiered KV keeps roughly half the KV window pinned in VRAM and spills the rest.
+    // Tiered KV keeps roughly half the Q8 KV window pinned in VRAM and spills the rest.
     // Multi-node targets skip reduced-context tiering so a cluster split can still win.
-    if room >= 0.0 && (hw.nodes <= 1 || room * 2.0 >= kv_gb(entry, entry.recommended_ctx)) {
+    let full_q8 = crate::advisor_hybrid::kv_gb_q8(entry, entry.recommended_ctx);
+    if room >= 0.0 && (hw.nodes <= 1 || room * 2.0 >= full_q8) {
         let half_room = room;
-        let ctx = if half_room * 2.0 >= kv_gb(entry, entry.recommended_ctx) {
+        let ctx = if half_room * 2.0 >= full_q8 {
             Some(entry.recommended_ctx)
-        } else if half_room * 2.0 >= kv_gb(entry, entry.min_ctx) {
+        } else if half_room * 2.0 >= crate::advisor_hybrid::kv_gb_q8(entry, entry.min_ctx) {
             Some(entry.min_ctx)
         } else {
             None
         };
         if let Some(ctx) = ctx {
             let spare = half_room;
-            let pinned_tokens =
-                (spare / entry.kv_bytes_per_token as f64 * 1e9).max(0.0);
+            let pinned_tokens = (spare / entry.kv_per_token_q8() as f64 * 1e9).max(0.0);
             let blocks = ((pinned_tokens / KV_BLOCK_TOKENS) as u32).max(MIN_TIER0_BLOCKS);
             let mut out = base_advice(entry, hw, downloaded, "tiered_kv");
             out.tiered_kv = true;
             out.kv_mode = "tiered".into();
             out.max_seq_len = ctx; out.recommended_ctx = ctx;
             out.tier0_blocks = blocks.min(4_096);
-            out.headroom_gb = (half_room - kv_gb(entry, ctx) / 2.0).max(0.0) as f32;
-            out.memory_gb = (weights + kv_gb(entry, ctx) / 2.0) as f32;
+            out.ram_kv_mb = 512;
+            let per_block = (entry.kv_per_token_q8() as f64 * KV_BLOCK_TOKENS) as u64;
+            let ram_blocks = if per_block > 0 { out.ram_kv_mb * 1024 * 1024 / per_block } else { 0 };
+            let disk_blocks = if per_block > 0 {
+                hw.disk_cache_budget_bytes / per_block
+            } else { 0 };
+            out.pooled_kv_tokens = (out.tier0_blocks as u64 + ram_blocks + disk_blocks) * 16;
+            out.headroom_gb = (half_room - full_q8 / 2.0).max(0.0) as f32;
+            out.memory_gb = (weights + full_q8 / 2.0) as f32;
             out.note = format!(
                 "full {} ctx needs tiered KV: {} of {} blocks pinned in VRAM",
                 ctx,
@@ -296,57 +310,6 @@ pub fn rank(hw: &Hardware, entries: &[CatalogEntry], downloaded: impl Fn(&str) -
     list
 }
 
-/// Hardware of the machine running the studio.
-pub fn local_hardware() -> Hardware {
-    let ram_gb = detect_ram_gb();
-    let unified = cfg!(target_os = "macos");
-    let vram = if unified { ram_gb * 0.7 } else { 0.0 };
-    Hardware {
-        scope: "local_machine".into(),
-        label: format!("{} · {:.0} GB RAM", platform_label(), ram_gb),
-        vram_gb: vram as f32, total_vram_gb: vram as f32,
-        ram_gb: ram_gb as f32, nodes: 1, unified,
-        bw_gbps: if unified { 60.0 } else { 0.0 },
-        backend: if unified { "metal".into() } else { "cpu".into() },
-        cpu_bw_gbps: 0.0, calibrated: false, efficiency: 0.0,
-    }
-}
-
-fn platform_label() -> &'static str {
-    if cfg!(target_os = "macos") { "This Mac" }
-    else if cfg!(target_os = "windows") { "This PC" }
-    else { "This machine" }
-}
-
-fn detect_ram_gb() -> f64 {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
-            if let Ok(text) = String::from_utf8(out.stdout) {
-                if let Ok(bytes) = text.trim().parse::<u64>() {
-                    return bytes as f64 / 1e9;
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) =
-                        rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok())
-                    {
-                        return kb / 1e6;
-                    }
-                }
-            }
-        }
-    }
-    let _ = cfg!(target_os = "windows");
-    0.0
-}
-
 /// Hardware for the active Weft profile, read from telemetry and cluster payloads.
 pub fn profile_hardware(label: &str, telemetry: &Value, peers: usize) -> Hardware {
     let budget_mb = telemetry
@@ -369,11 +332,20 @@ pub fn profile_hardware(label: &str, telemetry: &Value, peers: usize) -> Hardwar
         .to_string();
     let nodes = (peers as u32 + 1).max(1);
     let per_node = budget_mb / 1024.0;
+    let disk_free_bytes = telemetry
+        .pointer("/kv/disk_free_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let disk_cache_budget_bytes = telemetry
+        .pointer("/kv/disk_cache_budget_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or((disk_free_bytes / 10).min(32 * 1024 * 1024 * 1024));
     Hardware {
         scope: "active_profile".into(), label: label.to_string(),
         vram_gb: per_node as f32, total_vram_gb: (per_node * nodes as f64) as f32,
         ram_gb: ram_gb as f32, nodes, unified: false,
         bw_gbps: bw_gbps as f32, backend, cpu_bw_gbps: 0.0, calibrated: false, efficiency: 0.0,
+        disk_free_bytes, disk_cache_budget_bytes,
     }
 }
 

@@ -167,6 +167,8 @@ export interface AdvisorHardware {
   pcie_gbps: number
   unified_memory: boolean
   nvme_hot_kv: boolean
+  disk_free_bytes?: number
+  disk_cache_budget_bytes?: number
 }
 
 export interface AdvisorModel {
@@ -174,8 +176,18 @@ export interface AdvisorModel {
   repo: string
   mode: string
   safe_context: number
+  safe_context_q8?: number
   recommended_ctx?: number
   kv_mode?: string
+  kv_type?: string
+  context_floor?: number
+  tiered_kv?: boolean
+  tier0_blocks?: number
+  hot_experts?: number
+  gpu_layers?: number
+  pooled_kv_tokens?: number
+  ram_kv_mb?: number
+  disk_kv_mb?: number
   resident_bytes: number
   offloaded_bytes: number
   decode_tok_s: number
@@ -356,6 +368,9 @@ export interface LoadRequest {
   kv_tier0_blocks?: number
   ram_kv_budget_mb?: number
   kv_cache_dir?: string
+  kv_type?: string
+  gpu_layers?: number
+  hot_experts?: number
 }
 
 export interface LoadResponse {

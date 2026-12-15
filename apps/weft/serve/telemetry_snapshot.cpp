@@ -5,6 +5,7 @@
 
 #include "serve/calibration.hpp"
 #include "udf/backends/compute_backend.hpp"
+#include "udf/pal/sys_probe.hpp"
 #include "weft_commands.hpp"
 
 namespace weft {
@@ -28,6 +29,20 @@ udf::core::AdvisorHardware advisor_hardware_for(const ModelSupervisor& superviso
     if (hw.device_bw_gbps <= 0.0) {
         hw.device_bw_gbps =
             resolve_baseline_bw_gbps(supervisor.options().profile_path, hw.backend);
+    }
+    if (hw.disk_free_bytes == 0) {
+        if (auto probe = udf::pal::create_sys_probe()) {
+            const std::string kv_dir = supervisor.options().kv_cache_dir.empty()
+                                           ? default_kv_cache_dir()
+                                           : supervisor.options().kv_cache_dir;
+            if (auto res = probe->discover_storage_targets({kv_dir}); res.ok()) {
+                for (const auto& d : res.value()) {
+                    if (d.free_bytes > hw.disk_free_bytes) hw.disk_free_bytes = d.free_bytes;
+                }
+            }
+        }
+        hw.disk_cache_budget_bytes =
+            std::min<std::uint64_t>(hw.disk_free_bytes / 10ULL, 32ULL * 1024ULL * 1024ULL * 1024ULL);
     }
     std::string quant = "q4_k";
     if (auto rt = supervisor.current()) {
@@ -83,6 +98,13 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.max_seq_len = h.max_seq_len;
         t.model_max_context = h.model_max_context;
         t.kv_tier0_blocks = h.kv_tier0_blocks;
+        t.kv_tier1_blocks = h.kv_tier1_blocks;
+        t.kv_tier2_blocks = h.kv_tier2_blocks;
+        t.hiradix_ram_hits = h.hiradix_ram_hits;
+        t.hiradix_disk_hits = h.hiradix_disk_hits;
+        t.pooled_kv_tokens = h.pooled_kv_tokens;
+        t.disk_free_bytes = h.disk_free_bytes;
+        t.disk_cache_budget_bytes = h.disk_cache_budget_bytes;
         t.radix_enabled = h.radix_enabled;
         t.vision = h.vision;
         t.thinking = h.thinking;
@@ -128,6 +150,21 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.waiting_background = h.sched.waiting_background;
         t.fidelity = udf::core::fidelity_mode_name(rt->fidelity().mode);
         t.fidelity_reasons = udf::core::fidelity_reason_names(rt->fidelity().reasons);
+    }
+
+    if (t.disk_free_bytes == 0) {
+        if (auto probe = udf::pal::create_sys_probe()) {
+            const std::string kv_dir = supervisor_.options().kv_cache_dir.empty()
+                                           ? default_kv_cache_dir()
+                                           : supervisor_.options().kv_cache_dir;
+            if (auto res = probe->discover_storage_targets({kv_dir}); res.ok()) {
+                for (const auto& d : res.value()) {
+                    if (d.free_bytes > t.disk_free_bytes) t.disk_free_bytes = d.free_bytes;
+                }
+            }
+        }
+        t.disk_cache_budget_bytes =
+            std::min<std::uint64_t>(t.disk_free_bytes / 10ULL, 32ULL * 1024ULL * 1024ULL * 1024ULL);
     }
 
     if (auto cluster = supervisor_.cluster()) {

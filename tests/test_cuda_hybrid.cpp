@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -475,6 +476,144 @@ int main() {
         expect(cudaMemGetInfo(&moe_free1, &moe_total1) == cudaSuccess, "moe mem after");
         expect(moe_free1 + 500ULL * 1024ULL * 1024ULL >= moe_free0,
                "MoE sessions release VRAM");
+    }
+    // Sprint 6K: Q8_0 + Tiered + HiRadix global block-ID promotion/demotion on CUDA.
+    {
+        const RefModel ref = build_ref_model();
+        const auto bytes = build_gguf(ref);
+        udf::core::GgufModelLoader loader;
+        expect(loader.open(bytes.data(), bytes.size()).ok(), "hiradix fixture opens");
+        std::vector<std::int32_t> p16 = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+        std::vector<std::int32_t> p17 = p16;
+        p17.push_back(20);
+        std::vector<std::int32_t> q32(32);
+        for (std::uint32_t i = 0; i < 32; ++i) q32[i] = static_cast<std::int32_t>(20 + i);
+        auto make_session = [&](bool tiered, const std::string& dir) {
+            udf::backends::CudaSessionOptions o;
+            o.max_seq_len = 64;
+            o.max_seqs = 2;
+            o.enable_cuda_graphs = false;
+            o.kv_quant = udf::core::KvCacheQuant::Q8_0;
+            if (tiered) {
+                o.kv_tier.kv_cache_dir = dir;
+                o.kv_tier.ram_kv_budget_bytes = 1;
+                o.kv_tier.require_direct_io = false;
+                o.kv_tier.radix_prefix_cache = true;
+                o.kv_tier.sink_blocks = 0;
+                o.kv_tier.recent_window_blocks = 0;
+                o.kv_tier.tier0_kv_blocks_cap = 2;
+            }
+            auto s = udf::backends::create_cuda_execution_session(o);
+            expect(s != nullptr, "hiradix session created");
+            expect(s->load_from_gguf(loader.config(), loader, 32).ok(), "hiradix gguf load");
+            return s;
+        };
+        auto step_tokens = [&](udf::core::MvpEngine& eng, std::uint32_t slot,
+                               const std::int32_t* toks, std::uint32_t n, std::uint32_t pos0,
+                               const std::int32_t* hist, std::uint32_t hlen,
+                               std::vector<float>& logits) {
+            std::vector<std::int32_t> pos(n), slots(n, static_cast<std::int32_t>(slot));
+            for (std::uint32_t i = 0; i < n; ++i) pos[i] = static_cast<std::int32_t>(pos0 + i);
+            const std::int32_t last = static_cast<std::int32_t>(n - 1);
+            const std::int32_t s_i = static_cast<std::int32_t>(slot);
+            udf::core::StepBatchInput in;
+            in.token_ids = toks;
+            in.positions = pos.data();
+            in.token_seq_slots = slots.data();
+            in.num_tokens = n;
+            in.last_token_indices = &last;
+            in.active_seq_slots = &s_i;
+            in.num_seqs = 1;
+            in.history_ptrs = &hist;
+            in.history_lens = &hlen;
+            udf::core::SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.seed = 42;
+            std::int32_t next = 0;
+            udf::core::StepBatchOutput out{&next, 1};
+            expect(eng.step(in, sp, out).ok(), "hiradix step");
+            (void)logits;
+        };
+        // Baseline: no tiering, same Q8_0 KV, prefill 16 + decode one token at pos 16.
+        std::vector<float> base_logits(ref.vocab, 0.0f);
+        {
+            auto s = make_session(false, "");
+            udf::core::MvpEngine eng;
+            expect(eng.initialize(loader.config(), s->model_weights(), s.get(), 32, 2, 64,
+                                  udf::core::KvCacheQuant::Q8_0)
+                       .ok(),
+                   "hiradix baseline engine");
+            step_tokens(eng, 0, p16.data(), 16, 0, p16.data(), 16, base_logits);
+            step_tokens(eng, 0, &p17[16], 1, 16, p17.data(), 17, base_logits);
+            expect(s->copy_last_step_logits(base_logits.data(), ref.vocab).ok(),
+                   "hiradix baseline logits");
+        }
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / "weft_test_cuda_hiradix";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        std::vector<float> hit_logits(ref.vocab, 0.0f);
+        std::vector<float> tier_ref(ref.vocab, 0.0f);
+        {
+            // Tiered HiRadix without eviction uses the general Q8 attention path;
+            // it must stay numerically close to the optimized full-resident path.
+            auto s = make_session(true, dir.string());
+            udf::core::MvpEngine eng;
+            expect(eng.initialize(loader.config(), s->model_weights(), s.get(), 32, 2, 64,
+                                  udf::core::KvCacheQuant::Q8_0)
+                       .ok(),
+                   "hiradix noevict engine");
+            step_tokens(eng, 0, p16.data(), 16, 0, p16.data(), 16, tier_ref);
+            step_tokens(eng, 0, &p17[16], 1, 16, p17.data(), 17, tier_ref);
+            expect(s->copy_last_step_logits(tier_ref.data(), ref.vocab).ok(),
+                   "hiradix noevict logits");
+            float d = 0.0f;
+            for (std::size_t i = 0; i < base_logits.size(); ++i) {
+                d = std::max(d, std::fabs(tier_ref[i] - base_logits[i]));
+            }
+            expect(d < 1e-3f,
+                   "hiradix tiered Q8 path matches full resident");
+        }
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        {
+            auto s = make_session(true, dir.string());
+            udf::core::MvpEngine eng;
+            expect(eng.initialize(loader.config(), s->model_weights(), s.get(), 32, 2, 64,
+                                  udf::core::KvCacheQuant::Q8_0)
+                       .ok(),
+                   "hiradix tiered engine");
+            step_tokens(eng, 0, p16.data(), 16, 0, p16.data(), 16, hit_logits);
+            const std::int32_t phys0 = eng.seq_block_id(0, 0);
+            expect(phys0 >= 0, "hiradix phys block");
+            eng.retain_cached_kv_block(phys0);
+            eng.release_sequence(0);
+            // Different session on slot 1 pushes cached block 0 out of the 2-slot Tier-0.
+            step_tokens(eng, 1, q32.data(), 32, 0, q32.data(), 32, hit_logits);
+            eng.release_sequence(1);
+            auto tel1 = s->arena_telemetry();
+            expect(tel1.kv_hiradix_active, "hiradix active telemetry");
+            expect(tel1.kv_hiradix_disk_demotions >= 1, "hiradix demotes to NVMe");
+            expect(tel1.kv_disk_write_bytes > 0, "hiradix NVMe write bytes");
+            // Switch back: shared radix block is promoted from NVMe into Tier-0.
+            expect(eng.attach_shared_prefix_blocks(0, &phys0, 1, 16).ok(),
+                   "hiradix attach shared prefix");
+            step_tokens(eng, 0, &p17[16], 1, 16, p17.data(), 17, hit_logits);
+            expect(s->copy_last_step_logits(hit_logits.data(), ref.vocab).ok(),
+                   "hiradix hit logits");
+            auto tel2 = s->arena_telemetry();
+            expect(tel2.kv_hiradix_disk_hits >= 1, "hiradix promotes from NVMe");
+            expect(tel2.kv_disk_read_bytes > 0, "hiradix NVMe read bytes");
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < base_logits.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(hit_logits[i] - base_logits[i]));
+            }
+            expect(max_diff < 1e-3f,
+                   "hiradix restored Q8_0 KV logits match full-resident baseline");
+            eng.release_sequence(0);
+            eng.release_cached_kv_block(phys0);
+        }
+        std::filesystem::remove_all(dir);
     }
     (void)cudaDeviceSynchronize();
     size_t free_after = 0, total_after = 0;

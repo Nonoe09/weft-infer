@@ -216,18 +216,14 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             return true;
         }
         const bool explicit_q8 = opts.kv_type == "q8_0" || opts.kv_type == "q8";
-        const bool auto_q8 = opts.kv_type == "auto" && cuda_backend && !kv_tiered &&
+        const bool auto_q8 = opts.kv_type == "auto" && cuda_backend &&
                              (opts.max_concurrency >= 4U ||
-                              (opts.max_seq_len_set && opts.max_seq_len >= 8192U));
+                              (opts.max_seq_len_set && opts.max_seq_len >= 8192U) ||
+                              kv_tiered);
         if (explicit_q8 || auto_q8) {
             if (!cuda_backend) {
                 if (explicit_q8) {
                     err = "Q8_0 KV cache requires the CUDA backend";
-                    return false;
-                }
-            } else if (kv_tiered) {
-                if (explicit_q8) {
-                    err = "Q8_0 KV cache is not supported with tiered KV; use --kv-type fp16";
                     return false;
                 }
             } else {
@@ -285,9 +281,9 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         if (opts.kv_tiered && opts.kv_cache_dir.empty()) {
             opts.kv_cache_dir = default_kv_cache_dir();
         }
-        // Tiered KV pins recent blocks per sequence, which conflicts with the
-        // Radix prefix cache sharing those same Tier-0 slots.
-        if (opts.kv_tiered) opts.enable_radix_cache = false;
+        // HiRadix keeps Radix sharing alive across tiered KV (CUDA global block IDs);
+        // non-CUDA backends still disable Radix when tiering owns the KV pool.
+        if (opts.kv_tiered && !cuda_backend) opts.enable_radix_cache = false;
     };
 
     if (std::filesystem::is_regular_file(dir) && dir.extension() == ".gguf") {
@@ -346,47 +342,30 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             auto plan = plan_gguf_offload(
                 cfg, layout, opts.max_seq_len_set ? opts.max_seq_len : 0U, device_budget_bytes,
                 host_total, host_avail, opts.kv_tiered, opts.ram_kv_budget_bytes,
-                engine_max_seqs, max_batch_tokens, opts.gpu_layers, kv_quant);
+                engine_max_seqs, max_batch_tokens, opts.gpu_layers, kv_quant,
+                opts.kv_tier0_blocks_set ? opts.kv_tier0_blocks : 0U,
+                opts.hot_expert_slots_set ? opts.hot_expert_slots : 0U);
             if (!plan.feasible) {
                 err = plan.error.empty() ? "GGUF load plan is not feasible" : plan.error;
                 return nullptr;
             }
-            if (plan.hybrid && !plan.moe_hybrid && kv_quant == udf::core::KvCacheQuant::Q8_0) {
-                if (opts.kv_type == "auto") {
-                    kv_quant = udf::core::KvCacheQuant::Fp16;
-                    opts.kv_quant = kv_quant;
-                    plan = plan_gguf_offload(
-                        cfg, layout, opts.max_seq_len_set ? opts.max_seq_len : 0U,
-                        device_budget_bytes, host_total, host_avail, opts.kv_tiered,
-                        opts.ram_kv_budget_bytes, engine_max_seqs, max_batch_tokens,
-                        opts.gpu_layers, kv_quant);
-                    if (!plan.feasible) {
-                        err = plan.error.empty() ? "GGUF load plan is not feasible" : plan.error;
-                        return nullptr;
-                    }
-                } else {
-                    err = "Q8_0 KV cache requires full-GPU residency; use --kv-type fp16 or disable hybrid offload";
-                    return nullptr;
-                }
-            }
             if (plan.hybrid) {
-                const bool extra_tier_knobs =
-                    !opts.kv_cache_dir.empty() || opts.ram_kv_budget_bytes > 0 ||
-                    opts.kv_sparse_offload != udf::core::KvSparseOffloadMode::Off ||
-                    opts.kv_tier0_blocks_set;
-                if (opts.kv_tiered || extra_tier_knobs) {
-                    err = "Hybrid GGUF offload does not support tiered KV; disable kv_tiered / kv_cache_dir";
-                    return nullptr;
-                }
                 rt->context_.model_max_context =
                     std::clamp<std::uint32_t>(cfg.max_position_embeddings, 512U, 1U << 20);
                 rt->context_.max_seq_len = plan.max_seq_len;
                 rt->context_.auto_selected = plan.auto_selected;
-                rt->context_.kv_tier0_blocks = 0;
+                rt->context_.kv_tier0_blocks = plan.kv_tier0_blocks;
                 opts.max_seq_len = plan.max_seq_len;
                 opts.gpu_layers = static_cast<std::int32_t>(plan.gpu_layers);
                 opts.gguf_moe_hybrid = plan.moe_hybrid;
                 opts.hot_expert_slots = plan.hot_expert_slots;
+                if (opts.kv_tiered && opts.kv_cache_dir.empty()) {
+                    opts.kv_cache_dir = default_kv_cache_dir();
+                }
+                if (opts.kv_tiered && !opts.kv_tier0_blocks_set && plan.kv_tier0_blocks > 0U) {
+                    opts.kv_tier0_blocks = plan.kv_tier0_blocks;
+                    opts.kv_tier0_blocks_set = true;
+                }
             } else {
                 apply_context_window(cfg, gguf_weight_bytes);
             }
@@ -404,6 +383,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         kv_tier.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
         kv_tier.kv_sparse_offload = opts.kv_sparse_offload;
         kv_tier.kv_sparse_topk = opts.kv_sparse_topk;
+        kv_tier.radix_prefix_cache = opts.enable_radix_cache && cuda_backend;
         if (opts.kv_tier0_blocks_set) kv_tier.tier0_kv_blocks_cap = opts.kv_tier0_blocks;
         rt->draft_ = std::make_unique<DraftRuntime>();
         if (!opts.speculative.draft_model.empty()) {
@@ -488,7 +468,8 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         scfg.decode_steps_per_prefill_chunk = 4U;
         scfg.interleave_prefill_tokens = 64U;
         scfg.align_decode_buckets = (rt->session_->backend_name() == "cuda");
-        scfg.enable_radix_cache = opts.enable_radix_cache && !kv_tiered;
+        scfg.enable_radix_cache = opts.enable_radix_cache &&
+                                  (!kv_tiered || rt->session_->backend_name() == "cuda");
         scfg.enable_delay_hit = scfg.enable_radix_cache;
         scfg.delay_hit_min_tokens = 64U;
         scfg.delay_hit_timeout_steps = 1024U;
@@ -562,10 +543,18 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             h.kv_disk_read_bytes = arena.kv_disk_read_bytes;
             h.kv_swaps_out = arena.kv_tier_swaps_out;
             h.kv_swaps_in = arena.kv_tier_swaps_in;
+            h.kv_tier0_blocks = arena.kv_tier0_capacity_blocks;
+            h.kv_tier1_blocks = arena.kv_tier1_capacity_blocks;
+            h.kv_tier2_blocks = arena.kv_tier2_capacity_blocks;
+            h.hiradix_ram_hits = arena.kv_hiradix_ram_hits;
+            h.hiradix_disk_hits = arena.kv_hiradix_disk_hits;
+            h.pooled_kv_tokens =
+                (static_cast<std::uint64_t>(h.kv_tier0_blocks) + h.kv_tier1_blocks +
+                 h.kv_tier2_blocks) *
+                udf::core::kKvBlockTokens;
         }
         h.max_seq_len = rt->context_.max_seq_len;
         h.model_max_context = rt->context_.model_max_context;
-        h.kv_tier0_blocks = opts.kv_tier0_blocks_set ? opts.kv_tier0_blocks : 0U;
         h.radix_enabled = scfg.enable_radix_cache;
         rt->engine_max_seqs_ = engine_max_seqs;
         report("ready", 100);
@@ -629,6 +618,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     kv_tier.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
     kv_tier.kv_sparse_offload = opts.kv_sparse_offload;
     kv_tier.kv_sparse_topk = opts.kv_sparse_topk;
+    kv_tier.radix_prefix_cache = opts.enable_radix_cache && cuda_backend;
     if (opts.kv_tier0_blocks_set) kv_tier.tier0_kv_blocks_cap = opts.kv_tier0_blocks;
 
     report("reading_weights", 5);
@@ -667,7 +657,8 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     scfg.decode_steps_per_prefill_chunk = 4U;
     scfg.interleave_prefill_tokens = 64U;
     scfg.align_decode_buckets = (rt->session_->backend_name() == "cuda");
-    scfg.enable_radix_cache = opts.enable_radix_cache && !kv_tiered;
+    scfg.enable_radix_cache = opts.enable_radix_cache &&
+                              (!kv_tiered || rt->session_->backend_name() == "cuda");
     scfg.enable_delay_hit = scfg.enable_radix_cache;
     scfg.delay_hit_min_tokens = 64U;
     scfg.delay_hit_timeout_steps = 256U;
@@ -751,12 +742,20 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         h.kv_disk_read_bytes = arena.kv_disk_read_bytes;
         h.kv_swaps_out = arena.kv_tier_swaps_out;
         h.kv_swaps_in = arena.kv_tier_swaps_in;
+        h.kv_tier0_blocks = arena.kv_tier0_capacity_blocks;
+        h.kv_tier1_blocks = arena.kv_tier1_capacity_blocks;
+        h.kv_tier2_blocks = arena.kv_tier2_capacity_blocks;
+        h.hiradix_ram_hits = arena.kv_hiradix_ram_hits;
+        h.hiradix_disk_hits = arena.kv_hiradix_disk_hits;
+        h.pooled_kv_tokens =
+            (static_cast<std::uint64_t>(h.kv_tier0_blocks) + h.kv_tier1_blocks +
+             h.kv_tier2_blocks) *
+            udf::core::kKvBlockTokens;
         if (arena.kv_tiering_active) rt->fidelity_.set_reason(udf::core::kFidelityColdKvInt8);
         if (arena.kv_sparse_active) rt->fidelity_.set_reason(udf::core::kFidelitySparseAttention);
     }
     h.max_seq_len = rt->context_.max_seq_len;
     h.model_max_context = rt->context_.model_max_context;
-    h.kv_tier0_blocks = opts.kv_tier0_blocks_set ? opts.kv_tier0_blocks : 0U;
     h.radix_enabled = scfg.enable_radix_cache;
 
     rt->engine_max_seqs_ = engine_max_seqs;
@@ -844,6 +843,15 @@ void LoadedModelRuntime::start_engine(udf::pal::IHttpServer* server) {
                 health_.kv_disk_read_bytes = arena.kv_disk_read_bytes;
                 health_.kv_swaps_out = arena.kv_tier_swaps_out;
                 health_.kv_swaps_in = arena.kv_tier_swaps_in;
+                health_.kv_tier0_blocks = arena.kv_tier0_capacity_blocks;
+                health_.kv_tier1_blocks = arena.kv_tier1_capacity_blocks;
+                health_.kv_tier2_blocks = arena.kv_tier2_capacity_blocks;
+                health_.hiradix_ram_hits = arena.kv_hiradix_ram_hits;
+                health_.hiradix_disk_hits = arena.kv_hiradix_disk_hits;
+                health_.pooled_kv_tokens =
+                    (static_cast<std::uint64_t>(health_.kv_tier0_blocks) +
+                     health_.kv_tier1_blocks + health_.kv_tier2_blocks) *
+                    udf::core::kKvBlockTokens;
                 const auto off = session_->offload_telemetry();
                 health_.offload_active = off.active;
                 health_.offload_gpu_layers =

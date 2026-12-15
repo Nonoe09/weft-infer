@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "serve/context_window.hpp"
 #include "serve_system_api.hpp"
 #include "udf/core/model_advisor.hpp"
 #include "udf/pal/http_server.hpp"
@@ -215,8 +216,10 @@ void test_payloads() {
     expect(has(tel, "\"kind\":\"metal\""), "telemetry json: device kind");
 
     const auto report = udf::core::advise(udf::core::advisor_hardware_from_profile_json("{}"));
-    expect(json_balanced(udf::core::advisor_report_to_json(report, false)),
-           "recommend json: balanced");
+    const std::string rec_json = udf::core::advisor_report_to_json(report, false);
+    expect(json_balanced(rec_json), "recommend json: balanced");
+    expect(has(rec_json, "\"max_seq_len\":"), "recommend json: max_seq_len field");
+    expect(has(rec_json, "\"kv_type\":"), "recommend json: kv_type field");
 }
 
 void test_endpoints() {
@@ -257,10 +260,74 @@ void test_endpoints() {
     thr.join();
 }
 
+void test_context_first_planner() {
+    using namespace udf::core;
+    constexpr std::uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+    // Dense 8B Q4_K_M-like layout, 7 GiB budget, Q8_0 tiered KV.
+    ModelConfig d;
+    d.model_name = "Qwen3-8B";
+    d.hidden_size = 4096;
+    d.intermediate_size = 12288;
+    d.num_hidden_layers = 36;
+    d.num_attention_heads = 32;
+    d.num_key_value_heads = 8;
+    d.head_dim = 128;
+    d.max_position_embeddings = 40960;
+    weft::GgufWeightLayout dl;
+    dl.layer_bytes.assign(36, 118ULL * 1024ULL * 1024ULL);
+    dl.layer_expert_bytes.assign(36, 0);
+    dl.embed_bytes = 348ULL * 1024ULL * 1024ULL;
+    dl.lm_head_bytes = 348ULL * 1024ULL * 1024ULL;
+    dl.final_norm_bytes = 8192;
+    dl.total_bytes = dl.embed_bytes + dl.lm_head_bytes + dl.final_norm_bytes +
+                     36ULL * 118ULL * 1024ULL * 1024ULL;
+    const auto dense = weft::plan_gguf_offload(
+        d, dl, 0, 7ULL * GiB, 128ULL * GiB, 120ULL * GiB, true, 256ULL * 1024ULL * 1024ULL,
+        4, 256, -1, KvCacheQuant::Q8_0, 0, 0);
+    expect(dense.feasible, "planner: dense 8B 7G tiered feasible");
+    expect(!dense.hybrid, "planner: dense 8B 7G stays full GPU");
+    expect(dense.max_seq_len >= 16384U, "planner: dense tiered keeps 16K context");
+    expect(dense.kv_tier0_blocks > 0U, "planner: dense tiered pins Tier-0 blocks");
+    expect(dense.pooled_kv_tokens > dense.max_seq_len, "planner: pooled KV spans tiers");
+
+    // GGUF MoE Qwen3-30B-A3B-like layout on a 12 GiB device.
+    ModelConfig m;
+    m.model_name = "Qwen3-30B-A3B";
+    m.arch = ModelArchKind::SparseMoE;
+    m.hidden_size = 2048;
+    m.intermediate_size = 0;
+    m.num_hidden_layers = 48;
+    m.num_attention_heads = 32;
+    m.num_key_value_heads = 4;
+    m.head_dim = 128;
+    m.vocab_size = 151936;
+    m.num_experts = 128;
+    m.num_experts_per_tok = 8;
+    m.moe_intermediate_size = 768;
+    m.max_position_embeddings = 40960;
+    weft::GgufWeightLayout ml;
+    ml.layer_expert_bytes.assign(48, 370ULL * 1024ULL * 1024ULL);
+    ml.layer_bytes.assign(48, 370ULL * 1024ULL * 1024ULL + 11ULL * 1024ULL * 1024ULL);
+    ml.embed_bytes = 174ULL * 1024ULL * 1024ULL;
+    ml.lm_head_bytes = 174ULL * 1024ULL * 1024ULL;
+    ml.final_norm_bytes = 4096;
+    ml.total_bytes = ml.embed_bytes + ml.lm_head_bytes + ml.final_norm_bytes;
+    for (auto b : ml.layer_bytes) ml.total_bytes += b;
+    const auto moe = weft::plan_gguf_offload(
+        m, ml, 0, 12ULL * GiB, 128ULL * GiB, 120ULL * GiB, false, 0, 4, 256, -1,
+        KvCacheQuant::Q8_0, 0, 0);
+    expect(moe.feasible, "planner: MoE 30B 12G feasible");
+    expect(moe.moe_hybrid, "planner: MoE 30B 12G uses hot/cold experts");
+    expect(moe.max_seq_len >= 16384U, "planner: MoE 30B 12G auto context >= 16K");
+    expect(moe.hot_expert_slots > 0U, "planner: MoE 30B 12G reserves hot experts");
+    expect(moe.pooled_kv_tokens >= 16384ULL, "planner: MoE pooled KV covers floor");
+}
+
 }  // namespace
 
 int main() {
     test_payloads();
+    test_context_first_planner();
     test_endpoints();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d serve ui/system api checks failed\n", g_failures);

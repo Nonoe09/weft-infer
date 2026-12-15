@@ -359,6 +359,9 @@ public:
                                  std::uint32_t /*logical_blk*/,
                                  std::int32_t /*new_phys_blk*/) noexcept {}
     virtual void unbind_kv_sequence_slot(std::uint32_t /*seq_slot*/) noexcept {}
+    /// Notifies backends when a deduplicated duplicate physical block is discarded
+    /// without going through the normal release_kv_blocks path (HiRadix cleanup).
+    virtual void drop_kv_block_phys(std::int32_t /*phys_blk*/) noexcept {}
 };
 
 /// Pure C++20 single-node MVP forward execution engine (zero dynamic allocations in step()).

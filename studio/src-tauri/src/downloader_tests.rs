@@ -74,6 +74,7 @@ fn entry(filename: &str, sha: &str) -> CatalogEntry {
         quant: "Q4_K_M".into(),
         size_gb: 0.1,
         kv_bytes_per_token: 1024,
+        kv_bytes_per_token_q8: 544,
         min_ctx: 2048,
         recommended_ctx: 4096,
         tags: Vec::new(),
@@ -87,6 +88,7 @@ fn entry(filename: &str, sha: &str) -> CatalogEntry {
         moe: false,
         active_size_gb: 0.0,
         active_params_b: 0.0,
+        moe_experts_total: 0,
         default_sampling: crate::catalog::Sampling { temperature: 0.7, top_p: 0.9 },
     }
 }

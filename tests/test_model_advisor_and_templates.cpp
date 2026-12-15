@@ -606,6 +606,9 @@ void test_advisor() {
            "advisor: GGUF Qwen3-30B-A3B uses hot/cold MoE on 12G VRAM");
     expect(q30_hyb.decode_tok_s > 0.0 && q30_hyb.safe_context_q8 >= q30_hyb.safe_context,
            "advisor: MoE hybrid estimate and Q8 context are sane");
+    expect(q30_hyb.context_floor == 16384U && q30_hyb.safe_context_q8 == 16384U &&
+               q30_hyb.hot_experts == 2304U,
+           "advisor: context-first MoE planner aligns hot_experts with the GGUF loader");
 
     const auto report = advise(laptop);
     expect(report.has_recommendation, "advisor: laptop report has picks");

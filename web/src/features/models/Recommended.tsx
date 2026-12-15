@@ -72,9 +72,13 @@ export function Recommended() {
       const knobs: Record<string, number | string | boolean> = {
         max_seq_len: advice.recommended_ctx || advice.max_seq_len,
       }
+      if (advice.kv_type) knobs.kv_type = advice.kv_type
+      if (advice.gpu_layers && advice.gpu_layers > 0) knobs.gpu_layers = advice.gpu_layers
+      if (advice.hot_experts && advice.hot_experts > 0) knobs.hot_experts = advice.hot_experts
       if (advice.tiered_kv || advice.kv_mode === 'tiered') {
         knobs.kv_tiered = true
         if (advice.tier0_blocks > 0) knobs.kv_tier0_blocks = advice.tier0_blocks
+        if (advice.ram_kv_mb && advice.ram_kv_mb > 0) knobs.ram_kv_budget_mb = advice.ram_kv_mb
       }
       if (!(await loadModel(match.path, knobs))) setError(t('the engine refused the load; see telemetry'))
     } catch (err) {

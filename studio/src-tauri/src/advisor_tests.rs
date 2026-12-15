@@ -15,6 +15,8 @@ fn hw(vram: f64, nodes: u32, unified: bool, ram: f64) -> Hardware {
         cpu_bw_gbps: 40.0,
         calibrated: false,
         efficiency: 0.0,
+        disk_free_bytes: 0,
+        disk_cache_budget_bytes: 0,
     }
 }
 
@@ -173,4 +175,26 @@ fn profile_hardware_reads_the_telemetry_payload() {
     assert!((h.total_vram_gb - 48.0).abs() < 0.01);
     assert!((h.bw_gbps - 720.0).abs() < 0.01);
     assert_eq!(h.backend, "cuda");
+}
+
+#[test]
+fn q8_kv_catalog_and_context_floors() {
+    let e8 = entry("qwen3-8b-q4_k_m");
+    assert!(e8.kv_per_token_q8() * 100 < e8.kv_bytes_per_token * 55);
+    assert_eq!(e8.context_floor(), 16_384);
+    assert_eq!(entry("llama-3.1-8b-instruct-q4_k_m").context_floor(), 8_192);
+    assert_eq!(entry("qwen2.5-coder-7b-instruct-q4_k_m").context_floor(), 16_384);
+}
+
+#[test]
+fn moe_hybrid_keeps_context_floor_and_hot_experts_on_12gb() {
+    let h = hw(12.0, 1, false, 64.0);
+    let adv = advise(&h, &entry("qwen3-30b-a3b-q4_k_m"), false);
+    assert_eq!(adv.fit, "hybrid", "note={}", adv.note);
+    assert_eq!(adv.kv_mode, "hybrid");
+    assert_eq!(adv.kv_type, "q8_0");
+    assert_eq!(adv.context_floor, 16_384);
+    assert!(adv.max_seq_len >= 16_384, "ctx={}", adv.max_seq_len);
+    assert!(adv.hot_experts > 0, "hot={}", adv.hot_experts);
+    assert_eq!(adv.hot_experts, 2_304, "aligned with C++ GGUF planner capacity");
 }

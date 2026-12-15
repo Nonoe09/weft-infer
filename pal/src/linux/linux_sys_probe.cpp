@@ -340,6 +340,13 @@ public:
             const auto [src, fstype] = find_mount_source_and_fstype(path);
             desc.device_path = src;
             desc.filesystem = fstype;
+            struct statvfs vfs{};
+            if (::statvfs(path.c_str(), &vfs) == 0) {
+                desc.free_bytes = static_cast<std::uint64_t>(vfs.f_bavail) *
+                                  static_cast<std::uint64_t>(vfs.f_frsize);
+                desc.total_bytes = static_cast<std::uint64_t>(vfs.f_blocks) *
+                                   static_cast<std::uint64_t>(vfs.f_frsize);
+            }
 
             if (fstype == "nfs" || fstype == "cifs" || fstype == "smb3" ||
                 fstype == "fuse.sshfs" || fstype == "tmpfs") {

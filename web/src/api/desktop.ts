@@ -345,6 +345,13 @@ export interface CatalogAdvice {
   kv_mode: string
   tiered_kv: boolean
   tier0_blocks: number
+  kv_type?: string
+  context_floor?: number
+  hot_experts?: number
+  gpu_layers?: number
+  pooled_kv_tokens?: number
+  ram_kv_mb?: number
+  disk_kv_mb?: number
   pp_splits: number[]
   temperature: number
   top_p: number
@@ -371,6 +378,8 @@ export interface HardwareAdvice {
   backend: string
   calibrated: boolean
   efficiency: number
+  disk_free_bytes?: number
+  disk_cache_budget_bytes?: number
 }
 
 export interface SceneAdvice {

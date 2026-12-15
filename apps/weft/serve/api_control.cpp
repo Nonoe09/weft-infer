@@ -473,6 +473,11 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
             overrides.ram_kv_budget_bytes = ram.value * 1024ULL * 1024ULL;
             overridden = true;
         }
+        if (const auto hot = extract_number_field(req.body, "hot_experts"); hot.present) {
+            overrides.hot_expert_slots = static_cast<std::uint32_t>(hot.value);
+            overrides.hot_expert_slots_set = true;
+            overridden = true;
+        }
         const std::string mmproj_req = extract_string_field(req.body, {"mmproj_path", "mmproj"});
         if (!mmproj_req.empty()) {
             std::error_code m_ec;

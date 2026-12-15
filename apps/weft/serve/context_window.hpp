@@ -85,6 +85,9 @@ struct GgufOffloadPlan {
     std::uint64_t host_weights_bytes = 0;
     std::uint64_t gpu_kv_bytes = 0;
     std::uint64_t host_kv_bytes = 0;
+    /// Context-First planner outputs: Tier-0 active KV block cap and pooled three-tier tokens.
+    std::uint32_t kv_tier0_blocks = 0;
+    std::uint64_t pooled_kv_tokens = 0;
     std::string error;
 };
 
@@ -96,6 +99,8 @@ struct GgufOffloadPlan {
     std::uint64_t host_ram_total_bytes, std::uint64_t host_ram_available_bytes,
     bool kv_tiered, std::uint64_t ram_kv_budget_bytes, std::uint32_t max_seqs,
     std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers,
-    udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16);
+    udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16,
+    std::uint32_t kv_tier0_blocks_cap = 0,
+    std::uint32_t requested_hot_experts = 0);
 
 }  // namespace weft

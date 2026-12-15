@@ -180,6 +180,8 @@ void write_storage_devices(JsonWriter& jw, const std::vector<StorageDeviceReport
         jw.field("filesystem", dev.descriptor.filesystem);
         jw.field("media_type", to_string(dev.descriptor.media_type));
         jw.field("rotational", dev.descriptor.rotational);
+        jw.field("free_bytes", dev.descriptor.free_bytes);
+        jw.field("total_bytes", dev.descriptor.total_bytes);
         jw.field("direct_io_supported", dev.direct_io_supported);
         jw.field("direct_io_mechanism", dev.direct_io_mechanism);
         jw.field("tier_policy", to_string(dev.tier_policy));

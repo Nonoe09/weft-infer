@@ -1294,6 +1294,165 @@ void test_hdd_isolation_and_snapshot_cost_model(const std::filesystem::path& tmp
     std::cout << "[PASS] test_hdd_isolation_and_snapshot_cost_model\n";
 }
 
+void test_q8_hiradix_global_roundtrip(const std::filesystem::path& tmp_dir) {
+    using namespace udf::core;
+    const std::filesystem::path dir = tmp_dir / "q8_hiradix_global";
+    std::filesystem::remove_all(dir);
+    udf::backends::PalKvDiskAdapter disk;
+    assert(disk.open_for_directory(dir.string(), false).ok());
+
+    KvTierConfig cfg;
+    cfg.num_layers = 2;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 64;
+    cfg.block_size = kKvBlockTokens;
+    cfg.max_seqs = 1;
+    cfg.max_blocks_per_seq = 8;
+    cfg.elem_bytes = sizeof(std::uint16_t);
+    cfg.kv_quant = KvCacheQuant::Q8_0;
+    cfg.global_ids = true;
+    cfg.tier0_capacity_blocks = 8;
+    const std::size_t half = kv_block_half_bytes(cfg.block_size, cfg.num_kv_heads,
+                                                 cfg.head_dim, cfg.elem_bytes,
+                                                 KvCacheQuant::Q8_0);
+    const std::size_t disk_slot =
+        ((2 * half + KvTierManager::kDiskAlignBytes - 1) /
+         KvTierManager::kDiskAlignBytes) *
+        KvTierManager::kDiskAlignBytes;
+    cfg.ram_kv_budget_bytes = 2ULL * cfg.num_layers * disk_slot;
+
+    KvTierManager mgr;
+    assert(mgr.initialize(cfg, &disk).ok());
+    assert(mgr.raw_k_or_v_block_bytes() == half);
+    std::vector<std::uint8_t> k(cfg.num_layers * half), v(cfg.num_layers * half);
+    for (std::size_t i = 0; i < k.size(); ++i) {
+        k[i] = static_cast<std::uint8_t>((i * 37 + 11) & 0xFF);
+        v[i] = static_cast<std::uint8_t>((i * 53 + 7) & 0xFF);
+    }
+    std::vector<const void*> kp(cfg.num_layers), vp(cfg.num_layers);
+    std::vector<void*> okp(cfg.num_layers), ovp(cfg.num_layers);
+    std::vector<std::uint8_t> out_k(cfg.num_layers * half), out_v(cfg.num_layers * half);
+    for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+        kp[l] = k.data() + l * half;
+        vp[l] = v.data() + l * half;
+        okp[l] = out_k.data() + l * half;
+        ovp[l] = out_v.data() + l * half;
+    }
+    // Fill Tier-1 RAM (2 slots), then the third demotion spills the oldest to Tier-2.
+    for (std::uint32_t uid = 0; uid < 3; ++uid) {
+        mgr.register_tier0_block_global(uid, static_cast<std::int32_t>(uid), 10 + uid);
+        assert(mgr.offload_block_global(uid, kp.data(), vp.data(), 20 + uid).ok());
+    }
+    assert(mgr.block_tier_global(0) == KvResidencyTier::Tier2_Disk);
+    assert(mgr.block_tier_global(1) == KvResidencyTier::Tier1_Ram);
+    assert(mgr.block_tier_global(2) == KvResidencyTier::Tier1_Ram);
+    // Restore both RAM and NVMe blocks and compare byte-exact.
+    for (std::uint32_t uid = 0; uid < 3; ++uid) {
+        std::fill(out_k.begin(), out_k.end(), 0);
+        std::fill(out_v.begin(), out_v.end(), 0);
+        assert(mgr.restore_block_global(uid, okp.data(), ovp.data()).ok());
+        assert(out_k == k && out_v == v);
+        mgr.register_tier0_block_global(uid, static_cast<std::int32_t>(uid), 30 + uid);
+        assert(mgr.block_tier_global(uid) == KvResidencyTier::Tier0_Vram);
+    }
+    auto tel = mgr.telemetry();
+    assert(tel.hiradix_ram_promotions >= 2);
+    assert(tel.hiradix_disk_promotions >= 1);
+    for (std::uint32_t uid = 0; uid < 3; ++uid) {
+        mgr.release_block_global(uid);
+        assert(mgr.block_tier_global(uid) == KvResidencyTier::Unallocated);
+    }
+    mgr.reset();
+    disk.close_and_cleanup();
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] test_q8_hiradix_global_roundtrip\n";
+}
+
+void test_q8_hiradix_batch_roundtrip(const std::filesystem::path& tmp_dir) {
+    using namespace udf::core;
+    const std::filesystem::path dir = tmp_dir / "q8_hiradix_batch";
+    std::filesystem::remove_all(dir);
+    udf::backends::PalKvDiskAdapter disk;
+    assert(disk.open_for_directory(dir.string(), false).ok());
+
+    KvTierConfig cfg;
+    cfg.num_layers = 2;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 64;
+    cfg.block_size = kKvBlockTokens;
+    cfg.max_seqs = 1;
+    cfg.max_blocks_per_seq = 8;
+    cfg.elem_bytes = sizeof(std::uint16_t);
+    cfg.kv_quant = KvCacheQuant::Q8_0;
+    cfg.global_ids = true;
+    cfg.tier0_capacity_blocks = 8;
+    const std::size_t half = kv_block_half_bytes(cfg.block_size, cfg.num_kv_heads,
+                                                 cfg.head_dim, cfg.elem_bytes,
+                                                 KvCacheQuant::Q8_0);
+    const std::size_t disk_slot =
+        ((2 * half + KvTierManager::kDiskAlignBytes - 1) /
+         KvTierManager::kDiskAlignBytes) *
+        KvTierManager::kDiskAlignBytes;
+    // Two RAM slots, so a 4-block batch spills the two oldest to NVMe.
+    cfg.ram_kv_budget_bytes = 2ULL * cfg.num_layers * disk_slot;
+    KvTierManager mgr;
+    assert(mgr.initialize(cfg, &disk).ok());
+    assert(mgr.raw_k_or_v_block_bytes() == half);
+
+    constexpr std::uint32_t kBlocks = 4;
+    std::vector<std::vector<std::uint8_t>> ks(kBlocks), vs(kBlocks);
+    for (std::uint32_t u = 0; u < kBlocks; ++u) {
+        ks[u].resize(cfg.num_layers * half);
+        vs[u].resize(cfg.num_layers * half);
+        for (std::size_t i = 0; i < ks[u].size(); ++i) {
+            ks[u][i] = static_cast<std::uint8_t>((i * 37 + 11 + u * 17) & 0xFF);
+            vs[u][i] = static_cast<std::uint8_t>((i * 53 + 7 + u * 29) & 0xFF);
+        }
+        mgr.register_tier0_block_global(u, static_cast<std::int32_t>(u), 10 + u);
+    }
+    for (std::uint32_t u = 0; u < kBlocks; ++u) {
+        for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+            std::uint8_t* dst = mgr.offload_global_stage_ptr(u, l);
+            assert(dst != nullptr);
+            std::memcpy(dst, ks[u].data() + l * half, half);
+            std::memcpy(dst + half, vs[u].data() + l * half, half);
+        }
+    }
+    const std::uint32_t uids[kBlocks] = {0, 1, 2, 3};
+    assert(mgr.offload_blocks_global_batch(uids, kBlocks, 50).ok());
+    auto tel_mid = mgr.telemetry();
+    assert(tel_mid.tier1_ram_blocks == 2U);
+    assert(tel_mid.tier2_disk_blocks == 2U);
+    assert(tel_mid.disk_write_bytes > 0U);
+    // Restore in two batches of two; both RAM and NVMe blocks must be byte-exact.
+    for (std::uint32_t base = 0; base < kBlocks; base += 2) {
+        const std::uint32_t ids[2] = {base, base + 1};
+        assert(mgr.restore_blocks_global_batch(ids, 2).ok());
+        for (std::uint32_t i = 0; i < 2; ++i) {
+            const std::uint32_t u = base + i;
+            for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const std::uint8_t* src = mgr.restored_global_layer_ptr(i, l);
+                assert(src != nullptr);
+                assert(std::memcmp(src, ks[u].data() + l * half, half) == 0);
+                assert(std::memcmp(src + half, vs[u].data() + l * half, half) == 0);
+            }
+            mgr.register_tier0_block_global(u, static_cast<std::int32_t>(u), 60 + u);
+            assert(mgr.block_tier_global(u) == KvResidencyTier::Tier0_Vram);
+        }
+    }
+    auto tel = mgr.telemetry();
+    assert(tel.hiradix_ram_promotions + tel.hiradix_disk_promotions == kBlocks);
+    assert(tel.hiradix_disk_promotions >= 1U);
+    for (std::uint32_t u = 0; u < kBlocks; ++u) {
+        mgr.release_block_global(u);
+        assert(mgr.block_tier_global(u) == KvResidencyTier::Unallocated);
+    }
+    mgr.reset();
+    disk.close_and_cleanup();
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] test_q8_hiradix_batch_roundtrip\n";
+}
+
 } // namespace
 
 int main() {
@@ -1307,6 +1466,8 @@ int main() {
     test_arena_expert_kv_closed_loop_zero_alloc(tmp_dir);
     test_mode_b_sparse_prefetch_and_sink_protection(tmp_dir);
     test_hdd_isolation_and_snapshot_cost_model(tmp_dir);
+    test_q8_hiradix_global_roundtrip(tmp_dir);
+    test_q8_hiradix_batch_roundtrip(tmp_dir);
 
     std::filesystem::remove_all(tmp_dir);
     std::cout << "ALL test_kv_tiering checks PASSED.\n";

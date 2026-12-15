@@ -63,6 +63,9 @@ export function SceneCards({
                 <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[var(--text-secondary)]">
                   <span className="tnum">{model.tok_per_s.toFixed(1)} tok/s</span>
                   <span className="tnum">{Math.round(model.recommended_ctx / 1024)}K ctx</span>
+                  {model.pooled_kv_tokens && model.pooled_kv_tokens > model.recommended_ctx ? (
+                    <span className="tnum">{Math.round(model.pooled_kv_tokens / 1024)}K pool</span>
+                  ) : null}
                   <span className="tnum">{t('VRAM {n} GB', { n: model.memory_gb.toFixed(1) })}</span>
                   {model.kv_mode === 'tiered' ? (
                     <span className="text-[var(--approx)]">{t('tiered KV')}</span>

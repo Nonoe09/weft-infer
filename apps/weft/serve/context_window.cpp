@@ -71,7 +71,42 @@ ContextWindowPlan plan_context_window(const udf::core::ModelConfig& cfg,
     const std::uint64_t seqs = std::max<std::uint32_t>(1U, max_seqs);
     std::uint64_t usable_budget = device_budget_bytes;
     if (tiered) {
-        usable_budget += ram_kv_budget_bytes;
+        // Tier-0 must smoothly hold one active sequence; RAM/NVMe tiering pools the rest
+        // of the concurrent sessions and historical cold prefixes.
+        const std::uint64_t reserve = 256ULL * 1024ULL * 1024ULL;
+        const std::uint64_t tier0_spare =
+            device_budget_bytes > weight_bytes + reserve
+                ? device_budget_bytes - weight_bytes - reserve
+                : 0ULL;
+        const std::uint64_t single_tokens =
+            per_token == 0 ? 0 : (tier0_spare / per_token);
+        const std::uint64_t pooled_spare =
+            tier0_spare + ram_kv_budget_bytes;
+        const std::uint64_t pooled_tokens =
+            per_token == 0 ? 0 : (pooled_spare / per_token);
+        if (requested >= 64U) {
+            plan.max_seq_len = std::min(requested, plan.model_max_context);
+            if (single_tokens > 0 && plan.max_seq_len > single_tokens) {
+                plan.max_seq_len = static_cast<std::uint32_t>(
+                    std::max<std::uint64_t>(64ULL, std::min<std::uint64_t>(
+                        single_tokens, plan.model_max_context)));
+                plan.auto_selected = true;
+            } else {
+                plan.auto_selected = false;
+            }
+        } else {
+            plan.auto_selected = true;
+            const std::uint64_t candidate =
+                device_budget_bytes == 0 ? 4096ULL : single_tokens;
+            plan.max_seq_len = clamp_to_model(candidate, plan.model_max_context);
+            (void)pooled_tokens;
+        }
+        const std::uint32_t blocks_per_seq =
+            (plan.max_seq_len + udf::core::kKvBlockTokens - 1U) / udf::core::kKvBlockTokens;
+        const std::uint32_t total =
+            std::max<std::uint32_t>(1U, blocks_per_seq * static_cast<std::uint32_t>(seqs));
+        plan.kv_tier0_blocks = std::max<std::uint32_t>(32U, total / 4U);
+        return plan;
     }
     usable_budget = (usable_budget / 5ULL) * 4ULL;
     const std::uint64_t spare =
@@ -96,24 +131,13 @@ ContextWindowPlan plan_context_window(const udf::core::ModelConfig& cfg,
         }
     } else {
         plan.auto_selected = true;
-        // Without a measured budget stay conservative: 4K is safe nearly everywhere,
-        // and tiering lets the plan ladder higher on small devices.
+        // Without a measured budget stay conservative: 4K is safe nearly everywhere.
         const std::uint64_t candidate =
             device_budget_bytes == 0 ? 4096ULL : tokens;
         plan.max_seq_len = clamp_to_model(candidate, plan.model_max_context);
-        if (!tiered && plan.max_seq_len > plan.model_max_context) {
+        if (plan.max_seq_len > plan.model_max_context) {
             plan.max_seq_len = plan.model_max_context;
         }
-    }
-
-    if (tiered) {
-        // Pin roughly a quarter of the resident pool; the rest spills to RAM/SSD so a
-        // long context does not need the whole KV working set in VRAM.
-        const std::uint32_t blocks_per_seq =
-            (plan.max_seq_len + udf::core::kKvBlockTokens - 1U) / udf::core::kKvBlockTokens;
-        const std::uint32_t total =
-            std::max<std::uint32_t>(1U, blocks_per_seq * std::max<std::uint32_t>(1U, max_seqs));
-        plan.kv_tier0_blocks = std::max<std::uint32_t>(32U, total / 4U);
     }
     return plan;
 }
@@ -123,6 +147,49 @@ namespace {
 constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
 constexpr std::uint64_t kHybridVramReserve = 256ULL * kMiB;
 constexpr std::uint64_t kHostRuntimeOverhead = 512ULL * kMiB;
+
+std::uint32_t context_floor_tokens(const udf::core::ModelConfig& cfg) noexcept {
+    const std::uint32_t model_max =
+        std::clamp<std::uint32_t>(cfg.max_position_embeddings, 512U, 1U << 20);
+    const std::string name = cfg.model_name;
+    const bool agent_model =
+        cfg.arch == udf::core::ModelArchKind::SparseMoE ||
+        name.find("qwen3") != std::string::npos ||
+        name.find("Qwen3") != std::string::npos ||
+        name.find("coder") != std::string::npos ||
+        name.find("Coder") != std::string::npos;
+    const std::uint32_t floor = agent_model ? 16384U : 8192U;
+    return std::min(floor, model_max);
+}
+
+void append_auto_candidates(std::vector<std::uint32_t>& candidates,
+                            std::uint32_t model_max,
+                            std::uint32_t floor) {
+    auto push = [&](std::uint32_t c) {
+        if (c < 64U) return;
+        c = std::min(c, model_max);
+        if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
+            candidates.push_back(c);
+        }
+    };
+    push(floor);
+    for (const std::uint32_t step : kLadder) {
+        if (step <= floor) push(step);
+    }
+    std::uint32_t c = std::min(floor, model_max);
+    while (c > 64U) {
+        c /= 2U;
+        if (c >= 64U) push(c);
+    }
+}
+
+std::uint64_t kv_logical_block_bytes(const udf::core::ModelConfig& cfg,
+                                     udf::core::KvCacheQuant quant) noexcept {
+    const std::size_t half = udf::core::kv_block_half_bytes(
+        udf::core::kKvBlockTokens, cfg.num_key_value_heads, cfg.head_dim,
+        sizeof(std::uint16_t), quant);
+    return 2ULL * static_cast<std::uint64_t>(cfg.num_hidden_layers) * half;
+}
 
 std::uint64_t align_up_u64(std::uint64_t v, std::uint64_t a) noexcept {
     return a == 0ULL ? v : ((v + a - 1ULL) & ~(a - 1ULL));
@@ -262,7 +329,8 @@ GgufOffloadPlan plan_gguf_offload(
     std::uint64_t host_ram_total_bytes, std::uint64_t host_ram_available_bytes,
     bool kv_tiered, std::uint64_t ram_kv_budget_bytes, std::uint32_t max_seqs,
     std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers,
-    udf::core::KvCacheQuant kv_quant) {
+    udf::core::KvCacheQuant kv_quant, std::uint32_t kv_tier0_blocks_cap,
+    std::uint32_t requested_hot_experts) {
     GgufOffloadPlan plan;
     const std::uint32_t L = cfg.num_hidden_layers;
     plan.total_layers = L;
@@ -310,6 +378,21 @@ GgufOffloadPlan plan_gguf_offload(
         plan.gpu_weights_bytes = full_gpu_weights;
         plan.host_weights_bytes = 0;
         plan.gpu_lm_head = true;
+        plan.kv_tier0_blocks = ctx.kv_tier0_blocks;
+        const std::uint64_t blocks_per_seq =
+            (static_cast<std::uint64_t>(ctx.max_seq_len) + udf::core::kKvBlockTokens - 1U) /
+            udf::core::kKvBlockTokens;
+        const std::uint64_t total_blocks = blocks_per_seq * seqs;
+        const std::uint64_t ram_blocks =
+            kv_tiered ? (ram_kv_budget_bytes > 0 ? ram_kv_budget_bytes : (512ULL * kMiB)) /
+                            std::max<std::uint64_t>(
+                                1ULL, kv_logical_block_bytes(cfg, kv_quant))
+                      : 0ULL;
+        plan.pooled_kv_tokens =
+            kv_tiered ? (static_cast<std::uint64_t>(ctx.kv_tier0_blocks) + ram_blocks +
+                         total_blocks) *
+                            udf::core::kKvBlockTokens
+                      : total_blocks * udf::core::kKvBlockTokens;
         return plan;
     }
 
@@ -343,6 +426,9 @@ GgufOffloadPlan plan_gguf_offload(
         const std::uint64_t resident_non_expert =
             layout.embed_bytes + nonexpert_layers + gpu_head_bytes;
         const std::uint64_t moe_fixed_extra = 64ULL * kMiB;
+        const bool auto_ctx = requested_max_seq_len < 64U;
+        const std::uint32_t min_hot_slots =
+            auto_ctx ? std::max<std::uint32_t>(1U, (total_experts * 15U) / 100U) : 0U;
         auto try_moe = [&](std::uint32_t ctx, GgufOffloadPlan& out) -> bool {
             const std::uint32_t kv_max_seq =
                 std::max<std::uint32_t>(ctx, std::max<std::uint32_t>(8U, max_batch_tokens) + 64U);
@@ -356,6 +442,10 @@ GgufOffloadPlan plan_gguf_offload(
             std::uint64_t remaining = hybrid_vram_budget - base;
             std::uint32_t hot_slots = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(total_experts, remaining / slot_bytes_est));
+            if (requested_hot_experts > 0U) {
+                hot_slots = std::min<std::uint32_t>(hot_slots, requested_hot_experts);
+            }
+            if (hot_slots < min_hot_slots) return false;
             const std::uint64_t covered_expert_bytes = std::min<std::uint64_t>(
                 total_expert_bytes,
                 static_cast<std::uint64_t>(hot_slots) * max_one_expert);
@@ -378,6 +468,9 @@ GgufOffloadPlan plan_gguf_offload(
             out.host_weights_bytes = cold_expert_bytes;
             out.gpu_kv_bytes = kv_bytes;
             out.host_kv_bytes = 0;
+            out.kv_tier0_blocks = 0;
+            out.pooled_kv_tokens =
+                static_cast<std::uint64_t>(kvp.value().num_blocks) * udf::core::kKvBlockTokens;
             return true;
         };
         std::vector<std::uint32_t> candidates;
@@ -394,7 +487,7 @@ GgufOffloadPlan plan_gguf_offload(
                 if (step < requested_max_seq_len) push_candidate(step);
             }
         } else {
-            push_candidate(kMinimumContext);
+            append_auto_candidates(candidates, model_max, context_floor_tokens(cfg));
         }
         for (std::uint32_t ctx : candidates) {
             if (try_moe(ctx, plan)) {
@@ -421,12 +514,6 @@ GgufOffloadPlan plan_gguf_offload(
         plan.error = "Invalid gpu_layers";
         return plan;
     }
-    if (kv_tiered) {
-        plan.feasible = false;
-        plan.error =
-            "Hybrid GGUF offload does not support tiered KV; disable kv_tiered / kv_cache_dir";
-        return plan;
-    }
 
     auto try_build = [&](std::uint32_t gpu, std::uint32_t ctx, GgufOffloadPlan& out) -> bool {
         const std::uint32_t kv_max_seq =
@@ -436,11 +523,21 @@ GgufOffloadPlan plan_gguf_offload(
         if (!kvp.ok()) return false;
         const auto& kv = kvp.value();
         const std::uint64_t kv_block_bytes = 2ULL * kv.k_or_v_block_bytes;
+        const std::uint64_t fp16_block_bytes = kv_logical_block_bytes(
+            cfg, udf::core::KvCacheQuant::Fp16);
+        const std::uint32_t total_blocks = kv.num_blocks;
+        const std::uint32_t t0_blocks =
+            kv_tiered
+                ? (kv_tier0_blocks_cap > 0U
+                       ? std::min(kv_tier0_blocks_cap, total_blocks)
+                       : std::max<std::uint32_t>(32U, total_blocks / 4U))
+                : total_blocks;
         const std::uint64_t gpu_kv =
             gpu > 0U
                 ? ([&]() -> std::uint64_t {
                       const std::uint64_t needed_blocks =
-                          static_cast<std::uint64_t>(gpu) * kv.num_blocks;
+                          static_cast<std::uint64_t>(gpu) *
+                          static_cast<std::uint64_t>(kv_tiered ? t0_blocks : total_blocks);
                       const std::uint64_t page_bytes =
                           std::max<std::uint64_t>(2ULL * kMiB,
                                                   align_up_u64(kv_block_bytes, 256ULL));
@@ -471,10 +568,13 @@ GgufOffloadPlan plan_gguf_offload(
                         : layout.final_norm_bytes +
                               (layout.tied_lm_head ? 0ULL : layout.lm_head_bytes);
         const std::uint64_t host_weights = host_layer_weights + host_embed + host_head;
+        // Hybrid CPU suffix KV is FP16 in the host worker regardless of GPU KV quant.
         const std::uint64_t host_kv =
-            static_cast<std::uint64_t>(suffix) * kv.num_blocks * kv_block_bytes;
+            static_cast<std::uint64_t>(suffix) * total_blocks * fp16_block_bytes;
+        const std::uint64_t ram_kv_eff =
+            kv_tiered ? (ram_kv_budget_bytes > 0 ? ram_kv_budget_bytes : (512ULL * kMiB)) : 0ULL;
         const std::uint64_t total_host =
-            host_weights + host_kv + fixed.hybrid_host_fixed;
+            host_weights + host_kv + fixed.hybrid_host_fixed + ram_kv_eff;
         if (host_budget > 0ULL && total_host > host_budget) return false;
         out.feasible = true;
         out.hybrid = gpu < L;
@@ -485,6 +585,16 @@ GgufOffloadPlan plan_gguf_offload(
         out.gpu_kv_bytes = gpu_kv;
         out.host_kv_bytes = host_kv;
         out.gpu_lm_head = head_on_gpu;
+        out.kv_tier0_blocks = kv_tiered ? t0_blocks : 0U;
+        const std::uint64_t ram_blocks =
+            kv_tiered ? ram_kv_eff / std::max<std::uint64_t>(1ULL, kv_logical_block_bytes(cfg, kv_quant))
+                      : 0ULL;
+        out.pooled_kv_tokens =
+            kv_tiered
+                ? (static_cast<std::uint64_t>(t0_blocks) + ram_blocks +
+                   static_cast<std::uint64_t>(total_blocks)) *
+                      udf::core::kKvBlockTokens
+                : static_cast<std::uint64_t>(total_blocks) * udf::core::kKvBlockTokens;
         return true;
     };
 
@@ -507,12 +617,7 @@ GgufOffloadPlan plan_gguf_offload(
             if (c >= 64U) push_candidate(c);
         }
     } else {
-        push_candidate(kMinimumContext);
-        std::uint32_t c = kMinimumContext;
-        while (c > 64U) {
-            c /= 2U;
-            if (c >= 64U) push_candidate(c);
-        }
+        append_auto_candidates(candidates, model_max, context_floor_tokens(cfg));
     }
 
     for (std::uint32_t ctx : candidates) {

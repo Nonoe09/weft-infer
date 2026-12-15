@@ -485,6 +485,9 @@ Status MvpEngine::replace_block_with_shared(std::uint32_t seq_slot,
     (void)freed_dup;
     if (executor_) {
         executor_->rebind_kv_block(seq_slot, logical_blk, shared_phys_blk);
+        if (freed_dup >= 0) {
+            executor_->drop_kv_block_phys(freed_dup);
+        }
     }
     return Status::Ok();
 }

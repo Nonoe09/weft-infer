@@ -315,6 +315,10 @@ public:
             if (::statfs(p.c_str(), &st) == 0) {
                 desc.device_path = st.f_mntfromname;
                 desc.filesystem = st.f_fstypename;
+                desc.free_bytes = static_cast<std::uint64_t>(st.f_bavail) *
+                                  static_cast<std::uint64_t>(st.f_bsize);
+                desc.total_bytes = static_cast<std::uint64_t>(st.f_blocks) *
+                                   static_cast<std::uint64_t>(st.f_bsize);
                 if ((st.f_flags & MNT_LOCAL) == 0) {
                     desc.media_type = core::MediaType::NasOrVirtual;
                 } else {

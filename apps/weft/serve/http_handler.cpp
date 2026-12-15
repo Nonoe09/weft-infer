@@ -1,6 +1,7 @@
 #include "serve/http_handler.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <vector>
@@ -226,7 +227,20 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
 
     if (req.method == "GET" &&
         (path == "/v1/system/recommend" || path == "/v1/models/advisor")) {
-        const auto hw = advisor_hardware_for(supervisor_);
+        auto hw = advisor_hardware_for(supervisor_);
+        // Optional `?vram_budget_mib=N` lets the dashboard/API preview a tighter budget
+        // (e.g. 12288 for a 12 GB workstation) against the same live hardware profile.
+        const std::string_view query =
+            req.target.size() > path.size() ? std::string_view(req.target).substr(path.size()) : "";
+        const std::string_view key = "vram_budget_mib=";
+        if (const auto qp = query.find(key); qp != std::string_view::npos) {
+            const char* begin = query.data() + qp + key.size();
+            char* end = nullptr;
+            const unsigned long long mib = std::strtoull(begin, &end, 10);
+            if (end != begin && mib > 0ULL) {
+                hw.device_budget_bytes = static_cast<std::uint64_t>(mib) * 1024ULL * 1024ULL;
+            }
+        }
         const auto report = udf::core::advise(hw);
         send_json(req.conn_id, 200, "OK", udf::core::advisor_report_to_json(report, false),
                   req.keep_alive);

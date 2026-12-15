@@ -30,7 +30,8 @@
         "vision",
         "long_context"
       ],
-      "mmproj_size_gb": 1.1
+      "mmproj_size_gb": 1.1,
+      "kv_bytes_per_token_q8": 29568
     },
     {
       "id": "qwen3-4b-q4_k_m",
@@ -57,7 +58,8 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.95
-      }
+      },
+      "kv_bytes_per_token_q8": 74880
     },
     {
       "id": "qwen2.5-0.5b-instruct-q4_k_m",
@@ -81,7 +83,8 @@
       },
       "capabilities": [
         "general"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 6912
     },
     {
       "id": "qwen2.5-1.5b-instruct-q4_k_m",
@@ -105,7 +108,8 @@
       },
       "capabilities": [
         "general"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 15232
     },
     {
       "id": "qwen2.5-3b-instruct-q4_k_m",
@@ -129,7 +133,8 @@
       },
       "capabilities": [
         "general"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 19584
     },
     {
       "id": "qwen2.5-7b-instruct-q4_k_m",
@@ -155,7 +160,8 @@
       "capabilities": [
         "general",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 29568
     },
     {
       "id": "qwen2.5-7b-instruct-q8_0",
@@ -180,7 +186,8 @@
       "capabilities": [
         "general",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 29568
     },
     {
       "id": "qwen2.5-coder-7b-instruct-q4_k_m",
@@ -205,7 +212,8 @@
       "capabilities": [
         "coder",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 29568
     },
     {
       "id": "qwen2.5-14b-instruct-q4_k_m",
@@ -230,7 +238,8 @@
       "capabilities": [
         "general",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 99840
     },
     {
       "id": "qwen2.5-coder-14b-instruct-q4_k_m",
@@ -255,7 +264,8 @@
       "capabilities": [
         "coder",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 99840
     },
     {
       "id": "qwen3-8b-q4_k_m",
@@ -282,7 +292,8 @@
         "general",
         "thinking",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 74880
     },
     {
       "id": "qwen3-14b-q4_k_m",
@@ -308,7 +319,8 @@
         "general",
         "thinking",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 83200
     },
     {
       "id": "qwen2.5-32b-instruct-q4_k_m",
@@ -334,7 +346,8 @@
       "capabilities": [
         "general",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 133120
     },
     {
       "id": "qwen2.5-coder-32b-instruct-q4_k_m",
@@ -359,7 +372,8 @@
       "capabilities": [
         "coder",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 133120
     },
     {
       "id": "qwen3-32b-q4_k_m",
@@ -385,7 +399,8 @@
         "general",
         "thinking",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 133120
     },
     {
       "id": "deepseek-r1-distill-qwen-7b-q4_k_m",
@@ -409,7 +424,8 @@
       "capabilities": [
         "thinking",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 29568
     },
     {
       "id": "deepseek-r1-distill-llama-8b-q4_k_m",
@@ -433,7 +449,8 @@
       "capabilities": [
         "thinking",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 66560
     },
     {
       "id": "llama-3.1-8b-instruct-q4_k_m",
@@ -457,7 +474,8 @@
       "capabilities": [
         "general",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 66560
     },
     {
       "id": "llama-3.3-70b-instruct-q4_k_m",
@@ -483,7 +501,8 @@
         "general",
         "thinking",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 166400
     },
     {
       "id": "qwen2.5-72b-instruct-q4_k_m",
@@ -510,7 +529,8 @@
         "general",
         "thinking",
         "long_context"
-      ]
+      ],
+      "kv_bytes_per_token_q8": 166400
     },
     {
       "id": "deepseek-r1-distill-qwen-14b-q4_k_m",
@@ -534,7 +554,8 @@
       "default_sampling": {
         "temperature": 0.6,
         "top_p": 0.95
-      }
+      },
+      "kv_bytes_per_token_q8": 99840
     },
     {
       "id": "qwen3-30b-a3b-q4_k_m",
@@ -565,7 +586,9 @@
       ],
       "moe": true,
       "active_size_gb": 2.4,
-      "active_params_b": 3.3
+      "active_params_b": 3.3,
+      "kv_bytes_per_token_q8": 50688,
+      "moe_experts_total": 6144
     }
   ]
 }

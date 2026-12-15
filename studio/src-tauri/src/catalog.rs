@@ -21,6 +21,8 @@ pub struct CatalogEntry {
     pub quant: String,
     pub size_gb: f32,
     pub kv_bytes_per_token: u64,
+    #[serde(default)]
+    pub kv_bytes_per_token_q8: u64,
     pub min_ctx: u32,
     pub recommended_ctx: u32,
     #[serde(default)]
@@ -43,10 +45,29 @@ pub struct CatalogEntry {
     pub active_size_gb: f32,
     #[serde(default)]
     pub active_params_b: f32,
+    #[serde(default)]
+    pub moe_experts_total: u32,
     pub default_sampling: Sampling,
 }
 
 impl CatalogEntry {
+    pub fn kv_per_token_q8(&self) -> u64 {
+        if self.kv_bytes_per_token_q8 > 0 {
+            self.kv_bytes_per_token_q8
+        } else {
+            self.kv_bytes_per_token * 53 / 100
+        }
+    }
+
+    pub fn context_floor(&self) -> u32 {
+        let floor = if self.moe || self.is_coding() || self.family.to_lowercase().contains("qwen3") {
+            16_384
+        } else {
+            8_192
+        };
+        floor.min(self.recommended_ctx).max(self.min_ctx.min(self.recommended_ctx))
+    }
+
     pub fn is_coding(&self) -> bool {
         self.capabilities.iter().any(|c| c == "coder" || c == "coding")
             || self.tags.iter().any(|tag| tag == "coding" || tag == "agent")

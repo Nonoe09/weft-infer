@@ -166,6 +166,7 @@ struct KvTierOptions {
     std::uint32_t sink_blocks = 2;
     std::uint32_t recent_window_blocks = 8;
     std::uint32_t tier0_kv_blocks_cap = 0; // 0 = auto from VRAM budget; >0 clamps Tier-0 blocks
+    bool radix_prefix_cache = false; // HiRadix: allow Radix-shared global block IDs with tiering
     bool require_direct_io = true;
     std::int32_t disk_policy_override = -1; // -1 auto, 0 HotKvAllowed, 1 SequentialSnapshotOnly
 };
@@ -214,6 +215,18 @@ struct ArenaTelemetry {
     double kv_prof_disk_io_ms = 0.0;
     double kv_prof_dequant_ms = 0.0;
     double kv_prof_h2d_ms = 0.0;
+    // Three-tier KV capacity + HiRadix telemetry
+    std::uint32_t kv_tier0_blocks = 0;
+    std::uint32_t kv_tier1_blocks = 0;
+    std::uint32_t kv_tier2_blocks = 0;
+    std::uint32_t kv_tier0_capacity_blocks = 0;
+    std::uint32_t kv_tier1_capacity_blocks = 0;
+    std::uint32_t kv_tier2_capacity_blocks = 0;
+    std::uint64_t kv_hiradix_ram_hits = 0;
+    std::uint64_t kv_hiradix_disk_hits = 0;
+    std::uint64_t kv_hiradix_ram_demotions = 0;
+    std::uint64_t kv_hiradix_disk_demotions = 0;
+    bool kv_hiradix_active = false;
 };
 
 struct MetalSessionOptions {

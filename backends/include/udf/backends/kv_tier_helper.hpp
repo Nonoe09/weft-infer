@@ -19,6 +19,7 @@ struct TieredKvRuntime {
     }
 
     bool active = false;
+    bool hiradix = false;
     core::KvTierConfig cfg{};
     PalKvDiskAdapter disk_adapter;
     core::KvTierManager mgr;
@@ -66,8 +67,11 @@ struct TieredKvRuntime {
                             std::uint32_t max_seqs,
                             std::uint32_t max_blocks_per_seq,
                             std::size_t elem_bytes,
-                            std::uint32_t computed_tier0_pool_slots) {
+                            std::uint32_t computed_tier0_pool_slots,
+                            core::KvCacheQuant kv_quant = core::KvCacheQuant::Fp16,
+                            bool hiradix_mode = false) {
         reset();
+        hiradix = hiradix_mode;
         const bool explicit_tiering =
             !opts.kv_cache_dir.empty() || opts.ram_kv_budget_bytes > 0 ||
             opts.kv_sparse_offload != core::KvSparseOffloadMode::Off ||
@@ -88,11 +92,16 @@ struct TieredKvRuntime {
             ? std::max(2U, opts.recent_window_blocks) : opts.recent_window_blocks;
         const std::uint32_t min_pinned = opts.sink_blocks + recent_blocks + 1U;
         tier0_pool_slots = std::max(min_pinned, computed_tier0_pool_slots);
-        stage_cap_per_bank = std::max<std::uint32_t>(
-            1U, (opts.kv_sparse_offload == core::KvSparseOffloadMode::Int8)
-                    ? std::min(opts.kv_sparse_topk, max_blocks_per_seq)
-                    : std::min<std::uint32_t>(max_blocks_per_seq, 256U));
-        stage_slots_total = 2U * stage_cap_per_bank;
+        if (hiradix) {
+            stage_cap_per_bank = 0;
+            stage_slots_total = 0;
+        } else {
+            stage_cap_per_bank = std::max<std::uint32_t>(
+                1U, (opts.kv_sparse_offload == core::KvSparseOffloadMode::Int8)
+                        ? std::min(opts.kv_sparse_topk, max_blocks_per_seq)
+                        : std::min<std::uint32_t>(max_blocks_per_seq, 256U));
+            stage_slots_total = 2U * stage_cap_per_bank;
+        }
         total_phys_slots = tier0_pool_slots + stage_slots_total;
 
         cfg = core::KvTierConfig{};
@@ -103,6 +112,8 @@ struct TieredKvRuntime {
         cfg.max_seqs = max_seqs;
         cfg.max_blocks_per_seq = max_blocks_per_seq;
         cfg.elem_bytes = elem_bytes;
+        cfg.kv_quant = kv_quant;
+        cfg.global_ids = hiradix;
         cfg.tier0_capacity_blocks = tier0_pool_slots;
         cfg.tier0_stage_slots_per_layer = stage_slots_total;
         cfg.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
@@ -170,6 +181,7 @@ struct TieredKvRuntime {
 
     void reset() noexcept {
         active = false;
+        hiradix = false;
         mgr.reset();
         disk_adapter.close_and_cleanup();
         logical_to_phys.clear();
@@ -350,6 +362,17 @@ struct TieredKvRuntime {
         t.kv_prof_disk_io_ms = static_cast<double>(s.prof_disk_io_ns) / 1e6;
         t.kv_prof_dequant_ms = static_cast<double>(s.prof_dequant_ns) / 1e6;
         t.kv_prof_h2d_ms = static_cast<double>(prof_h2d_ns) / 1e6;
+        t.kv_tier0_blocks = s.tier0_resident_blocks;
+        t.kv_tier1_blocks = s.tier1_ram_blocks;
+        t.kv_tier2_blocks = s.tier2_disk_blocks;
+        t.kv_tier0_capacity_blocks = mgr.tier0_capacity_blocks();
+        t.kv_tier1_capacity_blocks = mgr.ram_capacity_slots();
+        t.kv_tier2_capacity_blocks = mgr.disk_capacity_slots();
+        t.kv_hiradix_ram_hits = s.hiradix_ram_promotions;
+        t.kv_hiradix_disk_hits = s.hiradix_disk_promotions;
+        t.kv_hiradix_ram_demotions = s.hiradix_ram_demotions;
+        t.kv_hiradix_disk_demotions = s.hiradix_disk_demotions;
+        t.kv_hiradix_active = hiradix;
     }
 
 };

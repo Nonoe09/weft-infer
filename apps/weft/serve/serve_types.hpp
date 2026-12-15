@@ -70,6 +70,13 @@ struct HealthSnapshot {
     std::uint32_t max_seq_len = 0;
     std::uint32_t model_max_context = 0;
     std::uint32_t kv_tier0_blocks = 0;
+    std::uint32_t kv_tier1_blocks = 0;
+    std::uint32_t kv_tier2_blocks = 0;
+    std::uint64_t hiradix_ram_hits = 0;
+    std::uint64_t hiradix_disk_hits = 0;
+    std::uint64_t pooled_kv_tokens = 0;
+    std::uint64_t disk_free_bytes = 0;
+    std::uint64_t disk_cache_budget_bytes = 0;
     bool radix_enabled = false;
     bool vision = false;
     bool thinking = false;

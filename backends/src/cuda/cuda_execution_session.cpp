@@ -608,12 +608,11 @@ public:
         if (gguf_moe_) {
             o.total_experts = gguf_moe_total_experts_;
             if (gguf_moe_hybrid_) {
-                std::uint32_t ready = 0;
-                for (const auto& s : moe_slots_) {
-                    if (s.ready && s.exp_key >= 0) ++ready;
-                }
                 o.moe_hybrid = true;
-                o.gpu_experts = ready;
+                // Report the allocated hot-expert capacity so load-time telemetry aligns
+                // with the planner's hot_experts budget; live hit/migration counters
+                // capture how many of those slots are actually populated during inference.
+                o.gpu_experts = gguf_moe_hot_slots_;
                 o.hot_migrations = moe_migrations_;
                 o.ram_expert_mb =
                     static_cast<double>(gguf_moe_host_bytes_) / (1024.0 * 1024.0);
@@ -740,10 +739,6 @@ public:
         stats_ = WeightMemoryStats{};
         handles_ = core::ModelWeightHandles{};
         handles_.layers.resize(cfg.num_hidden_layers);
-        if (opts_.kv_quant == core::KvCacheQuant::Q8_0 && hybrid_active_) {
-            return core::Status::NotSupported(
-                "Q8_0 KV cache requires full-GPU residency; disable hybrid gpu_layers");
-        }
         hybrid_gpu_head_ = hybrid_active_ && hybrid_gpu_layers_ > 0U;
 
         // Verification evaluates up to eight rows even for a single live sequence.
@@ -1040,19 +1035,27 @@ public:
                     static_cast<std::uint64_t>(free_b), kReserveBytes);
             }
         }
-        if (hybrid_active_ && explicit_kv_tier) {
+        if (gguf_moe_hybrid_ && explicit_kv_tier) {
             return core::Status::NotSupported(
-                "Hybrid GGUF offload does not support tiered KV; disable kv_tiered / kv_cache_dir");
+                "Hybrid GGUF MoE offload does not support tiered KV; disable kv_tiered / kv_cache_dir");
         }
         const std::uint64_t hybrid_kv_bytes =
             static_cast<std::uint64_t>(kv_layers()) * kv_plan_.num_blocks * kv_block_bytes;
         const bool kv_overflows_budget =
             !hybrid_active_ && (effective_budget_bytes > 0) &&
             (approx_static_bytes + kv_plan_.total_kv_bytes > effective_budget_bytes);
-        const bool enable_kv_tier = !hybrid_active_ && (explicit_kv_tier || kv_overflows_budget);
-        if (opts_.kv_quant == core::KvCacheQuant::Q8_0 && enable_kv_tier) {
+        const bool enable_kv_tier =
+            !gguf_moe_hybrid_ && (explicit_kv_tier || (!hybrid_active_ && kv_overflows_budget));
+        const bool use_hiradix =
+            enable_kv_tier && (opts_.kv_tier.radix_prefix_cache || hybrid_active_);
+        if (use_hiradix && opts_.kv_tier.kv_sparse_offload != core::KvSparseOffloadMode::Off) {
             return core::Status::NotSupported(
-                "Q8_0 KV cache is not supported with tiered KV; use fp16 KV or disable tiering");
+                "Mode B INT8 KV sparsity cannot be combined with HiRadix tiering");
+        }
+        if (opts_.kv_quant == core::KvCacheQuant::Q8_0 &&
+            opts_.kv_tier.kv_sparse_offload != core::KvSparseOffloadMode::Off) {
+            return core::Status::NotSupported(
+                "Q8_0 KV tiering cannot be combined with Mode B INT8 sparsity");
         }
 
         core::HeteroPlannerInput hpi;
@@ -1065,15 +1068,21 @@ public:
 
         if (enable_kv_tier) {
             const std::uint64_t per_logical_blk_bytes =
-                static_cast<std::uint64_t>(cfg_.num_hidden_layers) * kv_block_bytes;
+                static_cast<std::uint64_t>(kv_layers()) * kv_block_bytes;
             const std::uint32_t min_pinned = std::min(
                 kv_plan_.num_blocks,
                 opts_.kv_tier.sink_blocks + opts_.kv_tier.recent_window_blocks + 1U);
             const std::uint32_t est_stage =
-                2U * std::max<std::uint32_t>(
-                         1U, (opts_.kv_tier.kv_sparse_offload == core::KvSparseOffloadMode::Int8)
-                                 ? std::min(opts_.kv_tier.kv_sparse_topk, kv_plan_.max_blocks_per_seq)
-                                 : std::min<std::uint32_t>(kv_plan_.max_blocks_per_seq, 256U));
+                use_hiradix
+                    ? 0U
+                    : 2U * std::max<std::uint32_t>(
+                               1U,
+                               (opts_.kv_tier.kv_sparse_offload ==
+                                core::KvSparseOffloadMode::Int8)
+                                   ? std::min(opts_.kv_tier.kv_sparse_topk,
+                                              kv_plan_.max_blocks_per_seq)
+                                   : std::min<std::uint32_t>(
+                                         kv_plan_.max_blocks_per_seq, 256U));
             std::uint32_t req_cap = kv_plan_.num_blocks;
             if (opts_.kv_tier.tier0_kv_blocks_cap > 0U) {
                 req_cap = std::min(kv_plan_.num_blocks, opts_.kv_tier.tier0_kv_blocks_cap);
@@ -1086,12 +1095,14 @@ public:
                     fit_t0, min_pinned, kv_plan_.num_blocks));
             }
             if (auto st = tiered_kv_.initialize(
-                    opts_.kv_tier, cfg_.num_hidden_layers, cfg_.num_key_value_heads,
-                    cfg_.num_attention_heads, cfg_.head_dim, kv_plan_.block_size, max_seqs,
-                    kv_plan_.max_blocks_per_seq, sizeof(std::uint16_t), req_cap);
+                    opts_.kv_tier, kv_layers(), cfg.num_key_value_heads,
+                    cfg.num_attention_heads, cfg.head_dim, kv_plan_.block_size, max_seqs,
+                    kv_plan_.max_blocks_per_seq, sizeof(std::uint16_t), req_cap,
+                    opts_.kv_quant, use_hiradix);
                 !st.ok()) {
                 return st;
             }
+            hiradix_active_ = use_hiradix && tiered_kv_.active;
             hpi.required_kv_bytes =
                 static_cast<std::uint64_t>(tiered_kv_.total_phys_slots) * per_logical_blk_bytes;
         } else if (hybrid_active_) {
@@ -1173,6 +1184,19 @@ public:
         slot_bound_highwater_.assign(max_seqs, 0U);
         slot_bound_blocks_.assign(
             static_cast<std::size_t>(max_seqs) * kv_plan_.max_blocks_per_seq, -1);
+        if (hiradix_active_) {
+            phys_to_slot_.assign(kv_plan_.num_blocks, -1);
+            slot_to_phys_.assign(tiered_kv_.tier0_pool_slots, -1);
+            phys_last_step_.assign(kv_plan_.num_blocks, 0ULL);
+            hiradix_pinned_tmp_.assign(kv_plan_.num_blocks, 0U);
+            hiradix_max_lb_tmp_.assign(max_seqs, -1);
+            hiradix_pending_phys_.clear();
+            hiradix_pending_slot_.clear();
+            hiradix_pending_copy_.clear();
+            hiradix_pending_phys_.reserve(kv_plan_.num_blocks);
+            hiradix_pending_slot_.reserve(kv_plan_.num_blocks);
+            hiradix_pending_copy_.reserve(kv_plan_.num_blocks);
+        }
 
         if (tiered_kv_.active) {
             const std::size_t q_read_b =
@@ -1183,7 +1207,12 @@ public:
                     ? (static_cast<std::size_t>(kv_layers()) *
                        tiered_kv_.mgr.page_meta_bytes_per_block())
                     : 0ULL;
+            const std::size_t bounce_slot_mult =
+                hiradix_active_
+                    ? static_cast<std::size_t>(core::KvTierManager::kGlobalRestoreBatchBlocks)
+                    : 1ULL;
             const std::size_t bounce_kv_b =
+                bounce_slot_mult *
                 static_cast<std::size_t>(std::max<std::uint32_t>(
                     kv_layers(), tiered_kv_.stage_slots_total)) *
                 kv_block_bytes;
@@ -2904,7 +2933,7 @@ public:
         std::uint32_t attn_bt_stride = max_blocks_per_seq;
         const std::int32_t* d_true_seq_lens = nullptr;
 
-        if (tiered_kv_.active && tiered_kv_.has_offloaded_blocks()) {
+        if (tiered_kv_.active && !hiradix_active_ && tiered_kv_.has_offloaded_blocks()) {
             const std::uint32_t seq_slot = static_cast<std::uint32_t>(
                 reinterpret_cast<const std::int32_t*>(
                     meta_host_ptr(meta_layout_.token_seq_slots_off))[0]);
@@ -3114,8 +3143,11 @@ public:
         }
 
         bool single_seq_batch = false;
-        if (!tiered_kv_.active && num_tokens > 8U && positions && token_seq_slots &&
-            d_true_seq_lens == nullptr) {
+        // HiRadix already maps every active block into Tier-0 and uses the same
+        // append_block_table layout as the resident path, so it can take the
+        // vectorized single-sequence prefill kernel (bit-identical to full GPU).
+        if ((!tiered_kv_.active || hiradix_active_) && num_tokens > 8U && positions &&
+            token_seq_slots && d_true_seq_lens == nullptr) {
             single_seq_batch = true;
             const std::int32_t s0 = token_seq_slots[0];
             for (std::uint32_t tt = 1U; tt < num_tokens; ++tt) {
@@ -5394,6 +5426,340 @@ private:
         return true;
     }
 
+    // -------------------------------------------------------------------------
+    // HiRadix: global physical block IDs -> Tier-0 arena slots with Tier-1 RAM /
+    // Tier-2 NVMe demotion and promotion. Active sequence block-table entries are
+    // pinned; unreferenced radix-cached blocks are evicted LRU to RAM/NVMe.
+    // -------------------------------------------------------------------------
+    core::Status hiradix_demote_victims_batch(std::uint32_t max_victims,
+                                              std::uint64_t step) {
+        if (max_victims == 0U) return core::Status::Ok();
+        constexpr std::size_t kBatch = core::KvTierManager::kGlobalOffloadBatchBlocks;
+        const std::uint32_t want =
+            std::min<std::uint32_t>(max_victims, static_cast<std::uint32_t>(kBatch));
+        const std::size_t half_b = kv_plan_.k_or_v_block_bytes;
+        const std::size_t pair_b = 2ULL * half_b;
+        auto* h_kv_pin = static_cast<std::uint8_t*>(h_kv_bounce_pinned_);
+        std::uint32_t victim_slots[kBatch];
+        std::uint32_t victim_phys[kBatch];
+        std::uint64_t victim_steps[kBatch];
+        std::size_t cnt = 0;
+        for (std::uint32_t slot = 0; slot < tiered_kv_.tier0_pool_slots; ++slot) {
+            const std::int32_t p = slot_to_phys_[slot];
+            if (p < 0) continue;
+            const std::uint32_t phys = static_cast<std::uint32_t>(p);
+            if (phys >= hiradix_pinned_tmp_.size() ||
+                hiradix_pinned_tmp_[static_cast<std::size_t>(phys)] != 0U) {
+                continue;
+            }
+            const std::uint64_t st = phys_last_step_[static_cast<std::size_t>(phys)];
+            if (cnt < want) {
+                victim_slots[cnt] = slot;
+                victim_phys[cnt] = phys;
+                victim_steps[cnt] = st;
+                ++cnt;
+                continue;
+            }
+            std::size_t worst = 0;
+            for (std::size_t i = 1; i < cnt; ++i) {
+                if (victim_steps[i] > victim_steps[worst]) worst = i;
+            }
+            if (st < victim_steps[worst]) {
+                victim_slots[worst] = slot;
+                victim_phys[worst] = phys;
+                victim_steps[worst] = st;
+            }
+        }
+        if (cnt == 0U) {
+            return core::Status::NotSupported(
+                "Tier-0 VRAM KV full with no evictable HiRadix block");
+        }
+        for (std::size_t i = 0; i < cnt; ++i) {
+            const std::uint32_t slot = victim_slots[i];
+            for (std::uint32_t l = 0; l < kv_layers(); ++l) {
+                const std::size_t idx =
+                    static_cast<std::size_t>(l) * arena_kv_slots_per_layer_ + slot;
+                const std::int32_t h = arena_kv_handles_[idx];
+                if (h < 0) {
+                    return core::Status::InternalError(
+                        "Missing Arena KV handle during HiRadix demote");
+                }
+                const std::uint64_t arena_off =
+                    arena_.kv_block_offset_bytes(static_cast<std::uint32_t>(h));
+                cudaMemcpyAsync(
+                    h_kv_pin + (i * static_cast<std::size_t>(kv_layers()) + l) * pair_b,
+                    d_arena_ + arena_off, pair_b, cudaMemcpyDeviceToHost, stream_);
+            }
+        }
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            return core::Status::InternalError("CUDA HiRadix demote D2H sync failed");
+        }
+        for (std::size_t i = 0; i < cnt; ++i) {
+            for (std::uint32_t l = 0; l < kv_layers(); ++l) {
+                std::uint8_t* dst = tiered_kv_.mgr.offload_global_stage_ptr(
+                    static_cast<std::uint32_t>(i), l);
+                if (!dst) {
+                    return core::Status::InternalError(
+                        "Missing batched offload staging layer during HiRadix demote");
+                }
+                std::memcpy(dst,
+                            h_kv_pin + (i * static_cast<std::size_t>(kv_layers()) + l) * pair_b,
+                            pair_b);
+            }
+        }
+        std::uint32_t uids[kBatch];
+        for (std::size_t i = 0; i < cnt; ++i) uids[i] = victim_phys[i];
+        if (auto st = tiered_kv_.mgr.offload_blocks_global_batch(uids, cnt, step);
+            !st.ok()) {
+            return st;
+        }
+        for (std::size_t i = 0; i < cnt; ++i) {
+            const std::uint32_t slot = victim_slots[i];
+            const std::uint32_t phys = victim_phys[i];
+            free_phys_block_arena_handles(static_cast<std::int32_t>(slot));
+            phys_to_slot_[phys] = -1;
+            slot_to_phys_[slot] = -1;
+            tiered_kv_.free_phys_stack[tiered_kv_.free_phys_top++] =
+                static_cast<std::int32_t>(slot);
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status hiradix_restore_pending(std::uint64_t step) {
+        const std::size_t half_b = kv_plan_.k_or_v_block_bytes;
+        const std::size_t pair_b = 2ULL * half_b;
+        auto* h_kv_pin = static_cast<std::uint8_t*>(h_kv_bounce_pinned_);
+        constexpr std::size_t kBatch = core::KvTierManager::kGlobalRestoreBatchBlocks;
+        const std::size_t total = hiradix_pending_phys_.size();
+        auto rollback_from = [this](std::size_t first) {
+            for (std::size_t i = first; i < hiradix_pending_phys_.size(); ++i) {
+                const std::uint32_t phys = hiradix_pending_phys_[i];
+                const std::uint32_t slot = hiradix_pending_slot_[i];
+                free_phys_block_arena_handles(static_cast<std::int32_t>(slot));
+                if (phys_to_slot_[phys] == static_cast<std::int32_t>(slot)) {
+                    phys_to_slot_[phys] = -1;
+                }
+                if (slot_to_phys_[slot] == static_cast<std::int32_t>(phys)) {
+                    slot_to_phys_[slot] = -1;
+                }
+                tiered_kv_.free_phys_stack[tiered_kv_.free_phys_top++] =
+                    static_cast<std::int32_t>(slot);
+            }
+            hiradix_pending_phys_.clear();
+            hiradix_pending_slot_.clear();
+            hiradix_pending_copy_.clear();
+        };
+        for (std::size_t base = 0; base < total; base += kBatch) {
+            const std::size_t cnt = std::min(kBatch, total - base);
+            std::uint32_t uids[kBatch];
+            for (std::size_t i = 0; i < cnt; ++i) {
+                uids[i] = hiradix_pending_phys_[base + i];
+            }
+            if (auto st = tiered_kv_.mgr.restore_blocks_global_batch(uids, cnt); !st.ok()) {
+                rollback_from(base);
+                return st;
+            }
+            bool copied = false;
+            for (std::size_t i = 0; i < cnt; ++i) {
+                if (hiradix_pending_copy_[base + i] == 0U) continue;
+                copied = true;
+                for (std::uint32_t l = 0; l < kv_layers(); ++l) {
+                    const std::uint8_t* src = tiered_kv_.mgr.restored_global_layer_ptr(
+                        static_cast<std::uint32_t>(i), l);
+                    if (!src) {
+                        rollback_from(base);
+                        return core::Status::InternalError(
+                            "Missing batched restore staging layer during HiRadix promote");
+                    }
+                    std::memcpy(h_kv_pin +
+                                    (i * static_cast<std::size_t>(kv_layers()) + l) * pair_b,
+                                src, pair_b);
+                }
+            }
+            if (copied) {
+                for (std::size_t i = 0; i < cnt; ++i) {
+                    if (hiradix_pending_copy_[base + i] == 0U) continue;
+                    const std::uint32_t slot = hiradix_pending_slot_[base + i];
+                    for (std::uint32_t l = 0; l < kv_layers(); ++l) {
+                        const std::size_t idx =
+                            static_cast<std::size_t>(l) * arena_kv_slots_per_layer_ + slot;
+                        const std::int32_t h = arena_kv_handles_[idx];
+                        if (h < 0) {
+                            rollback_from(base);
+                            return core::Status::InternalError(
+                                "Missing Arena KV handle during HiRadix promote");
+                        }
+                        const std::uint64_t arena_off =
+                            arena_.kv_block_offset_bytes(static_cast<std::uint32_t>(h));
+                        cudaMemcpyAsync(
+                            d_arena_ + arena_off,
+                            h_kv_pin + (i * static_cast<std::size_t>(kv_layers()) + l) * pair_b,
+                            pair_b, cudaMemcpyHostToDevice, stream_);
+                    }
+                }
+                if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                    rollback_from(base);
+                    return core::Status::InternalError("CUDA HiRadix promote H2D sync failed");
+                }
+            }
+            for (std::size_t i = 0; i < cnt; ++i) {
+                tiered_kv_.mgr.register_tier0_block_global(
+                    hiradix_pending_phys_[base + i],
+                    static_cast<std::int32_t>(hiradix_pending_slot_[base + i]), step);
+            }
+        }
+        hiradix_pending_phys_.clear();
+        hiradix_pending_slot_.clear();
+        hiradix_pending_copy_.clear();
+        return core::Status::Ok();
+    }
+
+    void hiradix_free_phys(std::uint32_t phys) noexcept {
+        if (!hiradix_active_ || phys >= phys_to_slot_.size()) {
+            return;
+        }
+        const std::int32_t slot = phys_to_slot_[phys];
+        if (slot >= 0) {
+            free_phys_block_arena_handles(slot);
+            phys_to_slot_[phys] = -1;
+            slot_to_phys_[static_cast<std::size_t>(slot)] = -1;
+            tiered_kv_.free_phys_stack[tiered_kv_.free_phys_top++] = slot;
+        }
+        tiered_kv_.mgr.release_block_global(phys);
+    }
+
+    core::Status hiradix_ensure_step(const std::int32_t* block_table,
+                                     const std::int32_t* positions,
+                                     const std::int32_t* token_seq_slots,
+                                     std::uint32_t num_tokens,
+                                     std::uint32_t block_size,
+                                     std::uint32_t max_blocks_per_seq,
+                                     bool& out_dirty) {
+        out_dirty = false;
+        if (!block_table || !positions || !token_seq_slots || block_size == 0U ||
+            max_blocks_per_seq > kv_plan_.max_blocks_per_seq) {
+            return core::Status::InvalidArgument("Invalid HiRadix block table");
+        }
+        const std::uint32_t num_phys = kv_plan_.num_blocks;
+        const std::uint32_t rows = tiered_kv_.cfg.max_seqs;
+        std::fill(hiradix_pinned_tmp_.begin(), hiradix_pinned_tmp_.end(), 0U);
+        for (std::uint32_t s = 0; s < rows; ++s) {
+            const std::int32_t* row =
+                block_table + static_cast<std::size_t>(s) * max_blocks_per_seq;
+            for (std::uint32_t lb = 0; lb < max_blocks_per_seq; ++lb) {
+                const std::int32_t p = row[lb];
+                if (p >= 0 && static_cast<std::uint32_t>(p) < num_phys) {
+                    hiradix_pinned_tmp_[static_cast<std::size_t>(p)] = 1U;
+                }
+            }
+        }
+        std::fill(hiradix_max_lb_tmp_.begin(), hiradix_max_lb_tmp_.end(), -1);
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            const std::uint32_t s = static_cast<std::uint32_t>(token_seq_slots[t]);
+            if (s >= rows || positions[t] < 0) continue;
+            const std::int32_t lb = positions[t] / static_cast<std::int32_t>(block_size);
+            if (lb > hiradix_max_lb_tmp_[s]) hiradix_max_lb_tmp_[s] = lb;
+        }
+        const std::uint64_t step = tiered_kv_.step_id;
+        hiradix_pending_phys_.clear();
+        hiradix_pending_slot_.clear();
+        hiradix_pending_copy_.clear();
+        // Collect missing blocks across active sequences first (dedup via -2 sentinel).
+        for (std::uint32_t s = 0; s < rows; ++s) {
+            const std::int32_t max_lb = hiradix_max_lb_tmp_[s];
+            if (max_lb < 0) continue;
+            const std::int32_t* row =
+                block_table + static_cast<std::size_t>(s) * max_blocks_per_seq;
+            for (std::int32_t lb = 0; lb <= max_lb && lb < static_cast<std::int32_t>(max_blocks_per_seq); ++lb) {
+                const std::int32_t p = row[lb];
+                if (p < 0) continue;
+                const std::uint32_t phys = static_cast<std::uint32_t>(p);
+                if (phys >= num_phys) {
+                    return core::Status::InvalidArgument("HiRadix physical block out of range");
+                }
+                if (phys_to_slot_[phys] < 0 && phys_to_slot_[phys] != -2) {
+                    phys_to_slot_[phys] = -2;
+                    hiradix_pending_phys_.push_back(phys);
+                }
+                phys_last_step_[phys] = step;
+            }
+        }
+        const std::size_t missing_total = hiradix_pending_phys_.size();
+        hiradix_pending_slot_.reserve(missing_total);
+        hiradix_pending_copy_.reserve(missing_total);
+        auto rollback_assigned = [&](std::size_t assigned) {
+            for (std::size_t i = 0; i < assigned; ++i) {
+                const std::uint32_t phys = hiradix_pending_phys_[i];
+                const std::uint32_t slot = hiradix_pending_slot_[i];
+                free_phys_block_arena_handles(static_cast<std::int32_t>(slot));
+                if (phys_to_slot_[phys] == static_cast<std::int32_t>(slot)) {
+                    phys_to_slot_[phys] = -1;
+                }
+                if (slot_to_phys_[slot] == static_cast<std::int32_t>(phys)) {
+                    slot_to_phys_[slot] = -1;
+                }
+                tiered_kv_.free_phys_stack[tiered_kv_.free_phys_top++] =
+                    static_cast<std::int32_t>(slot);
+            }
+            for (std::size_t i = assigned; i < missing_total; ++i) {
+                const std::uint32_t phys = hiradix_pending_phys_[i];
+                if (phys_to_slot_[phys] == -2) phys_to_slot_[phys] = -1;
+            }
+            hiradix_pending_phys_.clear();
+            hiradix_pending_slot_.clear();
+            hiradix_pending_copy_.clear();
+        };
+        for (std::size_t idx = 0; idx < missing_total; ++idx) {
+            if (tiered_kv_.free_phys_top == 0U) {
+                const std::uint32_t rem =
+                    static_cast<std::uint32_t>(missing_total - idx);
+                if (auto st = hiradix_demote_victims_batch(
+                        std::min<std::uint32_t>(
+                            rem, core::KvTierManager::kGlobalOffloadBatchBlocks),
+                        step);
+                    !st.ok()) {
+                    rollback_assigned(idx);
+                    return st;
+                }
+            }
+            if (tiered_kv_.free_phys_top == 0U) {
+                rollback_assigned(idx);
+                return core::Status::NotSupported(
+                    "Tier-0 VRAM KV full with no evictable HiRadix block");
+            }
+            const std::uint32_t slot = static_cast<std::uint32_t>(
+                tiered_kv_.free_phys_stack[--tiered_kv_.free_phys_top]);
+            if (auto st = alloc_phys_block_arena_handles(static_cast<std::int32_t>(slot));
+                !st.ok()) {
+                tiered_kv_.free_phys_stack[tiered_kv_.free_phys_top++] =
+                    static_cast<std::int32_t>(slot);
+                rollback_assigned(idx);
+                return st;
+            }
+            const std::uint32_t phys = hiradix_pending_phys_[idx];
+            const core::KvResidencyTier tier = tiered_kv_.mgr.block_tier_global(phys);
+            const bool needs_copy = tier == core::KvResidencyTier::Tier1_Ram ||
+                                    tier == core::KvResidencyTier::Tier2_Disk;
+            phys_to_slot_[phys] = static_cast<std::int32_t>(slot);
+            slot_to_phys_[slot] = static_cast<std::int32_t>(phys);
+            hiradix_pending_slot_.push_back(slot);
+            hiradix_pending_copy_.push_back(needs_copy ? 1U : 0U);
+            out_dirty = true;
+        }
+        if (auto st = hiradix_restore_pending(step); !st.ok()) return st;
+        const std::size_t table_elems =
+            static_cast<std::size_t>(rows) * max_blocks_per_seq;
+        for (std::size_t i = 0; i < table_elems; ++i) {
+            const std::int32_t p = block_table[i];
+            std::int32_t slot = -1;
+            if (p >= 0 && static_cast<std::uint32_t>(p) < num_phys) {
+                slot = phys_to_slot_[static_cast<std::size_t>(p)];
+            }
+            tiered_kv_.append_block_table[i] = slot;
+        }
+        return core::Status::Ok();
+    }
+
     core::Status offload_phys_block_to_kv_tier(std::uint32_t seq_slot,
                                                std::uint32_t lb,
                                                std::int32_t phys_slot) {
@@ -5515,6 +5881,11 @@ private:
         if (tiered_kv_.active) {
             tiered_kv_.reset_all_sequences();
         }
+        if (hiradix_active_) {
+            std::fill(phys_to_slot_.begin(), phys_to_slot_.end(), -1);
+            std::fill(slot_to_phys_.begin(), slot_to_phys_.end(), -1);
+            std::fill(phys_last_step_.begin(), phys_last_step_.end(), 0ULL);
+        }
     }
 
     void retain_kv_blocks(const std::int32_t* phys_blocks, std::uint32_t count) noexcept override {
@@ -5530,7 +5901,18 @@ private:
     }
 
     void release_kv_blocks(const std::int32_t* phys_blocks, std::uint32_t count) noexcept override {
-        if (!phys_blocks || tiered_kv_.active) {
+        if (!phys_blocks) {
+            return;
+        }
+        if (hiradix_active_) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (phys_blocks[i] >= 0) {
+                    hiradix_free_phys(static_cast<std::uint32_t>(phys_blocks[i]));
+                }
+            }
+            return;
+        }
+        if (tiered_kv_.active) {
             return;
         }
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -5553,7 +5935,9 @@ private:
         // All tentative attention writes finish before arena handles can be recycled.
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return;
         unpin_step_pages();
-        if (tiered_kv_.active) {
+        if (hiradix_active_) {
+            // Engine kv_allocator already released zero-ref blocks through release_kv_blocks.
+        } else if (tiered_kv_.active) {
             tiered_kv_.rollback_sequence(seq_slot, total_tokens, [this](std::int32_t phys) {
                 free_phys_block_arena_handles(phys);
             });
@@ -5578,8 +5962,17 @@ private:
     }
 
     void unbind_kv_sequence_slot(std::uint32_t seq_slot) noexcept override {
+        if (hiradix_active_) {
+            return; // Radix-shared payloads remain tracked by physical block ID.
+        }
         if (seq_slot < kv_plan_.max_seqs) {
             arena_free_slot_kv(seq_slot);
+        }
+    }
+
+    void drop_kv_block_phys(std::int32_t phys_blk) noexcept override {
+        if (hiradix_active_ && phys_blk >= 0) {
+            hiradix_free_phys(static_cast<std::uint32_t>(phys_blk));
         }
     }
 
@@ -5614,6 +6007,9 @@ private:
     }
 
     void arena_free_slot_kv(std::uint32_t slot) noexcept {
+        if (hiradix_active_) {
+            return;
+        }
         if (tiered_kv_.active) {
             tiered_kv_.free_sequence(slot, [this](std::int32_t phys) {
                 free_phys_block_arena_handles(phys);
@@ -5658,6 +6054,10 @@ private:
             host_kv_v_base_ = static_cast<const std::uint8_t*>(kv_cache_v_ptr);
             host_kv_latched_ = true;
             out_dirty = true;
+        }
+        if (hiradix_active_) {
+            return hiradix_ensure_step(block_table, positions, token_seq_slots, num_tokens,
+                                       block_size, max_blocks_per_seq, out_dirty);
         }
         for (std::uint32_t t = 0; t < num_tokens; ++t) {
             if (positions[t] == 0) {
@@ -6464,6 +6864,16 @@ private:
         d_page_meta_stride_ = 0;
         d_meta_scores_ = nullptr;
         tiered_kv_.reset();
+        hiradix_active_ = false;
+        phys_to_slot_.clear();
+        slot_to_phys_.clear();
+        phys_last_step_.clear();
+        hiradix_pinned_tmp_.clear();
+        hiradix_block_tmp_.clear();
+        hiradix_max_lb_tmp_.clear();
+        hiradix_pending_phys_.clear();
+        hiradix_pending_slot_.clear();
+        hiradix_pending_copy_.clear();
         arena_kv_slots_per_layer_ = 0;
         for (int p = 0; p < 2; ++p) {
             if (h_pinned_trackb_[p]) {
@@ -6745,6 +7155,16 @@ private:
 
     core::UnifiedVramArena arena_;
     TieredKvRuntime tiered_kv_;
+    bool hiradix_active_ = false;
+    std::vector<std::int32_t> phys_to_slot_;
+    std::vector<std::int32_t> slot_to_phys_;
+    std::vector<std::uint64_t> phys_last_step_;
+    std::vector<std::uint8_t> hiradix_pinned_tmp_;
+    std::vector<std::uint32_t> hiradix_block_tmp_;
+    std::vector<std::int32_t> hiradix_max_lb_tmp_;
+    std::vector<std::uint32_t> hiradix_pending_phys_;
+    std::vector<std::uint32_t> hiradix_pending_slot_;
+    std::vector<std::uint8_t> hiradix_pending_copy_;
     void* h_kv_bounce_pinned_ = nullptr;
     std::size_t h_kv_bounce_bytes_ = 0;
     std::size_t h_q_readback_offset_ = 0;

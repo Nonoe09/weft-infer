@@ -65,6 +65,10 @@ struct KvTierConfig {
     std::uint32_t max_seqs = 1;
     std::uint32_t max_blocks_per_seq = 0;
     std::size_t elem_bytes = sizeof(std::uint16_t); // 2 (FP16) or 4 (FP32)
+    /// Paged KV storage precision. Q8_0 swaps raw aligned Q8 blocks losslessly.
+    KvCacheQuant kv_quant = KvCacheQuant::Fp16;
+    /// HiRadix global block-ID mode: uid == physical KV block ID (shared prefixes).
+    bool global_ids = false;
 
     std::uint32_t tier0_capacity_blocks = 0; // Total logical KV blocks keepable in Tier-0 VRAM
     std::uint32_t tier0_stage_slots_per_layer = 0; // Persistent per-layer Mode B staging slots
@@ -95,6 +99,10 @@ struct KvTierTelemetry {
     std::uint64_t vram_stage_hits = 0;
     std::uint64_t ram_warm_hits = 0;
     std::uint64_t mode_b_resolve_calls = 0;
+    std::uint64_t hiradix_ram_promotions = 0;
+    std::uint64_t hiradix_disk_promotions = 0;
+    std::uint64_t hiradix_ram_demotions = 0;
+    std::uint64_t hiradix_disk_demotions = 0;
     std::uint64_t prof_score_ns = 0;
     std::uint64_t prof_disk_io_ns = 0;
     std::uint64_t prof_dequant_ns = 0;
@@ -155,6 +163,11 @@ public:
     [[nodiscard]] std::size_t raw_k_or_v_block_bytes() const noexcept { return kv_half_block_bytes_; }
     [[nodiscard]] std::size_t raw_kv_block_bytes() const noexcept { return kv_pair_block_bytes_; }
     [[nodiscard]] std::size_t disk_slot_bytes() const noexcept { return disk_slot_bytes_; }
+    [[nodiscard]] std::uint32_t tier0_capacity_blocks() const noexcept {
+        return cfg_.tier0_capacity_blocks;
+    }
+    [[nodiscard]] std::uint32_t ram_capacity_slots() const noexcept { return ram_capacity_slots_; }
+    [[nodiscard]] std::uint32_t disk_capacity_slots() const noexcept { return total_uids_; }
     [[nodiscard]] std::size_t meta_bytes_per_layer_block() const noexcept {
         return meta_bytes_per_blk_;
     }
@@ -307,6 +320,39 @@ public:
     [[nodiscard]] std::int32_t tier0_phys_slot(std::uint32_t seq_slot,
                                                std::uint32_t lb) const noexcept;
 
+    // -------------------------------------------------------------------------
+    // HiRadix global block-ID APIs (shared radix prefixes across sequences).
+    // Valid when config().global_ids is true; `uid` is the engine physical block ID.
+    // -------------------------------------------------------------------------
+    [[nodiscard]] KvResidencyTier block_tier_global(std::uint32_t uid) const noexcept;
+    void register_tier0_block_global(std::uint32_t uid,
+                                     std::int32_t phys_slot,
+                                     std::uint64_t step_id) noexcept;
+    Status offload_block_global(std::uint32_t uid,
+                                const void* const* layer_raw_k,
+                                const void* const* layer_raw_v,
+                                std::uint64_t step_id);
+    /// Restores a Tier-1/Tier-2 block's raw payload for all layers without changing residency.
+    Status restore_block_global(std::uint32_t uid,
+                                void* const* layer_k,
+                                void* const* layer_v);
+    /// Batched HiRadix restore: reads up to kGlobalRestoreBatchBlocks Tier-1/Tier-2 blocks
+    /// with one disk batch into a manager-owned contiguous staging buffer. Caller copies
+    /// each block's layers out via restored_global_layer_ptr() and then registers Tier-0.
+    static constexpr std::uint32_t kGlobalRestoreBatchBlocks = 16;
+    Status restore_blocks_global_batch(const std::uint32_t* uids, std::size_t count);
+    [[nodiscard]] const std::uint8_t* restored_global_layer_ptr(
+        std::uint32_t batch_index, std::uint32_t layer) const noexcept;
+    /// Batched HiRadix offload (Tier-0 -> Tier-1 RAM / Tier-2 NVMe). Caller writes each
+    /// block's layer payload into offload_global_stage_ptr() first; all NVMe writes in the
+    /// batch (including RAM victims spilled by LRU) are issued as one async batch.
+    static constexpr std::uint32_t kGlobalOffloadBatchBlocks = 16;
+    [[nodiscard]] std::uint8_t* offload_global_stage_ptr(
+        std::uint32_t batch_index, std::uint32_t layer) noexcept;
+    Status offload_blocks_global_batch(const std::uint32_t* uids, std::size_t count,
+                                       std::uint64_t step_id);
+    void release_block_global(std::uint32_t uid) noexcept;
+
 private:
     struct BlockRecord {
         KvResidencyTier tier = KvResidencyTier::Unallocated;
@@ -409,6 +455,13 @@ private:
     std::uint8_t* aligned_write_stage_base_ = nullptr;
     std::uint8_t* aligned_snap_stage_base_ = nullptr;
     std::size_t snap_stage_bytes_ = 0;
+    // HiRadix batched global restore/offload staging [batch][num_layers][disk_slot].
+    std::vector<std::uint8_t> global_restore_raw_buf_;
+    std::uint8_t* aligned_global_restore_base_ = nullptr;
+    std::vector<std::uint8_t> global_offload_raw_buf_;
+    std::uint8_t* aligned_global_offload_base_ = nullptr;
+    std::vector<std::uint8_t> global_spill_raw_buf_;
+    std::uint8_t* aligned_global_spill_base_ = nullptr;
 
     // Mode B resident quantized PageMetadata [num_layers][total_uids_] (contiguous per layer).
     // Per layer-block: [k_offset_f16 (num_kv_heads), k_scale_f16 (num_kv_heads),

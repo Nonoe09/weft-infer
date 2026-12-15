@@ -200,8 +200,19 @@ Status KvTierManager::initialize(const KvTierConfig& cfg, IKvDiskStore* disk_sto
     cfg_ = cfg;
     disk_store_ = disk_store;
 
+    if (cfg_.kv_quant == KvCacheQuant::Q8_0 &&
+        cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
+        return Status::NotSupported("Q8_0 KV tiering cannot be combined with Mode B INT8 sparsity");
+    }
     const std::uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
-    kv_half_block_bytes_ = static_cast<std::size_t>(cfg_.block_size) * kv_dim * cfg_.elem_bytes;
+    if (cfg_.kv_quant == KvCacheQuant::Q8_0) {
+        kv_half_block_bytes_ = kv_block_half_bytes(
+            cfg_.block_size, cfg_.num_kv_heads, cfg_.head_dim, sizeof(std::uint16_t),
+            KvCacheQuant::Q8_0);
+    } else {
+        kv_half_block_bytes_ =
+            static_cast<std::size_t>(cfg_.block_size) * kv_dim * cfg_.elem_bytes;
+    }
     kv_pair_block_bytes_ = 2ULL * kv_half_block_bytes_;
 
     const std::uint32_t vecs = cfg_.block_size * cfg_.num_kv_heads;
@@ -314,12 +325,40 @@ Status KvTierManager::initialize(const KvTierConfig& cfg, IKvDiskStore* disk_sto
     stage_bank_cap_ = std::min<std::uint32_t>(
         stage_bank_cap_,
         std::max<std::uint32_t>(64U, std::max(cfg_.sparse_topk_blocks * 2U, 128U)));
+    if (cfg_.global_ids) {
+        // HiRadix restores whole blocks directly into Tier-0 slots and does not use Mode A/B
+        // staging banks; keep a tiny bank to bound host RAM overhead.
+        stage_bank_cap_ = 2U;
+        const std::size_t restore_bytes =
+            static_cast<std::size_t>(kGlobalRestoreBatchBlocks) * cfg_.num_layers *
+            disk_slot_bytes_;
+        global_restore_raw_buf_.assign(
+            restore_bytes + (restore_bytes ? kDiskAlignBytes : 0ULL), 0U);
+        aligned_global_restore_base_ =
+            restore_bytes ? reinterpret_cast<std::uint8_t*>(
+                                align_up_sz(reinterpret_cast<std::uintptr_t>(
+                                                global_restore_raw_buf_.data()),
+                                            kDiskAlignBytes))
+                          : nullptr;
+        const std::size_t offload_bytes =
+            static_cast<std::size_t>(kGlobalOffloadBatchBlocks) * cfg_.num_layers *
+            disk_slot_bytes_;
+        global_offload_raw_buf_.assign(offload_bytes + kDiskAlignBytes, 0U);
+        aligned_global_offload_base_ = reinterpret_cast<std::uint8_t*>(
+            align_up_sz(reinterpret_cast<std::uintptr_t>(global_offload_raw_buf_.data()),
+                        kDiskAlignBytes));
+        global_spill_raw_buf_.assign(offload_bytes + kDiskAlignBytes, 0U);
+        aligned_global_spill_base_ = reinterpret_cast<std::uint8_t*>(
+            align_up_sz(reinterpret_cast<std::uintptr_t>(global_spill_raw_buf_.data()),
+                        kDiskAlignBytes));
+    }
 
     const std::size_t io_stage_bytes =
         static_cast<std::size_t>(2U) * stage_bank_cap_ * disk_slot_bytes_;
     const std::size_t write_stage_bytes =
         static_cast<std::size_t>(cfg_.num_layers) * disk_slot_bytes_;
-    snap_stage_bytes_ = (disk_store_ != nullptr) ? kMinSnapshotBytes : 0ULL;
+    snap_stage_bytes_ =
+        (!cfg_.global_ids && disk_store_ != nullptr) ? kMinSnapshotBytes : 0ULL;
 
     stage_raw_buf_.assign(io_stage_bytes + write_stage_bytes + snap_stage_bytes_ + kDiskAlignBytes,
                           0U);
@@ -549,6 +588,416 @@ std::int32_t KvTierManager::tier0_phys_slot(std::uint32_t seq_slot,
     }
     const auto& r = records_[block_uid(seq_slot, lb)];
     return (r.tier == KvResidencyTier::Tier0_Vram) ? r.tier0_phys_slot : -1;
+}
+
+KvResidencyTier KvTierManager::block_tier_global(std::uint32_t uid) const noexcept {
+    if (!initialized_ || !cfg_.global_ids || uid >= total_uids_) {
+        return KvResidencyTier::Unallocated;
+    }
+    return records_[uid].tier;
+}
+
+void KvTierManager::register_tier0_block_global(std::uint32_t uid,
+                                                std::int32_t phys_slot,
+                                                std::uint64_t step_id) noexcept {
+    if (!initialized_ || !cfg_.global_ids || uid >= total_uids_) {
+        return;
+    }
+    auto& r = records_[uid];
+    if (r.tier == KvResidencyTier::Tier1_Ram) {
+        release_ram_slot(r.tier1_ram_slot);
+        r.tier1_ram_slot = -1;
+        if (stats_.tier1_ram_blocks > 0U) --stats_.tier1_ram_blocks;
+    } else if (r.tier == KvResidencyTier::Tier2_Disk) {
+        release_disk_slot(r.tier2_disk_slot);
+        r.tier2_disk_slot = -1;
+        if (stats_.tier2_disk_blocks > 0U) --stats_.tier2_disk_blocks;
+    }
+    if (r.tier != KvResidencyTier::Tier0_Vram) {
+        r.tier = KvResidencyTier::Tier0_Vram;
+        ++stats_.tier0_resident_blocks;
+        stats_.peak_tier0_blocks = std::max(stats_.peak_tier0_blocks, stats_.tier0_resident_blocks);
+    }
+    r.tier0_phys_slot = phys_slot;
+    r.last_access_step = step_id;
+}
+
+Status KvTierManager::offload_block_global(std::uint32_t uid,
+                                           const void* const* layer_raw_k,
+                                           const void* const* layer_raw_v,
+                                           std::uint64_t step_id) {
+    if (!initialized_ || !cfg_.global_ids || uid >= total_uids_ ||
+        !layer_raw_k || !layer_raw_v) {
+        return Status::InvalidArgument("Invalid offload_block_global arguments");
+    }
+    auto& r = records_[uid];
+    if (r.tier == KvResidencyTier::Tier0_Vram) {
+        r.tier0_phys_slot = -1;
+        if (stats_.tier0_resident_blocks > 0U) --stats_.tier0_resident_blocks;
+    }
+    r.last_access_step = step_id;
+
+    std::int32_t ram_slot = -1;
+    if (auto st = ensure_tier1_slot_or_spill(0U, uid, ram_slot); !st.ok()) {
+        return st;
+    }
+    if (ram_slot >= 0) {
+        for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+            std::uint8_t* dst = ram_slot_layer_ptr(ram_slot, l);
+            std::memcpy(dst, layer_raw_k[l], kv_half_block_bytes_);
+            std::memcpy(dst + kv_half_block_bytes_, layer_raw_v[l], kv_half_block_bytes_);
+        }
+        r.tier = KvResidencyTier::Tier1_Ram;
+        r.tier1_ram_slot = ram_slot;
+        ram_slot_owner_uid_[static_cast<std::size_t>(ram_slot)] = static_cast<std::int64_t>(uid);
+        ++stats_.tier1_ram_blocks;
+        ++stats_.swaps_out;
+        ++stats_.hiradix_ram_demotions;
+        return Status::Ok();
+    }
+
+    if (cfg_.disk_tier_policy == TierPolicy::SequentialSnapshotOnly) {
+        return Status::NotSupported(
+            "Random Block=16 KV paging disabled on rotational HDD (sequential_snapshot_only)");
+    }
+    if (!disk_store_) {
+        return Status::NotSupported("RAM KV budget exhausted and no disk block store configured");
+    }
+    if (free_disk_top_ == 0) {
+        return Status::IoError("Tier-2 Disk slot pool exhausted");
+    }
+    const std::int32_t disk_slot = free_disk_slots_[--free_disk_top_];
+    io_reqs_tmp_.clear();
+    const std::uint64_t base_slot_off =
+        static_cast<std::uint64_t>(disk_slot) * cfg_.num_layers * disk_slot_bytes_;
+    for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+        std::uint8_t* dst =
+            aligned_write_stage_base_ + static_cast<std::size_t>(l) * disk_slot_bytes_;
+        std::memcpy(dst, layer_raw_k[l], kv_half_block_bytes_);
+        std::memcpy(dst + kv_half_block_bytes_, layer_raw_v[l], kv_half_block_bytes_);
+        io_reqs_tmp_.push_back(KvDiskIoReq{
+            static_cast<std::uint64_t>(l),
+            KvDiskOp::Write,
+            base_slot_off + static_cast<std::uint64_t>(l) * disk_slot_bytes_,
+            disk_slot_bytes_,
+            dst,
+        });
+    }
+    auto bres = disk_store_->submit_batch(io_reqs_tmp_.data(), io_reqs_tmp_.size());
+    if (!bres.ok()) {
+        free_disk_slots_[free_disk_top_++] = disk_slot;
+        return bres.status();
+    }
+    if (auto st = disk_store_->wait_batch(bres.value()); !st.ok()) {
+        free_disk_slots_[free_disk_top_++] = disk_slot;
+        return st;
+    }
+    stats_.disk_write_bytes +=
+        static_cast<std::uint64_t>(cfg_.num_layers) * disk_slot_bytes_;
+    r.tier = KvResidencyTier::Tier2_Disk;
+    r.tier2_disk_slot = disk_slot;
+    ++stats_.tier2_disk_blocks;
+    ++stats_.swaps_out;
+    ++stats_.hiradix_disk_demotions;
+    return Status::Ok();
+}
+
+Status KvTierManager::restore_block_global(std::uint32_t uid,
+                                           void* const* layer_k,
+                                           void* const* layer_v) {
+    if (!initialized_ || !cfg_.global_ids || uid >= total_uids_ ||
+        !layer_k || !layer_v) {
+        return Status::InvalidArgument("Invalid restore_block_global arguments");
+    }
+    const auto& r = records_[uid];
+    if (r.tier == KvResidencyTier::Tier1_Ram) {
+        const std::int32_t ram_slot = r.tier1_ram_slot;
+        for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+            const std::uint8_t* src = ram_slot_layer_ptr(ram_slot, l);
+            std::memcpy(layer_k[l], src, kv_half_block_bytes_);
+            std::memcpy(layer_v[l], src + kv_half_block_bytes_, kv_half_block_bytes_);
+        }
+        ++stats_.hiradix_ram_promotions;
+        ++stats_.swaps_in;
+        return Status::Ok();
+    }
+    if (r.tier == KvResidencyTier::Tier2_Disk) {
+        if (!disk_store_) {
+            return Status::NotSupported("Disk store unavailable during HiRadix restore");
+        }
+        if (cfg_.disk_tier_policy == TierPolicy::SequentialSnapshotOnly) {
+            return Status::NotSupported(
+                "Random Block=16 read disabled on rotational HDD (sequential_snapshot_only)");
+        }
+        const std::int32_t disk_slot = r.tier2_disk_slot;
+        io_reqs_tmp_.clear();
+        const std::uint64_t base_slot_off =
+            static_cast<std::uint64_t>(disk_slot) * cfg_.num_layers * disk_slot_bytes_;
+        for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+            io_reqs_tmp_.push_back(KvDiskIoReq{
+                static_cast<std::uint64_t>(l),
+                KvDiskOp::Read,
+                base_slot_off + static_cast<std::uint64_t>(l) * disk_slot_bytes_,
+                disk_slot_bytes_,
+                aligned_write_stage_base_ + static_cast<std::size_t>(l) * disk_slot_bytes_,
+            });
+        }
+        auto bres = disk_store_->submit_batch(io_reqs_tmp_.data(), io_reqs_tmp_.size());
+        if (!bres.ok()) return bres.status();
+        if (auto st = disk_store_->wait_batch(bres.value()); !st.ok()) return st;
+        stats_.disk_read_bytes +=
+            static_cast<std::uint64_t>(cfg_.num_layers) * disk_slot_bytes_;
+        for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+            const std::uint8_t* src =
+                aligned_write_stage_base_ + static_cast<std::size_t>(l) * disk_slot_bytes_;
+            std::memcpy(layer_k[l], src, kv_half_block_bytes_);
+            std::memcpy(layer_v[l], src + kv_half_block_bytes_, kv_half_block_bytes_);
+        }
+        ++stats_.hiradix_disk_promotions;
+        ++stats_.swaps_in;
+        return Status::Ok();
+    }
+    return Status::Ok();
+}
+
+std::uint8_t* KvTierManager::offload_global_stage_ptr(
+    std::uint32_t batch_index, std::uint32_t layer) noexcept {
+    if (!initialized_ || !cfg_.global_ids || !aligned_global_offload_base_ ||
+        batch_index >= kGlobalOffloadBatchBlocks || layer >= cfg_.num_layers) {
+        return nullptr;
+    }
+    return aligned_global_offload_base_ +
+           (static_cast<std::size_t>(batch_index) * cfg_.num_layers + layer) * disk_slot_bytes_;
+}
+
+Status KvTierManager::offload_blocks_global_batch(const std::uint32_t* uids, std::size_t count,
+                                                  std::uint64_t step_id) {
+    if (!initialized_ || !cfg_.global_ids || !uids || count == 0U ||
+        count > kGlobalOffloadBatchBlocks || !aligned_global_offload_base_ ||
+        !aligned_global_spill_base_) {
+        return Status::InvalidArgument("Invalid offload_blocks_global_batch arguments");
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        if (uids[i] >= total_uids_) {
+            return Status::InvalidArgument("Global offload uid out of range");
+        }
+    }
+    const std::size_t spill_needed =
+        ram_capacity_slots_ == 0U
+            ? count
+            : (free_ram_top_ >= count ? 0U : count - free_ram_top_);
+    if (spill_needed > 0U) {
+        if (cfg_.disk_tier_policy == TierPolicy::SequentialSnapshotOnly) {
+            return Status::NotSupported(
+                "Random Block=16 KV paging disabled on rotational HDD (sequential_snapshot_only)");
+        }
+        if (!disk_store_) {
+            return Status::NotSupported("RAM KV budget exhausted and no disk block store configured");
+        }
+        if (spill_needed > free_disk_top_) {
+            return Status::IoError("Tier-2 Disk slot pool exhausted");
+        }
+    }
+    io_reqs_tmp_.clear();
+    std::size_t spill_idx = 0;
+    std::size_t disk_writes = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint32_t uid = uids[i];
+        auto& r = records_[uid];
+        if (r.tier == KvResidencyTier::Tier0_Vram) {
+            r.tier0_phys_slot = -1;
+            if (stats_.tier0_resident_blocks > 0U) --stats_.tier0_resident_blocks;
+        }
+        r.last_access_step = step_id;
+        const std::uint8_t* src = aligned_global_offload_base_ +
+                                  i * static_cast<std::size_t>(cfg_.num_layers) * disk_slot_bytes_;
+        if (ram_capacity_slots_ > 0U) {
+            std::int32_t ram_slot = -1;
+            if (free_ram_top_ > 0U) {
+                ram_slot = free_ram_slots_[--free_ram_top_];
+            } else {
+                std::int64_t victim_uid = -1;
+                std::uint64_t victim_step = 0xFFFFFFFFFFFFFFFFULL;
+                for (std::uint32_t slot_idx = 0; slot_idx < ram_capacity_slots_; ++slot_idx) {
+                    const std::int64_t owner = ram_slot_owner_uid_[slot_idx];
+                    if (owner < 0) continue;
+                    const auto& vr = records_[static_cast<std::size_t>(owner)];
+                    if (vr.tier == KvResidencyTier::Tier1_Ram &&
+                        (victim_uid < 0 || vr.last_access_step < victim_step)) {
+                        victim_uid = owner;
+                        victim_step = vr.last_access_step;
+                    }
+                }
+                if (victim_uid < 0) {
+                    return Status::InternalError("Tier-1 RAM pool exhausted with no spill victim");
+                }
+                auto& vr = records_[static_cast<std::size_t>(victim_uid)];
+                const std::int32_t vslot = vr.tier1_ram_slot;
+                const std::int32_t dslot = free_disk_slots_[--free_disk_top_];
+                std::uint8_t* sdst = aligned_global_spill_base_ +
+                                     spill_idx * static_cast<std::size_t>(cfg_.num_layers) *
+                                         disk_slot_bytes_;
+                const std::uint64_t base_slot_off =
+                    static_cast<std::uint64_t>(dslot) * cfg_.num_layers * disk_slot_bytes_;
+                for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+                    std::uint8_t* dst_layer =
+                        sdst + static_cast<std::size_t>(l) * disk_slot_bytes_;
+                    std::memcpy(dst_layer,
+                                ram_slot_layer_ptr(vslot, l), kv_pair_block_bytes_);
+                }
+                io_reqs_tmp_.push_back(KvDiskIoReq{
+                    0ULL,
+                    KvDiskOp::Write,
+                    base_slot_off,
+                    static_cast<std::size_t>(cfg_.num_layers) * disk_slot_bytes_,
+                    sdst,
+                });
+                ++spill_idx;
+                ++disk_writes;
+                vr.tier = KvResidencyTier::Tier2_Disk;
+                vr.tier1_ram_slot = -1;
+                vr.tier2_disk_slot = dslot;
+                if (stats_.tier1_ram_blocks > 0U) --stats_.tier1_ram_blocks;
+                ++stats_.tier2_disk_blocks;
+                ++stats_.ram_evictions_to_disk;
+                ++stats_.hiradix_disk_demotions;
+                ram_slot = vslot;
+            }
+            for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+                std::memcpy(ram_slot_layer_ptr(ram_slot, l),
+                            src + static_cast<std::size_t>(l) * disk_slot_bytes_,
+                            kv_pair_block_bytes_);
+            }
+            r.tier = KvResidencyTier::Tier1_Ram;
+            r.tier1_ram_slot = ram_slot;
+            r.tier2_disk_slot = -1;
+            ram_slot_owner_uid_[static_cast<std::size_t>(ram_slot)] =
+                static_cast<std::int64_t>(uid);
+            ++stats_.tier1_ram_blocks;
+            ++stats_.swaps_out;
+            ++stats_.hiradix_ram_demotions;
+        } else {
+            const std::int32_t dslot = free_disk_slots_[--free_disk_top_];
+            const std::uint64_t base_slot_off =
+                static_cast<std::uint64_t>(dslot) * cfg_.num_layers * disk_slot_bytes_;
+            io_reqs_tmp_.push_back(KvDiskIoReq{
+                0ULL,
+                KvDiskOp::Write,
+                base_slot_off,
+                static_cast<std::size_t>(cfg_.num_layers) * disk_slot_bytes_,
+                const_cast<std::uint8_t*>(src),
+            });
+            ++disk_writes;
+            r.tier = KvResidencyTier::Tier2_Disk;
+            r.tier1_ram_slot = -1;
+            r.tier2_disk_slot = dslot;
+            ++stats_.tier2_disk_blocks;
+            ++stats_.swaps_out;
+            ++stats_.hiradix_disk_demotions;
+        }
+    }
+    if (disk_writes > 0U) {
+        auto bres = disk_store_->submit_batch(io_reqs_tmp_.data(), io_reqs_tmp_.size());
+        if (!bres.ok()) return bres.status();
+        if (auto st = disk_store_->wait_batch(bres.value()); !st.ok()) return st;
+        stats_.disk_write_bytes +=
+            static_cast<std::uint64_t>(disk_writes) * cfg_.num_layers * disk_slot_bytes_;
+    }
+    return Status::Ok();
+}
+
+const std::uint8_t* KvTierManager::restored_global_layer_ptr(
+    std::uint32_t batch_index, std::uint32_t layer) const noexcept {
+    if (!initialized_ || !cfg_.global_ids || !aligned_global_restore_base_ ||
+        batch_index >= kGlobalRestoreBatchBlocks || layer >= cfg_.num_layers) {
+        return nullptr;
+    }
+    return aligned_global_restore_base_ +
+           (static_cast<std::size_t>(batch_index) * cfg_.num_layers + layer) * disk_slot_bytes_;
+}
+
+Status KvTierManager::restore_blocks_global_batch(const std::uint32_t* uids, std::size_t count) {
+    if (!initialized_ || !cfg_.global_ids || !uids || count == 0U ||
+        count > kGlobalRestoreBatchBlocks || !aligned_global_restore_base_) {
+        return Status::InvalidArgument("Invalid restore_blocks_global_batch arguments");
+    }
+    io_reqs_tmp_.clear();
+    std::size_t disk_blocks = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint32_t uid = uids[i];
+        if (uid >= total_uids_) {
+            return Status::InvalidArgument("Global restore uid out of range");
+        }
+        const auto& r = records_[uid];
+        std::uint8_t* base = aligned_global_restore_base_ +
+                             i * static_cast<std::size_t>(cfg_.num_layers) * disk_slot_bytes_;
+        if (r.tier == KvResidencyTier::Tier1_Ram) {
+            if (r.tier1_ram_slot < 0) {
+                return Status::InternalError("Invalid Tier-1 slot during batched restore");
+            }
+            for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
+                const std::uint8_t* src =
+                    ram_slot_layer_ptr(static_cast<std::int32_t>(r.tier1_ram_slot), l);
+                std::memcpy(base + static_cast<std::size_t>(l) * disk_slot_bytes_,
+                            src, kv_pair_block_bytes_);
+            }
+        } else if (r.tier == KvResidencyTier::Tier2_Disk) {
+            if (!disk_store_) {
+                return Status::NotSupported("Disk store unavailable during HiRadix batch restore");
+            }
+            if (cfg_.disk_tier_policy == TierPolicy::SequentialSnapshotOnly) {
+                return Status::NotSupported(
+                    "Random Block=16 read disabled on rotational HDD (sequential_snapshot_only)");
+            }
+            const std::uint64_t base_slot_off = static_cast<std::uint64_t>(r.tier2_disk_slot) *
+                                                cfg_.num_layers * disk_slot_bytes_;
+            // Layers of one block are contiguous on disk and in the staging buffer:
+            // issue a single large 4 KiB-aligned transfer instead of per-layer I/O.
+            io_reqs_tmp_.push_back(KvDiskIoReq{
+                0ULL,
+                KvDiskOp::Read,
+                base_slot_off,
+                static_cast<std::size_t>(cfg_.num_layers) * disk_slot_bytes_,
+                base,
+            });
+            ++disk_blocks;
+        }
+    }
+    if (disk_blocks > 0U) {
+        auto bres = disk_store_->submit_batch(io_reqs_tmp_.data(), io_reqs_tmp_.size());
+        if (!bres.ok()) return bres.status();
+        if (auto st = disk_store_->wait_batch(bres.value()); !st.ok()) return st;
+        stats_.disk_read_bytes +=
+            static_cast<std::uint64_t>(disk_blocks) * cfg_.num_layers * disk_slot_bytes_;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& r = records_[uids[i]];
+        if (r.tier == KvResidencyTier::Tier1_Ram) {
+            ++stats_.hiradix_ram_promotions;
+            ++stats_.swaps_in;
+        } else if (r.tier == KvResidencyTier::Tier2_Disk) {
+            ++stats_.hiradix_disk_promotions;
+            ++stats_.swaps_in;
+        }
+    }
+    return Status::Ok();
+}
+
+void KvTierManager::release_block_global(std::uint32_t uid) noexcept {
+    if (!initialized_ || !cfg_.global_ids || uid >= total_uids_) {
+        return;
+    }
+    auto& r = records_[uid];
+    if (r.tier == KvResidencyTier::Tier0_Vram) {
+        if (stats_.tier0_resident_blocks > 0U) --stats_.tier0_resident_blocks;
+    } else if (r.tier == KvResidencyTier::Tier1_Ram) {
+        release_ram_slot(r.tier1_ram_slot);
+        if (stats_.tier1_ram_blocks > 0U) --stats_.tier1_ram_blocks;
+    } else if (r.tier == KvResidencyTier::Tier2_Disk) {
+        release_disk_slot(r.tier2_disk_slot);
+        if (stats_.tier2_disk_blocks > 0U) --stats_.tier2_disk_blocks;
+    }
+    r = BlockRecord{};
 }
 
 bool KvTierManager::is_block_pinned_in_tier0(std::uint32_t /*seq_slot*/,

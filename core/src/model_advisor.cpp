@@ -127,11 +127,12 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
                            std::uint32_t layers, std::uint32_t hidden, std::uint32_t kv_heads,
                            std::uint32_t head_dim, std::uint32_t ctx, double weights_gib,
                            double active_gib, double params_b, double active_b,
-                           const char* note) {
+                           const char* note, std::uint32_t experts = 0) {
             add(id, family, repo, layers, hidden, kv_heads, head_dim, ctx, weights_gib, params_b,
                 note);
             auto& s = v.back();
             s.moe = true;
+            s.moe_experts = experts;
             s.active_weight_bytes_int4 =
                 static_cast<std::uint64_t>(active_gib * static_cast<double>(kGiB));
             s.active_params_b = active_b;
@@ -153,8 +154,10 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
             40.0, 72.0, "flagship dense; cluster territory on 24 GB");
         add("qwen3-8b", "qwen3", "Qwen/Qwen3-8B-AWQ", 36, 4096, 8, 128, 40960, 5.2, 8.0,
             "Qwen3 dense with QK-norm");
-        add_moe("qwen3-30b-a3b", "qwen3", "Qwen/Qwen3-30B-A3B-GGUF", 48, 2048, 4, 128, 40960, 17.4,
-                2.4, 30.5, 3.3, "GGUF MoE: 3.3B active, 30B quality (hot experts in VRAM, cold experts on CPU)");
+        add_moe("qwen3-30b-a3b", "qwen3", "Qwen/Qwen3-30B-A3B-GGUF", 48, 2048, 4, 128, 40960,
+                17.322835, 2.4, 30.5, 3.3,
+                "GGUF MoE: 3.3B active, 30B quality (hot experts in VRAM, cold experts on CPU)",
+                128);
         add("llama3.1-8b", "llama3.1", "meta-llama/Llama-3.1-8B-Instruct", 32, 4096, 8, 128,
             131072, 5.2, 8.0, "128K context, llama3 RoPE scaling");
         add("llama3.3-70b", "llama3.3", "meta-llama/Llama-3.3-70B-Instruct", 80, 8192, 8, 128,
@@ -162,9 +165,9 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
         add("mistral-7b", "mistral", "mistralai/Mistral-7B-Instruct-v0.3", 32, 4096, 8, 128, 32768,
             4.4, 7.0, "dense GQA, [INST] template");
         add_moe("mixtral-8x7b", "mixtral", "mistralai/Mixtral-8x7B-Instruct-v0.1", 32, 4096, 8,
-                128, 32768, 23.0, 6.0, 46.7, 12.9, "sparse MoE, w1/w2/w3 layout");
+                128, 32768, 23.0, 6.0, 46.7, 12.9, "sparse MoE, w1/w2/w3 layout", 8);
         add_moe("mixtral-8x22b", "mixtral", "mistralai/Mixtral-8x22B-Instruct-v0.1", 56, 6144, 8,
-                128, 65536, 42.0, 8.5, 141.0, 39.0, "large sparse MoE");
+                128, 65536, 42.0, 8.5, 141.0, 39.0, "large sparse MoE", 8);
         auto set_caps = [&](const char* id, std::vector<std::string> caps, bool vision = false,
                             const char* mmproj = "", double mmproj_gib = 0.0) {
             for (auto& s : v) {
@@ -270,6 +273,24 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     c.calibrated = hw.calibrated && hw.empirical_bw_efficiency > 0.02;
     c.effective_efficiency = eff;
 
+    // Context-First joint planning: reserve a Q8_0 active-context floor before sizing
+    // GPU layers / hot experts. Coding/Agent and MoE models prefer 16K; others 8K.
+    const bool agent_model =
+        spec.moe || has_capability(spec, "coding") || has_capability(spec, "reasoning") ||
+        spec.family.find("qwen3") != std::string::npos;
+    const std::uint32_t floor_raw = agent_model ? 16384U : 8192U;
+    const std::uint32_t context_floor = std::min(floor_raw, spec.native_context);
+    const std::uint64_t disk_cache_bytes = std::min<std::uint64_t>(
+        hw.disk_cache_budget_bytes > 0
+            ? hw.disk_cache_budget_bytes
+            : (hw.disk_free_bytes / 10ULL),
+        32ULL * kGiB);
+    c.context_floor = context_floor;
+    c.kv_type = "q8_0";
+    c.disk_kv_mb = disk_cache_bytes / kMiB;
+    c.ram_kv_mb = 512ULL;
+    c.pooled_kv_tokens = context_floor;
+
     // Headroom for the runtime: tokenizer, activations, workspace.
     const std::uint64_t runtime_overhead = 256ULL * kMiB;
     const std::uint64_t weights_total = spec.weight_bytes_int4 + spec.mmproj_bytes;
@@ -316,6 +337,11 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.prefill_tok_s = c.decode_tok_s * 8.0;
             c.safe_context = rec_ctx;
             c.kv_mode = "resident";
+            c.tiered_kv = false;
+            c.gpu_layers = spec.layers;
+            c.pooled_kv_tokens = c.safe_context_q8;
+            c.ram_kv_mb = 0;
+            c.disk_kv_mb = 0;
         } else if (hw.nvme_hot_kv) {
             c.mode = AdvisorMode::TieredLongContext;
             c.resident_bytes = weights_total;
@@ -325,6 +351,21 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.safe_context = std::min<std::uint32_t>(spec.native_context, 32768U);
             c.safe_context_q8 = c.safe_context;
             c.kv_mode = "tiered";
+            c.tiered_kv = true;
+            c.gpu_layers = spec.layers;
+            const std::uint64_t per_block = static_cast<std::uint64_t>(spec.layers) *
+                                            kv_per_token_q8 * kKvBlockTokens;
+            const std::uint64_t total_blocks =
+                static_cast<std::uint64_t>(c.safe_context) / kKvBlockTokens;
+            const std::uint64_t tier0_fit =
+                per_block > 0 ? std::max<std::uint64_t>(32ULL, kv_budget / per_block) : 32ULL;
+            c.tier0_blocks = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>({total_blocks, tier0_fit, 4096ULL}));
+            const std::uint64_t ram_blocks = per_block > 0 ? c.ram_kv_mb * kMiB / per_block : 0;
+            const std::uint64_t disk_blocks = per_block > 0 ? disk_cache_bytes / per_block : 0;
+            c.pooled_kv_tokens =
+                (static_cast<std::uint64_t>(c.tier0_blocks) + ram_blocks + disk_blocks) *
+                kKvBlockTokens;
             c.note += "; long context via tiered KV";
         } else {
             c.mode = AdvisorMode::TieredLongContext;
@@ -332,9 +373,11 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             c.offloaded_bytes = 0;
             c.decode_tok_s = eff * gpu_bw / std::max(traffic_gb, 1.0e-6);
             c.prefill_tok_s = c.decode_tok_s * 8.0;
-            c.safe_context = 2048U;
-            c.safe_context_q8 = 2048U;
+            c.safe_context = std::min<std::uint32_t>(spec.native_context, 2048U);
+            c.safe_context_q8 = c.safe_context;
             c.kv_mode = "tiered";
+            c.tiered_kv = true;
+            c.pooled_kv_tokens = c.safe_context;
         }
     } else if (spec.moe && active_fits && ram_feasible) {
         c.mode = AdvisorMode::HeteroMoE;
@@ -342,11 +385,29 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
         // share streams from host RAM (unified) or over PCIe (discrete).
         const std::uint64_t resident_capacity =
             budget > runtime_overhead ? budget - runtime_overhead : 0;
-        // Reserve a minimum KV window before sizing the hot-expert arena.
-        const std::uint64_t min_kv =
-            std::min<std::uint64_t>(resident_capacity, kv_per_token_q8 * 2048ULL);
-        const std::uint64_t gpu_weight_capacity =
-            resident_capacity > min_kv ? resident_capacity - min_kv : 0;
+        // Context-First: reserve the Q8_0 active-context floor before sizing hot experts.
+        // Fine-grained MoE checkpoints (active weights under 25% of the model, e.g.
+        // Qwen3-30B-A3B) keep multiple concurrent sequence slots in the paged KV pool;
+        // reserve the same 5-slot pool the loader plans for max_concurrency=4 plus a
+        // conservative 8% shared-layer/scratch reserve. This keeps the recommended
+        // hot_experts inside the loader's actual hot-slot capacity so passing it to
+        // /v1/models/load is honored exactly instead of being silently clamped.
+        constexpr std::uint64_t kMoEContextSeqs = 5ULL;
+        constexpr std::uint64_t kMoESharedReservePct = 8ULL;
+        const std::uint64_t floor_kv = kv_per_token_q8 * context_floor;
+        const bool fine_grained_moe =
+            spec.active_weight_bytes_int4 * 4ULL < spec.weight_bytes_int4;
+        std::uint64_t gpu_weight_capacity = 0;
+        if (fine_grained_moe) {
+            const std::uint64_t moe_reserve =
+                floor_kv * kMoEContextSeqs +
+                spec.weight_bytes_int4 * kMoESharedReservePct / 100ULL;
+            gpu_weight_capacity =
+                resident_capacity > moe_reserve ? resident_capacity - moe_reserve : 0;
+        } else {
+            gpu_weight_capacity =
+                resident_capacity > floor_kv ? resident_capacity - floor_kv : 0;
+        }
         double r_hot = spec.weight_bytes_int4 > 0
                            ? static_cast<double>(gpu_weight_capacity) /
                                  static_cast<double>(spec.weight_bytes_int4)
@@ -365,14 +426,22 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
         c.resident_bytes = std::min(resident_capacity, spec.weight_bytes_int4);
         c.offloaded_bytes = spec.weight_bytes_int4 - c.resident_bytes;
         const std::uint64_t kv_budget =
-            resident_capacity > spec.active_weight_bytes_int4
-                ? resident_capacity - spec.active_weight_bytes_int4
-                : 0;
-        c.safe_context =
-            recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
-        c.safe_context_q8 =
-            recommended_ctx_from_budget(kv_budget, kv_per_token_q8, spec.native_context);
+            resident_capacity > floor_kv ? resident_capacity - floor_kv : 0;
+        (void)kv_budget;
+        c.safe_context = context_floor;
+        c.safe_context_q8 = context_floor;
         c.kv_mode = "resident";
+        c.gpu_layers = spec.layers;
+        const std::uint64_t total_experts =
+            static_cast<std::uint64_t>(spec.layers) * spec.moe_experts;
+        if (total_experts > 0) {
+            c.hot_experts = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(total_experts,
+                                        static_cast<std::uint64_t>(r_hot * total_experts + 0.5)));
+        }
+        c.pooled_kv_tokens = context_floor;
+        c.ram_kv_mb = 0;
+        c.disk_kv_mb = 0;
         c.note += "; hot experts in VRAM, cold experts streamed";
     } else if (!spec.moe && !hw.unified_memory && hw.ram_bytes > 0 &&
                weights_total + runtime_overhead <= usable_ram) {
@@ -380,10 +449,9 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
         // and lm_head stay in Host RAM; only activations cross the PCIe bridge.
         const std::uint64_t resident_capacity =
             budget > runtime_overhead ? budget - runtime_overhead : 0;
-        const std::uint64_t min_kv =
-            std::min<std::uint64_t>(resident_capacity, kv_per_token * 2048ULL);
+        const std::uint64_t floor_kv = kv_per_token_q8 * context_floor;
         const std::uint64_t gpu_weight_capacity =
-            resident_capacity > min_kv ? resident_capacity - min_kv : 0;
+            resident_capacity > floor_kv ? resident_capacity - floor_kv : 0;
         const std::uint64_t gpu_bytes = std::min(weights_total, gpu_weight_capacity);
         const std::uint64_t host_bytes = gpu_bytes > spec.weight_bytes_int4
                                              ? 0
@@ -401,15 +469,24 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
         c.prefill_tok_s = c.decode_tok_s * 3.0;
         const std::uint64_t kv_budget =
             resident_capacity > gpu_bytes ? resident_capacity - gpu_bytes : 0;
-        std::uint32_t ctx =
-            recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
-        if (ctx < 2048U) ctx = 2048U;
-        c.safe_context = ctx;
         std::uint32_t ctx_q8 =
             recommended_ctx_from_budget(kv_budget, kv_per_token_q8, spec.native_context);
-        if (ctx_q8 < ctx) ctx_q8 = ctx;
+        if (ctx_q8 < context_floor && kv_budget >= floor_kv) ctx_q8 = context_floor;
+        if (ctx_q8 < 2048U) ctx_q8 = std::min<std::uint32_t>(spec.native_context, 2048U);
+        c.safe_context = ctx_q8;
         c.safe_context_q8 = ctx_q8;
         c.kv_mode = "hybrid";
+        c.tiered_kv = false;
+        c.gpu_layers = weights_total > 0
+                           ? static_cast<std::uint32_t>(
+                                 (static_cast<double>(spec.layers) *
+                                  std::min(1.0, static_cast<double>(gpu_bytes) /
+                                                    std::max(1.0, static_cast<double>(weights_total)))) +
+                                 0.5)
+                           : 0;
+        c.pooled_kv_tokens = ctx_q8;
+        c.ram_kv_mb = 0;
+        c.disk_kv_mb = 0;
         c.note += "; hybrid GPU+CPU offload (prefix layers in VRAM, suffix in host RAM)";
     } else {
         // No single-node placement can hold the weights. Never advertise host streaming
@@ -631,7 +708,12 @@ AdvisorHardware advisor_hardware_from_profile(const HardwareProfile& profile) {
     hw.nvme_hot_kv = false;
     for (const auto& s : profile.storage_devices) {
         if (s.tier_policy == TierPolicy::HotKvAllowed) hw.nvme_hot_kv = true;
+        if (s.descriptor.free_bytes > hw.disk_free_bytes) {
+            hw.disk_free_bytes = s.descriptor.free_bytes;
+        }
     }
+    hw.disk_cache_budget_bytes =
+        std::min<std::uint64_t>((hw.disk_free_bytes / 10ULL), 32ULL * kGiB);
     return hw;
 }
 
@@ -707,6 +789,9 @@ AdvisorHardware advisor_hardware_from_profile_json(std::string_view json) {
     hw.device_name = json_string_first(json, "name");
     if (hw.device_name.empty()) hw.device_name = hw.backend;
     hw.nvme_hot_kv = json.find("HotKvAllowed") != std::string_view::npos;
+    hw.disk_free_bytes = static_cast<std::uint64_t>(json_number_max(json, "free_bytes"));
+    hw.disk_cache_budget_bytes =
+        std::min<std::uint64_t>((hw.disk_free_bytes / 10ULL), 32ULL * kGiB);
     return hw;
 }
 
@@ -753,7 +838,8 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
                   "\"backend\":\"%s\",\"device\":\"%s\",\"budget_bytes\":%llu,"
                   "\"device_bw_gbps\":%.1f,\"cpu_bw_gbps\":%.1f,\"pcie_gbps\":%.1f,"
                   "\"unified_memory\":%s,\"nvme_hot_kv\":%s,\"calibrated\":%s,"
-                  "\"empirical_bw_efficiency\":%.4f",
+                  "\"empirical_bw_efficiency\":%.4f,\"disk_free_bytes\":%llu,"
+                  "\"disk_cache_budget_bytes\":%llu",
                   escape_json_field(report.hardware.backend).c_str(),
                   escape_json_field(report.hardware.device_name).c_str(),
                   static_cast<unsigned long long>(report.hardware.device_budget_bytes),
@@ -761,7 +847,9 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
                   report.hardware.pcie_gbps, report.hardware.unified_memory ? "true" : "false",
                   report.hardware.nvme_hot_kv ? "true" : "false",
                   report.hardware.calibrated ? "true" : "false",
-                  report.hardware.empirical_bw_efficiency);
+                  report.hardware.empirical_bw_efficiency,
+                  static_cast<unsigned long long>(report.hardware.disk_free_bytes),
+                  static_cast<unsigned long long>(report.hardware.disk_cache_budget_bytes));
     out += buf;
     out += "},";
     out += nl;
@@ -783,16 +871,20 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
         out += pad;
         std::snprintf(buf, sizeof(buf),
                       "{\"id\":\"%s\",\"repo\":\"%s\",\"mode\":\"%s\",\"safe_context\":%u,"
-                      "\"safe_context_q8\":%u,"
+                      "\"safe_context_q8\":%u,\"max_seq_len\":%u,"
                       "\"kv_bytes_per_token_fp16\":%llu,\"kv_bytes_per_token_q8\":%llu,"
                       "\"recommended_ctx\":%u,\"kv_mode\":\"%s\","
                       "\"resident_bytes\":%llu,\"offloaded_bytes\":%llu,"
                       "\"decode_tok_s\":%.2f,\"prefill_tok_s\":%.2f,"
                       "\"calibrated\":%s,\"effective_efficiency\":%.4f,"
                       "\"vision\":%s,\"needs_mmproj\":%s,\"mmproj_filename\":\"%s\","
+                      "\"kv_type\":\"%s\",\"context_floor\":%u,\"tiered_kv\":%s,"
+                      "\"tier0_blocks\":%u,\"hot_experts\":%u,\"gpu_layers\":%u,"
+                      "\"pooled_kv_tokens\":%llu,\"ram_kv_mb\":%llu,\"disk_kv_mb\":%llu,"
                       "\"capabilities\":[",
                       escape_json_field(c.model_id).c_str(), escape_json_field(c.hf_repo).c_str(),
                       advisor_mode_name(c.mode), c.safe_context, c.safe_context_q8,
+                      c.safe_context_q8,
                       static_cast<unsigned long long>(c.kv_bytes_per_token_fp16),
                       static_cast<unsigned long long>(c.kv_bytes_per_token_q8),
                       c.safe_context,
@@ -801,7 +893,13 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
                       static_cast<unsigned long long>(c.offloaded_bytes), c.decode_tok_s,
                       c.prefill_tok_s, c.calibrated ? "true" : "false", c.effective_efficiency,
                       c.needs_mmproj ? "true" : "false", c.needs_mmproj ? "true" : "false",
-                      escape_json_field(c.mmproj_filename).c_str());
+                      escape_json_field(c.mmproj_filename).c_str(),
+                      escape_json_field(c.kv_type).c_str(), c.context_floor,
+                      c.tiered_kv ? "true" : "false", c.tier0_blocks, c.hot_experts,
+                      c.gpu_layers,
+                      static_cast<unsigned long long>(c.pooled_kv_tokens),
+                      static_cast<unsigned long long>(c.ram_kv_mb),
+                      static_cast<unsigned long long>(c.disk_kv_mb));
         out += buf;
         for (std::size_t ci = 0; ci < c.capabilities.size(); ++ci) {
             if (ci) out += ",";

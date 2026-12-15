@@ -47,6 +47,7 @@ struct ServeCliOptions {
     /// GGUF MoE joint-planner result (all attention layers GPU + hot expert slots).
     bool gguf_moe_hybrid = false;
     std::uint32_t hot_expert_slots = 0;
+    bool hot_expert_slots_set = false;
     udf::core::HeteroModePolicy hetero_mode = udf::core::HeteroModePolicy::Auto;
     std::string kv_cache_dir;
     std::uint64_t ram_kv_budget_bytes = 0;

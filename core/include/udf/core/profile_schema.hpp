@@ -166,6 +166,8 @@ struct StorageDeviceDescriptor {
     std::string filesystem;
     MediaType media_type = MediaType::Unknown;
     bool rotational = false;
+    std::uint64_t free_bytes = 0;
+    std::uint64_t total_bytes = 0;
 };
 
 struct RandomReadSample {
