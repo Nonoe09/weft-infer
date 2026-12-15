@@ -78,6 +78,18 @@ void append_offload(std::string& out, const SystemTelemetry& t) {
     append_u64(out, "total_layers", t.offload_total_layers);
     out += ',';
     append_num(out, "ram_weights_mb", t.offload_ram_weights_mb, 1);
+    out += ',';
+    append_bool(out, "moe_hybrid", t.offload_moe_hybrid);
+    out += ',';
+    append_u64(out, "gpu_experts", t.offload_gpu_experts);
+    out += ',';
+    append_u64(out, "total_experts", t.offload_total_experts);
+    out += ',';
+    append_num(out, "hot_hit_rate", t.offload_hot_hit_rate, 4);
+    out += ',';
+    append_u64(out, "migrations", t.offload_hot_migrations);
+    out += ',';
+    append_num(out, "ram_expert_mb", t.offload_ram_expert_mb, 1);
     out += '}';
 }
 
@@ -162,6 +174,14 @@ std::string build_health_json(const SystemTelemetry& t) {
     append_num(out, "spec_mean_accepted_len", t.spec_mean_accepted, 3);
     out += ',';
     append_num(out, "spec_acceptance_rate", t.spec_acceptance, 4);
+    out += ',';
+    append_u64(out, "speculative_drafted_tokens", t.speculative_drafted_tokens);
+    out += ',';
+    append_u64(out, "speculative_accepted_tokens", t.speculative_accepted_tokens);
+    out += ',';
+    append_num(out, "mean_accept_len", t.mean_accept_len, 3);
+    out += ',';
+    append_u64(out, "ngram_spec_rounds", t.ngram_spec_rounds);
     out += ',';
     append_offload(out, t);
     out += ',';
@@ -311,6 +331,14 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_num(out, "spec_mean_accepted", t.spec_mean_accepted, 3);
     out += ',';
     append_num(out, "spec_acceptance", t.spec_acceptance, 4);
+    out += ',';
+    append_u64(out, "speculative_drafted_tokens", t.speculative_drafted_tokens);
+    out += ',';
+    append_u64(out, "speculative_accepted_tokens", t.speculative_accepted_tokens);
+    out += ',';
+    append_num(out, "mean_accept_len", t.mean_accept_len, 3);
+    out += ',';
+    append_u64(out, "ngram_spec_rounds", t.ngram_spec_rounds);
     out += '}';
 
     out += ",\"perf\":{";

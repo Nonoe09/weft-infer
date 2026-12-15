@@ -592,6 +592,21 @@ void test_advisor() {
     expect(server_moe.decode_tok_s > 20.0,
            "advisor: two-track MoE estimate is not crippled by the old formula");
 
+    // Sprint 6J: GGUF MoE (Qwen3-30B-A3B) is loadable again and uses hot/cold experts.
+    const auto& cat = advisor_model_catalog();
+    const auto q30 = std::find_if(cat.begin(), cat.end(), [](const AdvisorModelSpec& m) {
+        return m.id == "qwen3-30b-a3b";
+    });
+    expect(q30 != cat.end() && q30->engine_supported && q30->moe,
+           "advisor: GGUF Qwen3-30B-A3B is supported");
+    AdvisorHardware tight = server;
+    tight.device_budget_bytes = 12ULL * GiB;
+    const auto q30_hyb = advise_model(*q30, tight);
+    expect(q30_hyb.mode == AdvisorMode::HeteroMoE,
+           "advisor: GGUF Qwen3-30B-A3B uses hot/cold MoE on 12G VRAM");
+    expect(q30_hyb.decode_tok_s > 0.0 && q30_hyb.safe_context_q8 >= q30_hyb.safe_context,
+           "advisor: MoE hybrid estimate and Q8 context are sane");
+
     const auto report = advise(laptop);
     expect(report.has_recommendation, "advisor: laptop report has picks");
     expect(report.all[report.most_capable].mode != AdvisorMode::NeedsCluster,

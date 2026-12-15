@@ -90,6 +90,12 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.offload_gpu_layers = h.offload_gpu_layers;
         t.offload_total_layers = h.offload_total_layers;
         t.offload_ram_weights_mb = h.offload_ram_weights_mb;
+        t.offload_moe_hybrid = h.offload_moe_hybrid;
+        t.offload_gpu_experts = h.offload_gpu_experts;
+        t.offload_total_experts = h.offload_total_experts;
+        t.offload_hot_hit_rate = h.offload_hot_hit_rate;
+        t.offload_hot_migrations = h.offload_hot_migrations;
+        t.offload_ram_expert_mb = h.offload_ram_expert_mb;
         t.vision_model = h.vision_model;
         t.vision_backend = h.vision_backend;
         t.vision_encode_ms = h.vision_encode_ms;
@@ -113,6 +119,10 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.shadow_prefills_aborted = h.sched.shadow_prefills_aborted;
         t.spec_mean_accepted = h.sched.mean_accepted;
         t.spec_acceptance = h.sched.acceptance;
+        t.speculative_drafted_tokens = h.sched.speculative_drafted_tokens;
+        t.speculative_accepted_tokens = h.sched.speculative_accepted_tokens;
+        t.mean_accept_len = h.sched.mean_accept_len;
+        t.ngram_spec_rounds = h.sched.ngram_spec_rounds;
         t.waiting_interactive = h.sched.waiting_interactive;
         t.waiting_agent = h.sched.waiting_agent;
         t.waiting_background = h.sched.waiting_background;

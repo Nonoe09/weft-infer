@@ -19,16 +19,28 @@ struct SpeculativeOptions {
     std::string draft_model;
     std::uint32_t max_draft = 6;
     float stop_prob = 0.1f;
+    /// auto (default ngram at B=1) | ngram | off
+    std::string mode = "auto";
+
+    [[nodiscard]] bool ngram_enabled() const noexcept {
+        return draft_model.empty() && mode != "off";
+    }
 };
 // Return 1 when consumed, 0 for another option, -1 on invalid input.
 inline int parse_speculative_option(int& i, int argc, char** argv, SpeculativeOptions& opts) {
     const std::string arg = argv[i];
-    if (arg != "--draft-model" && arg != "--spec-max-draft" && arg != "--spec-stop-prob") return 0;
+    if (arg != "--draft-model" && arg != "--spec-max-draft" && arg != "--spec-stop-prob" &&
+        arg != "--speculative") return 0;
     if (i + 1 >= argc) { std::cerr << "Missing value for " << arg << "\n"; return -1; }
     const std::string value = argv[++i];
     try {
         std::size_t end = 0;
         if (arg == "--draft-model") opts.draft_model = value;
+        else if (arg == "--speculative") {
+            if (value != "auto" && value != "off" && value != "ngram")
+                throw std::invalid_argument("mode");
+            opts.mode = value;
+        }
         else if (arg == "--spec-max-draft") {
             const auto n = std::stoul(value, &end);
             if (end != value.size() || n < 1 || n > 6) throw std::invalid_argument("range");
@@ -38,10 +50,11 @@ inline int parse_speculative_option(int& i, int argc, char** argv, SpeculativeOp
             if (end != value.size() || !std::isfinite(opts.stop_prob) || opts.stop_prob < 0 || opts.stop_prob > 1)
                 throw std::invalid_argument("range");
         }
-    } catch (...) { std::cerr << "Invalid " << arg << " (max draft: 1..6; stop probability: 0..1)\n"; return -1; }
+    } catch (...) { std::cerr << "Invalid " << arg << " (mode: auto|off|ngram; max draft: 1..6; stop probability: 0..1)\n"; return -1; }
     return 1;
 }
 inline constexpr const char* speculative_usage =
+    "  --speculative <mode>   Self-speculation mode: auto | off | ngram (default: auto)\n"
     "  --draft-model <dir>   Independent draft model with the same tokenizer\n"
     "  --spec-max-draft <N>  Maximum proposals per round, 1..6 (default: 6)\n"
     "  --spec-stop-prob <P>  Draft confidence stopping threshold, 0..1 (default: 0.1)\n";

@@ -143,9 +143,13 @@ core::Status CudaGgufHybridWorker::prepare(const core::ModelConfig& cfg,
         if (auto sys = pal::create_sys_probe()) {
             if (auto topo = sys->probe_cpu_topology(); topo.ok()) {
                 const auto& t = topo.value();
-                active_threads_ = t.performance_cores > 0U
-                                      ? t.performance_cores
-                                      : std::max<std::uint32_t>(1U, t.logical_cores);
+                if (t.performance_cores > 0U && t.performance_cores <= t.physical_cores) {
+                    active_threads_ = t.performance_cores;
+                } else if (t.physical_cores > 0U) {
+                    active_threads_ = t.physical_cores;
+                } else {
+                    active_threads_ = std::max<std::uint32_t>(1U, t.logical_cores);
+                }
             }
         }
     }
@@ -214,6 +218,9 @@ core::Status CudaGgufHybridWorker::add_linear(const core::GgufModelLoader& loade
     }
     entry->weight.in_features = in_f;
     entry->weight.out_features = out_f;
+    if (auto st = repack_gguf_linear_for_cpu(entry->weight, 64U); !st.ok()) {
+        return st;
+    }
     bytes = static_cast<std::uint64_t>(entry->weight.row_stride_bytes) * out_f;
     if (!entry->weight.bias.empty()) {
         bytes += static_cast<std::uint64_t>(entry->weight.bias.size()) * sizeof(float);
@@ -431,6 +438,7 @@ core::Status CudaGgufHybridWorker::load_residual_f16(const std::uint16_t* src,
     if (!src || rows == 0U || rows > max_tokens_ || hidden_size != cfg_.hidden_size) {
         return core::Status::InvalidArgument("Invalid hybrid residual bridge args");
     }
+    cpu_qact_src_ = nullptr;
     step_tokens_ = rows;
     float* residual = slot(scratch4_.residual);
     const std::size_t n = static_cast<std::size_t>(rows) * hidden_size;
@@ -462,6 +470,7 @@ core::Status CudaGgufHybridWorker::cpu_rmsnorm_input(std::uint32_t rows,
     if (!weight || rows == 0U || rows > max_tokens_ || hidden_size != cfg_.hidden_size) {
         return core::Status::InvalidArgument("Invalid hybrid input RMSNorm args");
     }
+    cpu_qact_src_ = nullptr;
     const float* x = slot(scratch4_.residual);
     float* out = slot(scratch4_.norm_out);
     parallel_rows(team_.get(), active_threads_, rows, [&](std::uint32_t r) {
@@ -486,6 +495,7 @@ core::Status CudaGgufHybridWorker::cpu_rmsnorm_post(std::uint32_t rows,
     if (!weight || rows == 0U || rows > max_tokens_ || hidden_size != cfg_.hidden_size) {
         return core::Status::InvalidArgument("Invalid hybrid post RMSNorm args");
     }
+    cpu_qact_src_ = nullptr;
     const float* x = slot(scratch4_.o_proj_out);
     float* residual = slot(scratch4_.residual);
     float* out = slot(scratch4_.norm_out);
@@ -573,21 +583,48 @@ core::Status CudaGgufHybridWorker::cpu_linear(const CpuLinearEntry& entry,
     const CpuGgufLinearWeight& w = entry.weight;
     const std::size_t approx_work =
         static_cast<std::size_t>(batch_rows) * w.out_features * w.in_features;
+    if (cpu_qact_src_ != x || cpu_qact_rows_ != batch_rows ||
+        cpu_qact_cols_ != w.in_features || (w.in_features % 32U) != 0U) {
+        prepare_cpu_q8_activation(x, batch_rows, w.in_features, cpu_qact_);
+        cpu_qact_src_ = x;
+        cpu_qact_rows_ = batch_rows;
+        cpu_qact_cols_ = w.in_features;
+    }
+    auto run_rows = [&](std::uint32_t r0, std::uint32_t r1) -> bool {
+        if ((w.in_features % 32U) == 0U && cpu_qact_src_ == x) {
+            return cpu_gguf_linear_gemv_q8(w, cpu_qact_, y, r0, r1);
+        }
+        return cpu_gguf_linear_gemv(w, x, y, batch_rows, r0, r1);
+    };
     if (active_threads_ <= 1U || w.out_features <= 64U || approx_work <= 32768ULL || !team_) {
-        if (!cpu_gguf_linear_gemv(w, x, y, batch_rows, 0U, w.out_features)) {
+        if (!run_rows(0U, w.out_features)) {
             return core::Status::InternalError("Hybrid GGUF linear GEMV failed");
         }
         return core::Status::Ok();
     }
     std::atomic<bool> failed{false};
     team_->parallel_for(w.out_features, [&](std::size_t r0, std::size_t r1) {
-        if (!cpu_gguf_linear_gemv(w, x, y, batch_rows, static_cast<std::uint32_t>(r0),
-                                  static_cast<std::uint32_t>(r1))) {
+        if (!run_rows(static_cast<std::uint32_t>(r0), static_cast<std::uint32_t>(r1))) {
             failed.store(true, std::memory_order_relaxed);
         }
     });
     if (failed.load(std::memory_order_relaxed)) {
         return core::Status::InternalError("Hybrid GGUF linear GEMV failed");
+    }
+    return core::Status::Ok();
+}
+
+core::Status CudaGgufHybridWorker::export_last_hidden_f16(std::uint16_t* dst,
+                                                          std::uint32_t rows,
+                                                          std::uint32_t hidden_size) const {
+    if (!dst || rows == 0U || rows > std::max(max_tokens_, max_seqs_) ||
+        hidden_size != cfg_.hidden_size) {
+        return core::Status::InvalidArgument("Invalid hybrid last_hidden export args");
+    }
+    const float* src = slot(scratch4_.last_hidden);
+    const std::size_t n = static_cast<std::size_t>(rows) * hidden_size;
+    for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = core::gguf_f32_to_fp16(src[i]);
     }
     return core::Status::Ok();
 }
@@ -815,6 +852,7 @@ core::Status CudaGgufHybridWorker::cpu_swiglu(std::uint32_t rows, std::uint32_t 
         inter_dim != cfg_.intermediate_size) {
         return core::Status::InvalidArgument("Invalid hybrid SwiGLU args");
     }
+    cpu_qact_src_ = nullptr;
     const float* gate = slot(scratch4_.mlp_gate);
     const float* up = slot(scratch4_.mlp_up);
     float* out = slot(scratch4_.mlp_swiglu);

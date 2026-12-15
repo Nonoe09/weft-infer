@@ -957,6 +957,128 @@ void run_sprint6i_scheduler_tests(const char* label,
         // Baseline prompt alone populated 3 blocks (48 tokens). Shadow extends the chain.
         assert(cached_toks[0] > 48U);
     }
+
+    // 5. Prompt-Lookup n-gram self-speculation: greedy lossless equivalence + rollback.
+    {
+        std::vector<std::int32_t> p(64);
+        for (int i = 0; i < 64; ++i) p[i] = 8 + ((i % 16) * 7) % 90;
+        const auto oracle = run_oracle(p, 48);
+        auto run_with = [&](bool enable, SchedulerStats* out_stats) {
+            SchedulerConfig scfg;
+            scfg.max_active_seqs = 2;
+            scfg.engine_max_seqs = 3;
+            scfg.max_waiting_requests = 16;
+            scfg.max_seq_len = 256;
+            scfg.prefill_chunk_size = 64;
+            scfg.interleave_prefill_tokens = 32;
+            scfg.decode_steps_per_prefill_chunk = 4;
+            scfg.align_decode_buckets = false;
+            scfg.enable_radix_cache = false;
+            scfg.enable_delay_hit = false;
+            scfg.enable_ngram_spec = enable;
+            scfg.ngram_max_draft = 4;
+            auto sess = make_session_fn(scfg.engine_max_seqs, quant);
+            assert(sess && sess->load_from_safetensors(cfg, loader, scfg.max_seq_len).ok());
+            MvpEngine eng;
+            assert(eng.initialize(cfg, sess->model_weights(), sess.get(), scfg.max_seq_len,
+                                  scfg.engine_max_seqs, scfg.max_seq_len, quant)
+                       .ok());
+            ContinuousScheduler sched;
+            assert(sched.initialize(scfg, &eng).ok());
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            assert(sched.enqueue_request(ScheduledRequestSpec{1, p, 48, sp, {}}).ok());
+            std::vector<StepEvent> evs(64);
+            std::vector<std::int32_t> got;
+            for (int iter = 0; iter < 800 && sched.has_pending_work(); ++iter) {
+                std::uint32_t cnt = 0;
+                assert(sched.step_once(evs.data(), 64, cnt).ok());
+                for (std::uint32_t i = 0; i < cnt; ++i) {
+                    if (evs[i].kind == StepEventKind::Token) got.push_back(evs[i].token_id);
+                }
+            }
+            assert(!sched.has_pending_work());
+            if (out_stats) *out_stats = sched.stats();
+            return got;
+        };
+        SchedulerStats st_off;
+        SchedulerStats st_on;
+        const auto off = run_with(false, &st_off);
+        const auto on = run_with(true, &st_on);
+        assert(off == oracle);
+        assert(on == oracle);
+        assert(st_off.speculative_drafted_tokens == 0U);
+        assert(st_on.speculative_drafted_tokens > 0U);
+        std::cout << "  [" << label << " Sprint6J] ngram speculative lossless drafted="
+                  << st_on.speculative_drafted_tokens
+                  << " accepted=" << st_on.speculative_accepted_tokens
+                  << " mean_accept_len=" << st_on.mean_accept_len << "\n";
+    }
+
+    // 6. Tool-schema deterministic jump-forward rules: target verification keeps
+    // output token-identical even when a proposed continuation is wrong.
+    {
+        std::vector<std::int32_t> p(64);
+        for (int i = 0; i < 64; ++i) p[i] = 8 + ((i % 16) * 7) % 90;
+        const auto oracle = run_oracle(p, 48);
+        assert(oracle.size() >= 8U);
+        auto run_rules = [&](const std::vector<DeterministicDraftRule>& rules,
+                             SchedulerStats* out_stats) {
+            SchedulerConfig scfg;
+            scfg.max_active_seqs = 2;
+            scfg.engine_max_seqs = 3;
+            scfg.max_waiting_requests = 16;
+            scfg.max_seq_len = 256;
+            scfg.prefill_chunk_size = 64;
+            scfg.interleave_prefill_tokens = 32;
+            scfg.decode_steps_per_prefill_chunk = 4;
+            scfg.align_decode_buckets = false;
+            scfg.enable_radix_cache = false;
+            scfg.enable_delay_hit = false;
+            scfg.enable_ngram_spec = true;
+            scfg.ngram_max_draft = 4;
+            auto sess = make_session_fn(scfg.engine_max_seqs, quant);
+            assert(sess && sess->load_from_safetensors(cfg, loader, scfg.max_seq_len).ok());
+            MvpEngine eng;
+            assert(eng.initialize(cfg, sess->model_weights(), sess.get(), scfg.max_seq_len,
+                                  scfg.engine_max_seqs, scfg.max_seq_len, quant)
+                       .ok());
+            ContinuousScheduler sched;
+            assert(sched.initialize(scfg, &eng).ok());
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            if (!rules.empty()) sched.set_request_drafts(1, rules);
+            assert(sched.enqueue_request(ScheduledRequestSpec{1, p, 48, sp, {}}).ok());
+            std::vector<StepEvent> evs(64);
+            std::vector<std::int32_t> got;
+            for (int iter = 0; iter < 800 && sched.has_pending_work(); ++iter) {
+                std::uint32_t cnt = 0;
+                assert(sched.step_once(evs.data(), 64, cnt).ok());
+                for (std::uint32_t i = 0; i < cnt; ++i) {
+                    if (evs[i].kind == StepEventKind::Token) got.push_back(evs[i].token_id);
+                }
+            }
+            assert(!sched.has_pending_work());
+            if (out_stats) *out_stats = sched.stats();
+            return got;
+        };
+        DeterministicDraftRule good;
+        good.trigger.assign(oracle.begin(), oracle.begin() + 3);
+        good.draft.assign(oracle.begin() + 3, oracle.begin() + 7);
+        DeterministicDraftRule wrong;
+        wrong.trigger.assign(oracle.begin() + 1, oracle.begin() + 4);
+        wrong.draft.assign({0, 0, 0, 0});
+        SchedulerStats st_good;
+        const auto got_good = run_rules({good}, &st_good);
+        const auto got_wrong = run_rules({good, wrong}, nullptr);
+        assert(got_good == oracle);
+        assert(got_wrong == oracle);
+        assert(st_good.speculative_drafted_tokens > 0U);
+        assert(st_good.speculative_accepted_tokens > 0U);
+        std::cout << "  [" << label << " Sprint6J] tool-schema jump-forward lossless drafted="
+                  << st_good.speculative_drafted_tokens
+                  << " accepted=" << st_good.speculative_accepted_tokens << "\n";
+    }
 }
 
 void test_sprint6i_e2e(const std::filesystem::path& tmp_dir) {

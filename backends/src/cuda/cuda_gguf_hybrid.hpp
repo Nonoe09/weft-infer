@@ -61,6 +61,9 @@ public:
     /// Loads final norm and lm_head into host RAM and fills the head handles.
     core::Status load_head(const core::ModelConfig& cfg, const core::GgufModelLoader& loader,
                            core::ModelWeightHandles& handles, std::uint64_t& out_bytes);
+    /// Converts the shadow last_hidden (FP32) rows into FP16 for the GPU head path.
+    core::Status export_last_hidden_f16(std::uint16_t* dst, std::uint32_t rows,
+                                         std::uint32_t hidden_size) const;
 
     [[nodiscard]] std::uint32_t gpu_layers() const noexcept { return gpu_layers_; }
     [[nodiscard]] std::uint32_t total_layers() const noexcept { return total_layers_; }
@@ -183,6 +186,10 @@ private:
     std::vector<float> inv_freq_;
     float cached_rope_theta_ = 0.0f;
     core::SamplerScratch sampler_{};
+    CpuQ8ActivationBuffer cpu_qact_;
+    const void* cpu_qact_src_ = nullptr;
+    std::uint32_t cpu_qact_rows_ = 0;
+    std::uint32_t cpu_qact_cols_ = 0;
 
     std::unique_ptr<detail::PersistentTeam> team_;
     std::uint32_t active_threads_ = 1;

@@ -2304,19 +2304,21 @@ public:
         std::uint32_t& accepted, std::int32_t& correction) override {
         accepted = 0;
         if (!logits || vocab == 0U || vocab != cfg_.vocab_size || count > 6U ||
-            rows < count + 1U || (count && (!drafts || !ids)) ||
+            rows < count + 1U ||
+            (count && (!ids || (params.temperature > 0.0f && !drafts))) ||
             history_len + count > speculative_history_.size() || (history_len && !history))
             return core::Status::InvalidArgument("Invalid CPU speculative verification");
         const std::uint32_t active = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
         for (std::uint32_t i = 0; i < count; ++i) {
+            if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= active)
+                return core::Status::InvalidArgument("Invalid speculative draft token");
+            if (params.temperature <= 0.0f) continue;
             if (!drafts[i].ptr || drafts[i].byte_size != sizeof(SpeculativeDistribution))
                 return core::Status::InvalidArgument("Invalid speculative distribution descriptor");
             const auto& q = *static_cast<const SpeculativeDistribution*>(drafts[i].ptr);
             if (q.magic != SpeculativeDistribution::kMagic || q.backend != SpeculativeDistribution::Cpu ||
                 q.vocab != active || !q.probabilities)
                 return core::Status::NotSupported("Speculative distribution backend mismatch");
-            if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= active)
-                return core::Status::InvalidArgument("Invalid speculative draft token");
         }
         if (history_len) std::copy_n(history, history_len, speculative_history_.data());
         auto* p = speculative_probabilities_.data() + static_cast<std::size_t>(6U) * vocab;
@@ -2327,12 +2329,15 @@ public:
                 correction = speculative_draw(p, active, rng, params.temperature <= 0.0f);
                 return core::Status::Ok();
             }
-            const auto* q = static_cast<const float*>(
-                static_cast<const SpeculativeDistribution*>(drafts[i].ptr)->probabilities);
             const auto id = ids[i];
+            const float* q = nullptr;
+            if (params.temperature > 0.0f) {
+                q = static_cast<const float*>(
+                    static_cast<const SpeculativeDistribution*>(drafts[i].ptr)->probabilities);
+            }
             const bool accept = params.temperature <= 0.0f
                 ? p[id] == 1.0f
-                : q[id] > 0.0f && speculative_uniform(rng) < std::min(1.0, static_cast<double>(p[id]) / q[id]);
+                : (q && q[id] > 0.0f && speculative_uniform(rng) < std::min(1.0, static_cast<double>(p[id]) / q[id]));
             if (!accept) {
                 if (params.temperature > 0.0f) {
                     double mass = 0.0;

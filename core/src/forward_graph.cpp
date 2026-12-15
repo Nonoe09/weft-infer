@@ -137,10 +137,8 @@ Status MvpEngine::step(const StepBatchInput& input,
         !input.return_all_logits && input.num_seqs > 1U &&
         input.num_tokens > input.num_seqs && input.num_tokens == bucket_of(input.num_seqs);
     const bool decode_shaped =
-        input.num_vision_rows == 0 &&
-        (input.return_all_logits
-             ? (input.num_seqs == 1U && input.num_tokens <= 8U && !mrope_active)
-             : (input.num_tokens == input.num_seqs || padded_decode_shape));
+        input.num_vision_rows == 0 && !input.return_all_logits &&
+        (input.num_tokens == input.num_seqs || padded_decode_shape);
     if (decode_shaped) {
         executor_->hint_decode_step(input.num_tokens);
     }
@@ -442,7 +440,8 @@ Status MvpEngine::verify_tokens(const StepBatchInput& input,
     const SamplingParams& sampling, std::uint64_t& rng,
     std::uint32_t& accepted, std::int32_t& correction) {
     if (draft_count > 6 || input.num_tokens != draft_count + 1 || input.num_seqs != 1 ||
-        (draft_count && (!draft_distributions || !draft_ids)))
+        (draft_count && (!draft_ids ||
+            (!draft_distributions && sampling.temperature > 0.0f))))
         return Status::InvalidArgument("Invalid speculative verification batch");
     auto all = input;
     all.return_all_logits = true;

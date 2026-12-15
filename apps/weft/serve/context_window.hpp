@@ -56,6 +56,9 @@ struct ContextWindowPlan {
 /// VRAM + Host-RAM offload planning.
 struct GgufWeightLayout {
     std::vector<std::uint64_t> layer_bytes;
+    /// Raw 3-D expert tensor bytes per layer (0 for dense); GGUF MoE hybrid keeps
+    /// only a VRAM hot-slot subset of these and streams the rest from host RAM.
+    std::vector<std::uint64_t> layer_expert_bytes;
     std::uint64_t embed_bytes = 0;
     std::uint64_t lm_head_bytes = 0;
     std::uint64_t final_norm_bytes = 0;
@@ -68,7 +71,11 @@ struct GgufWeightLayout {
 struct GgufOffloadPlan {
     bool feasible = true;
     bool hybrid = false;
+    bool gpu_lm_head = false;
+    bool moe_hybrid = false;
     std::uint32_t gpu_layers = 0;
+    std::uint32_t hot_expert_slots = 0;
+    std::uint64_t host_expert_bytes = 0;
     std::uint32_t total_layers = 0;
     std::uint32_t max_seq_len = 2048;
     bool auto_selected = true;

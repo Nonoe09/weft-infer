@@ -72,6 +72,12 @@ struct SystemTelemetry {
     std::uint32_t offload_gpu_layers = 0;
     std::uint32_t offload_total_layers = 0;
     double offload_ram_weights_mb = 0.0;
+    bool offload_moe_hybrid = false;
+    std::uint32_t offload_gpu_experts = 0;
+    std::uint32_t offload_total_experts = 0;
+    double offload_hot_hit_rate = 0.0;
+    std::uint64_t offload_hot_migrations = 0;
+    double offload_ram_expert_mb = 0.0;
     std::string vision_model;
     std::string vision_backend;
     double vision_encode_ms = 0.0;
@@ -97,6 +103,10 @@ struct SystemTelemetry {
     std::uint64_t shadow_prefills_aborted = 0;
     double spec_mean_accepted = 0.0;
     double spec_acceptance = 0.0;
+    std::uint64_t speculative_drafted_tokens = 0;
+    std::uint64_t speculative_accepted_tokens = 0;
+    double mean_accept_len = 0.0;
+    std::uint64_t ngram_spec_rounds = 0;
 
     // Rolling figures from the most recently completed request.
     double last_ttft_ms = 0.0;

@@ -37,6 +37,12 @@ pub struct CatalogEntry {
     pub mmproj_size_gb: f32,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub moe: bool,
+    #[serde(default)]
+    pub active_size_gb: f32,
+    #[serde(default)]
+    pub active_params_b: f32,
     pub default_sampling: Sampling,
 }
 

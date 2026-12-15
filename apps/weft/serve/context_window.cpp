@@ -193,38 +193,39 @@ GgufWeightLayout gguf_weight_layout(const udf::core::GgufModelLoader& loader) {
     const auto& cfg = loader.config();
     const std::uint32_t layers = cfg.num_hidden_layers;
     out.layer_bytes.assign(layers, 0U);
-    auto add = [&](const std::string& name, std::uint64_t& acc, bool as_f32) {
+    out.layer_expert_bytes.assign(layers, 0U);
+    auto add_info = [&](const std::string& name, std::uint64_t& acc, bool as_f32) -> std::uint64_t {
         bool found = false;
         const auto info = loader.tensor_info_or(name, &found);
-        if (!found) return;
-        acc += as_f32 ? info.element_count * 4ULL : info.byte_size;
+        if (!found) return 0ULL;
+        const std::uint64_t bytes =
+            as_f32 ? info.element_count * 4ULL : info.byte_size;
+        acc += bytes;
+        return bytes;
     };
-    add("model.embed_tokens.weight", out.embed_bytes, false);
-    add("model.norm.weight", out.final_norm_bytes, true);
+    add_info("model.embed_tokens.weight", out.embed_bytes, false);
+    add_info("model.norm.weight", out.final_norm_bytes, true);
     const bool has_output = loader.find_tensor("lm_head.weight") != nullptr;
     if (has_output) {
-        add("lm_head.weight", out.lm_head_bytes, false);
+        add_info("lm_head.weight", out.lm_head_bytes, false);
     } else if (cfg.tie_word_embeddings) {
         out.tied_lm_head = true;
         out.lm_head_bytes = out.embed_bytes;
     }
     if (has_output) out.tied_lm_head = false;
-    const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
-    const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-    (void)q_dim;
-    (void)kv_dim;
     for (std::uint32_t l = 0; l < layers; ++l) {
         const std::string lp = "model.layers." + std::to_string(l);
         std::uint64_t b = 0;
-        add(lp + ".input_layernorm.weight", b, true);
-        add(lp + ".post_attention_layernorm.weight", b, true);
+        std::uint64_t exp_b = 0;
+        add_info(lp + ".input_layernorm.weight", b, true);
+        add_info(lp + ".post_attention_layernorm.weight", b, true);
         if (cfg.use_qk_norm) {
-            add(lp + ".self_attn.q_norm.weight", b, true);
-            add(lp + ".self_attn.k_norm.weight", b, true);
+            add_info(lp + ".self_attn.q_norm.weight", b, true);
+            add_info(lp + ".self_attn.k_norm.weight", b, true);
         }
         auto add_lin = [&](const std::string& prefix, bool opt_bias) {
-            add(prefix + ".weight", b, false);
-            if (opt_bias) add(prefix + ".bias", b, true);
+            add_info(prefix + ".weight", b, false);
+            if (opt_bias) add_info(prefix + ".bias", b, true);
         };
         add_lin(lp + ".self_attn.q_proj", cfg.use_qkv_bias);
         add_lin(lp + ".self_attn.k_proj", cfg.use_qkv_bias);
@@ -235,15 +236,20 @@ GgufWeightLayout gguf_weight_layout(const udf::core::GgufModelLoader& loader) {
             add_lin(lp + ".mlp.up_proj", false);
             add_lin(lp + ".mlp.down_proj", false);
         } else {
-            add(lp + ".mlp.gate.weight", b, true);
-            for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
-                const std::string ep = lp + ".mlp.experts." + std::to_string(e);
-                add_lin(ep + ".gate_proj", false);
-                add_lin(ep + ".up_proj", false);
-                add_lin(ep + ".down_proj", false);
+            add_info(lp + ".mlp.gate.weight", b, true);
+            // 3-D packed expert tensors: count the packed tensor once.
+            exp_b += add_info(lp + ".mlp.experts.gate_proj.weight", b, false);
+            exp_b += add_info(lp + ".mlp.experts.up_proj.weight", b, false);
+            exp_b += add_info(lp + ".mlp.experts.down_proj.weight", b, false);
+            if (cfg.shared_expert_intermediate_size > 0) {
+                add_lin(lp + ".mlp.shared_expert.gate_proj", false);
+                add_lin(lp + ".mlp.shared_expert.up_proj", false);
+                add_lin(lp + ".mlp.shared_expert.down_proj", false);
+                add_info(lp + ".mlp.shared_expert_gate.weight", b, true);
             }
         }
         out.layer_bytes[l] = b;
+        out.layer_expert_bytes[l] = exp_b;
     }
     out.total_bytes = out.embed_bytes + out.final_norm_bytes + out.lm_head_bytes;
     for (const auto b : out.layer_bytes) out.total_bytes += b;
@@ -303,6 +309,104 @@ GgufOffloadPlan plan_gguf_offload(
         plan.auto_selected = ctx.auto_selected;
         plan.gpu_weights_bytes = full_gpu_weights;
         plan.host_weights_bytes = 0;
+        plan.gpu_lm_head = true;
+        return plan;
+    }
+
+    if (cfg.arch == udf::core::ModelArchKind::SparseMoE) {
+        if (kv_tiered) {
+            plan.feasible = false;
+            plan.error = "Hybrid GGUF MoE offload does not support tiered KV";
+            return plan;
+        }
+        std::uint64_t total_expert_bytes = 0;
+        std::uint64_t nonexpert_layers = 0;
+        std::uint64_t max_one_expert = 0;
+        for (std::uint32_t l = 0; l < L; ++l) {
+            const std::uint64_t eb = layout.layer_expert_bytes[l];
+            total_expert_bytes += eb;
+            nonexpert_layers += layout.layer_bytes[l] > eb ? layout.layer_bytes[l] - eb : 0ULL;
+            if (eb > 0 && cfg.num_experts > 0) {
+                max_one_expert = std::max(max_one_expert, eb / cfg.num_experts);
+            }
+        }
+        if (total_expert_bytes == 0 || max_one_expert == 0) {
+            plan.feasible = false;
+            plan.error = "GGUF SparseMoE checkpoint has no packed expert tensors";
+            return plan;
+        }
+        const std::uint32_t total_experts = L * cfg.num_experts;
+        const std::uint64_t slot_bytes_est =
+            align_up_u64(max_one_expert + 512ULL, 256ULL);
+        const std::uint64_t gpu_head_bytes =
+            layout.final_norm_bytes + (layout.tied_lm_head ? 0ULL : layout.lm_head_bytes);
+        const std::uint64_t resident_non_expert =
+            layout.embed_bytes + nonexpert_layers + gpu_head_bytes;
+        const std::uint64_t moe_fixed_extra = 64ULL * kMiB;
+        auto try_moe = [&](std::uint32_t ctx, GgufOffloadPlan& out) -> bool {
+            const std::uint32_t kv_max_seq =
+                std::max<std::uint32_t>(ctx, std::max<std::uint32_t>(8U, max_batch_tokens) + 64U);
+            auto kvp = udf::core::PagedKvPoolPlan::build(
+                cfg, kv_max_seq, seqs, 0, sizeof(std::uint16_t), kv_quant);
+            if (!kvp.ok()) return false;
+            const std::uint64_t kv_bytes = kvp.value().total_kv_bytes;
+            const std::uint64_t fixed_gpu = fixed.hybrid_gpu_fixed + moe_fixed_extra;
+            const std::uint64_t base = resident_non_expert + kv_bytes + fixed_gpu;
+            if (hybrid_vram_budget == 0ULL || base > hybrid_vram_budget) return false;
+            std::uint64_t remaining = hybrid_vram_budget - base;
+            std::uint32_t hot_slots = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(total_experts, remaining / slot_bytes_est));
+            const std::uint64_t covered_expert_bytes = std::min<std::uint64_t>(
+                total_expert_bytes,
+                static_cast<std::uint64_t>(hot_slots) * max_one_expert);
+            const std::uint64_t cold_expert_bytes =
+                total_expert_bytes > covered_expert_bytes
+                    ? total_expert_bytes - covered_expert_bytes
+                    : 0ULL;
+            const std::uint64_t host_total = cold_expert_bytes + fixed.hybrid_host_fixed;
+            if (host_budget > 0ULL && host_total > host_budget) return false;
+            out.feasible = true;
+            out.hybrid = true;
+            out.moe_hybrid = true;
+            out.gpu_layers = L;
+            out.gpu_lm_head = true;
+            out.hot_expert_slots = hot_slots;
+            out.host_expert_bytes = cold_expert_bytes;
+            out.max_seq_len = ctx;
+            out.gpu_weights_bytes =
+                resident_non_expert + static_cast<std::uint64_t>(hot_slots) * slot_bytes_est;
+            out.host_weights_bytes = cold_expert_bytes;
+            out.gpu_kv_bytes = kv_bytes;
+            out.host_kv_bytes = 0;
+            return true;
+        };
+        std::vector<std::uint32_t> candidates;
+        auto push_candidate = [&](std::uint32_t c) {
+            if (c < 64U) return;
+            c = std::min(c, model_max);
+            if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
+                candidates.push_back(c);
+            }
+        };
+        if (requested_max_seq_len >= 64U) {
+            push_candidate(requested_max_seq_len);
+            for (const std::uint32_t step : kLadder) {
+                if (step < requested_max_seq_len) push_candidate(step);
+            }
+        } else {
+            push_candidate(kMinimumContext);
+        }
+        for (std::uint32_t ctx : candidates) {
+            if (try_moe(ctx, plan)) {
+                plan.auto_selected =
+                    requested_max_seq_len < 64U ||
+                    ctx != std::min(requested_max_seq_len, model_max);
+                return plan;
+            }
+        }
+        plan.feasible = false;
+        plan.error =
+            "VRAM + Host RAM cannot hold this GGUF MoE checkpoint (attention skeleton, KV and cold experts exceed the joint budget)";
         return plan;
     }
 
@@ -347,8 +451,13 @@ GgufOffloadPlan plan_gguf_offload(
                       return pages * page_bytes;
                   })()
                 : 0ULL;
+        const std::uint64_t head_gpu_bytes =
+            layout.final_norm_bytes + (layout.tied_lm_head ? 0ULL : layout.lm_head_bytes);
+        const bool head_on_gpu = gpu > 0U;
         const std::uint64_t gpu_weights =
-            gpu > 0U ? layout.embed_bytes + layer_prefix[gpu] : 0ULL;
+            gpu > 0U
+                ? layout.embed_bytes + layer_prefix[gpu] + head_gpu_bytes
+                : 0ULL;
         const std::uint64_t fixed_gpu = gpu > 0U ? fixed.hybrid_gpu_fixed : 0ULL;
         const std::uint64_t total_gpu = gpu_weights + gpu_kv + fixed_gpu;
         if (hybrid_vram_budget > 0ULL && total_gpu > hybrid_vram_budget) return false;
@@ -358,7 +467,9 @@ GgufOffloadPlan plan_gguf_offload(
         const std::uint64_t host_embed =
             (gpu == 0U || layout.tied_lm_head) ? layout.embed_bytes : 0ULL;
         const std::uint64_t host_head =
-            layout.final_norm_bytes + (layout.tied_lm_head ? 0ULL : layout.lm_head_bytes);
+            head_on_gpu ? 0ULL
+                        : layout.final_norm_bytes +
+                              (layout.tied_lm_head ? 0ULL : layout.lm_head_bytes);
         const std::uint64_t host_weights = host_layer_weights + host_embed + host_head;
         const std::uint64_t host_kv =
             static_cast<std::uint64_t>(suffix) * kv.num_blocks * kv_block_bytes;
@@ -373,6 +484,7 @@ GgufOffloadPlan plan_gguf_offload(
         out.host_weights_bytes = host_weights;
         out.gpu_kv_bytes = gpu_kv;
         out.host_kv_bytes = host_kv;
+        out.gpu_lm_head = head_on_gpu;
         return true;
     };
 

@@ -351,7 +351,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
                 err = plan.error.empty() ? "GGUF load plan is not feasible" : plan.error;
                 return nullptr;
             }
-            if (plan.hybrid && kv_quant == udf::core::KvCacheQuant::Q8_0) {
+            if (plan.hybrid && !plan.moe_hybrid && kv_quant == udf::core::KvCacheQuant::Q8_0) {
                 if (opts.kv_type == "auto") {
                     kv_quant = udf::core::KvCacheQuant::Fp16;
                     opts.kv_quant = kv_quant;
@@ -385,6 +385,8 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
                 rt->context_.kv_tier0_blocks = 0;
                 opts.max_seq_len = plan.max_seq_len;
                 opts.gpu_layers = static_cast<std::int32_t>(plan.gpu_layers);
+                opts.gguf_moe_hybrid = plan.moe_hybrid;
+                opts.hot_expert_slots = plan.hot_expert_slots;
             } else {
                 apply_context_window(cfg, gguf_weight_bytes);
             }
@@ -499,6 +501,8 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         scfg.shadow_reserve_blocks = 32U;
         scfg.eos_token_id = rt->tokenizer_->eos_token_id();
         scfg.im_end_token_id = rt->tokenizer_->im_end_token_id();
+        scfg.enable_ngram_spec = opts.speculative.ngram_enabled();
+        scfg.ngram_max_draft = opts.speculative.max_draft;
         rt->scheduler_ = std::make_unique<udf::core::ContinuousScheduler>();
         if (auto st = rt->scheduler_->initialize(scfg, rt->engine_.get()); !st.ok()) {
             err = "Scheduler init failed: " + st.message();
@@ -525,6 +529,12 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             h.offload_total_layers =
                 off.total_layers > 0 ? off.total_layers : cfg.num_hidden_layers;
             h.offload_ram_weights_mb = off.ram_weights_mb;
+            h.offload_moe_hybrid = off.moe_hybrid;
+            h.offload_gpu_experts = off.gpu_experts;
+            h.offload_total_experts = off.total_experts;
+            h.offload_hot_hit_rate = off.hot_hit_rate;
+            h.offload_hot_migrations = off.hot_migrations;
+            h.offload_ram_expert_mb = off.ram_expert_mb;
         }
         h.kv_blocks_free = rt->engine_->free_kv_block_count();
         h.kv_blocks_total = rt->engine_->total_kv_block_count();
@@ -670,6 +680,8 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     scfg.shadow_reserve_blocks = 32U;
     scfg.eos_token_id = rt->tokenizer_->eos_token_id();
     scfg.im_end_token_id = rt->tokenizer_->im_end_token_id();
+    scfg.enable_ngram_spec = opts.speculative.ngram_enabled();
+    scfg.ngram_max_draft = opts.speculative.max_draft;
 
     rt->scheduler_ = std::make_unique<udf::core::ContinuousScheduler>();
     if (auto st = rt->scheduler_->initialize(scfg, rt->engine_.get()); !st.ok()) {
@@ -707,6 +719,12 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         h.offload_total_layers =
             off.total_layers > 0 ? off.total_layers : loader.config().num_hidden_layers;
         h.offload_ram_weights_mb = off.ram_weights_mb;
+        h.offload_moe_hybrid = off.moe_hybrid;
+        h.offload_gpu_experts = off.gpu_experts;
+        h.offload_total_experts = off.total_experts;
+        h.offload_hot_hit_rate = off.hot_hit_rate;
+        h.offload_hot_migrations = off.hot_migrations;
+        h.offload_ram_expert_mb = off.ram_expert_mb;
     }
     h.kv_blocks_free = rt->engine_->free_kv_block_count();
     h.kv_blocks_total = rt->engine_->total_kv_block_count();
@@ -757,6 +775,8 @@ void LoadedModelRuntime::start_engine(udf::pal::IHttpServer* server) {
             while (req_ring_.try_pop(cmd)) {
                 if (cmd.kind == InboundCmdKind::Enqueue) {
                     auto& slot = payload_pool_[cmd.pool_slot];
+                    scheduler_->set_request_drafts(cmd.request_id,
+                                                   std::move(slot.deterministic_drafts));
                     auto st = scheduler_->enqueue_request(slot.spec);
                     slot.in_use.store(false, std::memory_order_release);
                     if (!st.ok()) {

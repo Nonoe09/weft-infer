@@ -52,6 +52,8 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         copts.cpu_threads_override = opts.threads;
         copts.gpu_layers = opts.gpu_layers;
         copts.kv_quant = opts.kv_quant;
+        copts.gguf_moe_hybrid = opts.gguf_moe_hybrid;
+        copts.hot_expert_slots = opts.hot_expert_slots;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cuda_execution_session(copts);
         if (session) session->set_progress_callback(progress);
@@ -137,6 +139,8 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         copts.cpu_threads_override = opts.threads;
         copts.gpu_layers = opts.gpu_layers;
         copts.kv_quant = opts.kv_quant;
+        copts.gguf_moe_hybrid = opts.gguf_moe_hybrid;
+        copts.hot_expert_slots = opts.hot_expert_slots;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cuda_execution_session(copts);
         if (session) session->set_progress_callback(progress);

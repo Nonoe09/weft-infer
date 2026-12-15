@@ -535,6 +535,37 @@
         "temperature": 0.6,
         "top_p": 0.95
       }
+    },
+    {
+      "id": "qwen3-30b-a3b-q4_k_m",
+      "name": "Qwen3 30B-A3B (Q4_K_M)",
+      "family": "Qwen3",
+      "params_b": 30.5,
+      "quant": "Q4_K_M",
+      "size_gb": 18.6,
+      "kv_bytes_per_token": 98304,
+      "min_ctx": 8192,
+      "recommended_ctx": 40960,
+      "tags": [
+        "general",
+        "reasoning",
+        "agent"
+      ],
+      "hf_repo": "Qwen/Qwen3-30B-A3B-GGUF",
+      "filename": "Qwen3-30B-A3B-Q4_K_M.gguf",
+      "default_sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95
+      },
+      "capabilities": [
+        "general",
+        "thinking",
+        "reasoning",
+        "coding"
+      ],
+      "moe": true,
+      "active_size_gb": 2.4,
+      "active_params_b": 3.3
     }
   ]
 }

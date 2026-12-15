@@ -27,6 +27,7 @@ Status ContinuousScheduler::initialize(const SchedulerConfig& cfg, MvpEngine* en
     engine_ = engine;
     draft_engine_ = nullptr;
     spec_proposed_ = spec_accepted_ = spec_verify_steps_ = spec_bypassed_steps_ = 0;
+    ngram_rounds_ = ngram_drafted_tokens_ = ngram_accepted_tokens_ = 0;
     dedicated_pad_slot_ =
         (cfg.engine_max_seqs > cfg.max_active_seqs)
             ? static_cast<std::int32_t>(cfg.max_active_seqs)
@@ -110,9 +111,23 @@ Status ContinuousScheduler::enable_speculation(MvpEngine* draft_engine,
     return Status::Ok();
 }
 
+void ContinuousScheduler::set_request_drafts(std::uint64_t request_id,
+                                            std::vector<DeterministicDraftRule> rules) {
+    if (rules.empty()) {
+        pending_drafts_.erase(request_id);
+        return;
+    }
+    pending_drafts_[request_id] = std::move(rules);
+}
+
 Status ContinuousScheduler::enqueue_request(const ScheduledRequestSpec& spec) {
     if (!initialized_) {
         return Status::InvalidArgument("ContinuousScheduler not initialized");
+    }
+    std::vector<DeterministicDraftRule> drafts;
+    if (auto it = pending_drafts_.find(spec.request_id); it != pending_drafts_.end()) {
+        drafts = std::move(it->second);
+        pending_drafts_.erase(it);
     }
     if (spec.prompt_tokens.empty()) {
         return Status::InvalidArgument("Prompt tokens must not be empty");
@@ -154,6 +169,7 @@ Status ContinuousScheduler::enqueue_request(const ScheduledRequestSpec& spec) {
     target->mrope_h.assign(spec.mrope_h.begin(), spec.mrope_h.end());
     target->mrope_w.assign(spec.mrope_w.begin(), spec.mrope_w.end());
     target->mrope_delta = spec.mrope_delta;
+    target->deterministic_drafts = std::move(drafts);
     ++wait_count_;
     return Status::Ok();
 }
@@ -195,6 +211,11 @@ SchedulerStats ContinuousScheduler::stats() const noexcept {
     s.spec_accepted = spec_accepted_;
     s.spec_verify_steps = spec_verify_steps_;
     s.spec_bypassed_steps = spec_bypassed_steps_;
+    s.speculative_drafted_tokens = ngram_drafted_tokens_;
+    s.speculative_accepted_tokens = ngram_accepted_tokens_;
+    s.ngram_spec_rounds = ngram_rounds_;
+    s.mean_accept_len =
+        ngram_rounds_ ? double(ngram_accepted_tokens_) / double(ngram_rounds_) : 0.0;
     s.delay_hit_waits = delay_hit_waits_;
     s.delay_hit_attaches = delay_hit_attaches_;
     s.delay_hit_timeouts = delay_hit_timeouts_;
@@ -283,6 +304,9 @@ void ContinuousScheduler::reset_slot(SeqSlotState& sl) noexcept {
     sl.mrope_h.clear();
     sl.mrope_w.clear();
     sl.mrope_delta = 0;
+    sl.ngram_budget = std::min<std::uint32_t>(4U, std::max<std::uint32_t>(1U, cfg_.ngram_max_draft));
+    sl.ngram_cooldown = 0;
+    sl.deterministic_drafts.clear();
 }
 
 bool ContinuousScheduler::ensure_kv_headroom(std::uint32_t needed_blocks) noexcept {
@@ -733,6 +757,7 @@ void ContinuousScheduler::admit_waiting_requests(StepEvent* out_events,
         sl.mrope_h.assign(w.mrope_h.begin(), w.mrope_h.end());
         sl.mrope_w.assign(w.mrope_w.begin(), w.mrope_w.end());
         sl.mrope_delta = w.mrope_delta;
+        sl.deterministic_drafts = w.deterministic_drafts;
 
         std::uint32_t reused_len = 0;
         if (radix_enabled_) {
@@ -1000,6 +1025,222 @@ Status ContinuousScheduler::run_speculative_batch(StepEvent* events, std::uint32
     return Status::Ok();
 }
 
+bool ContinuousScheduler::try_ngram_speculative_slot(std::uint32_t seq_slot,
+                                                     StepEvent* events,
+                                                     std::uint32_t capacity,
+                                                     std::uint32_t& count) {
+    if (!cfg_.enable_ngram_spec || !events) return false;
+    auto& sl = slots_[seq_slot];
+    if (sl.sampling.temperature > 0.0f) {
+        // Strict sampling equivalence: only greedy decoding uses prompt-lookup drafts.
+        ++spec_bypassed_steps_;
+        return false;
+    }
+    const std::uint32_t L = static_cast<std::uint32_t>(sl.all_tokens.size());
+    if (capacity - count < 3U || sl.generated_count + 1U >= sl.max_new_tokens ||
+        L + 2U >= cfg_.max_seq_len) {
+        ++spec_bypassed_steps_;
+        return false;
+    }
+    const std::uint32_t remaining = std::min(sl.max_new_tokens - sl.generated_count,
+                                             cfg_.max_seq_len - L - 1U);
+    if (remaining <= 1U) {
+        ++spec_bypassed_steps_;
+        return false;
+    }
+    const std::uint32_t clen = L + 1U;
+    auto ctx_at = [&](std::uint32_t i) -> std::int32_t {
+        return i < L ? sl.all_tokens[i] : sl.pending_token;
+    };
+    std::uint32_t max_budget = std::min<std::uint32_t>(
+        {cfg_.ngram_max_draft, 6U, remaining - 1U, capacity - count - 2U});
+    if (max_budget < 1U) {
+        ++spec_bypassed_steps_;
+        return false;
+    }
+    std::int32_t draft[6] = {0, 0, 0, 0, 0, 0};
+    std::uint32_t k = 0;
+    // Tool-schema deterministic jump-forward: match a recently emitted tool-call JSON
+    // prefix and propose its syntactically fixed continuation for lossless verification.
+    for (const auto& rule : sl.deterministic_drafts) {
+        const std::uint32_t tn = static_cast<std::uint32_t>(rule.trigger.size());
+        if (tn == 0U || clen < tn || rule.draft.empty()) continue;
+        bool match = true;
+        for (std::uint32_t j = 0; j < tn; ++j) {
+            if (ctx_at(clen - tn + j) != rule.trigger[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+        const std::uint32_t take =
+            std::min<std::uint32_t>(max_budget, static_cast<std::uint32_t>(rule.draft.size()));
+        for (std::uint32_t t = 0; t < take; ++t) draft[t] = rule.draft[t];
+        k = take;
+        break;
+    }
+    if (k == 0U) {
+        if (sl.ngram_budget == 0U) {
+            if (sl.ngram_cooldown > 0U) {
+                --sl.ngram_cooldown;
+                ++spec_bypassed_steps_;
+                return false;
+            }
+            sl.ngram_budget = std::min<std::uint32_t>(2U, cfg_.ngram_max_draft);
+        }
+        const std::uint32_t budget = std::min<std::uint32_t>({sl.ngram_budget, max_budget});
+        if (budget < 1U) {
+            ++spec_bypassed_steps_;
+            return false;
+        }
+        const std::uint32_t window = cfg_.ngram_window == 0U ? clen : cfg_.ngram_window;
+        const std::uint32_t min_start = clen > window ? clen - window : 0U;
+        const std::uint32_t min_ng =
+            std::max<std::uint32_t>(2U, std::min<std::uint32_t>(cfg_.ngram_min_match, 4U));
+        const std::uint32_t max_ng = 4U;
+        for (std::uint32_t n = max_ng; n >= min_ng && k == 0U; --n) {
+        if (clen <= n || min_start > clen - 1U - n) continue;
+        const std::uint32_t upper = clen - 1U - n;
+        for (std::int64_t p = static_cast<std::int64_t>(upper);
+             p >= static_cast<std::int64_t>(min_start); --p) {
+            bool match = true;
+            for (std::uint32_t j = 0; j < n; ++j) {
+                if (ctx_at(static_cast<std::uint32_t>(p) + j) != ctx_at(clen - n + j)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) continue;
+            const std::uint32_t start = static_cast<std::uint32_t>(p) + n;
+            const std::uint32_t avail = clen - start;
+            const std::uint32_t take = std::min(budget, avail);
+            for (std::uint32_t t = 0; t < take; ++t) draft[t] = ctx_at(start + t);
+            k = take;
+            break;
+        }
+        }
+    }
+    if (k == 0U) {
+        ++spec_bypassed_steps_;
+        return false;
+    }
+    (void)ensure_kv_headroom(2U);
+    sl.all_tokens.push_back(sl.pending_token);
+    if (!sl.radix_tokens.empty()) sl.radix_tokens.push_back(sl.pending_token);
+    std::int32_t toks[7] = {0};
+    std::int32_t pos[7] = {0};
+    std::int32_t seq_slots[7] = {0};
+    toks[0] = sl.pending_token;
+    pos[0] = static_cast<std::int32_t>(L);
+    seq_slots[0] = static_cast<std::int32_t>(seq_slot);
+    for (std::uint32_t i = 0; i < k; ++i) {
+        toks[i + 1U] = draft[i];
+        pos[i + 1U] = static_cast<std::int32_t>(L + 1U + i);
+        seq_slots[i + 1U] = static_cast<std::int32_t>(seq_slot);
+    }
+    const std::int32_t last = static_cast<std::int32_t>(k);
+    const std::int32_t active_slot = static_cast<std::int32_t>(seq_slot);
+    const std::int32_t* hist_ptr = sl.all_tokens.data();
+    const std::uint32_t hist_len = static_cast<std::uint32_t>(sl.all_tokens.size());
+    StepBatchInput in;
+    in.token_ids = toks;
+    in.positions = pos;
+    in.token_seq_slots = seq_slots;
+    in.num_tokens = k + 1U;
+    in.last_token_indices = &last;
+    in.active_seq_slots = &active_slot;
+    in.num_seqs = 1U;
+    in.history_ptrs = &hist_ptr;
+    in.history_lens = &hist_len;
+    std::uint64_t rng = sl.sampling.seed != 0 ? sl.sampling.seed : 42ULL;
+    std::uint32_t accepted = 0;
+    std::int32_t correction = -1;
+    const Status st = engine_->verify_tokens(in, nullptr, draft, k, sl.all_tokens.data(),
+                                             hist_len, sl.sampling, rng, accepted,
+                                             correction);
+    if (!st.ok()) {
+        if (st.code() == StatusCode::NotSupported) {
+            (void)engine_->rollback_sequence(seq_slot, L);
+            sl.all_tokens.pop_back();
+            if (!sl.radix_tokens.empty()) sl.radix_tokens.pop_back();
+            ++spec_bypassed_steps_;
+            return false;
+        }
+        release_slot_and_emit(seq_slot, StepEventKind::Error, false, st, events, capacity,
+                              count);
+        return true;
+    }
+    if (accepted > k || correction < 0) {
+        release_slot_and_emit(seq_slot, StepEventKind::Error, false,
+                              Status::InternalError("Invalid n-gram speculative response"),
+                              events, capacity, count);
+        return true;
+    }
+    ++spec_verify_steps_;
+    ++ngram_rounds_;
+    spec_proposed_ += k;
+    spec_accepted_ += accepted;
+    ngram_drafted_tokens_ += k;
+    ngram_accepted_tokens_ += accepted;
+    if (accepted == 0U) {
+        if (sl.ngram_budget > 0U) --sl.ngram_budget;
+        if (sl.ngram_budget == 0U) sl.ngram_cooldown = cfg_.ngram_probe_cooldown;
+    } else {
+        if (accepted >= k &&
+            sl.ngram_budget < std::min<std::uint32_t>(6U, cfg_.ngram_max_draft)) {
+            ++sl.ngram_budget;
+        }
+        sl.ngram_cooldown = 0U;
+    }
+    const std::uint32_t retained = L + accepted + 1U;
+    if (auto rb = engine_->rollback_sequence(seq_slot, retained); !rb.ok()) {
+        release_slot_and_emit(seq_slot, StepEventKind::Error, false, rb, events, capacity,
+                              count);
+        return true;
+    }
+    const std::uint32_t num_out = accepted + 1U;
+    for (std::uint32_t j = 0; j < num_out; ++j) {
+        const std::int32_t tok = (j < accepted) ? draft[j] : correction;
+        if (is_stop_token(sl, tok)) {
+            sl.last_stop_token = tok;
+            release_slot_and_emit(seq_slot, StepEventKind::Finished, true, Status::Ok(),
+                                  events, capacity, count);
+            break;
+        }
+        ++sl.generated_count;
+        record_generated_token(seq_slot, tok);
+        sl.pending_token = tok;
+        StepEvent ev;
+        ev.kind = StepEventKind::Token;
+        ev.request_id = sl.request_id;
+        ev.token_id = tok;
+        ev.prompt_tokens_total = sl.prompt_len;
+        ev.prefix_cached_tokens = sl.prefix_cached_tokens;
+        ev.generated_tokens = sl.generated_count;
+        events[count++] = ev;
+        if (sl.generated_count >= sl.max_new_tokens ||
+            sl.all_tokens.size() + 1U >= cfg_.max_seq_len) {
+            release_slot_and_emit(seq_slot, StepEventKind::Finished, false, Status::Ok(),
+                                  events, capacity, count);
+            break;
+        }
+        if (j + 1U < num_out) {
+            sl.all_tokens.push_back(tok);
+            if (!sl.radix_tokens.empty()) sl.radix_tokens.push_back(tok);
+        }
+    }
+    if (sl.phase != SlotPhase::Idle) promote_completed_blocks(seq_slot);
+    ++total_steps_;
+    ++total_decode_steps_;
+    ++consecutive_decode_steps_;
+    for (auto& other : slots_) {
+        if (other.phase == SlotPhase::PrefillChunk && !other.is_shadow) {
+            ++other.prefill_age_ticks;
+        }
+    }
+    return true;
+}
+
 Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
                                              std::uint32_t max_events,
                                              std::uint32_t& out_count) {
@@ -1012,6 +1253,16 @@ Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
     if (draft_engine_ && real_n <= 2U && !any_mrope)
         return run_speculative_batch(out_events, max_events, out_count);
     if (draft_engine_) ++spec_bypassed_steps_; // B=3 and above use ordinary batching.
+    // Prompt-Lookup n-gram self-speculation: greedy, zero-VRAM, B=1 only.
+    if (cfg_.enable_ngram_spec && draft_engine_ == nullptr && real_n == 1U &&
+        !any_mrope) {
+        if (try_ngram_speculative_slot(active_decode_slots_tmp_[0], out_events,
+                                       max_events, out_count)) {
+            return Status::Ok();
+        }
+    } else if (cfg_.enable_ngram_spec && draft_engine_ == nullptr && real_n > 1U) {
+        ++spec_bypassed_steps_;
+    }
     std::uint32_t new_blk_needed = 0;
     for (std::uint32_t i = 0; i < real_n; ++i) {
         const std::uint32_t s = active_decode_slots_tmp_[i];

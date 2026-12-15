@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "udf/core/forward_graph.hpp"
@@ -38,6 +39,12 @@ struct SchedulerConfig {
     std::uint32_t shadow_reserve_blocks = 32;
     std::int32_t eos_token_id = -1;
     std::int32_t im_end_token_id = -1;
+    /// Zero-VRAM Prompt-Lookup n-gram self-speculation (low concurrency, greedy).
+    bool enable_ngram_spec = false;
+    std::uint32_t ngram_max_draft = 6;
+    std::uint32_t ngram_min_match = 2;
+    std::uint32_t ngram_window = 8192;
+    std::uint32_t ngram_probe_cooldown = 16;
 };
 
 /// Tool-wait-aware KV parking hint classification.
@@ -60,6 +67,13 @@ inline constexpr std::uint64_t kPriorityAgeingTicks = 64U;
 /// Interactive, so Background work cannot starve but also never outranks live chat.
 [[nodiscard]] std::uint32_t admission_rank(RequestPriority priority,
                                            std::uint64_t waited_ticks) noexcept;
+
+/// A lossless deterministic draft rule: when the recently generated token suffix matches
+/// `trigger`, propose `draft` tokens for target verification (tool-schema jump-forward).
+struct DeterministicDraftRule {
+    std::vector<std::int32_t> trigger;
+    std::vector<std::int32_t> draft;
+};
 
 struct ScheduledRequestSpec {
     std::uint64_t request_id = 0;
@@ -113,6 +127,10 @@ struct SchedulerStats {
     std::uint64_t spec_accepted = 0;
     std::uint64_t spec_verify_steps = 0;
     std::uint64_t spec_bypassed_steps = 0;
+    std::uint64_t speculative_drafted_tokens = 0;
+    std::uint64_t speculative_accepted_tokens = 0;
+    std::uint64_t ngram_spec_rounds = 0;
+    double mean_accept_len = 0.0;
     std::uint32_t waiting_interactive = 0;
     std::uint32_t waiting_agent = 0;
     std::uint32_t waiting_background = 0;
@@ -138,6 +156,11 @@ public:
 
     /// Optional Source B draft engine. Both engines use the same sequence slot IDs.
     Status enable_speculation(MvpEngine* draft_engine, const SpeculativeConfig& config = {});
+
+    /// Registers optional token-only deterministic draft rules for an upcoming request
+    /// (tool-schema jump-forward). Consumed by the next enqueue_request with this id.
+    void set_request_drafts(std::uint64_t request_id,
+                            std::vector<DeterministicDraftRule> rules);
 
     /// Enqueues a new request into the pre-allocated waiting queue.
     Status enqueue_request(const ScheduledRequestSpec& spec);
@@ -199,6 +222,9 @@ private:
         std::vector<std::int32_t> mrope_h;
         std::vector<std::int32_t> mrope_w;
         std::int32_t mrope_delta = 0;
+        std::uint32_t ngram_budget = 4;
+        std::uint32_t ngram_cooldown = 0;
+        std::vector<DeterministicDraftRule> deterministic_drafts;
     };
 
     struct WaitingEntry {
@@ -222,6 +248,7 @@ private:
         std::vector<std::int32_t> mrope_h;
         std::vector<std::int32_t> mrope_w;
         std::int32_t mrope_delta = 0;
+        std::vector<DeterministicDraftRule> deterministic_drafts;
     };
 
     struct ShadowJob {
@@ -265,6 +292,8 @@ private:
     Status sync_draft(std::uint32_t seq_slot);
     Status run_speculative_batch(StepEvent* out_events, std::uint32_t max_events,
                                  std::uint32_t& out_count);
+    bool try_ngram_speculative_slot(std::uint32_t seq_slot, StepEvent* out_events,
+                                    std::uint32_t max_events, std::uint32_t& out_count);
     Status run_decode_batch(StepEvent* out_events,
                             std::uint32_t max_events,
                             std::uint32_t& out_count);
@@ -281,6 +310,10 @@ private:
     SpeculativeController speculative_controller_;
     std::uint64_t spec_proposed_ = 0, spec_accepted_ = 0, spec_verify_steps_ = 0;
     std::uint64_t spec_bypassed_steps_ = 0;
+    std::uint64_t ngram_rounds_ = 0;
+    std::uint64_t ngram_drafted_tokens_ = 0;
+    std::uint64_t ngram_accepted_tokens_ = 0;
+    std::unordered_map<std::uint64_t, std::vector<DeterministicDraftRule>> pending_drafts_;
     RadixPrefixTree radix_;
     bool radix_enabled_ = false;
     bool initialized_ = false;

@@ -1042,6 +1042,80 @@ void test_end_to_end() {
 
 } // namespace
 
+void test_sprint6j_cpu_q8_gemv() {
+    const GgmlType types[] = {GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K,
+                              GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q5_0};
+    const std::uint32_t cols = 512U;
+    const std::uint32_t rows = 7U;
+    std::uint64_t seed = 0x6A5EED1234ULL;
+    std::vector<float> weights(static_cast<std::size_t>(rows) * cols);
+    for (auto& v : weights) v = deterministic_float(seed, 0.25f);
+    std::vector<float> acts(static_cast<std::size_t>(16U) * cols);
+    for (auto& v : acts) v = deterministic_float(seed, 0.8f);
+    for (GgmlType type : types) {
+        const auto bytes = gguf_test::pack_rows(type, weights, rows, cols);
+        udf::backends::CpuGgufLinearWeight w;
+        w.type = type;
+        w.layout = udf::core::QuantLinearLayout::GgufBlocks;
+        w.in_features = cols;
+        w.out_features = rows;
+        w.row_stride_bytes = udf::core::gguf_row_bytes(type, cols);
+        w.data = bytes.data();
+        expect(!bytes.empty() && w.row_stride_bytes > 0, "q8-gemv packed weight");
+        for (std::uint32_t m : {1U, 2U, 4U, 8U, 16U}) {
+            udf::backends::CpuQ8ActivationBuffer qact;
+            udf::backends::prepare_cpu_q8_activation(acts.data(), m, cols, qact);
+            expect(qact.rows == m && qact.cols == cols, "q8-gemv activation prepared");
+            std::vector<float> got(static_cast<std::size_t>(m) * rows, 0.0f);
+            expect(udf::backends::cpu_gguf_linear_gemv_q8(w, qact, got.data(), 0U, rows),
+                   "q8-gemv kernel succeeds");
+            // Reference: dequantized weights dot reconstructed Q8 activations
+            // computed exactly with the scalar float path.
+            std::vector<float> xq(static_cast<std::size_t>(m) * cols);
+            const std::uint32_t nblk = cols / 32U;
+            for (std::uint32_t b = 0; b < m; ++b) {
+                for (std::uint32_t blk = 0; blk < nblk; ++blk) {
+                    const float d = qact.scales[b * nblk + blk];
+                    for (std::uint32_t i = 0; i < 32U; ++i) {
+                        xq[b * cols + blk * 32U + i] =
+                            d * static_cast<float>(qact.qs[b * cols + blk * 32U + i]);
+                    }
+                }
+            }
+            std::vector<float> ref(static_cast<std::size_t>(m) * rows, 0.0f);
+            expect(udf::backends::cpu_gguf_linear_gemv(w, xq.data(), ref.data(), m, 0U, rows),
+                   "q8-gemv scalar reference succeeds");
+            float max_err = 0.0f;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+            }
+            if (max_err >= 1e-3f) {
+                std::cerr << "q8-gemv type=" << static_cast<int>(type) << " M=" << m
+                          << " max_err=" << max_err << "\n";
+            }
+            expect(max_err < 1e-3f, "q8-gemv SIMD matches scalar reference < 1e-3");
+        }
+        // Row-padded repack keeps numerical output identical.
+        auto original = w;
+        udf::backends::CpuGgufLinearWeight repacked;
+        repacked = w;
+        expect(udf::backends::repack_gguf_linear_for_cpu(repacked, 64U).ok(),
+               "q8-gemv repack succeeds");
+        expect(repacked.row_stride_bytes % 64U == 0U, "repacked row stride aligned");
+        udf::backends::CpuQ8ActivationBuffer qact;
+        udf::backends::prepare_cpu_q8_activation(acts.data(), 4U, cols, qact);
+        std::vector<float> y0(4U * rows), y1(4U * rows);
+        expect(udf::backends::cpu_gguf_linear_gemv_q8(original, qact, y0.data(), 0U, rows),
+               "q8-gemv original succeeds");
+        expect(udf::backends::cpu_gguf_linear_gemv_q8(repacked, qact, y1.data(), 0U, rows),
+               "q8-gemv repacked succeeds");
+        for (std::size_t i = 0; i < y0.size(); ++i) {
+            expect(std::fabs(y0[i] - y1[i]) < 1e-5f, "repack preserves output");
+        }
+    }
+    std::cout << "[PASS] test_sprint6j_cpu_q8_gemv\n";
+}
+
 int main() {
     test_reader_roundtrip();
     test_reader_rejects();
@@ -1051,6 +1125,7 @@ int main() {
     test_quant_kernels();
     test_embedded_tokenizer();
     test_end_to_end();
+    test_sprint6j_cpu_q8_gemv();
     std::cout << "test_gguf_core_and_cpu: all checks passed\n";
     return 0;
 }

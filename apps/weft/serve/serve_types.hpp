@@ -30,6 +30,7 @@ struct ServeInboundCmd {
 struct InboundPayloadSlot {
     std::atomic<bool> in_use{false};
     udf::core::ScheduledRequestSpec spec;
+    std::vector<udf::core::DeterministicDraftRule> deterministic_drafts;
 };
 
 struct ServeOutboundEv {
@@ -76,6 +77,12 @@ struct HealthSnapshot {
     std::uint32_t offload_gpu_layers = 0;
     std::uint32_t offload_total_layers = 0;
     double offload_ram_weights_mb = 0.0;
+    bool offload_moe_hybrid = false;
+    std::uint32_t offload_gpu_experts = 0;
+    std::uint32_t offload_total_experts = 0;
+    double offload_hot_hit_rate = 0.0;
+    std::uint64_t offload_hot_migrations = 0;
+    double offload_ram_expert_mb = 0.0;
     std::string vision_model;
     std::string vision_backend;
     double vision_encode_ms = 0.0;

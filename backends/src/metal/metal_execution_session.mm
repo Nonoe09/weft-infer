@@ -2885,10 +2885,11 @@ public:
         correction = -1;
         const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
         if (draft_count > 6 || rows < draft_count + 1 ||
-            (draft_count && (!draft_distributions || !draft_ids)))
+            (draft_count && (!draft_ids ||
+                (params.temperature > 0.0f && !draft_distributions))))
             return core::Status::InvalidArgument("Invalid Metal speculative verification shape");
         // Validate every descriptor before changing the RNG or publishing acceptance.
-        for (std::uint32_t i = 0; i < draft_count; ++i) {
+        for (std::uint32_t i = 0; params.temperature > 0.0f && i < draft_count; ++i) {
             const auto& slice = draft_distributions[i];
             if (!slice.ptr || slice.byte_size != sizeof(SpeculativeDistribution) ||
                 draft_ids[i] < 0 || static_cast<std::uint32_t>(draft_ids[i]) >= active_vocab)
@@ -2898,9 +2899,14 @@ public:
                 desc.vocab != active_vocab || desc.device != (__bridge void*)dev_ || !desc.probabilities)
                 return core::Status::InvalidArgument("Incompatible Metal draft distribution device or vocabulary");
         }
-        if (params.temperature <= 0.0f)
+        if (params.temperature <= 0.0f) {
+            for (std::uint32_t i = 0; i < draft_count; ++i) {
+                if (draft_ids[i] < 0 || static_cast<std::uint32_t>(draft_ids[i]) >= active_vocab)
+                    return core::Status::InvalidArgument("Invalid Metal draft token");
+            }
             return verify_greedy_rows(target_logits, vocab, active_vocab, draft_ids, draft_count,
                                       history, history_len, params.repetition_penalty, accepted, correction);
+        }
         for (std::uint32_t row = 0; row <= draft_count; ++row) {
             id<MTLBuffer> q = nil;
             if (row < draft_count) {

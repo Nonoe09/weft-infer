@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::CatalogEntry;
-
 /// Fraction of the budget we are willing to spend on weights + KV.
 const HEADROOM: f64 = 0.92;
 /// Runtime/activation headroom reserved before KV is sized.
@@ -14,7 +13,6 @@ const RUNTIME_OVERHEAD_GB: f64 = 0.25;
 const MIN_TIER0_BLOCKS: u32 = 32;
 const KV_BLOCK_TOKENS: f64 = 16.0;
 const CTX_LADDER: [u32; 7] = [131_072, 65_536, 32_768, 16_384, 8_192, 4_096, 2_048];
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hardware {
     pub scope: String,
@@ -35,7 +33,6 @@ pub struct Hardware {
     #[serde(default)]
     pub efficiency: f32,
 }
-
 impl Hardware {
     pub fn budget_per_node(&self) -> f64 {
         self.vram_gb as f64 * HEADROOM
@@ -237,6 +234,10 @@ pub fn advise(hw: &Hardware, entry: &CatalogEntry, downloaded: bool) -> Advice {
         }
     }
 
+    if entry.moe && entry.active_size_gb > 0.0 {
+        let moe = crate::advisor_hybrid::advise_moe(hw, entry, downloaded, per_node, weights);
+        if let Some(out) = moe { return out; }
+    }
     if let Some(out) = crate::advisor_hybrid::advise_hybrid(hw, entry, downloaded, per_node, weights) {
         return out;
     }

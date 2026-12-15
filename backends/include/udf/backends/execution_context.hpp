@@ -99,6 +99,44 @@ core::Status prepare_gguf_embedding(const core::GgufModelLoader& loader,
                                         std::uint32_t row_begin,
                                         std::uint32_t row_end) noexcept;
 
+/// Pre-quantized Q8 activation matrix ([rows, cols]) matching GGUF's 32-element
+/// block granularity. Shared by CPU QKV / Gate+Up calls and batched verification.
+struct CpuQ8ActivationBuffer {
+    std::uint32_t rows = 0;
+    std::uint32_t cols = 0;
+    std::vector<std::int8_t> qs;       // [rows, cols]
+    std::vector<float> scales;         // [rows, cols / 32]
+    std::vector<std::int32_t> sums;    // [rows, cols / 32] = sum(qs in block)
+
+    void reserve(std::uint32_t max_rows, std::uint32_t max_cols) {
+        const std::size_t blocks = static_cast<std::size_t>(max_rows) * (max_cols / 32U);
+        qs.reserve(static_cast<std::size_t>(max_rows) * max_cols);
+        scales.reserve(blocks);
+        sums.reserve(blocks);
+    }
+};
+
+/// Quantizes FP32 activations [rows, cols] into per-32 Q8 blocks (d = amax/127).
+/// `cols` must be a multiple of 32.
+void prepare_cpu_q8_activation(const float* x,
+                               std::uint32_t rows,
+                               std::uint32_t cols,
+                               CpuQ8ActivationBuffer& out);
+
+/// Q8_0-activation integer SIMD GEMV covering Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0
+/// (plus F16/F32/BF16 fallback). Reads each weight row once for all `act.rows`
+/// (up to 8 rows), writing [act.rows, out_features] FP32 activations.
+[[nodiscard]] bool cpu_gguf_linear_gemv_q8(const CpuGgufLinearWeight& weight,
+                                           const CpuQ8ActivationBuffer& act,
+                                           float* y,
+                                           std::uint32_t row_begin,
+                                           std::uint32_t row_end) noexcept;
+
+/// Copies a quantised GGUF linear weight into 64-byte row-aligned owned storage
+/// so hot SIMD rows never straddle cache lines.
+[[nodiscard]] core::Status repack_gguf_linear_for_cpu(CpuGgufLinearWeight& weight,
+                                                      std::uint32_t row_align = 64U);
+
 struct WeightMemoryStats {
     std::uint64_t total_resident_weight_bytes = 0;
     std::uint64_t active_decode_weight_bytes = 0;
@@ -110,6 +148,12 @@ struct OffloadTelemetry {
     std::uint32_t gpu_layers = 0;
     std::uint32_t total_layers = 0;
     double ram_weights_mb = 0.0;
+    bool moe_hybrid = false;
+    std::uint32_t gpu_experts = 0;
+    std::uint32_t total_experts = 0;
+    double hot_hit_rate = 0.0;
+    std::uint64_t hot_migrations = 0;
+    double ram_expert_mb = 0.0;
 };
 
 struct KvTierOptions {
@@ -192,6 +236,8 @@ struct CudaSessionOptions {
     std::uint32_t cpu_threads_override = 0; // 0 = auto from profile.json / topology
     std::int32_t gpu_layers = -1;          // -1/full = all layers on GPU; 0..L-1 = hybrid offload
     core::KvCacheQuant kv_quant = core::KvCacheQuant::Fp16; // Paged KV storage precision
+    bool gguf_moe_hybrid = false;          // GGUF MoE: full-GPU attention + hot-slot experts, cold experts in host RAM
+    std::uint32_t hot_expert_slots = 0;    // VRAM resident expert slot count from the joint planner
     KvTierOptions kv_tier;
 };
 

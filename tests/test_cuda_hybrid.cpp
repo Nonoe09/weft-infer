@@ -200,6 +200,190 @@ RunResult run_variant(const std::vector<std::uint8_t>& bytes, const RefModel& re
     return result;
 }
 
+
+// Sprint 6J: synthetic packed Q4_K/Q5_K/Q6_K GGUF MoE fixture for full-GPU vs
+// hot/cold hybrid parity, dynamic hot-expert migration and Q8_0 KV compatibility.
+struct RefMoe {
+    std::uint32_t hidden = 256, heads = 8, kv_heads = 4, head_dim = 32, layers = 2,
+                 moe_inter = 256, experts = 4, top_k = 2;
+    std::uint32_t vocab = static_cast<std::uint32_t>(tiny_tokens().size());
+    std::vector<float> embed, final_norm, lm_head;
+    struct Layer {
+        std::vector<float> input_norm, q, k, v, o, post_norm, router;
+        std::vector<std::vector<float>> gate, up, down;
+    };
+    std::vector<Layer> layer;
+};
+
+RefMoe build_ref_moe() {
+    RefMoe m;
+    std::uint64_t seed = 0x5EED1234ABCDULL;
+    const auto q_dim = m.heads * m.head_dim;
+    const auto kv_dim = m.kv_heads * m.head_dim;
+    m.embed.resize(static_cast<std::size_t>(m.vocab) * m.hidden);
+    for (auto& v : m.embed) v = deterministic_float(seed, 0.10f);
+    m.final_norm.resize(m.hidden);
+    for (auto& v : m.final_norm) v = 1.0f + deterministic_float(seed, 0.02f);
+    m.lm_head.resize(static_cast<std::size_t>(m.vocab) * m.hidden);
+    for (auto& v : m.lm_head) v = deterministic_float(seed, 0.25f);
+    m.layer.resize(m.layers);
+    for (auto& l : m.layer) {
+        auto fill = [&](std::vector<float>& out, std::size_t rows, std::size_t cols,
+                        float scale) {
+            out.resize(rows * cols);
+            for (auto& v : out) v = deterministic_float(seed, scale);
+        };
+        fill(l.input_norm, m.hidden, 1, 0.02f);
+        for (auto& v : l.input_norm) v = 1.0f + v;
+        fill(l.q, q_dim, m.hidden, 0.18f);
+        fill(l.k, kv_dim, m.hidden, 0.18f);
+        fill(l.v, kv_dim, m.hidden, 0.18f);
+        fill(l.o, m.hidden, q_dim, 0.18f);
+        fill(l.post_norm, m.hidden, 1, 0.02f);
+        for (auto& v : l.post_norm) v = 1.0f + v;
+        fill(l.router, m.experts, m.hidden, 0.35f);
+        l.gate.resize(m.experts);
+        l.up.resize(m.experts);
+        l.down.resize(m.experts);
+        for (std::uint32_t e = 0; e < m.experts; ++e) {
+            fill(l.gate[e], m.moe_inter, m.hidden, 0.16f);
+            fill(l.up[e], m.moe_inter, m.hidden, 0.16f);
+            fill(l.down[e], m.hidden, m.moe_inter, 0.16f);
+        }
+    }
+    return m;
+}
+
+std::vector<std::uint8_t> build_gguf_moe(const RefMoe& m) {
+    gguf_test::Builder b(3);
+    b.kv_string("general.architecture", "qwen2moe");
+    b.kv_u32("qwen2moe.block_count", m.layers);
+    b.kv_u32("qwen2moe.embedding_length", m.hidden);
+    b.kv_u32("qwen2moe.attention.head_count", m.heads);
+    b.kv_u32("qwen2moe.attention.head_count_kv", m.kv_heads);
+    b.kv_u32("qwen2moe.feed_forward_length", m.moe_inter);
+    b.kv_u32("qwen2moe.expert_count", m.experts);
+    b.kv_u32("qwen2moe.expert_used_count", m.top_k);
+    b.kv_u32("qwen2moe.expert_feed_forward_length", m.moe_inter);
+    b.kv_u32("qwen2moe.context_length", 128);
+    b.kv_f32("qwen2moe.rope.freq_base", 10000.0f);
+    b.kv_f32("qwen2moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.kv_string("tokenizer.ggml.model", "gpt2");
+    b.kv_array_string("tokenizer.ggml.tokens", tiny_tokens());
+    b.kv_array_i32("tokenizer.ggml.token_type",
+                   std::vector<std::int32_t>(tiny_tokens().size(), 1));
+    b.kv_u32("tokenizer.ggml.bos_token_id", 0);
+    b.kv_u32("tokenizer.ggml.eos_token_id", 1);
+    const auto q_dim = m.heads * m.head_dim;
+    const auto kv_dim = m.kv_heads * m.head_dim;
+    auto add = [&](const std::string& name, GgmlType type, std::size_t in, std::size_t out,
+                   const std::vector<float>& values) {
+        b.tensor(name, static_cast<std::uint32_t>(type), {in, out},
+                 gguf_test::pack_rows(type, values, out, in));
+    };
+    b.tensor("token_embd.weight", static_cast<std::uint32_t>(GgmlType::F16),
+             {m.hidden, m.vocab}, gguf_test::f16_bytes(m.embed));
+    for (std::uint32_t i = 0; i < m.layers; ++i) {
+        const auto& l = m.layer[i];
+        const std::string p = "blk." + std::to_string(i) + ".";
+        b.tensor(p + "attn_norm.weight", static_cast<std::uint32_t>(GgmlType::F16),
+                 {m.hidden}, gguf_test::f16_bytes(l.input_norm));
+        add(p + "attn_q.weight", GgmlType::Q8_0, m.hidden, q_dim, l.q);
+        add(p + "attn_k.weight", GgmlType::Q4_0, m.hidden, kv_dim, l.k);
+        add(p + "attn_v.weight", GgmlType::Q8_0, m.hidden, kv_dim, l.v);
+        add(p + "attn_o.weight", GgmlType::Q4_K, q_dim, m.hidden, l.o);
+        b.tensor(p + "ffn_norm.weight", static_cast<std::uint32_t>(GgmlType::F16),
+                 {m.hidden}, gguf_test::f16_bytes(l.post_norm));
+        b.tensor(p + "ffn_gate_inp.weight", static_cast<std::uint32_t>(GgmlType::F32),
+                 {m.hidden, m.experts}, gguf_test::f32_bytes(l.router));
+        auto add_exps = [&](const std::string& suffix, GgmlType type, std::size_t in,
+                            std::size_t out, const std::vector<std::vector<float>>& exps) {
+            std::vector<std::uint8_t> bytes;
+            for (std::uint32_t e = 0; e < m.experts; ++e) {
+                auto one = gguf_test::pack_rows(type, exps[e], out, in);
+                bytes.insert(bytes.end(), one.begin(), one.end());
+            }
+            b.tensor(p + suffix, static_cast<std::uint32_t>(type),
+                     {in, out, m.experts}, bytes);
+        };
+        add_exps("ffn_gate_exps.weight", GgmlType::Q4_K, m.hidden, m.moe_inter, l.gate);
+        add_exps("ffn_up_exps.weight", GgmlType::Q5_K, m.hidden, m.moe_inter, l.up);
+        add_exps("ffn_down_exps.weight", GgmlType::Q6_K, m.moe_inter, m.hidden, l.down);
+    }
+    b.tensor("output_norm.weight", static_cast<std::uint32_t>(GgmlType::F16),
+             {m.hidden}, gguf_test::f16_bytes(m.final_norm));
+    add("output.weight", GgmlType::Q6_K, m.hidden, m.vocab, m.lm_head);
+    return b.build();
+}
+
+struct MoeRunResult {
+    std::vector<float> logits;
+    std::vector<std::int32_t> tokens;
+    udf::backends::OffloadTelemetry off;
+};
+
+MoeRunResult run_moe_variant(const std::vector<std::uint8_t>& bytes, const RefMoe& m,
+                             bool hybrid, std::uint32_t hot_slots,
+                             udf::core::KvCacheQuant kv_quant,
+                             const std::vector<std::int32_t>& prompt) {
+    udf::core::GgufModelLoader loader;
+    expect(loader.open(bytes.data(), bytes.size()).ok(), "moe fixture opens");
+    expect(loader.config().arch == udf::core::ModelArchKind::SparseMoE, "moe arch parsed");
+    expect(loader.config().num_experts == m.experts &&
+               loader.config().moe_intermediate_size == m.moe_inter,
+           "moe config parsed");
+    udf::backends::CudaSessionOptions o;
+    o.max_seq_len = 128;
+    o.max_seqs = 1;
+    o.enable_cuda_graphs = false;
+    o.cpu_threads_override = 4;
+    o.kv_quant = kv_quant;
+    o.gguf_moe_hybrid = hybrid;
+    o.hot_expert_slots = hot_slots;
+    auto session = udf::backends::create_cuda_execution_session(o);
+    expect(session != nullptr, "moe cuda session created");
+    const auto lres = session->load_from_gguf(loader.config(), loader, 32);
+    if (!lres.ok()) std::cerr << "moe load error: " << lres.message() << "\n";
+    expect(lres.ok(), "moe gguf load");
+    MoeRunResult result;
+    result.off = session->offload_telemetry();
+    udf::core::MvpEngine engine;
+    expect(engine.initialize(loader.config(), session->model_weights(), session.get(), 32, 1,
+                             128).ok(), "moe engine initialize");
+    udf::core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.seed = 42;
+    result.logits.assign(m.vocab, 0.0f);
+    udf::core::StepBatchInput in;
+    std::vector<std::int32_t> positions(prompt.size());
+    std::vector<std::int32_t> slots(prompt.size(), 0);
+    for (std::size_t i = 0; i < prompt.size(); ++i) positions[i] = static_cast<std::int32_t>(i);
+    const std::int32_t last_idx = static_cast<std::int32_t>(prompt.size() - 1);
+    const std::int32_t seq_slot = 0;
+    const std::int32_t* hist_ptr = prompt.data();
+    const std::uint32_t hist_len = static_cast<std::uint32_t>(prompt.size());
+    in.token_ids = prompt.data();
+    in.positions = positions.data();
+    in.token_seq_slots = slots.data();
+    in.num_tokens = static_cast<std::uint32_t>(prompt.size());
+    in.last_token_indices = &last_idx;
+    in.active_seq_slots = &seq_slot;
+    in.num_seqs = 1;
+    in.history_ptrs = &hist_ptr;
+    in.history_lens = &hist_len;
+    std::int32_t next = 0;
+    udf::core::StepBatchOutput out{&next, 1};
+    const auto pst = engine.step(in, sp, out);
+    if (!pst.ok()) std::cerr << "moe prefill error: " << pst.message() << "\n";
+    expect(pst.ok(), "moe prefill step");
+    expect(session->copy_last_step_logits(result.logits.data(), m.vocab).ok(),
+           "moe logits snapshot");
+    for (float v : result.logits) expect(std::isfinite(v), "moe logits finite");
+    result.tokens = engine.generate_tokens(prompt, 12, sp, -1).value();
+    result.off = session->offload_telemetry();
+    return result;
+}
+
 }  // namespace
 
 int main() {
@@ -227,6 +411,70 @@ int main() {
         for (std::size_t i = 0; i < full.logits.size(); ++i)
             max_diff = std::max(max_diff, std::fabs(r.logits[i] - full.logits[i]));
         expect(max_diff < 0.25f, "hybrid logits close to full GPU");
+    }
+    // Sprint 6J: packed GGUF MoE full-GPU vs hybrid hot/cold parity + migration +
+    // Q8_0 KV compatibility + VRAM release.
+    {
+        const RefMoe moe = build_ref_moe();
+        const auto moe_bytes = build_gguf_moe(moe);
+        const std::vector<std::int32_t> mprompt = {0, 4, 5, 6};
+        size_t moe_free0 = 0, moe_total0 = 0;
+        expect(cudaMemGetInfo(&moe_free0, &moe_total0) == cudaSuccess, "moe mem before");
+        MoeRunResult full_moe;
+        {
+            full_moe = run_moe_variant(moe_bytes, moe, false, 0,
+                                       udf::core::KvCacheQuant::Fp16, mprompt);
+        }
+        expect(!full_moe.off.moe_hybrid, "full GPU MoE not hybrid");
+        expect(full_moe.off.gpu_experts == moe.layers * moe.experts &&
+                   full_moe.off.total_experts == moe.layers * moe.experts,
+               "full GPU MoE telemetry counts");
+        expect(full_moe.off.hot_hit_rate == 1.0, "full GPU MoE hit rate 1.0");
+        for (const std::uint32_t hot : {0U, 2U}) {
+            const auto hyb = run_moe_variant(moe_bytes, moe, true, hot,
+                                             udf::core::KvCacheQuant::Fp16, mprompt);
+            expect(hyb.off.moe_hybrid && hyb.off.total_experts == moe.layers * moe.experts,
+                   "hybrid MoE telemetry");
+            expect(hyb.off.ram_expert_mb > 0.0, "hybrid MoE ram expert bytes");
+            expect(hyb.off.gpu_experts <= hot, "hybrid MoE hot slot cap respected");
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < full_moe.logits.size(); ++i)
+                max_diff = std::max(max_diff, std::fabs(hyb.logits[i] - full_moe.logits[i]));
+            if (hyb.tokens != full_moe.tokens || max_diff >= 0.25f) {
+                std::cerr << "moe hot=" << hot << " max_diff=" << max_diff << " full_tok:";
+                for (auto t : full_moe.tokens) std::cerr << " " << t;
+                std::cerr << " hyb_tok:";
+                for (auto t : hyb.tokens) std::cerr << " " << t;
+                std::cerr << "\nfull_logits:";
+                for (std::size_t i = 0; i < 6 && i < full_moe.logits.size(); ++i)
+                    std::cerr << " " << full_moe.logits[i];
+                std::cerr << "\nhyb_logits:";
+                for (std::size_t i = 0; i < 6 && i < hyb.logits.size(); ++i)
+                    std::cerr << " " << hyb.logits[i];
+                std::cerr << "\n";
+            }
+            // Full-GPU uses two-level block Q8 activations while the CPU cold path uses
+            // the faster single-level Q8 integer kernel; prefill argmax and logits stay close.
+            expect(!hyb.tokens.empty() && hyb.tokens.front() == full_moe.tokens.front(),
+                   "hybrid MoE first greedy token matches full GPU");
+            expect(max_diff < 0.25f, "hybrid MoE logits close to full GPU");
+            if (hot == 2U) {
+                expect(hyb.off.hot_migrations > 0, "hybrid MoE performs hot migrations");
+                expect(hyb.off.hot_hit_rate > 0.0, "hybrid MoE warms hot hit rate");
+            }
+        }
+        auto q8 = run_moe_variant(moe_bytes, moe, true, 2U, udf::core::KvCacheQuant::Q8_0,
+                                  mprompt);
+        expect(!q8.tokens.empty() && q8.off.moe_hybrid, "hybrid MoE Q8_0 KV runs");
+        float q8_diff = 0.0f;
+        for (std::size_t i = 0; i < full_moe.logits.size(); ++i)
+            q8_diff = std::max(q8_diff, std::fabs(q8.logits[i] - full_moe.logits[i]));
+        expect(q8_diff < 0.25f, "hybrid MoE Q8_0 KV logits close to full GPU");
+        (void)cudaDeviceSynchronize();
+        size_t moe_free1 = 0, moe_total1 = 0;
+        expect(cudaMemGetInfo(&moe_free1, &moe_total1) == cudaSuccess, "moe mem after");
+        expect(moe_free1 + 500ULL * 1024ULL * 1024ULL >= moe_free0,
+               "MoE sessions release VRAM");
     }
     (void)cudaDeviceSynchronize();
     size_t free_after = 0, total_after = 0;

@@ -153,8 +153,8 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
             40.0, 72.0, "flagship dense; cluster territory on 24 GB");
         add("qwen3-8b", "qwen3", "Qwen/Qwen3-8B-AWQ", 36, 4096, 8, 128, 40960, 5.2, 8.0,
             "Qwen3 dense with QK-norm");
-        add_moe("qwen3-30b-a3b", "qwen3", "Qwen/Qwen3-30B-A3B-AWQ", 48, 2048, 4, 128, 40960, 17.0,
-                2.4, 30.0, 3.0, "MoE: 3B active, 30B quality (active = experts + shared + lm_head)");
+        add_moe("qwen3-30b-a3b", "qwen3", "Qwen/Qwen3-30B-A3B-GGUF", 48, 2048, 4, 128, 40960, 17.4,
+                2.4, 30.5, 3.3, "GGUF MoE: 3.3B active, 30B quality (hot experts in VRAM, cold experts on CPU)");
         add("llama3.1-8b", "llama3.1", "meta-llama/Llama-3.1-8B-Instruct", 32, 4096, 8, 128,
             131072, 5.2, 8.0, "128K context, llama3 RoPE scaling");
         add("llama3.3-70b", "llama3.3", "meta-llama/Llama-3.3-70B-Instruct", 80, 8192, 8, 128,
@@ -225,10 +225,9 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
 
         // Keep the catalogue honest: only list checkpoints this engine can actually
         // load and infer. The safetensors loader accepts 4-bit AWQ/GPTQ weights and
-        // the GGUF loader accepts dense / VL GGUF (CUDA GGUF MoE is rejected). The
-        // entries below point at unquantized BF16 repos or missing/unsupported MoE
-        // checkpoints, so mark them unloadable instead of advertising a launch that
-        // would fail.
+        // the GGUF loader accepts dense / VL / MoE GGUF (Sprint 6J adds MoE hot/cold
+        // expert orchestration). The entries below point at unquantized BF16 repos,
+        // so mark them unloadable instead of advertising a launch that would fail.
         auto mark_unsupported = [&](const char* id, const char* reason) {
             for (auto& s : v) {
                 if (s.id == id) {
@@ -237,9 +236,6 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
                 }
             }
         };
-        mark_unsupported("qwen3-30b-a3b",
-                         "no loadable 4-bit checkpoint in this engine (AWQ repo unavailable; "
-                         "CUDA GGUF MoE is not supported)");
         mark_unsupported("llama3.1-8b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
         mark_unsupported("llama3.3-70b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
         mark_unsupported("mistral-7b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
@@ -266,7 +262,6 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     const std::uint64_t budget = hw.device_budget_bytes > 0 ? hw.device_budget_bytes : hw.ram_bytes;
     const double gpu_bw = hw.device_bw_gbps > 0.0 ? hw.device_bw_gbps : 20.0;
     const double cpu_bw = hw.cpu_bw_gbps > 0.0 ? hw.cpu_bw_gbps : 10.0;
-    const double pcie_bw = hw.pcie_gbps > 0.0 ? hw.pcie_gbps : 6.0;
     // A calibrated machine uses its measured bandwidth efficiency; otherwise a
     // conservative per-backend default replaces the old optimistic 0.80 ceiling.
     const double eff = hw.calibrated && hw.empirical_bw_efficiency > 0.02
@@ -347,16 +342,23 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
         // share streams from host RAM (unified) or over PCIe (discrete).
         const std::uint64_t resident_capacity =
             budget > runtime_overhead ? budget - runtime_overhead : 0;
+        // Reserve a minimum KV window before sizing the hot-expert arena.
+        const std::uint64_t min_kv =
+            std::min<std::uint64_t>(resident_capacity, kv_per_token_q8 * 2048ULL);
+        const std::uint64_t gpu_weight_capacity =
+            resident_capacity > min_kv ? resident_capacity - min_kv : 0;
         double r_hot = spec.weight_bytes_int4 > 0
-                           ? static_cast<double>(resident_capacity) /
+                           ? static_cast<double>(gpu_weight_capacity) /
                                  static_cast<double>(spec.weight_bytes_int4)
                            : 1.0;
         if (r_hot < 0.0) r_hot = 0.0;
         if (r_hot > 1.0) r_hot = 1.0;
         const double hot_gb = traffic_gb * r_hot;
         const double cold_gb = traffic_gb * (1.0 - r_hot);
-        const double cold_bw = std::max(cpu_bw, pcie_bw);
-        const double hot_ms = hot_gb / (eff * gpu_bw) * 1000.0;
+        // Cold GGUF experts run through the AVX2 Q8 integer kernels on host CPU;
+        // bound them with a conservative measured bandwidth efficiency.
+        const double cold_bw = std::max(cpu_bw * 0.65, 1.0);
+        const double hot_ms = hot_gb / std::max(0.1, eff * gpu_bw) * 1000.0;
         const double cold_ms = cold_gb / cold_bw * 1000.0;
         c.decode_tok_s = 1000.0 / std::max(hot_ms + cold_ms, 0.05);
         c.prefill_tok_s = c.decode_tok_s * 4.0;

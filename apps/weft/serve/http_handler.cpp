@@ -33,6 +33,64 @@ std::vector<std::string> tool_whitelist(const ParsedOpenAiRequest& parsed) {
     return names;
 }
 
+std::string first_schema_property(std::string_view schema) {
+    const auto pos = schema.find("\"properties\"");
+    if (pos == std::string_view::npos) return {};
+    auto p = schema.find('{', pos);
+    if (p == std::string_view::npos) return {};
+    ++p;
+    while (p < schema.size() && (schema[p] == ' ' || schema[p] == '\n' || schema[p] == '\t' ||
+                                 schema[p] == '\r' || schema[p] == ',')) {
+        ++p;
+    }
+    if (p >= schema.size() || schema[p] != '"') return {};
+    ++p;
+    std::string key;
+    while (p < schema.size() && schema[p] != '"') {
+        if (schema[p] == '\\' && p + 1 < schema.size()) {
+            ++p;
+            key.push_back(schema[p++]);
+        } else {
+            key.push_back(schema[p++]);
+        }
+    }
+    return key;
+}
+
+std::vector<udf::core::DeterministicDraftRule> build_tool_draft_rules(
+    const udf::core::BpeTokenizer& tok, const std::vector<ParsedToolDef>& tools) {
+    std::vector<udf::core::DeterministicDraftRule> rules;
+    if (tools.empty()) return rules;
+    auto enc = [&](const std::string& text) -> std::vector<std::int32_t> {
+        auto r = tok.encode(text, true);
+        return r.ok() ? std::move(r.value()) : std::vector<std::int32_t>{};
+    };
+    auto add = [&](const std::string& trigger, const std::string& draft) {
+        auto t = enc(trigger);
+        auto d = enc(draft);
+        if (t.empty() || d.empty()) return;
+        udf::core::DeterministicDraftRule rule;
+        rule.trigger = std::move(t);
+        rule.draft = std::move(d);
+        rules.push_back(std::move(rule));
+    };
+    add("<tool_call>\n", "{\"name\": \"");
+    add("<tool_call>", "\n{\"name\": \"");
+    for (const auto& def : tools) {
+        if (def.name.empty()) continue;
+        add("<tool_call>\n{\"name\": \"" + def.name + "\"", ", \"arguments\": {");
+        add("<tool_call>\n{\"name\":\"" + def.name + "\"", ",\"arguments\":{");
+        const std::string key = first_schema_property(def.input_schema);
+        if (!key.empty()) {
+            add("<tool_call>\n{\"name\": \"" + def.name + "\", \"arguments\": {",
+                "\"" + key + "\": ");
+            add("<tool_call>\n{\"name\":\"" + def.name + "\",\"arguments\":{",
+                "\"" + key + "\":");
+        }
+    }
+    return rules;
+}
+
 }  // namespace
 
 namespace {
@@ -398,6 +456,7 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
         static_cast<std::uint32_t>(rt->tokenizer().vocab_id_limit());
     payload.spec.stop_token_ids.clear();
     payload.spec.priority = parsed.priority;
+    payload.deterministic_drafts = build_tool_draft_rules(rt->tokenizer(), parsed.tools);
 
     rt->register_request(rid);
     if (!rt->push_enqueue(rid, static_cast<std::uint32_t>(slot))) {

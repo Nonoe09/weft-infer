@@ -84,6 +84,9 @@ fn entry(filename: &str, sha: &str) -> CatalogEntry {
         mmproj_filename: String::new(),
         mmproj_size_gb: 0.0,
         capabilities: Vec::new(),
+        moe: false,
+        active_size_gb: 0.0,
+        active_params_b: 0.0,
         default_sampling: crate::catalog::Sampling { temperature: 0.7, top_p: 0.9 },
     }
 }

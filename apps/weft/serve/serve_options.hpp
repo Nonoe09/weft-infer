@@ -44,6 +44,9 @@ struct ServeCliOptions {
     std::uint64_t vram_budget_bytes = 0;
     /// GGUF dense hybrid offload: -1 = auto (full GPU when it fits), 0..L = explicit GPU layers.
     std::int32_t gpu_layers = -1;
+    /// GGUF MoE joint-planner result (all attention layers GPU + hot expert slots).
+    bool gguf_moe_hybrid = false;
+    std::uint32_t hot_expert_slots = 0;
     udf::core::HeteroModePolicy hetero_mode = udf::core::HeteroModePolicy::Auto;
     std::string kv_cache_dir;
     std::uint64_t ram_kv_budget_bytes = 0;

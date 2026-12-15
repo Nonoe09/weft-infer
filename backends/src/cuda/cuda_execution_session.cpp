@@ -2,6 +2,8 @@
 #include "cuda_vision_kernels.cuh"
 #include "cuda_gguf_kernels.cuh"
 #include "cuda_gguf_hybrid.hpp"
+#include "../cpu/cpu_thread_team.hpp"
+#include "udf/pal/sys_probe.hpp"
 #include "udf/backends/compute_backend.hpp"
 #include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
@@ -398,6 +400,46 @@ struct CudaGgufTensor {
     void* d_data = nullptr;
 };
 
+struct GgufMoeProjMeta {
+    core::GgmlType type = core::GgmlType::F16;
+    std::uint32_t in_features = 0;
+    std::uint32_t out_features = 0;
+    std::uint32_t block_elems = 1;
+    std::uint32_t block_bytes = 2;
+    std::size_t row_stride_bytes = 0;
+    std::size_t slice_bytes = 0;
+    const std::uint8_t* host_base = nullptr;
+};
+
+struct GgufMoeLayerMeta {
+    std::uint32_t layer = 0;
+    GgufMoeProjMeta gate;
+    GgufMoeProjMeta up;
+    GgufMoeProjMeta down;
+};
+
+struct GgufMoeHotSlot {
+    std::int32_t exp_key = -1;
+    std::uint64_t last_used_step = 0;
+    std::uint64_t pin_step = ~0ULL;
+    bool pending = false;
+    bool ready = false;
+    cudaEvent_t ev = nullptr;
+};
+
+struct GgufMoePair {
+    std::uint32_t expert = 0;
+    std::uint32_t token = 0;
+    std::uint32_t ordinal = 0;
+    float weight = 0.0f;
+};
+
+struct GgufMoeColdGroup {
+    std::uint32_t start = 0;
+    std::uint32_t count = 0;
+    std::uint32_t expert = 0;
+};
+
 struct CudaHeteroSwapLayout {
     std::size_t x_bytes = 0;
     std::size_t topk_ids_bytes = 0;
@@ -561,7 +603,33 @@ public:
         tiered_kv_.fill_telemetry(t);
         return t;
     }
-    OffloadTelemetry offload_telemetry() const noexcept override { return offload_info_; }
+    OffloadTelemetry offload_telemetry() const noexcept override {
+        OffloadTelemetry o = offload_info_;
+        if (gguf_moe_) {
+            o.total_experts = gguf_moe_total_experts_;
+            if (gguf_moe_hybrid_) {
+                std::uint32_t ready = 0;
+                for (const auto& s : moe_slots_) {
+                    if (s.ready && s.exp_key >= 0) ++ready;
+                }
+                o.moe_hybrid = true;
+                o.gpu_experts = ready;
+                o.hot_migrations = moe_migrations_;
+                o.ram_expert_mb =
+                    static_cast<double>(gguf_moe_host_bytes_) / (1024.0 * 1024.0);
+                o.ram_weights_mb = o.ram_expert_mb;
+                o.active = true;
+                o.hot_hit_rate = moe_total_evals_ > 0
+                                     ? static_cast<double>(moe_hot_evals_) /
+                                           static_cast<double>(moe_total_evals_)
+                                     : 0.0;
+            } else {
+                o.gpu_experts = gguf_moe_total_experts_;
+                o.hot_hit_rate = 1.0;
+            }
+        }
+        return o;
+    }
     std::uint64_t graph_replay_count() const noexcept override { return graph_replays_; }
     core::Status synchronize() override {
         if (!stream_) return core::Status::Ok();
@@ -676,6 +744,7 @@ public:
             return core::Status::NotSupported(
                 "Q8_0 KV cache requires full-GPU residency; disable hybrid gpu_layers");
         }
+        hybrid_gpu_head_ = hybrid_active_ && hybrid_gpu_layers_ > 0U;
 
         // Verification evaluates up to eight rows even for a single live sequence.
         max_batch_tokens = std::max<std::uint32_t>(8U, max_batch_tokens);
@@ -718,6 +787,9 @@ public:
             const std::size_t end_b =
                 scratch_plan_.mlp_down + t * h * elem2;
             scratch_alloc_bytes = align_up(std::max(end_a, end_b), 256ULL);
+            if (hybrid_gpu_head_) {
+                scratch_alloc_bytes = std::max(scratch_alloc_bytes, scratch_plan_.total_bytes);
+            }
         }
         d_scratch_bytes_ = scratch_alloc_bytes;
         d_scratch_ = static_cast<std::uint8_t*>(alloc_device_bytes(scratch_alloc_bytes));
@@ -827,7 +899,7 @@ public:
         std::memset(h_meta_pinned_, 0, meta_layout_.total_bytes);
         d_meta_ = static_cast<std::uint8_t*>(alloc_device_bytes(meta_layout_.total_bytes));
 
-        if (!hybrid_active_) {
+        if (!hybrid_active_ || hybrid_gpu_head_) {
             const std::size_t partials_bytes =
                 static_cast<std::size_t>(head_capacity) * kMaxSampleStages * 128ULL *
                 sizeof(cuda_kernels::CudaSampleCandidate);
@@ -904,7 +976,8 @@ public:
         // resident skeleton footprint is measured.
         const std::uint64_t kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
         CudaHeteroSwapLayout swap_layout{};
-        if (cfg_.arch == core::ModelArchKind::SparseMoE && cfg_.num_experts > 0) {
+        if (cfg_.arch == core::ModelArchKind::SparseMoE && cfg_.num_experts > 0 &&
+            active_gguf_loader_ == nullptr) {
             expert_blob_layout_ = core::ExpertBlobLayout::compute(
                 cfg_.hidden_size, cfg_.moe_intermediate_size, cfg_.group_size,
                 cfg_.quant_zero_mode);
@@ -984,7 +1057,8 @@ public:
 
         core::HeteroPlannerInput hpi;
         hpi.memory_arch = core::MemoryArchitecture::Discrete;
-        hpi.model_arch = cfg_.arch;
+        hpi.model_arch =
+            active_gguf_loader_ != nullptr ? core::ModelArchKind::Dense : cfg_.arch;
         hpi.policy = opts_.hetero_mode;
         hpi.effective_vram_budget_bytes = effective_budget_bytes;
         hpi.resident_skeleton_bytes = approx_static_bytes;
@@ -1026,9 +1100,10 @@ public:
             hpi.required_kv_bytes = kv_plan_.total_kv_bytes;
         }
         hpi.kv_block_bytes = kv_block_bytes;
-        hpi.expert_slot_bytes = expert_blob_layout_.total_bytes;
+        hpi.expert_slot_bytes =
+            active_gguf_loader_ != nullptr ? 0ULL : expert_blob_layout_.total_bytes;
         hpi.total_moe_experts =
-            (cfg_.arch == core::ModelArchKind::SparseMoE)
+            (active_gguf_loader_ == nullptr && cfg_.arch == core::ModelArchKind::SparseMoE)
                 ? (cfg_.num_hidden_layers * cfg_.num_experts)
                 : 0U;
         hpi.crossover_batch_size = crossover_batch_size_;
@@ -1040,12 +1115,8 @@ public:
         hetero_plan_ = hp_res.value();
         hetero_offload_active_ = hetero_plan_.cpu_cold_expert_offload;
 
-        if (cfg_.arch == core::ModelArchKind::SparseMoE && cfg_.num_experts > 0) {
-            if (hetero_offload_active_ && active_loader_ == nullptr) {
-                return core::Status::NotSupported(
-                    "SparseMoE heterogeneous offload requires a 4-bit AWQ/GPTQ "
-                    "safetensors checkpoint");
-            }
+        if (cfg_.arch == core::ModelArchKind::SparseMoE && cfg_.num_experts > 0 &&
+            active_loader_ != nullptr) {
             if (!hetero_offload_active_) {
                 // All experts + KV fit inside effective VRAM budget: load all experts statically
                 // so bucketed CUDA Graph fast paths run with zero hetero overhead.
@@ -1398,17 +1469,14 @@ public:
         if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess)
             return core::Status::InternalError("cudaSetDevice failed");
 
-        if (cfg.arch == core::ModelArchKind::SparseMoE && cfg.num_experts > 0) {
-            return core::Status::NotSupported(
-                "CUDA GGUF SparseMoE is not supported yet; use a 4-bit AWQ/GPTQ "
-                "safetensors MoE checkpoint or the CPU backend");
-        }
         reset_device_resources_only();
         active_loader_ = nullptr;
         active_gguf_loader_ = &loader;
         hybrid_gpu_layers_ = cfg.num_hidden_layers;
         hybrid_active_ = false;
-        if (opts_.gpu_layers >= 0) {
+        gguf_moe_ = cfg.arch == core::ModelArchKind::SparseMoE && cfg.num_experts > 0U;
+        gguf_moe_hybrid_ = gguf_moe_ && opts_.gguf_moe_hybrid;
+        if (opts_.gpu_layers >= 0 && !gguf_moe_hybrid_) {
             hybrid_gpu_layers_ = std::min<std::uint32_t>(
                 static_cast<std::uint32_t>(opts_.gpu_layers), cfg.num_hidden_layers);
             hybrid_active_ = hybrid_gpu_layers_ < cfg.num_hidden_layers;
@@ -1422,6 +1490,12 @@ public:
         if (auto st = prepare_runtime(cfg, max_batch_tokens); !st.ok()) {
             active_gguf_loader_ = nullptr;
             return st;
+        }
+        if (gguf_moe_) {
+            if (auto st = prepare_gguf_moe(cfg, loader); !st.ok()) {
+                active_gguf_loader_ = nullptr;
+                return st;
+            }
         }
         if (hybrid_active_) {
             hybrid_ = std::make_unique<CudaGgufHybridWorker>();
@@ -1594,7 +1668,7 @@ public:
             }
         }
         if (loader.loads_lm_head()) {
-            if (hybrid_active_) {
+            if (hybrid_active_ && !hybrid_gpu_head_) {
                 std::uint64_t head_bytes = 0;
                 if (auto st = hybrid_->load_head(cfg, loader, handles_, head_bytes); !st.ok())
                     return st;
@@ -1683,23 +1757,40 @@ public:
                 stats_.active_decode_weight_bytes += b_g + b_u + b_d;
             } else {
                 if (auto st = load_f32(lp + ".mlp.gate.weight", lw.moe_router_w); !st.ok()) return st;
-                lw.experts.resize(cfg.num_experts);
-                std::uint64_t per_expert = 0;
-                for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
-                    const std::string ep = lp + ".mlp.experts." + std::to_string(e);
-                    std::uint64_t bg = 0, bu = 0, bd = 0;
-                    if (auto st = load_linear(ep + ".gate_proj", cfg.hidden_size,
-                                              cfg.moe_intermediate_size, false,
-                                              lw.experts[e].gate_proj, bg); !st.ok()) return st;
-                    if (auto st = load_linear(ep + ".up_proj", cfg.hidden_size,
-                                              cfg.moe_intermediate_size, false,
-                                              lw.experts[e].up_proj, bu); !st.ok()) return st;
-                    if (auto st = load_linear(ep + ".down_proj", cfg.moe_intermediate_size,
-                                              cfg.hidden_size, false,
-                                              lw.experts[e].down_proj, bd); !st.ok()) return st;
-                    if (e == 0) per_expert = bg + bu + bd;
+                if (gguf_moe_hybrid_) {
+                    auto& meta = *gguf_moe_layers_[l];
+                    lw.experts.resize(1U);
+                    lw.experts[0].gate_proj.impl = &meta;
+                    lw.experts[0].gate_proj.layout = core::QuantLinearLayout::GgufBlocks;
+                    lw.experts[0].gate_proj.in_features = cfg.hidden_size;
+                    lw.experts[0].gate_proj.out_features = cfg.moe_intermediate_size;
+                    lw.experts[0].up_proj.impl = &meta;
+                    lw.experts[0].up_proj.layout = core::QuantLinearLayout::GgufBlocks;
+                    lw.experts[0].down_proj.impl = &meta;
+                    lw.experts[0].down_proj.layout = core::QuantLinearLayout::GgufBlocks;
+                    stats_.active_decode_weight_bytes +=
+                        static_cast<std::uint64_t>(
+                            meta.gate.slice_bytes + meta.up.slice_bytes + meta.down.slice_bytes) *
+                        cfg.num_experts_per_tok;
+                } else {
+                    lw.experts.resize(cfg.num_experts);
+                    std::uint64_t per_expert = 0;
+                    for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
+                        const std::string ep = lp + ".mlp.experts." + std::to_string(e);
+                        std::uint64_t bg = 0, bu = 0, bd = 0;
+                        if (auto st = load_linear(ep + ".gate_proj", cfg.hidden_size,
+                                                  cfg.moe_intermediate_size, false,
+                                                  lw.experts[e].gate_proj, bg); !st.ok()) return st;
+                        if (auto st = load_linear(ep + ".up_proj", cfg.hidden_size,
+                                                  cfg.moe_intermediate_size, false,
+                                                  lw.experts[e].up_proj, bu); !st.ok()) return st;
+                        if (auto st = load_linear(ep + ".down_proj", cfg.moe_intermediate_size,
+                                                  cfg.hidden_size, false,
+                                                  lw.experts[e].down_proj, bd); !st.ok()) return st;
+                        if (e == 0) per_expert = bg + bu + bd;
+                    }
+                    stats_.active_decode_weight_bytes += per_expert * cfg.num_experts_per_tok;
                 }
-                stats_.active_decode_weight_bytes += per_expert * cfg.num_experts_per_tok;
                 if (cfg.shared_expert_intermediate_size > 0) {
                     const std::string sp = lp + ".mlp.shared_expert";
                     std::uint64_t sg = 0, su = 0, sd = 0;
@@ -1746,7 +1837,7 @@ public:
     WeightMemoryStats weight_stats() const noexcept override { return stats_; }
 
     core::Status copy_last_step_logits(float* dst, std::size_t num_floats) const override {
-        if (hybrid_active_) {
+        if (hybrid_active_ && !hybrid_gpu_head_phase_) {
             if (!dst || !hybrid_last_logits_host_ || num_floats == 0 ||
                 hybrid_last_logits_floats_ < num_floats) {
                 return core::Status::InvalidArgument(
@@ -1822,6 +1913,7 @@ public:
         if (hybrid_active_) {
             hybrid_cpu_phase_ = false;
             hybrid_final_stage_ = false;
+            hybrid_gpu_head_phase_ = false;
             hybrid_cur_layer_ = hybrid_gpu_layers_;
         }
         if (!host_kv_latched_) {
@@ -1836,7 +1928,7 @@ public:
             std::fprintf(stderr, "[gdbg] embed tok=%u hint=%u\n", num_tokens, decode_hint_tokens_);
         const bool graph_bucket = decode_hint_tokens_ == num_tokens &&
                                   !tiered_kv_.active && !partial_stage_ &&
-                                  !hybrid_active_ &&
+                                  !hybrid_active_ && !gguf_moe_ &&
                                   hetero_plan_.full_gpu_resident &&
                                   opts_.enable_cuda_graphs && is_decode_bucket(num_tokens);
         step_decode_shape_ = graph_bucket;
@@ -2027,6 +2119,33 @@ public:
                 if (!weight.ptr) {
                     return abort_with(core::Status::InvalidArgument(
                         "Null hybrid RMSNorm weight"));
+                }
+                if (hybrid_final_stage_ && hybrid_gpu_head_) {
+                    const std::size_t bytes =
+                        static_cast<std::size_t>(rows) * hidden_size * sizeof(std::uint16_t);
+                    if (!h_hybrid_bridge_ || bytes > h_hybrid_bridge_bytes_ || !d_scratch_) {
+                        return abort_with(core::Status::InternalError(
+                            "Hybrid GPU head bridge buffer unavailable"));
+                    }
+                    if (auto st = hybrid_->export_last_hidden_f16(
+                            static_cast<std::uint16_t*>(h_hybrid_bridge_), rows, hidden_size);
+                        !st.ok()) {
+                        return abort_with(st);
+                    }
+                    const std::size_t lh_off = scratch_plan_.last_hidden;
+                    std::size_t out_off = 0;
+                    if (!resolve_scratch_offset(out_ptr, out_off)) {
+                        return abort_with(core::Status::InvalidArgument(
+                            "Out-of-bounds hybrid final norm out_ptr"));
+                    }
+                    cudaMemcpyAsync(d_scratch_ + lh_off, h_hybrid_bridge_, bytes,
+                                    cudaMemcpyHostToDevice, stream_);
+                    cuda_kernels::launch_rmsnorm_residual_f16(
+                        d_scratch_ + lh_off, d_scratch_ + lh_off,
+                        static_cast<const float*>(weight.ptr), d_scratch_ + out_off, rows,
+                        hidden_size, eps, 0U, stream_);
+                    hybrid_gpu_head_phase_ = true;
+                    return core::Status::Ok();
                 }
                 const auto* w = static_cast<const float*>(weight.ptr);
                 core::Status st = core::Status::Ok();
@@ -3132,6 +3251,11 @@ public:
 
         const std::uint32_t total_slots = num_tokens * top_k;
 
+        if (experts[0].gate_proj.layout == core::QuantLinearLayout::GgufBlocks) {
+            return moe_grouped_forward_gguf(experts, num_tokens, hidden_size, moe_inter_size,
+                                            top_k, h_off, ids_off, tw_off, acc_off);
+        }
+
         if (!hetero_offload_active_) {
             const auto* gw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].gate_proj.impl);
             const auto* uw0 = static_cast<const CudaQuantLinearWeight*>(experts[0].up_proj.impl);
@@ -3619,7 +3743,7 @@ public:
                          static_cast<unsigned long long>(graph_replays_));
         }
         if (step_decode_shape_ && !tiered_kv_.active && !partial_stage_ &&
-            hetero_plan_.full_gpu_resident && opts_.enable_cuda_graphs &&
+            !gguf_moe_ && hetero_plan_.full_gpu_resident && opts_.enable_cuda_graphs &&
             is_decode_bucket(step_num_tokens_) && num_rows <= 8U) {
             head_seqs_ = num_rows;
             if (graph_head_[step_num_tokens_][num_rows] != nullptr) {
@@ -3658,7 +3782,7 @@ public:
                                 std::uint32_t num_seqs,
                                 std::uint32_t hidden_size,
                                 std::uint32_t vocab_size) override {
-        if (hybrid_active_) {
+        if (hybrid_active_ && !hybrid_gpu_head_phase_) {
             (void)hidden_ptr;
             (void)lm_head_w;
             if (!hybrid_cpu_phase_) {
@@ -3879,7 +4003,7 @@ public:
         if (!step_active_) {
             return core::Status::NotSupported("Standalone sample_batch outside step");
         }
-        if (hybrid_active_) {
+        if (hybrid_active_ && !hybrid_gpu_head_phase_) {
             if (auto st = hybrid_->cpu_sample_batch(logits, num_seqs, vocab_size,
                                                     history_ptrs, history_lens, params,
                                                     rng_states, sampled_ids_out);
@@ -4115,9 +4239,9 @@ public:
                                     const std::int32_t* history, std::uint32_t history_len,
                                     const core::SamplingParams& params, std::uint64_t& rng,
                                     std::uint32_t& accepted, std::int32_t& correction) override {
-        if (hybrid_active_) {
+        if (hybrid_active_ && !hybrid_gpu_head_) {
             return core::Status::NotSupported(
-                "Speculative verification is not supported with hybrid GGUF offload");
+                "Speculative verification is not supported with pure-CPU hybrid GGUF offload");
         }
         const std::uint32_t active_vocab = params.vocab_limit ? std::min(params.vocab_limit, vocab) : vocab;
         std::size_t offset = 0;
@@ -5645,8 +5769,609 @@ private:
         pinned_arena_pages_this_step_.clear();
     }
 
+    // ---------------------------------------------------------------------
+    // Sprint 6J: GGUF MoE heterogeneous hot-expert slots + CPU integer SIMD cold path
+    // ---------------------------------------------------------------------
+    core::Status prepare_gguf_moe(const core::ModelConfig& cfg,
+                                  const core::GgufModelLoader& loader) {
+        const std::uint32_t L = cfg.num_hidden_layers;
+        const std::uint32_t E = cfg.num_experts;
+        gguf_moe_total_experts_ = L * E;
+        gguf_moe_layers_.clear();
+        gguf_moe_layers_.resize(L);
+        gguf_moe_host_bytes_ = 0;
+        std::size_t gate_max = 0, up_max = 0, down_max = 0;
+        auto fill_proj = [&](const std::string& lname, const char* proj_name,
+                             std::uint32_t in_f, std::uint32_t out_f,
+                             GgufMoeProjMeta& out) -> core::Status {
+            const std::string name =
+                "model.layers." + lname + ".mlp.experts." + proj_name + ".weight";
+            core::GgufTensorInfo info;
+            auto res = loader.tensor_view(name, &info);
+            if (!res.ok()) return res.status();
+            if (info.n_dims != 3 || info.dims[0] != in_f || info.dims[1] != out_f ||
+                info.dims[2] != E) {
+                return core::Status::InvalidArgument("GGUF MoE tensor shape mismatch: " + name);
+            }
+            const std::size_t row_bytes = core::gguf_row_bytes(info.type, in_f);
+            if (row_bytes == 0) {
+                return core::Status::NotSupported(std::string("Unsupported GGUF MoE type ") +
+                                                  core::ggml_type_name(info.type));
+            }
+            const std::uint32_t be = core::ggml_type_block_elems(info.type);
+            const std::uint32_t bb = core::ggml_type_block_bytes(info.type);
+            if (be == 0 || bb == 0) {
+                return core::Status::NotSupported("Invalid GGUF MoE block layout");
+            }
+            out.type = info.type;
+            out.in_features = in_f;
+            out.out_features = out_f;
+            out.block_elems = be;
+            out.block_bytes = bb;
+            out.row_stride_bytes = row_bytes;
+            out.slice_bytes = row_bytes * static_cast<std::size_t>(out_f);
+            out.host_base = res.value();
+            if (static_cast<std::uint64_t>(info.byte_size) <
+                static_cast<std::uint64_t>(out.slice_bytes) * E) {
+                return core::Status::InvalidArgument("GGUF MoE packed tensor too small: " + name);
+            }
+            return core::Status::Ok();
+        };
+        for (std::uint32_t l = 0; l < L; ++l) {
+            auto meta = std::make_unique<GgufMoeLayerMeta>();
+            meta->layer = l;
+            const std::string ls = std::to_string(l);
+            if (auto st = fill_proj(ls, "gate_proj", cfg.hidden_size,
+                                    cfg.moe_intermediate_size, meta->gate);
+                !st.ok()) return st;
+            if (auto st = fill_proj(ls, "up_proj", cfg.hidden_size,
+                                    cfg.moe_intermediate_size, meta->up);
+                !st.ok()) return st;
+            if (auto st = fill_proj(ls, "down_proj", cfg.moe_intermediate_size,
+                                    cfg.hidden_size, meta->down);
+                !st.ok()) return st;
+            gate_max = std::max(gate_max, meta->gate.slice_bytes);
+            up_max = std::max(up_max, meta->up.slice_bytes);
+            down_max = std::max(down_max, meta->down.slice_bytes);
+            gguf_moe_host_bytes_ +=
+                static_cast<std::uint64_t>(meta->gate.slice_bytes + meta->up.slice_bytes +
+                                           meta->down.slice_bytes) *
+                E;
+            gguf_moe_layers_[l] = std::move(meta);
+        }
+        gguf_moe_gate_cap_ = align_up(gate_max, 256ULL);
+        gguf_moe_up_cap_ = align_up(up_max, 256ULL);
+        gguf_moe_down_cap_ = align_up(down_max, 256ULL);
+        gguf_moe_gate_off_ = 0;
+        gguf_moe_up_off_ = gguf_moe_gate_cap_;
+        gguf_moe_down_off_ = gguf_moe_up_off_ + gguf_moe_up_cap_;
+        gguf_moe_slot_stride_ = gguf_moe_down_off_ + gguf_moe_down_cap_;
+
+        moe_max_tokens_ = std::max<std::uint32_t>(8U, scratch_plan_.max_tokens);
+        moe_max_pairs_ = moe_max_tokens_ * E;
+        const std::size_t max_in_elems =
+            static_cast<std::size_t>(moe_max_tokens_) * cfg.hidden_size;
+        const std::size_t max_inter_elems =
+            static_cast<std::size_t>(moe_max_tokens_) * cfg.moe_intermediate_size;
+        const std::size_t xq_chunks =
+            static_cast<std::size_t>(moe_max_tokens_) *
+            (std::max(cfg.hidden_size, cfg.moe_intermediate_size) / 32U);
+        d_moe_gather_x_ = static_cast<std::uint8_t*>(
+            alloc_device_bytes(max_in_elems * sizeof(std::uint16_t)));
+        d_moe_xq_ = static_cast<cuda_kernels::CudaQ8Block*>(
+            alloc_device_bytes(xq_chunks * sizeof(cuda_kernels::CudaQ8Block)));
+        d_moe_gate_ = alloc_device_bytes(max_inter_elems * sizeof(std::uint16_t));
+        d_moe_up_ = alloc_device_bytes(max_inter_elems * sizeof(std::uint16_t));
+        d_moe_out_ = alloc_device_bytes(max_in_elems * sizeof(std::uint16_t));
+        d_moe_pair_toks_ = static_cast<std::int32_t*>(
+            alloc_device_bytes(static_cast<std::size_t>(moe_max_pairs_) * sizeof(std::int32_t)));
+        d_moe_pair_w_ = static_cast<float*>(
+            alloc_device_bytes(static_cast<std::size_t>(moe_max_pairs_) * sizeof(float)));
+        if (!d_moe_gather_x_ || !d_moe_xq_ || !d_moe_gate_ || !d_moe_up_ || !d_moe_out_ ||
+            !d_moe_pair_toks_ || !d_moe_pair_w_) {
+            return core::Status::NotSupported("GGUF MoE scratch buffers exceed VRAM budget");
+        }
+        if (!gguf_moe_hybrid_) return core::Status::Ok();
+
+        gguf_moe_hot_slots_ =
+            std::min<std::uint32_t>(opts_.hot_expert_slots, gguf_moe_total_experts_);
+        if (gguf_moe_hot_slots_ > 0U) {
+            const std::size_t bytes =
+                static_cast<std::size_t>(gguf_moe_hot_slots_) * gguf_moe_slot_stride_;
+            d_moe_hot_ = static_cast<std::uint8_t*>(alloc_device_bytes(bytes));
+            if (!d_moe_hot_) {
+                return core::Status::NotSupported(
+                    "GGUF MoE hot-expert arena exceeds --vram-budget / safe_working_set_bytes");
+            }
+            moe_slots_.assign(gguf_moe_hot_slots_, GgufMoeHotSlot{});
+            for (auto& s : moe_slots_) {
+                if (cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming) != cudaSuccess) {
+                    return core::Status::InternalError("CUDA MoE hot-slot event create failed");
+                }
+            }
+        }
+        moe_expert_slot_.assign(gguf_moe_total_experts_, -1);
+        moe_promoting_.assign(gguf_moe_total_experts_, 0U);
+        moe_heat_.assign(gguf_moe_total_experts_, 0.0f);
+        moe_last_hit_step_.assign(gguf_moe_total_experts_, 0ULL);
+        if (cudaStreamCreateWithFlags(&moe_migrate_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            return core::Status::InternalError("CUDA MoE migration stream create failed");
+        }
+        d_moe_cold_f16_ =
+            alloc_device_bytes(max_in_elems * sizeof(std::uint16_t));
+        if (!d_moe_cold_f16_) {
+            return core::Status::NotSupported("GGUF MoE cold staging exceeds VRAM budget");
+        }
+        const std::size_t hidden_bytes =
+            align_up(max_in_elems * sizeof(std::uint16_t), 256ULL);
+        const std::size_t cold_f16_bytes = hidden_bytes;
+        const std::size_t cold_acc_bytes =
+            align_up(max_in_elems * sizeof(float), 256ULL);
+        const std::size_t pinned_total = hidden_bytes + cold_f16_bytes + cold_acc_bytes;
+        if (cudaHostAlloc(&h_moe_pinned_base_, pinned_total, cudaHostAllocDefault) !=
+            cudaSuccess) {
+            return core::Status::InternalError("CUDA MoE pinned host staging failed");
+        }
+        auto* base = static_cast<std::uint8_t*>(h_moe_pinned_base_);
+        h_moe_hidden_pinned_ = base;
+        h_moe_cold_f16_pinned_ = reinterpret_cast<std::uint16_t*>(base + hidden_bytes);
+        h_moe_cold_accum_ = reinterpret_cast<float*>(base + hidden_bytes + cold_f16_bytes);
+        moe_cpu_x_.assign(static_cast<std::size_t>(8U) * cfg.hidden_size, 0.0f);
+        moe_cpu_gate_.assign(static_cast<std::size_t>(8U) * cfg.moe_intermediate_size, 0.0f);
+        moe_cpu_up_.assign(static_cast<std::size_t>(8U) * cfg.moe_intermediate_size, 0.0f);
+        moe_cpu_out_.assign(static_cast<std::size_t>(8U) * cfg.hidden_size, 0.0f);
+        moe_cpu_threads_ = opts_.cpu_threads_override;
+        auto sys = pal::create_sys_probe();
+        if (moe_cpu_threads_ == 0U && sys) {
+            if (auto topo = sys->probe_cpu_topology(); topo.ok()) {
+                const auto& t = topo.value();
+                if (t.performance_cores > 0U && t.performance_cores <= t.physical_cores) {
+                    moe_cpu_threads_ = t.performance_cores;
+                } else if (t.physical_cores > 0U) {
+                    moe_cpu_threads_ = t.physical_cores;
+                } else {
+                    moe_cpu_threads_ = std::max<std::uint32_t>(1U, t.logical_cores);
+                }
+            }
+        }
+        if (moe_cpu_threads_ == 0U) moe_cpu_threads_ = 1U;
+        moe_cpu_team_ =
+            std::make_unique<detail::PersistentTeam>(moe_cpu_threads_, sys.get(), false);
+        return core::Status::Ok();
+    }
+
+    void poll_gguf_moe_migrations() noexcept {
+        if (!gguf_moe_hybrid_) return;
+        for (std::uint32_t i = 0; i < moe_slots_.size(); ++i) {
+            auto& s = moe_slots_[i];
+            if (!s.pending || !s.ev) continue;
+            if (cudaEventQuery(s.ev) == cudaSuccess) {
+                s.pending = false;
+                s.ready = true;
+                if (s.exp_key >= 0) {
+                    moe_expert_slot_[static_cast<std::size_t>(s.exp_key)] =
+                        static_cast<std::int32_t>(i);
+                    moe_promoting_[static_cast<std::size_t>(s.exp_key)] = 0U;
+                    ++moe_migrations_;
+                }
+            }
+        }
+    }
+
+    void maybe_promote_gguf_moe(const GgufMoeLayerMeta& meta, std::uint32_t expert,
+                                std::uint32_t& migrations_this_call) {
+        if (!gguf_moe_hybrid_ || moe_slots_.empty() || migrations_this_call >= 2U) return;
+        const std::size_t key =
+            static_cast<std::size_t>(meta.layer) * cfg_.num_experts + expert;
+        if (key >= moe_expert_slot_.size()) return;
+        if (moe_expert_slot_[key] >= 0 || moe_promoting_[key] != 0U) return;
+        if (moe_heat_[key] < 1.5f) return;
+        std::int32_t best = -1;
+        float best_heat = 1.0e30f;
+        for (std::uint32_t i = 0; i < moe_slots_.size(); ++i) {
+            auto& s = moe_slots_[i];
+            if (s.pending) continue;
+            if (s.exp_key < 0) {
+                best = static_cast<std::int32_t>(i);
+                best_heat = -1.0f;
+                break;
+            }
+            if (!s.ready) continue;
+            if (s.last_used_step >= hetero_step_id_ || s.pin_step >= hetero_step_id_) continue;
+            const float vh = moe_heat_[static_cast<std::size_t>(s.exp_key)];
+            if (vh < best_heat && vh < moe_heat_[key] * 0.85f) {
+                best_heat = vh;
+                best = static_cast<std::int32_t>(i);
+            }
+        }
+        if (best < 0) return;
+        auto& slot = moe_slots_[static_cast<std::size_t>(best)];
+        if (slot.exp_key >= 0) {
+            const std::size_t old_key = static_cast<std::size_t>(slot.exp_key);
+            if (old_key < moe_expert_slot_.size()) {
+                moe_expert_slot_[old_key] = -1;
+                moe_heat_[old_key] *= 0.5f;
+            }
+        }
+        slot.exp_key = static_cast<std::int32_t>(key);
+        slot.pending = true;
+        slot.ready = false;
+        slot.last_used_step = hetero_step_id_;
+        slot.pin_step = hetero_step_id_;
+        moe_promoting_[key] = 1U;
+        std::uint8_t* dst = d_moe_hot_ +
+                            static_cast<std::size_t>(best) * gguf_moe_slot_stride_;
+        const std::uint8_t* gsrc = meta.gate.host_base +
+                                   static_cast<std::size_t>(expert) * meta.gate.slice_bytes;
+        const std::uint8_t* usrc = meta.up.host_base +
+                                   static_cast<std::size_t>(expert) * meta.up.slice_bytes;
+        const std::uint8_t* dsrc = meta.down.host_base +
+                                   static_cast<std::size_t>(expert) * meta.down.slice_bytes;
+        cudaMemcpyAsync(dst + gguf_moe_gate_off_, gsrc, meta.gate.slice_bytes,
+                        cudaMemcpyHostToDevice, moe_migrate_stream_);
+        cudaMemcpyAsync(dst + gguf_moe_up_off_, usrc, meta.up.slice_bytes,
+                        cudaMemcpyHostToDevice, moe_migrate_stream_);
+        cudaMemcpyAsync(dst + gguf_moe_down_off_, dsrc, meta.down.slice_bytes,
+                        cudaMemcpyHostToDevice, moe_migrate_stream_);
+        cudaEventRecord(slot.ev, moe_migrate_stream_);
+        ++migrations_this_call;
+    }
+
+    void cpu_moe_run_rows(const CpuGgufLinearWeight& w, const CpuQ8ActivationBuffer& qact,
+                          float* out) {
+        if (moe_cpu_team_ && moe_cpu_threads_ > 1U && w.out_features > 64U) {
+            moe_cpu_team_->parallel_for(w.out_features, [&](std::size_t r0, std::size_t r1) {
+                (void)cpu_gguf_linear_gemv_q8(w, qact, out, static_cast<std::uint32_t>(r0),
+                                              static_cast<std::uint32_t>(r1));
+            });
+        } else {
+            (void)cpu_gguf_linear_gemv_q8(w, qact, out, 0U, w.out_features);
+        }
+    }
+
+    void cpu_moe_expert_eval_batch(const GgufMoeLayerMeta& meta, const float* hidden_f32,
+                                   const std::vector<GgufMoePair>& pairs, std::uint32_t start,
+                                   std::uint32_t count, float* accum,
+                                   std::uint32_t hidden_size, std::uint32_t moe_inter_size) {
+        if (count == 0U) return;
+        const std::uint32_t expert = pairs[start].expert;
+        auto make_weight = [&](const GgufMoeProjMeta& p) {
+            CpuGgufLinearWeight w;
+            w.layout = core::QuantLinearLayout::GgufBlocks;
+            w.type = p.type;
+            w.in_features = p.in_features;
+            w.out_features = p.out_features;
+            w.row_stride_bytes = p.row_stride_bytes;
+            w.data = p.host_base + static_cast<std::size_t>(expert) * p.slice_bytes;
+            return w;
+        };
+        const CpuGgufLinearWeight gw = make_weight(meta.gate);
+        const CpuGgufLinearWeight uw = make_weight(meta.up);
+        const CpuGgufLinearWeight dw = make_weight(meta.down);
+        for (std::uint32_t off = 0; off < count; off += 8U) {
+            const std::uint32_t n = std::min<std::uint32_t>(8U, count - off);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto& pr = pairs[start + off + i];
+                std::memcpy(moe_cpu_x_.data() + static_cast<std::size_t>(i) * hidden_size,
+                            hidden_f32 + static_cast<std::size_t>(pr.token) * hidden_size,
+                            static_cast<std::size_t>(hidden_size) * sizeof(float));
+            }
+            prepare_cpu_q8_activation(moe_cpu_x_.data(), n, hidden_size, moe_cpu_qact_);
+            cpu_moe_run_rows(gw, moe_cpu_qact_, moe_cpu_gate_.data());
+            cpu_moe_run_rows(uw, moe_cpu_qact_, moe_cpu_up_.data());
+            const std::uint32_t inter_elems = n * moe_inter_size;
+            for (std::uint32_t i = 0; i < inter_elems; ++i) {
+                const float g = moe_cpu_gate_[i];
+                moe_cpu_gate_[i] = (g / (1.0f + std::exp(-g))) * moe_cpu_up_[i];
+            }
+            prepare_cpu_q8_activation(moe_cpu_gate_.data(), n, moe_inter_size, moe_cpu_qact_);
+            cpu_moe_run_rows(dw, moe_cpu_qact_, moe_cpu_out_.data());
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto& pr = pairs[start + off + i];
+                float* dst = accum + static_cast<std::size_t>(pr.token) * hidden_size;
+                const float* outrow = moe_cpu_out_.data() +
+                                      static_cast<std::size_t>(i) * hidden_size;
+                for (std::uint32_t j = 0; j < hidden_size; ++j) {
+                    dst[j] += pr.weight * outrow[j];
+                }
+            }
+        }
+    }
+
+    core::Status moe_grouped_forward_gguf(
+        const std::vector<core::ExpertWeightsHandles>& experts,
+        std::uint32_t num_tokens, std::uint32_t hidden_size, std::uint32_t moe_inter_size,
+        std::uint32_t top_k, std::size_t h_off, std::size_t ids_off, std::size_t tw_off,
+        std::size_t acc_off) {
+        const std::uint32_t total_slots = num_tokens * top_k;
+        if (total_slots > moe_max_pairs_ || num_tokens > moe_max_tokens_) {
+            return abort_with(core::Status::InvalidArgument("GGUF MoE batch exceeds scratch capacity"));
+        }
+        const std::size_t x_bytes =
+            static_cast<std::size_t>(num_tokens) * hidden_size * sizeof(std::uint16_t);
+        const GgufMoeLayerMeta* hmeta = nullptr;
+        if (gguf_moe_hybrid_) {
+            hmeta = static_cast<const GgufMoeLayerMeta*>(experts[0].gate_proj.impl);
+            if (!hmeta) {
+                return abort_with(core::Status::InvalidArgument("Null GGUF MoE layer metadata"));
+            }
+        }
+        poll_gguf_moe_migrations();
+        cudaMemsetAsync(d_scratch_ + acc_off, 0, x_bytes, stream_);
+        moe_h_ids_.resize(total_slots);
+        moe_h_w_.resize(total_slots);
+        if (cudaMemcpyAsync(moe_h_ids_.data(), d_scratch_ + ids_off,
+                            static_cast<std::size_t>(total_slots) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(moe_h_w_.data(), d_scratch_ + tw_off,
+                            static_cast<std::size_t>(total_slots) * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+            return abort_with(core::Status::InternalError("GGUF MoE topk copy failed"));
+        }
+        if (gguf_moe_hybrid_) {
+            if (cudaMemcpyAsync(h_moe_hidden_pinned_, d_scratch_ + h_off, x_bytes,
+                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+                return abort_with(core::Status::InternalError("GGUF MoE hidden copy failed"));
+            }
+        }
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            return abort_with(core::Status::InternalError("GGUF MoE router sync failed"));
+        }
+        const std::uint32_t num_experts = cfg_.num_experts;
+        moe_pairs_.clear();
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                const std::uint32_t idx = t * top_k + k;
+                const std::int32_t e = moe_h_ids_[idx];
+                if (e < 0 || static_cast<std::uint32_t>(e) >= num_experts) {
+                    return abort_with(core::Status::InvalidArgument("Invalid MoE expert id"));
+                }
+                moe_pairs_.push_back(GgufMoePair{static_cast<std::uint32_t>(e), t, idx,
+                                                 moe_h_w_[idx]});
+            }
+        }
+        std::sort(moe_pairs_.begin(), moe_pairs_.end(),
+                  [](const GgufMoePair& a, const GgufMoePair& b) {
+                      if (a.expert != b.expert) return a.expert < b.expert;
+                      return a.ordinal < b.ordinal;
+                  });
+        moe_sorted_toks_.resize(total_slots);
+        moe_sorted_w_.resize(total_slots);
+        for (std::uint32_t i = 0; i < total_slots; ++i) {
+            moe_sorted_toks_[i] = static_cast<std::int32_t>(moe_pairs_[i].token);
+            moe_sorted_w_[i] = moe_pairs_[i].weight;
+        }
+        if (cudaMemcpyAsync(d_moe_pair_toks_, moe_sorted_toks_.data(),
+                            static_cast<std::size_t>(total_slots) * sizeof(std::int32_t),
+                            cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(d_moe_pair_w_, moe_sorted_w_.data(),
+                            static_cast<std::size_t>(total_slots) * sizeof(float),
+                            cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            return abort_with(core::Status::InternalError("GGUF MoE pair upload failed"));
+        }
+        if (gguf_moe_hybrid_) {
+            const std::size_t elems = static_cast<std::size_t>(num_tokens) * hidden_size;
+            h_moe_hidden_f32_.resize(elems);
+            const auto* src = static_cast<const std::uint16_t*>(h_moe_hidden_pinned_);
+            for (std::size_t i = 0; i < elems; ++i) {
+                h_moe_hidden_f32_[i] = core::gguf_fp16_to_f32(src[i]);
+            }
+            std::fill(h_moe_cold_accum_, h_moe_cold_accum_ + elems, 0.0f);
+        }
+        auto make_params = [](std::uint32_t in_f, std::uint32_t out_f, std::uint32_t rows,
+                              core::GgmlType type, std::uint32_t block_elems,
+                              std::uint32_t block_bytes, std::size_t row_stride) {
+            cuda_kernels::CudaGgufLinearParams p{};
+            p.in_features = in_f;
+            p.out_features = out_f;
+            p.batch_rows = rows;
+            p.type = static_cast<std::uint32_t>(type);
+            p.has_bias = 0U;
+            p.row_stride_bytes = static_cast<std::uint32_t>(row_stride);
+            p.block_elems = block_elems;
+            p.block_bytes = block_bytes;
+            return p;
+        };
+        auto run_gpu_group = [&](std::uint32_t start, std::uint32_t cnt,
+                                 std::uint32_t expert, std::uint32_t slot) {
+            const void* gate_w = nullptr;
+            const void* up_w = nullptr;
+            const void* down_w = nullptr;
+            cuda_kernels::CudaGgufLinearParams p_gate{};
+            cuda_kernels::CudaGgufLinearParams p_up{};
+            cuda_kernels::CudaGgufLinearParams p_dn{};
+            if (gguf_moe_hybrid_) {
+                const std::uint8_t* sb = d_moe_hot_ +
+                                         static_cast<std::size_t>(slot) * gguf_moe_slot_stride_;
+                gate_w = sb + gguf_moe_gate_off_;
+                up_w = sb + gguf_moe_up_off_;
+                down_w = sb + gguf_moe_down_off_;
+                p_gate = make_params(hmeta->gate.in_features, hmeta->gate.out_features, cnt,
+                                     hmeta->gate.type, hmeta->gate.block_elems,
+                                     hmeta->gate.block_bytes, hmeta->gate.row_stride_bytes);
+                p_up = make_params(hmeta->up.in_features, hmeta->up.out_features, cnt,
+                                   hmeta->up.type, hmeta->up.block_elems,
+                                   hmeta->up.block_bytes, hmeta->up.row_stride_bytes);
+                p_dn = make_params(hmeta->down.in_features, hmeta->down.out_features, cnt,
+                                   hmeta->down.type, hmeta->down.block_elems,
+                                   hmeta->down.block_bytes, hmeta->down.row_stride_bytes);
+            } else {
+                if (expert >= experts.size()) {
+                    return core::Status::InvalidArgument("GGUF MoE expert out of range");
+                }
+                const auto* gw = static_cast<const CudaGgufLinearWeight*>(
+                    experts[expert].gate_proj.impl);
+                const auto* uw = static_cast<const CudaGgufLinearWeight*>(
+                    experts[expert].up_proj.impl);
+                const auto* dw = static_cast<const CudaGgufLinearWeight*>(
+                    experts[expert].down_proj.impl);
+                if (!gw || !uw || !dw) {
+                    return core::Status::InvalidArgument("Null GGUF MoE expert handle");
+                }
+                gate_w = gw->d_w;
+                up_w = uw->d_w;
+                down_w = dw->d_w;
+                p_gate = make_params(gw->in_features, gw->out_features, cnt, gw->type,
+                                     gw->block_elems, gw->block_bytes, gw->row_stride_bytes);
+                p_up = make_params(uw->in_features, uw->out_features, cnt, uw->type,
+                                   uw->block_elems, uw->block_bytes, uw->row_stride_bytes);
+                p_dn = make_params(dw->in_features, dw->out_features, cnt, dw->type,
+                                   dw->block_elems, dw->block_bytes, dw->row_stride_bytes);
+            }
+            cuda_kernels::launch_gather_rows_f16(
+                d_scratch_ + h_off, d_moe_pair_toks_ + start, d_moe_gather_x_, cnt,
+                hidden_size, stream_);
+            cuda_kernels::launch_quantize_x_q8(d_moe_gather_x_, d_moe_xq_, cnt, hidden_size,
+                                               stream_);
+            cuda_kernels::launch_linear_gguf_q8(gate_w, nullptr, d_moe_xq_, d_moe_gate_, p_gate,
+                                                stream_);
+            cuda_kernels::launch_linear_gguf_q8(up_w, nullptr, d_moe_xq_, d_moe_up_, p_up,
+                                                stream_);
+            cuda_kernels::launch_swiglu_f16(d_moe_gate_, d_moe_up_, d_moe_gate_,
+                                            cnt * moe_inter_size, stream_);
+            cuda_kernels::launch_quantize_x_q8(d_moe_gate_, d_moe_xq_, cnt, moe_inter_size,
+                                               stream_);
+            cuda_kernels::launch_linear_gguf_q8(down_w, nullptr, d_moe_xq_, d_moe_out_, p_dn,
+                                                stream_);
+            cuda_kernels::launch_moe_scatter_weighted_add_f16(
+                d_moe_out_, d_moe_pair_w_ + start, d_moe_pair_toks_ + start,
+                d_scratch_ + acc_off, cnt, hidden_size, stream_);
+            return core::Status::Ok();
+        };
+        moe_cold_groups_.clear();
+        std::uint32_t gstart = 0;
+        std::uint32_t migrations_this_call = 0;
+        while (gstart < total_slots) {
+            const std::uint32_t expert = moe_pairs_[gstart].expert;
+            std::uint32_t gend = gstart + 1U;
+            while (gend < total_slots && moe_pairs_[gend].expert == expert) ++gend;
+            const std::uint32_t cnt = gend - gstart;
+            bool hot = true;
+            std::uint32_t slot = 0U;
+            if (gguf_moe_hybrid_) {
+                const std::size_t key =
+                    static_cast<std::size_t>(hmeta->layer) * num_experts + expert;
+                uint64_t last = moe_last_hit_step_[key];
+                float& heat = moe_heat_[key];
+                if (last != 0ULL && hetero_step_id_ > last) {
+                    const uint64_t delta =
+                        std::min<std::uint64_t>(hetero_step_id_ - last, 64ULL);
+                    heat *= std::pow(0.98f, static_cast<float>(delta));
+                }
+                heat += static_cast<float>(cnt);
+                moe_last_hit_step_[key] = hetero_step_id_;
+                const std::int32_t mapped = moe_expert_slot_[key];
+                hot = mapped >= 0 && static_cast<std::uint32_t>(mapped) < moe_slots_.size() &&
+                      moe_slots_[static_cast<std::size_t>(mapped)].ready &&
+                      !moe_slots_[static_cast<std::size_t>(mapped)].pending;
+                if (hot) {
+                    slot = static_cast<std::uint32_t>(mapped);
+                    moe_slots_[slot].last_used_step = hetero_step_id_;
+                    moe_slots_[slot].pin_step = hetero_step_id_;
+                    moe_hot_evals_ += cnt;
+                } else {
+                    maybe_promote_gguf_moe(*hmeta, expert, migrations_this_call);
+                    moe_cold_groups_.push_back(GgufMoeColdGroup{gstart, cnt, expert});
+                    moe_cold_evals_ += cnt;
+                }
+            } else {
+                moe_hot_evals_ += cnt;
+            }
+            if (hot) {
+                if (auto st = run_gpu_group(gstart, cnt, expert, slot); !st.ok()) {
+                    return abort_with(st);
+                }
+            }
+            gstart = gend;
+        }
+        moe_total_evals_ += total_slots;
+        if (gguf_moe_hybrid_ && !moe_cold_groups_.empty()) {
+            for (const auto& cg : moe_cold_groups_) {
+                cpu_moe_expert_eval_batch(*hmeta, h_moe_hidden_f32_.data(), moe_pairs_,
+                                          cg.start, cg.count, h_moe_cold_accum_,
+                                          hidden_size, moe_inter_size);
+            }
+            const std::size_t elems = static_cast<std::size_t>(num_tokens) * hidden_size;
+            auto* dst16 = static_cast<std::uint16_t*>(h_moe_cold_f16_pinned_);
+            for (std::size_t i = 0; i < elems; ++i) {
+                dst16[i] = core::gguf_f32_to_fp16(h_moe_cold_accum_[i]);
+            }
+            if (cudaMemcpyAsync(d_moe_cold_f16_, h_moe_cold_f16_pinned_, x_bytes,
+                                cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                return abort_with(core::Status::InternalError("GGUF MoE cold upload failed"));
+            }
+            cuda_kernels::launch_add_residual_f16(d_moe_cold_f16_, d_scratch_ + acc_off,
+                                                  num_tokens * hidden_size, stream_);
+        }
+        return core::Status::Ok();
+    }
+
+    void cleanup_gguf_moe_resources() noexcept {
+        if (moe_migrate_stream_) {
+            cudaStreamSynchronize(moe_migrate_stream_);
+            cudaStreamDestroy(moe_migrate_stream_);
+            moe_migrate_stream_ = nullptr;
+        }
+        for (auto& s : moe_slots_) {
+            if (s.ev) {
+                cudaEventDestroy(s.ev);
+                s.ev = nullptr;
+            }
+        }
+        moe_slots_.clear();
+        if (h_moe_pinned_base_) {
+            cudaFreeHost(h_moe_pinned_base_);
+            h_moe_pinned_base_ = nullptr;
+        }
+        h_moe_hidden_pinned_ = nullptr;
+        h_moe_cold_f16_pinned_ = nullptr;
+        h_moe_cold_accum_ = nullptr;
+        moe_cpu_team_.reset();
+        moe_cpu_threads_ = 1;
+        gguf_moe_ = false;
+        gguf_moe_hybrid_ = false;
+        gguf_moe_hot_slots_ = 0;
+        gguf_moe_total_experts_ = 0;
+        gguf_moe_layers_.clear();
+        gguf_moe_host_bytes_ = 0;
+        gguf_moe_gate_cap_ = gguf_moe_up_cap_ = gguf_moe_down_cap_ = 0;
+        gguf_moe_slot_stride_ = 0;
+        gguf_moe_gate_off_ = gguf_moe_up_off_ = gguf_moe_down_off_ = 0;
+        d_moe_hot_ = nullptr;
+        moe_expert_slot_.clear();
+        moe_promoting_.clear();
+        moe_heat_.clear();
+        moe_last_hit_step_.clear();
+        moe_migrations_ = 0;
+        moe_total_evals_ = 0;
+        moe_hot_evals_ = 0;
+        moe_cold_evals_ = 0;
+        d_moe_gather_x_ = nullptr;
+        d_moe_xq_ = nullptr;
+        d_moe_gate_ = nullptr;
+        d_moe_up_ = nullptr;
+        d_moe_out_ = nullptr;
+        d_moe_pair_toks_ = nullptr;
+        d_moe_pair_w_ = nullptr;
+        d_moe_cold_f16_ = nullptr;
+        moe_max_tokens_ = 0;
+        moe_max_pairs_ = 0;
+        moe_pairs_.clear();
+        moe_sorted_toks_.clear();
+        moe_sorted_w_.clear();
+        moe_h_ids_.clear();
+        moe_h_w_.clear();
+        h_moe_hidden_f32_.clear();
+        moe_cold_groups_.clear();
+        moe_cpu_x_.clear();
+        moe_cpu_gate_.clear();
+        moe_cpu_up_.clear();
+        moe_cpu_out_.clear();
+    }
+
     void reset_device_resources_only() noexcept {
         abort_active_step();
+        cleanup_gguf_moe_resources();
         if (stream_) {
             cudaStreamSynchronize(stream_);
         }
@@ -5685,6 +6410,8 @@ private:
         h_hybrid_bridge_bytes_ = 0;
         hybrid_.reset();
         hybrid_active_ = false;
+        hybrid_gpu_head_ = false;
+        hybrid_gpu_head_phase_ = false;
         hybrid_cpu_phase_ = false;
         hybrid_final_stage_ = false;
         hybrid_gpu_layers_ = 0;
@@ -5828,6 +6555,7 @@ private:
         pending_embed_residual_mirror_ = false;
         hybrid_cpu_phase_ = false;
         hybrid_final_stage_ = false;
+        hybrid_gpu_head_phase_ = false;
         hybrid_cur_layer_ = 0;
         pending_fuse_.reset();
     }
@@ -5889,6 +6617,60 @@ private:
     std::size_t d_scratch_bytes_ = 0;
     std::unique_ptr<CudaGgufHybridWorker> hybrid_;
     bool hybrid_active_ = false;
+    bool gguf_moe_ = false;
+    bool gguf_moe_hybrid_ = false;
+    std::uint32_t gguf_moe_hot_slots_ = 0;
+    std::uint32_t gguf_moe_total_experts_ = 0;
+    std::vector<std::unique_ptr<GgufMoeLayerMeta>> gguf_moe_layers_;
+    std::uint64_t gguf_moe_host_bytes_ = 0;
+    std::size_t gguf_moe_gate_cap_ = 0;
+    std::size_t gguf_moe_up_cap_ = 0;
+    std::size_t gguf_moe_down_cap_ = 0;
+    std::size_t gguf_moe_slot_stride_ = 0;
+    std::size_t gguf_moe_gate_off_ = 0;
+    std::size_t gguf_moe_up_off_ = 0;
+    std::size_t gguf_moe_down_off_ = 0;
+    std::uint8_t* d_moe_hot_ = nullptr;
+    std::vector<GgufMoeHotSlot> moe_slots_;
+    std::vector<std::int32_t> moe_expert_slot_;
+    std::vector<std::uint8_t> moe_promoting_;
+    std::vector<float> moe_heat_;
+    std::vector<std::uint64_t> moe_last_hit_step_;
+    cudaStream_t moe_migrate_stream_ = nullptr;
+    std::uint64_t moe_migrations_ = 0;
+    std::uint64_t moe_total_evals_ = 0;
+    std::uint64_t moe_hot_evals_ = 0;
+    std::uint64_t moe_cold_evals_ = 0;
+    std::unique_ptr<detail::PersistentTeam> moe_cpu_team_;
+    std::uint32_t moe_cpu_threads_ = 1;
+    std::uint32_t moe_max_tokens_ = 0;
+    std::uint32_t moe_max_pairs_ = 0;
+    std::uint8_t* d_moe_gather_x_ = nullptr;
+    cuda_kernels::CudaQ8Block* d_moe_xq_ = nullptr;
+    void* d_moe_gate_ = nullptr;
+    void* d_moe_up_ = nullptr;
+    void* d_moe_out_ = nullptr;
+    std::int32_t* d_moe_pair_toks_ = nullptr;
+    float* d_moe_pair_w_ = nullptr;
+    void* d_moe_cold_f16_ = nullptr;
+    void* h_moe_pinned_base_ = nullptr;
+    void* h_moe_hidden_pinned_ = nullptr;
+    std::uint16_t* h_moe_cold_f16_pinned_ = nullptr;
+    float* h_moe_cold_accum_ = nullptr;
+    std::vector<GgufMoePair> moe_pairs_;
+    std::vector<std::int32_t> moe_sorted_toks_;
+    std::vector<float> moe_sorted_w_;
+    std::vector<std::int32_t> moe_h_ids_;
+    std::vector<float> moe_h_w_;
+    std::vector<float> h_moe_hidden_f32_;
+    std::vector<GgufMoeColdGroup> moe_cold_groups_;
+    std::vector<float> moe_cpu_x_;
+    std::vector<float> moe_cpu_gate_;
+    std::vector<float> moe_cpu_up_;
+    std::vector<float> moe_cpu_out_;
+    CpuQ8ActivationBuffer moe_cpu_qact_;
+    bool hybrid_gpu_head_ = false;
+    bool hybrid_gpu_head_phase_ = false;
     bool hybrid_cpu_phase_ = false;
     bool hybrid_final_stage_ = false;
     std::uint32_t hybrid_gpu_layers_ = 0;
