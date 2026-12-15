@@ -416,8 +416,9 @@ int main() {
         expect(max_err < 1e-3f, "gpu lm_head within 1e-3");
     }
     if (backend == "cuda") {
-        // SparseMoE GGUF is rejected cleanly instead of misreading GGUF handles as AWQ
-        // weights or dereferencing a null safetensors loader in the hetero path.
+        // SparseMoE GGUF metadata without the packed expert tensors fails explicitly
+        // instead of misreading GGUF handles as AWQ weights; full loaded/migrated MoE
+        // parity lives in test_cuda_hybrid.
         gguf_test::Builder mb(3);
         mb.kv_string("general.architecture", "qwen3moe");
         mb.kv_u32("qwen3moe.block_count", 1);
@@ -437,9 +438,10 @@ int main() {
         auto moe_gpu = make_session("cuda");
         expect(moe_gpu != nullptr, "cuda moe session created");
         auto moe_st = moe_gpu->load_from_gguf(moe_loader.config(), moe_loader, 8);
-        expect(!moe_st.ok(), "cuda rejects GGUF SparseMoE");
-        expect(moe_st.message().find("GGUF SparseMoE") != std::string::npos,
-               "cuda GGUF SparseMoE rejection is explicit");
+        expect(!moe_st.ok(), "cuda GGUF SparseMoE without expert tensors fails cleanly");
+        expect(moe_st.message().find("experts") != std::string::npos ||
+                   moe_st.message().find("MoE") != std::string::npos,
+               "cuda GGUF SparseMoE failure names the missing expert tensors");
     }
 
     std::filesystem::remove_all(root);
