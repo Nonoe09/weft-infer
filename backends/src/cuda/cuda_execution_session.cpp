@@ -1773,22 +1773,57 @@ public:
                             meta.gate.slice_bytes + meta.up.slice_bytes + meta.down.slice_bytes) *
                         cfg.num_experts_per_tok;
                 } else {
+                    // Full-GPU MoE: upload each packed 3-D expert tensor once and hand
+                    // out per-expert device views.  Per-expert cudaMalloc used to issue
+                    // thousands of tiny allocations whose driver rounding could exhaust
+                    // a 24 GB card even when the checkpoint itself fit.
+                    auto& meta = *gguf_moe_layers_[l];
                     lw.experts.resize(cfg.num_experts);
-                    std::uint64_t per_expert = 0;
-                    for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
-                        const std::string ep = lp + ".mlp.experts." + std::to_string(e);
-                        std::uint64_t bg = 0, bu = 0, bd = 0;
-                        if (auto st = load_linear(ep + ".gate_proj", cfg.hidden_size,
-                                                  cfg.moe_intermediate_size, false,
-                                                  lw.experts[e].gate_proj, bg); !st.ok()) return st;
-                        if (auto st = load_linear(ep + ".up_proj", cfg.hidden_size,
-                                                  cfg.moe_intermediate_size, false,
-                                                  lw.experts[e].up_proj, bu); !st.ok()) return st;
-                        if (auto st = load_linear(ep + ".down_proj", cfg.moe_intermediate_size,
-                                                  cfg.hidden_size, false,
-                                                  lw.experts[e].down_proj, bd); !st.ok()) return st;
-                        if (e == 0) per_expert = bg + bu + bd;
-                    }
+                    auto upload_proj = [&](const GgufMoeProjMeta& p, int which) -> core::Status {
+                        const std::size_t total =
+                            p.slice_bytes * static_cast<std::size_t>(cfg.num_experts);
+                        void* d = alloc_device_bytes(total);
+                        if (!d) {
+                            return core::Status::NotSupported(
+                                "GGUF MoE packed expert tensor exceeds VRAM budget");
+                        }
+                        if (auto st = staging_ring_.upload_host_span_chunked(
+                                d, p.host_base, total);
+                            !st.ok()) {
+                            return st;
+                        }
+                        stats_.total_resident_weight_bytes += total;
+                        report_weight_progress(total);
+                        for (std::uint32_t e = 0; e < cfg.num_experts; ++e) {
+                            auto w = std::make_unique<CudaGgufLinearWeight>();
+                            w->type = p.type;
+                            w->in_features = p.in_features;
+                            w->out_features = p.out_features;
+                            w->block_elems = p.block_elems;
+                            w->block_bytes = p.block_bytes;
+                            w->row_stride_bytes = p.row_stride_bytes;
+                            w->d_w = static_cast<std::uint8_t*>(d) +
+                                     static_cast<std::size_t>(e) * p.slice_bytes;
+                            core::QuantLinearHandle& h =
+                                which == 0   ? lw.experts[e].gate_proj
+                                : which == 1 ? lw.experts[e].up_proj
+                                             : lw.experts[e].down_proj;
+                            h.impl = w.get();
+                            h.in_features = p.in_features;
+                            h.out_features = p.out_features;
+                            h.has_bias = false;
+                            h.layout = core::QuantLinearLayout::GgufBlocks;
+                            gguf_linear_weights_.push_back(std::move(w));
+                        }
+                        return core::Status::Ok();
+                    };
+                    if (auto st = upload_proj(meta.gate, 0); !st.ok()) return st;
+                    if (auto st = upload_proj(meta.up, 1); !st.ok()) return st;
+                    if (auto st = upload_proj(meta.down, 2); !st.ok()) return st;
+                    const std::uint64_t per_expert =
+                        static_cast<std::uint64_t>(meta.gate.slice_bytes) +
+                        static_cast<std::uint64_t>(meta.up.slice_bytes) +
+                        static_cast<std::uint64_t>(meta.down.slice_bytes);
                     stats_.active_decode_weight_bytes += per_expert * cfg.num_experts_per_tok;
                 }
                 if (cfg.shared_expert_intermediate_size > 0) {

@@ -844,6 +844,20 @@ void LoadedModelRuntime::start_engine(udf::pal::IHttpServer* server) {
                 health_.kv_disk_read_bytes = arena.kv_disk_read_bytes;
                 health_.kv_swaps_out = arena.kv_tier_swaps_out;
                 health_.kv_swaps_in = arena.kv_tier_swaps_in;
+                const auto off = session_->offload_telemetry();
+                health_.offload_active = off.active;
+                health_.offload_gpu_layers =
+                    off.total_layers > 0 ? off.gpu_layers : 0U;
+                if (off.total_layers > 0) {
+                    health_.offload_total_layers = off.total_layers;
+                }
+                health_.offload_ram_weights_mb = off.ram_weights_mb;
+                health_.offload_moe_hybrid = off.moe_hybrid;
+                health_.offload_gpu_experts = off.gpu_experts;
+                health_.offload_total_experts = off.total_experts;
+                health_.offload_hot_hit_rate = off.hot_hit_rate;
+                health_.offload_hot_migrations = off.hot_migrations;
+                health_.offload_ram_expert_mb = off.ram_expert_mb;
                 health_.sched = scheduler_->stats();
             }
         }
