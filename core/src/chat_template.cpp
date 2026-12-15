@@ -48,7 +48,8 @@ ChatTemplateKind detect_chat_template(std::string_view model_type,
         return ChatTemplateKind::Mistral;
     }
     if (model_type == "qwen2" || model_type == "qwen3" || model_type == "qwen2_moe" ||
-        model_type == "qwen3_moe" || model_type == "qwen2.5") {
+        model_type == "qwen3_moe" || model_type == "qwen2moe" || model_type == "qwen3moe" ||
+        model_type == "qwen2.5") {
         return ChatTemplateKind::ChatML;
     }
     if (contains(tokenizer_config_json, "<|im_start|>")) return ChatTemplateKind::ChatML;

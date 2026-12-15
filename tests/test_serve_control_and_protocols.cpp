@@ -27,6 +27,7 @@
 
 #include "serve/api_anthropic.hpp"
 #include "serve/api_openai.hpp"
+#include "serve/api_responses.hpp"
 #include "serve/protocol_openai.hpp"
 #include "serve/text_tool_salvage.hpp"
 #include "serve/http_handler.hpp"
@@ -536,9 +537,67 @@ int main() {
         expect(has(body_of(responses), "\"object\":\"response\""), "responses object");
         expect(has(body_of(responses), "\"output_text\""), "responses output text");
 
+        const auto responses_array = http_post(
+            port, "/v1/responses",
+            R"({"model":"m","instructions":"You are concise.","input":[)"
+            R"({"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},)"
+            R"({"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"/etc/hosts\"}"},)"
+            R"({"type":"function_call_output","call_id":"call_1","output":"127.0.0.1 localhost"},)"
+            R"({"role":"assistant","content":[{"type":"output_text","text":"ok"}]},)"
+            R"({"role":"user","content":[{"type":"input_text","text":"hi again"}]}],)"
+            R"("max_output_tokens":8,"stream":false})");
+        expect(has(status_of(responses_array), "200"),
+               "responses array input with instructions answers 200");
+        expect(has(body_of(responses_array), "\"object\":\"response\""),
+               "responses array input object");
+        expect(has(body_of(responses_array), "\"output_text\""),
+               "responses array input output text");
+
+        {
+            weft::ParsedOpenAiRequest parsed;
+            const std::string body =
+                R"({"model":"m","instructions":"You are concise.","input":[)"
+                R"({"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},)"
+                R"({"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"/etc/hosts\"}"},)"
+                R"({"type":"function_call_output","call_id":"call_1","output":"127.0.0.1 localhost"},)"
+                R"({"role":"assistant","content":[{"type":"output_text","text":"ok"}]}],)"
+                R"("tools":[{"type":"function","name":"read_file","description":"Read a file",)"
+                R"("parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],)"
+                R"("max_output_tokens":8,"stream":false})";
+            expect(weft::parse_responses_request(body, udf::core::ChatTemplateKind::ChatML,
+                                                 parsed, false),
+                   "responses parser accepts flat tools and function history");
+            expect(parsed.tools_requested && parsed.tools.size() == 1 &&
+                       parsed.tools[0].name == "read_file" &&
+                       !parsed.tools[0].input_schema.empty(),
+                   "responses parser extracts flat tool definitions");
+            expect(has(parsed.prompt_text, "127.0.0.1 localhost") &&
+                       has(parsed.prompt_text, "read_file"),
+                   "responses function_call/output history reaches prompt");
+            expect(parsed.max_tokens == 8U && !parsed.stream,
+                   "responses parser honors max_output_tokens/stream");
+        }
+
+        const auto responses_missing = http_post(
+            port, "/v1/responses", R"({"model":"m","stream":false})");
+        expect(has(status_of(responses_missing), "400"),
+               "responses missing input answers 400");
+        expect(has(body_of(responses_missing), "Missing or empty 'input'"),
+               "responses missing input names input");
+
         const auto background =
             http_post(port, "/v1/chat/completions", chat_body("background"));
         expect(has(background, "X-Weft-Priority: background"), "priority echoed");
+
+        const auto responses_stream = http_post(
+            port, "/v1/responses",
+            R"({"model":"m","input":"hi","max_output_tokens":4,"stream":true})");
+        expect(has(status_of(responses_stream), "200"),
+               "responses SSE answers 200");
+        expect(has(body_of(responses_stream), "response.created"),
+               "responses SSE created event");
+        expect(has(body_of(responses_stream), "response.completed"),
+               "responses SSE completed event");
 
         const auto cluster = http_get(port, "/v1/system/cluster");
         const auto cluster_body = body_of(cluster);

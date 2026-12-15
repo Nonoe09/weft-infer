@@ -120,6 +120,26 @@ fn scenes_scale_across_vram_tiers_and_never_use_0_5b_on_24gb() {
 }
 
 #[test]
+fn tiered_kv_recommendation_exposes_blocks_for_32b_on_24gb() {
+    let h = hw(24.0, 1, false, 128.0);
+    let adv = advise(&h, &entry("qwen3-32b-q4_k_m"), false);
+    assert!(adv.tiered_kv, "fit={} note={}", adv.fit, adv.note);
+    assert_eq!(adv.fit, "tiered_kv");
+    assert_eq!(adv.kv_mode, "tiered");
+    assert!(adv.tier0_blocks >= 32, "tier0={}", adv.tier0_blocks);
+    assert!(adv.max_seq_len > 0 && adv.max_seq_len <= 32_768);
+}
+
+#[test]
+fn tiered_kv_is_never_claimed_for_weights_over_budget() {
+    let h = hw(8.0, 1, false, 128.0);
+    let adv = advise(&h, &entry("qwen3-32b-q4_k_m"), false);
+    assert_eq!(adv.fit, "insufficient", "note={}", adv.note);
+    assert!(!adv.tiered_kv);
+    assert_eq!(adv.kv_mode, "cluster");
+}
+
+#[test]
 fn calibration_scales_predictions_and_marks_them() {
     let mut h = hw(24.0, 1, false, 64.0);
     let e = entry("qwen3-8b-q4_k_m");

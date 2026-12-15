@@ -221,7 +221,7 @@ void WeftServeHandler::handle_inference(const udf::pal::HttpRequest& req,
         ok = parse_anthropic_request(req.body, chat_kind, parsed);
     } else if (path == "/v1/responses") {
         proto = ServeProtocol::Responses;
-        ok = parse_responses_request(req.body, chat_kind, parsed);
+        ok = parse_responses_request(req.body, chat_kind, parsed, thinking_model);
     } else {
         send_error(req.conn_id, 404, "Not Found", "Not found", "not_found", req.keep_alive);
         return;
@@ -426,7 +426,8 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
     ar.decoder = udf::core::BpeTokenizer::StreamingDecoder(&rt->tokenizer(), true);
     ar.think_open_id = rt->tokenizer().token_id("<think>");
     ar.think_close_id = rt->tokenizer().token_id("</think>");
-    if (proto == ServeProtocol::OpenAiChat || proto == ServeProtocol::AnthropicMessages) {
+    if (proto == ServeProtocol::OpenAiChat || proto == ServeProtocol::AnthropicMessages ||
+        proto == ServeProtocol::Responses) {
         ar.reasoner.reset(udf::core::ReasoningMarkers::ThinkTag);
         if (parsed.tools_requested) {
             ar.tools_enabled = true;

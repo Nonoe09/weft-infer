@@ -127,7 +127,7 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
                                  : anthropic_stream_stop(ids, reason, usage.completion_tokens);
                 break;
             case ServeProtocol::Responses:
-                tail = responses_stream_stop(ids, ar.full_text, usage);
+                tail = responses_stream_stop(ids, ar.full_text, usage, calls_ptr);
                 break;
         }
         // The chunked terminator must stay outside the chunk payload, otherwise the
@@ -149,7 +149,8 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
                            : anthropic_message_body(ids, ar.full_text, reason, usage);
                 break;
             case ServeProtocol::Responses:
-                body = responses_body(ids, ar.full_text, usage);
+                body = responses_body(ids, calls_ptr ? std::string_view{} : std::string_view(ar.full_text),
+                                      usage, calls_ptr);
                 break;
         }
         std::string extra = "X-Weft-Fidelity: ";

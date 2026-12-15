@@ -32,7 +32,7 @@ export function ConnectView() {
     setProbing(true)
     setResult(null)
     try {
-      const response = await api.probe(tool.endpoint, probeBody(model, priority))
+      const response = await api.probe(tool.endpoint, probeBody(tool, model, priority))
       setResult({
         ok: response.ok,
         status: response.status,

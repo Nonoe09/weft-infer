@@ -22,6 +22,7 @@ enum class AdvisorMode : std::uint8_t {
     HeteroMoE = 1,        // only the active experts stay resident, rest streams
     TieredLongContext = 2,// weights fit, KV spilling to host/NVMe is required
     NeedsCluster = 3,     // no single-node placement can hold it
+    Unsupported = 4,      // this engine cannot load or infer this checkpoint
 };
 
 [[nodiscard]] const char* advisor_mode_name(AdvisorMode mode) noexcept;
@@ -46,6 +47,10 @@ struct AdvisorModelSpec {
     bool vision = false;
     std::string mmproj_filename;
     std::uint64_t mmproj_bytes = 0;
+    /// False when this engine cannot actually load/infer the checkpoint format or
+    /// architecture (e.g. unquantized BF16 safetensors that its 4-bit loader rejects).
+    bool engine_supported = true;
+    std::string unsupported_reason;
 };
 
 /// Everything the advisor needs from the machine. Filled from a HardwareProfile.

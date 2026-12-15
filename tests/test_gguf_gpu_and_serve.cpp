@@ -415,6 +415,32 @@ int main() {
             max_err = std::max(max_err, std::fabs(got[v] - ref_logits[v]));
         expect(max_err < 1e-3f, "gpu lm_head within 1e-3");
     }
+    if (backend == "cuda") {
+        // SparseMoE GGUF is rejected cleanly instead of misreading GGUF handles as AWQ
+        // weights or dereferencing a null safetensors loader in the hetero path.
+        gguf_test::Builder mb(3);
+        mb.kv_string("general.architecture", "qwen3moe");
+        mb.kv_u32("qwen3moe.block_count", 1);
+        mb.kv_u32("qwen3moe.embedding_length", 256);
+        mb.kv_u32("qwen3moe.attention.head_count", 8);
+        mb.kv_u32("qwen3moe.attention.head_count_kv", 4);
+        mb.kv_u32("qwen3moe.feed_forward_length", 512);
+        mb.kv_u32("qwen3moe.expert_count", 4);
+        mb.kv_u32("qwen3moe.expert_used_count", 2);
+        mb.kv_u32("qwen3moe.expert_feed_forward_length", 128);
+        mb.kv_u32("qwen3moe.expert_shared_feed_forward_length", 64);
+        mb.kv_u32("qwen3moe.context_length", 1024);
+        const auto moe_bytes = mb.build();
+        udf::core::GgufModelLoader moe_loader;
+        expect(moe_loader.open(moe_bytes.data(), moe_bytes.size()).ok(),
+               "cuda gguf moe fixture opens");
+        auto moe_gpu = make_session("cuda");
+        expect(moe_gpu != nullptr, "cuda moe session created");
+        auto moe_st = moe_gpu->load_from_gguf(moe_loader.config(), moe_loader, 8);
+        expect(!moe_st.ok(), "cuda rejects GGUF SparseMoE");
+        expect(moe_st.message().find("GGUF SparseMoE") != std::string::npos,
+               "cuda GGUF SparseMoE rejection is explicit");
+    }
 
     std::filesystem::remove_all(root);
     std::cout << "test_gguf_gpu_and_serve: all checks passed\n";

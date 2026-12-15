@@ -20,6 +20,7 @@ const MODE_KEYS = {
   TieredLongContext: 'TieredLongContext',
   HeteroMoE: 'HeteroMoE',
   NeedsCluster: 'NeedsCluster',
+  Unsupported: 'Unsupported',
 } as const
 
 function PickCard({
@@ -167,7 +168,7 @@ export function AdvisorPanel() {
                       {model.id}
                     </td>
                     <td className="loom-col-nowrap">
-                      <Badge tone={model.mode === 'NeedsCluster' ? 'approx' : 'neutral'}>
+                      <Badge tone={model.mode === 'NeedsCluster' || model.mode === 'Unsupported' ? 'approx' : 'neutral'}>
                         {modeKey ? t(modeKey) : model.mode}
                       </Badge>
                     </td>

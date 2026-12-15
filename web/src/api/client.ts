@@ -2,7 +2,6 @@ import { authHeaders } from './auth'
 import { absoluteUrl, invokeHost, isDesktopShell } from './hostBridge'
 import type {
   AdvisorReport,
-  ChatRequest,
   ClusterConnectRequest,
   ClusterConnectResponse,
   ClusterDisconnectResponse,
@@ -219,12 +218,12 @@ export const api = {
     request<UnloadResponse>('/v1/models/unload', { method: 'POST', body: '{}' }),
 
   /** Real, minimal round trip used by the Connect view probe (uses the stored key). */
-  probe: async (path: string, body: ChatRequest): Promise<ProbeResult> => {
+  probe: async (path: string, body: Record<string, unknown>): Promise<ProbeResult> => {
     const started = performance.now()
     const response = await transport(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ ...body, stream: false, max_tokens: 1 }),
+      body: JSON.stringify(body),
     })
     noteStatus(response.status)
     const text = await response.text()

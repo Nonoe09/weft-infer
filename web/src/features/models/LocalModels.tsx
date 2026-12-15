@@ -8,6 +8,7 @@ import { useStore } from '../../stores/createStore'
 import { catalogStore, refreshCatalog, unloadModel } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
 import { fmtBytes, fmtInt } from '../../lib/format'
+import { loadFailureAdvice } from '../../lib/loadAdvice'
 import { LoadOptions } from './LoadOptions'
 
 const LOAD_STAGES = ['unloading', 'reading_weights', 'allocating_vram', 'warming_up', 'ready'] as const
@@ -89,8 +90,17 @@ export function LocalModels() {
         </div>
       ) : null}
       {phase === 'failed' && lastError ? (
-        <p className="mb-2 rounded-[var(--radius-sm)] bg-[var(--badge-error-bg)] px-2.5 py-2 text-[11px] break-words text-[var(--error-text)]">
-          {t('load failed: {error}', { error: lastError })}
+        <div className="mb-2 rounded-[var(--radius-sm)] bg-[var(--badge-error-bg)] px-2.5 py-2 text-[11px] break-words text-[var(--error-text)]">
+          <p>{t('load failed: {error}', { error: lastError })}</p>
+          <p className="mt-1 opacity-80">{loadFailureAdvice(lastError)}</p>
+        </div>
+      ) : null}
+      {phase === 'ready' && telemetry.data?.kv.tiering ? (
+        <p
+          data-testid="kv-tiering-active"
+          className="mb-2 rounded-[var(--radius-sm)] bg-[var(--amber-wash)] px-2.5 py-2 text-[11px] text-[var(--amber)]"
+        >
+          {t('Tiered KV active: cold KV blocks spill to host RAM / NVMe')}
         </p>
       ) : null}
 

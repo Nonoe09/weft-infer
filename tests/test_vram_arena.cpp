@@ -120,6 +120,22 @@ void test_budget_parser_and_plan() {
     udf::core::ArenaBudgetInput tight = dense_in;
     tight.user_vram_budget_bytes = 5050ULL * 1024ULL * 1024ULL; // Cannot fit 5000 + 128 MiB KV
     assert(!udf::core::ArenaBudgetPlan::compute(tight).ok());
+
+    // Live-free clamping: untracked driver/CUDA allocations shrink the real ceiling;
+    // keep the reserve bytes free so a tight arena cudaMalloc succeeds.
+    constexpr std::uint64_t MiB = 1024ULL * 1024ULL;
+    assert(udf::core::effective_budget_with_live_free(23486 * MiB, 19465 * MiB,
+                                                      3828 * MiB, 256 * MiB) ==
+           19465 * MiB + (3828 - 256) * MiB);
+    assert(udf::core::effective_budget_with_live_free(7168 * MiB, 4455 * MiB,
+                                                      23000 * MiB, 256 * MiB) ==
+           7168 * MiB);
+    assert(udf::core::effective_budget_with_live_free(8000 * MiB, 7000 * MiB,
+                                                      100 * MiB, 256 * MiB) ==
+           7000 * MiB);
+    assert(udf::core::effective_budget_with_live_free(0, 7000 * MiB, 3000 * MiB,
+                                                      256 * MiB) ==
+           7000 * MiB + (3000 - 256) * MiB);
 }
 
 void test_lru2_scan_resistance_and_pin_protection() {

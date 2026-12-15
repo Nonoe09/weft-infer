@@ -79,6 +79,7 @@ const char* advisor_mode_name(AdvisorMode mode) noexcept {
         case AdvisorMode::HeteroMoE: return "HeteroMoE";
         case AdvisorMode::TieredLongContext: return "TieredLongContext";
         case AdvisorMode::NeedsCluster: return "NeedsCluster";
+        case AdvisorMode::Unsupported: return "Unsupported";
     }
     return "NeedsCluster";
 }
@@ -207,6 +208,29 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
         set_caps("qwen2.5-coder-14b", {"general", "coding", "coder", "long_context"});
         set_caps("deepseek-r1-distill-qwen-7b", {"general", "thinking", "reasoning"});
         set_caps("deepseek-r1-distill-qwen-14b", {"general", "thinking", "reasoning"});
+
+        // Keep the catalogue honest: only list checkpoints this engine can actually
+        // load and infer. The safetensors loader accepts 4-bit AWQ/GPTQ weights and
+        // the GGUF loader accepts dense / VL GGUF (CUDA GGUF MoE is rejected). The
+        // entries below point at unquantized BF16 repos or missing/unsupported MoE
+        // checkpoints, so mark them unloadable instead of advertising a launch that
+        // would fail.
+        auto mark_unsupported = [&](const char* id, const char* reason) {
+            for (auto& s : v) {
+                if (s.id == id) {
+                    s.engine_supported = false;
+                    s.unsupported_reason = reason;
+                }
+            }
+        };
+        mark_unsupported("qwen3-30b-a3b",
+                         "no loadable 4-bit checkpoint in this engine (AWQ repo unavailable; "
+                         "CUDA GGUF MoE is not supported)");
+        mark_unsupported("llama3.1-8b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
+        mark_unsupported("llama3.3-70b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
+        mark_unsupported("mistral-7b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
+        mark_unsupported("mixtral-8x7b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
+        mark_unsupported("mixtral-8x22b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
         return v;
     }();
     return catalog;
@@ -237,6 +261,17 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
     // Headroom for the runtime: tokenizer, activations, workspace.
     const std::uint64_t runtime_overhead = 256ULL * kMiB;
     const std::uint64_t weights_total = spec.weight_bytes_int4 + spec.mmproj_bytes;
+    if (!spec.engine_supported) {
+        c.mode = AdvisorMode::Unsupported;
+        c.resident_bytes = 0;
+        c.offloaded_bytes = weights_total;
+        c.decode_tok_s = 0.0;
+        c.prefill_tok_s = 0.0;
+        c.safe_context = 0;
+        c.kv_mode = "unsupported";
+        c.note += "; not loadable by this engine: " + spec.unsupported_reason;
+        return c;
+    }
     // Nothing may be staged through host RAM beyond 80% of physical memory: a
     // 42 GiB MoE cannot be "offloaded" onto a 24 GiB machine.
     const std::uint64_t usable_ram = (hw.ram_bytes / 10U) * 8U;
@@ -313,22 +348,11 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
             recommended_ctx_from_budget(kv_budget, kv_per_token, spec.native_context);
         c.kv_mode = "resident";
         c.note += "; hot experts in VRAM, cold experts streamed";
-    } else if (ram_feasible && usable_ram > spec.weight_bytes_int4 + runtime_overhead) {
-        c.mode = AdvisorMode::TieredLongContext;
-        c.resident_bytes = std::min(budget, weights_total);
-        c.offloaded_bytes = weights_total - c.resident_bytes;
-        // Host streaming reaches ~60% of the measured GEMV bandwidth in practice.
-        const double stream_bw = cpu_bw * 0.6;
-        const double resident =
-            static_cast<double>(c.resident_bytes) / (eff * gpu_bw * 1.0e9) * 1000.0;
-        const double streamed =
-            static_cast<double>(c.offloaded_bytes) / (stream_bw * 1.0e9) * 1000.0;
-        c.decode_tok_s = 1000.0 / std::max(resident + streamed, 0.05);
-        c.prefill_tok_s = c.decode_tok_s * 3.0;
-        c.safe_context = 4096;
-        c.kv_mode = "tiered";
-        c.note += "; weights stream from host RAM";
     } else {
+        // Dense weights cannot be split between VRAM and host RAM: the engine has no
+        // partial dense-layer weight offload. Only sparse MoE experts have a two-track
+        // path (handled above), so an oversized dense checkpoint needs a cluster (or a
+        // smaller/quantized checkpoint). Never advertise host streaming for dense.
         c.mode = AdvisorMode::NeedsCluster;
         c.resident_bytes = 0;
         c.offloaded_bytes = weights_total;
@@ -336,9 +360,14 @@ AdvisorCandidate advise_model(const AdvisorModelSpec& spec, const AdvisorHardwar
         c.prefill_tok_s = 0.0;
         c.safe_context = 0;
         c.kv_mode = "cluster";
-        c.note += weights_total + runtime_overhead > usable_ram && usable_ram > 0
-                      ? "; exceeds 80% host RAM, needs a pipeline cluster"
-                      : "; needs a pipeline cluster";
+        if (!spec.moe) {
+            c.note += "; dense weights exceed VRAM and partial weight offload is not supported"
+                      " (use a smaller/quantized checkpoint or a pipeline cluster)";
+        } else if (weights_total + runtime_overhead > usable_ram && usable_ram > 0) {
+            c.note += "; exceeds 80% host RAM, needs a pipeline cluster";
+        } else {
+            c.note += "; needs a pipeline cluster";
+        }
     }
 
     // Launch recipe (copy-paste ready).
@@ -371,6 +400,8 @@ AdvisorReport advise(const AdvisorHardware& hw) {
     double best_rate = 0.0;
     std::uint32_t best_ctx = 0;
     std::size_t fastest = 0, capable = 0, longest = 0;
+    std::size_t practical_fastest = 0;
+    double best_practical_rate = -1.0;
     bool have_any = false;
 
     // "Most capable" prefers a model that actually feels fluid (>= 5 tok/s);
@@ -382,7 +413,10 @@ AdvisorReport advise(const AdvisorHardware& hw) {
         std::size_t best_idx = capable;
         for (std::size_t i = 0; i < report.all.size(); ++i) {
             const auto& cand = report.all[i];
-            if (cand.mode == AdvisorMode::NeedsCluster) continue;
+            if (cand.mode == AdvisorMode::NeedsCluster ||
+                cand.mode == AdvisorMode::Unsupported) {
+                continue;
+            }
             if (require_fluid && cand.decode_tok_s < kFluidTokPerSec) continue;
             const double score = catalog[i].total_params_b;
             if (!found || score > best_score) {
@@ -399,7 +433,7 @@ AdvisorReport advise(const AdvisorHardware& hw) {
 
     for (std::size_t i = 0; i < report.all.size(); ++i) {
         const auto& c = report.all[i];
-        if (c.mode == AdvisorMode::NeedsCluster) continue;
+        if (c.mode == AdvisorMode::NeedsCluster || c.mode == AdvisorMode::Unsupported) continue;
         if (!have_any) {
             fastest = longest = i;
             best_rate = c.decode_tok_s;
@@ -411,11 +445,21 @@ AdvisorReport advise(const AdvisorHardware& hw) {
             best_rate = c.decode_tok_s;
             fastest = i;
         }
-        if (c.safe_context > best_ctx) {
+        if (catalog[i].total_params_b >= 7.0 && c.decode_tok_s > best_practical_rate) {
+            best_practical_rate = c.decode_tok_s;
+            practical_fastest = i;
+        }
+        if (c.safe_context > best_ctx ||
+            (c.safe_context == best_ctx && c.safe_context > 0U &&
+             catalog[i].total_params_b > catalog[longest].total_params_b)) {
             best_ctx = c.safe_context;
             longest = i;
         }
     }
+    // A 24 GB workstation should not be told the "fastest" pick is a 0.5B toy when a
+    // practical >=7B checkpoint is locally runnable. Fall back to raw fastest only when
+    // no such checkpoint fits.
+    if (best_practical_rate > 0.0) fastest = practical_fastest;
     report.fastest = fastest;
     report.most_capable = capable;
     report.longest_context = longest;

@@ -2,7 +2,7 @@
 // loaded model and whether `/v1/*` enforces a key, so a copy-paste either works or fails
 // with a 401 the operator can fix — never with a placeholder that looks like a key.
 
-import type { ChatRequest, Priority } from '../../api/types'
+import type { Priority } from '../../api/types'
 
 export interface Tool {
   id: string
@@ -26,12 +26,33 @@ export const TOOLS: Tool[] = [
 /** Literal placeholder printed in the snippets; the server comparison is exact. */
 export const KEY_PLACEHOLDER = '<YOUR_API_KEY>'
 
-export function probeBody(model: string, priority: Priority): ChatRequest {
+export function probeBody(
+  tool: Tool,
+  model: string,
+  priority: Priority,
+  maxTokens = 1,
+): Record<string, unknown> {
+  if (tool.endpoint === '/v1/responses') {
+    return {
+      model,
+      input: 'hi',
+      max_output_tokens: maxTokens,
+      stream: false,
+    }
+  }
+  if (tool.endpoint === '/v1/messages') {
+    return {
+      model,
+      max_tokens: maxTokens,
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: false,
+    }
+  }
   return {
     model,
     messages: [{ role: 'user', content: 'ping' }],
     stream: false,
-    max_tokens: 1,
+    max_tokens: maxTokens,
     temperature: 0,
     top_p: 1,
     priority,
@@ -53,7 +74,9 @@ export function snippet(
   priority: Priority,
   authRequired: boolean,
 ): string {
-  const payload = JSON.stringify(probeBody(model, priority))
+  const payload = JSON.stringify(probeBody(tool, model, priority, 1))
+  const claudePayload = JSON.stringify(probeBody(tool, model, priority, 64))
+  const responsesPayload = JSON.stringify(probeBody(tool, model, priority, 64))
   const keyExport = authRequired
     ? `export ANTHROPIC_AUTH_TOKEN=${KEY_PLACEHOLDER}\n`
     : ''
@@ -65,7 +88,7 @@ ${keyExport}claude -p "hello"
 # raw
 curl -s ${origin}/v1/messages \\
   -H 'content-type: application/json' \\
-${xApiKey(authRequired)}  -d '{"model":"${model}","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'`
+${xApiKey(authRequired)}  -d '${claudePayload}'`
   }
 
   if (tool.id === 'codex') {
@@ -74,7 +97,7 @@ ${xApiKey(authRequired)}  -d '{"model":"${model}","max_tokens":64,"messages":[{"
 ${apiKey}
 curl -s ${origin}/v1/responses \\
   -H 'content-type: application/json' \\
-${bearer(authRequired)}  -d '{"model":"${model}","input":"hi","max_output_tokens":64}'`
+${bearer(authRequired)}  -d '${responsesPayload}'`
   }
 
   if (tool.id === 'curl') {
@@ -86,12 +109,12 @@ ${bearer(authRequired)}  -d '${payload}'
 # anthropic
 curl -s ${origin}/v1/messages \\
   -H 'content-type: application/json' \\
-${xApiKey(authRequired)}  -d '{"model":"${model}","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+${xApiKey(authRequired)}  -d '${claudePayload}'
 
 # responses
 curl -s ${origin}/v1/responses \\
   -H 'content-type: application/json' \\
-${bearer(authRequired)}  -d '{"model":"${model}","input":"hi","max_output_tokens":16}'`
+${bearer(authRequired)}  -d '${responsesPayload}'`
   }
 
   const apiKey = authRequired ? KEY_PLACEHOLDER : 'none required'

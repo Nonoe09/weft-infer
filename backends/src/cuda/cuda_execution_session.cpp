@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <sstream>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -881,16 +882,31 @@ public:
             opts_.kv_tier.tier0_kv_blocks_cap > 0 || opts_.kv_tier.disk_policy_override >= 0;
         const std::uint64_t approx_static_bytes =
             allocated_vram_bytes_ + align_up(swap_layout.dev_total_bytes, 256ULL);
+        // The requested budget can be slightly optimistic compared to the real free VRAM:
+        // cudaMalloc rounds every weight tensor and the driver/CUDA context uses fixed
+        // memory outside allocated_vram_bytes_. For large dense models this can be ~1 GiB,
+        // so plan the KV arena against the measured cudaMemGetInfo free headroom with a
+        // safety reserve rather than failing the final arena cudaMalloc.
+        std::uint64_t effective_budget_bytes = vram_budget_bytes_;
+        if (device_ready_) {
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 0) {
+                constexpr std::uint64_t kReserveBytes = 256ULL * 1024ULL * 1024ULL;
+                effective_budget_bytes = core::effective_budget_with_live_free(
+                    vram_budget_bytes_, allocated_vram_bytes_,
+                    static_cast<std::uint64_t>(free_b), kReserveBytes);
+            }
+        }
         const bool kv_overflows_budget =
-            (vram_budget_bytes_ > 0) &&
-            (approx_static_bytes + kv_plan_.total_kv_bytes > vram_budget_bytes_);
+            (effective_budget_bytes > 0) &&
+            (approx_static_bytes + kv_plan_.total_kv_bytes > effective_budget_bytes);
         const bool enable_kv_tier = explicit_kv_tier || kv_overflows_budget;
 
         core::HeteroPlannerInput hpi;
         hpi.memory_arch = core::MemoryArchitecture::Discrete;
         hpi.model_arch = cfg_.arch;
         hpi.policy = opts_.hetero_mode;
-        hpi.effective_vram_budget_bytes = vram_budget_bytes_;
+        hpi.effective_vram_budget_bytes = effective_budget_bytes;
         hpi.resident_skeleton_bytes = approx_static_bytes;
 
         if (enable_kv_tier) {
@@ -907,9 +923,9 @@ public:
             std::uint32_t req_cap = kv_plan_.num_blocks;
             if (opts_.kv_tier.tier0_kv_blocks_cap > 0U) {
                 req_cap = std::min(kv_plan_.num_blocks, opts_.kv_tier.tier0_kv_blocks_cap);
-            } else if (vram_budget_bytes_ > approx_static_bytes && per_logical_blk_bytes > 0) {
+            } else if (effective_budget_bytes > approx_static_bytes && per_logical_blk_bytes > 0) {
                 const std::uint64_t fit_total =
-                    (vram_budget_bytes_ - approx_static_bytes) / per_logical_blk_bytes;
+                    (effective_budget_bytes - approx_static_bytes) / per_logical_blk_bytes;
                 const std::uint64_t fit_t0 =
                     (fit_total > est_stage) ? (fit_total - est_stage) : min_pinned;
                 req_cap = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
@@ -943,6 +959,11 @@ public:
         hetero_offload_active_ = hetero_plan_.cpu_cold_expert_offload;
 
         if (cfg_.arch == core::ModelArchKind::SparseMoE && cfg_.num_experts > 0) {
+            if (hetero_offload_active_ && active_loader_ == nullptr) {
+                return core::Status::NotSupported(
+                    "SparseMoE heterogeneous offload requires a 4-bit AWQ/GPTQ "
+                    "safetensors checkpoint");
+            }
             if (!hetero_offload_active_) {
                 // All experts + KV fit inside effective VRAM budget: load all experts statically
                 // so bucketed CUDA Graph fast paths run with zero hetero overhead.
@@ -973,10 +994,21 @@ public:
             !st.ok()) {
             return st;
         }
-        d_arena_ = static_cast<std::uint8_t*>(alloc_device_bytes(hetero_plan_.arena_bytes()));
+        const std::uint64_t arena_bytes = hetero_plan_.arena_bytes();
+        const std::uint64_t pre_arena_allocated = allocated_vram_bytes_;
+        d_arena_ = static_cast<std::uint8_t*>(alloc_device_bytes(arena_bytes));
         if (!d_arena_) {
-            return core::Status::NotSupported(
-                "Unified VRAM Arena allocation exceeds --vram-budget / safe_working_set_bytes");
+            std::size_t free_b = 0, total_b = 0;
+            (void)cudaMemGetInfo(&free_b, &total_b);
+            std::ostringstream oss;
+            oss << "Unified VRAM Arena allocation exceeds --vram-budget / safe_working_set_bytes"
+                << " (arena=" << (arena_bytes / (1024ULL * 1024ULL)) << " MiB, allocated="
+                << (pre_arena_allocated / (1024ULL * 1024ULL)) << " MiB, budget="
+                << (vram_budget_bytes_ / (1024ULL * 1024ULL)) << " MiB, free="
+                << (free_b / (1024ULL * 1024ULL)) << " MiB, total="
+                << (total_b / (1024ULL * 1024ULL)) << " MiB, budget_exceeded="
+                << ((pre_arena_allocated + arena_bytes > vram_budget_bytes_) ? 1 : 0) << ")";
+            return core::Status::NotSupported(oss.str());
         }
         // KV slots are always written before they are read; skipping the full-arena
         // memset avoids gigabytes of unnecessary H2D-independent write traffic at load.
@@ -1280,6 +1312,11 @@ public:
         if (cudaSetDevice(static_cast<int>(opts_.device_index)) != cudaSuccess)
             return core::Status::InternalError("cudaSetDevice failed");
 
+        if (cfg.arch == core::ModelArchKind::SparseMoE && cfg.num_experts > 0) {
+            return core::Status::NotSupported(
+                "CUDA GGUF SparseMoE is not supported yet; use a 4-bit AWQ/GPTQ "
+                "safetensors MoE checkpoint or the CPU backend");
+        }
         reset_device_resources_only();
         active_loader_ = nullptr;
         active_gguf_loader_ = &loader;
@@ -4505,6 +4542,10 @@ private:
                                         std::uint32_t /*layer_idx*/,
                                         std::vector<core::ExpertWeightsHandles>& out_experts,
                                         std::uint64_t& out_per_expert_bytes) {
+        if (active_loader_ == nullptr) {
+            return core::Status::NotSupported(
+                "CUDA MoE expert loading requires a 4-bit AWQ/GPTQ safetensors checkpoint");
+        }
         const std::uint32_t E = cfg_.num_experts;
         const std::uint32_t H = cfg_.hidden_size;
         const std::uint32_t I = cfg_.moe_intermediate_size;
@@ -4614,6 +4655,10 @@ private:
 
     core::Status setup_hetero_moe_resources(std::uint32_t max_batch_tokens,
                                             const CudaHeteroSwapLayout& swap_layout) {
+        if (active_loader_ == nullptr) {
+            return core::Status::NotSupported(
+                "CUDA hetero MoE requires a 4-bit AWQ/GPTQ safetensors checkpoint");
+        }
         swap_layout_ = swap_layout;
         d_hetero_swap_ = static_cast<std::uint8_t*>(alloc_device_bytes(swap_layout_.dev_total_bytes));
         if (!d_hetero_swap_) {

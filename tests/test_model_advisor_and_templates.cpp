@@ -355,6 +355,8 @@ void test_chat_templates() {
            "templates: mixtral uses mistral");
     expect(udf::core::detect_chat_template("qwen2", "{}") == ChatTemplateKind::ChatML,
            "templates: qwen2 uses chatml");
+    expect(udf::core::detect_chat_template("qwen3moe", "{}") == ChatTemplateKind::ChatML,
+           "templates: GGUF qwen3moe spelling uses chatml");
 
     const std::vector<udf::core::ChatMessage> convo = {
         {"user", "Hi"}, {"assistant", "Hello"}, {"user", "Bye"}};
@@ -516,15 +518,14 @@ void test_advisor() {
     // 23 GiB of MoE weights cannot be staged on a 24 GiB unified machine (80% RAM
     // ceiling), so it is a cluster model there rather than a local offload.
     const auto moe = advise_model(advisor_model_catalog()[12], laptop);  // mixtral-8x7b
-    expect(moe.mode == AdvisorMode::NeedsCluster,
-           "advisor: 23 GiB MoE needs a cluster on a 24 GiB machine");
+    expect(moe.mode == AdvisorMode::Unsupported,
+           "advisor: unquantized Mixtral checkpoint is marked unloadable");
 
-    // 42 GiB of weights cannot be staged on a 24 GiB machine: 80% of RAM is the
-    // ceiling for anything that has to travel through host memory.
+    // 42 GiB unquantized Mixtral is not loadable by this engine either.
     const auto huge = advise_model(advisor_model_catalog()[13], laptop);  // mixtral-8x22b
-    expect(huge.mode == AdvisorMode::NeedsCluster,
-           "advisor: 42 GiB MoE needs a cluster on a 24 GiB machine");
-    expect(huge.decode_tok_s == 0.0, "advisor: cluster-only models have no local estimate");
+    expect(huge.mode == AdvisorMode::Unsupported,
+           "advisor: unquantized Mixtral-8x22B is marked unloadable");
+    expect(huge.decode_tok_s == 0.0, "advisor: unloadable models have no local estimate");
 
     // Sparse MoE streams only its active experts, so it must beat a dense model of
     // the same total size (which streams everything) on identical hardware.
@@ -562,10 +563,21 @@ void test_advisor() {
     expect(server_7b.decode_tok_s > small.decode_tok_s,
            "advisor: faster device yields a higher decode estimate");
 
+    // Oversized dense checkpoints have no partial-layer host streaming in this engine,
+    // even when the host has plenty of RAM (regression: 72B was advertised as TieredLongContext).
+    const auto dense_over = advise_model(advisor_model_catalog()[6], server);  // qwen2.5-72b
+    expect(dense_over.mode == AdvisorMode::NeedsCluster,
+           "advisor: oversized dense model is never advertised as host-streamed");
+    expect(dense_over.decode_tok_s == 0.0, "advisor: oversized dense has no local estimate");
+
     // Discrete two-track MoE: most experts stay resident, the cold tail streams
     // over PCIe, so the estimate must stay in the tens of tok/s rather than 0.67.
-    const auto server_moe = advise_model(advisor_model_catalog()[12], server);
-    expect(server_moe.mode == AdvisorMode::HeteroMoE, "advisor: 3090 offloads Mixtral experts");
+    // Use a supported MoE spec (the catalogue Mixtral entry is unquantized BF16).
+    AdvisorModelSpec supported_moe = advisor_model_catalog()[12];
+    supported_moe.engine_supported = true;
+    supported_moe.unsupported_reason.clear();
+    const auto server_moe = advise_model(supported_moe, server);
+    expect(server_moe.mode == AdvisorMode::HeteroMoE, "advisor: 3090 offloads supported MoE experts");
     expect(server_moe.decode_tok_s > 20.0,
            "advisor: two-track MoE estimate is not crippled by the old formula");
 
@@ -579,6 +591,15 @@ void test_advisor() {
     expect(advisor_model_catalog()[report.most_capable].id != "mixtral-8x22b",
            "advisor: a 42 GiB MoE is never the local best pick on 24 GiB");
     expect(report.all.size() == advisor_model_catalog().size(), "advisor: every model evaluated");
+    expect(report.all[report.fastest].mode != AdvisorMode::Unsupported &&
+               report.all[report.most_capable].mode != AdvisorMode::Unsupported &&
+               report.all[report.longest_context].mode != AdvisorMode::Unsupported,
+           "advisor: picks never select an unloadable checkpoint");
+    for (std::size_t i = 0; i < report.all.size(); ++i) {
+        if (advisor_model_catalog()[i].engine_supported) continue;
+        expect(report.all[i].mode == AdvisorMode::Unsupported,
+               "advisor: unsupported catalogue entries are marked Unsupported");
+    }
     expect(report.all[report.fastest].decode_tok_s >= report.all[report.longest_context].decode_tok_s,
            "advisor: fastest pick is at least as fast as the long-context pick");
     const auto json = advisor_report_to_json(report, false);
@@ -671,6 +692,11 @@ void test_advisor() {
                 expect(scene.available, "advisor: every scene has a local pick");
                 expect(scene.recommended_ctx >= 2048U, "advisor: safe recommended ctx");
                 expect(!scene.model_id.empty(), "advisor: scene names a model");
+                bool supported = false;
+                for (const auto& spec : advisor_model_catalog()) {
+                    if (spec.id == scene.model_id) supported = spec.engine_supported;
+                }
+                expect(supported, "advisor: scene pick is loadable by this engine");
             }
             const auto find_scene = [&](const char* name) -> const AdvisorScenePick& {
                 for (const auto& s : report.scenes) {
@@ -718,6 +744,10 @@ void test_advisor() {
                "advisor: 24GB 3090 general pick is not 0.5B");
         expect(general24.recommended_ctx >= 16384U,
                "advisor: 24GB general pick gets a workable context");
+        expect(advisor_model_catalog()[r24.fastest].id != "qwen2.5-0.5b",
+               "advisor: 24GB fastest pick is not a 0.5B toy");
+        expect(advisor_model_catalog()[r24.longest_context].id != "qwen2.5-0.5b",
+               "advisor: 24GB longest-context pick prefers the larger tied model");
     }
 }
 

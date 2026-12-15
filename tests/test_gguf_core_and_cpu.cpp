@@ -366,6 +366,35 @@ void test_names_and_tied_embedding() {
         expect(loader.find_tensor("model.layers.0.mlp.experts.4.gate_proj.weight") == nullptr,
                "expert index out of range rejected");
     }
+    {
+        // Qwen3-MoE GGUF metadata: expert width and shared-expert width live in
+        // dedicated keys, and the architecture uses ChatML.
+        gguf_test::Builder b(3);
+        b.kv_string("general.architecture", "qwen3moe");
+        b.kv_u32("qwen3moe.block_count", 1);
+        b.kv_u32("qwen3moe.embedding_length", 256);
+        b.kv_u32("qwen3moe.attention.head_count", 8);
+        b.kv_u32("qwen3moe.attention.head_count_kv", 4);
+        b.kv_u32("qwen3moe.feed_forward_length", 512);
+        b.kv_u32("qwen3moe.expert_count", 4);
+        b.kv_u32("qwen3moe.expert_used_count", 2);
+        b.kv_u32("qwen3moe.expert_feed_forward_length", 128);
+        b.kv_u32("qwen3moe.expert_shared_feed_forward_length", 64);
+        b.kv_u32("qwen3moe.context_length", 1024);
+        const auto bytes = b.build();
+        udf::core::GgufModelLoader loader;
+        const auto st = loader.open(bytes.data(), bytes.size());
+        if (!st.ok()) std::cerr << "qwen3moe open: " << st.message() << "\n";
+        expect(st.ok(), "qwen3moe GGUF opens");
+        expect(loader.config().arch == udf::core::ModelArchKind::SparseMoE,
+               "qwen3moe is SparseMoE");
+        expect(loader.config().moe_intermediate_size == 128,
+               "qwen3moe expert width uses expert_feed_forward_length");
+        expect(loader.config().shared_expert_intermediate_size == 64,
+               "qwen3moe shared expert width parsed");
+        expect(loader.chat_template_kind() == udf::core::ChatTemplateKind::ChatML,
+               "qwen3moe uses ChatML");
+    }
 }
 
 // ---------------------------------------------------------------------------

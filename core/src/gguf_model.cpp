@@ -115,9 +115,20 @@ Status GgufModelLoader::open(const std::uint8_t* data, std::size_t size) {
         cfg_.num_experts = static_cast<std::uint32_t>(meta.u64("expert_count", 0));
         cfg_.num_experts_per_tok =
             static_cast<std::uint32_t>(meta.u64("expert_used_count", 0));
-        cfg_.moe_intermediate_size = cfg_.intermediate_size;
-        cfg_.shared_expert_intermediate_size = static_cast<std::uint32_t>(
+        // MoE GGUFs store the expert FFN width separately from the dense
+        // feed_forward_length; accept both spellings and fall back to the dense
+        // width only when the metadata is absent (older conversions).
+        const std::uint32_t expert_ff = static_cast<std::uint32_t>(
+            meta.u64("expert_feed_forward_length", 0));
+        cfg_.moe_intermediate_size =
+            expert_ff != 0U ? expert_ff : cfg_.intermediate_size;
+        std::uint32_t shared_ff = static_cast<std::uint32_t>(
             meta.u64("expert_shared_feed_forward_length", 0));
+        if (shared_ff == 0U) {
+            shared_ff = static_cast<std::uint32_t>(
+                meta.u64("shared_expert_feed_forward_length", 0));
+        }
+        cfg_.shared_expert_intermediate_size = shared_ff;
         cfg_.norm_topk_prob = true;
     } else {
         cfg_.arch = ModelArchKind::Dense;

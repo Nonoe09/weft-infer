@@ -16,6 +16,23 @@ inline constexpr std::uint64_t kArenaDefaultDensePageBytes = 2ULL * 1024ULL * 10
 /// Uses binary multiples (KiB=1024, MiB=1024^2, GiB=1024^3) matching GPU memory accounting.
 [[nodiscard]] Result<std::uint64_t> parse_vram_budget_string(const std::string& raw);
 
+/// Clamps a requested VRAM budget to the memory actually available right now, keeping
+/// `reserve_bytes` free for driver/CUDA-context overhead. Planned KV arenas must use this
+/// effective budget because cudaMalloc rounds hundreds of weight allocations and untracked
+/// driver memory can make the nominal budget slightly optimistic on a full GPU.
+[[nodiscard]] inline std::uint64_t effective_budget_with_live_free(
+    std::uint64_t requested_budget_bytes, std::uint64_t allocated_bytes,
+    std::uint64_t live_free_bytes, std::uint64_t reserve_bytes) noexcept {
+    std::uint64_t effective = requested_budget_bytes;
+    if (live_free_bytes > 0) {
+        const std::uint64_t usable_free =
+            live_free_bytes > reserve_bytes ? live_free_bytes - reserve_bytes : 0ULL;
+        const std::uint64_t ceiling = allocated_bytes + usable_free;
+        if (effective == 0 || ceiling < effective) effective = ceiling;
+    }
+    return effective;
+}
+
 /// Input constraints for computing the Unified VRAM Arena budget and page geometry.
 struct ArenaBudgetInput {
     std::uint64_t hardware_safe_limit_bytes = 0; // From profile.json safe_working_set / wired_limit
