@@ -161,7 +161,13 @@ export interface LocalModelsResponse {
   data: LocalModel[]
 }
 
-export type RemoteDownloadStatus = 'queued' | 'downloading' | 'completed' | 'failed' | 'cancelled'
+export type RemoteDownloadStatus =
+  | 'queued'
+  | 'downloading'
+  | 'partial'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
 
 export interface RemoteDownloadTask {
   id: string

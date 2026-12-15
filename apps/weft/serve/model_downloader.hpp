@@ -55,22 +55,34 @@ struct DownloadStartResult {
     DownloadTaskSnapshot task;
 };
 
+/// Test-only knobs for the curl worker. Production leaves every override at its default.
+struct DownloaderTestOptions {
+    std::string base_url;
+    int connect_timeout_sec = 0;  // 0 => production 20 s
+    int speed_time_sec = 0;       // 0 => production 90 s
+    int max_attempts = 0;         // 0 => production 8
+    std::vector<int> backoff_ms;  // empty => 2/4/8/15/30/30/30 s
+};
+
 class ModelDownloader {
 public:
-    /// `test_base_url` is for loopback unit tests only; `weft serve` always passes empty
-    /// so production URLs stay pinned to the mirror whitelist.
-    explicit ModelDownloader(std::string models_dir, std::string test_base_url = {});
+    /// `test` is for loopback unit tests only; `weft serve` always passes defaults so
+    /// production URLs stay pinned to the mirror whitelist and use production timings.
+    explicit ModelDownloader(std::string models_dir, DownloaderTestOptions test = {});
     ~ModelDownloader();
     ModelDownloader(const ModelDownloader&) = delete;
     ModelDownloader& operator=(const ModelDownloader&) = delete;
 
-    /// Stops the active child, removes its `.part` and joins the worker. Idempotent.
+    /// Stops the active child but preserves any `.part`/`.part.meta` for a later resume.
+    /// Idempotent.
     void shutdown();
 
     [[nodiscard]] DownloadStartResult start(const DownloadStartRequest& req);
+    /// Lists live tasks plus any orphan `*.part` caches found in models_dir.
     [[nodiscard]] std::vector<DownloadTaskSnapshot> list() const;
     [[nodiscard]] bool find(const std::string& id, DownloadTaskSnapshot* out = nullptr) const;
-    /// Cancels a queued or active task and cleans temp files. Returns false when unknown.
+    /// Explicit cancel/cleanup: stops active work or removes retained `.part` caches for a
+    /// failed/cancelled task or an orphan `partial_*` entry. Returns false when unknown.
     [[nodiscard]] bool cancel(const std::string& id, DownloadTaskSnapshot* out = nullptr);
 
     [[nodiscard]] const std::string& models_dir() const { return models_dir_; }
@@ -115,6 +127,10 @@ private:
     std::string models_dir_;
     std::string test_base_url_;
     bool allow_http_ = false;
+    int connect_timeout_sec_ = 20;
+    int speed_time_sec_ = 90;
+    int max_attempts_ = 8;
+    std::vector<int> backoff_ms_;
 
     mutable std::mutex mu_;
     std::condition_variable cv_;

@@ -661,4 +661,11 @@ export const zh: Record<string, string> = {
   '78p2': '镜像重定向过多',
   'w8z8': '镜像暂时不可用',
   'iehi': '下载失败',
+  'ofi5': '镜像源：{name}',
+  'efq2': '官方 HF',
+  'pvm': '连接镜像超时（当前源：{mirror}）',
+  'bzam': '传输中断（已保存 {size}，点击可继续）',
+  '443z': '当前源：{mirror}',
+  'mbqw': '继续下载 (已下 {size})',
+  'vjcf': '清除断点',
 }

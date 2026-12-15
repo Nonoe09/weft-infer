@@ -6,7 +6,13 @@ import { desktop } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { useI18n } from '../../i18n'
 import { fmtBytes } from '../../lib/format'
-import { downloadErrorText, type CatalogJob } from './useCatalogDownloads'
+import {
+  downloadErrorText,
+  hasSavedProgress,
+  isActiveDownload,
+  savedSize,
+  type CatalogJob,
+} from './useCatalogDownloads'
 
 const FIT_TONE: Record<Fit, 'exact' | 'accent' | 'neutral'> = {
   recommended: 'exact',
@@ -60,8 +66,8 @@ export function CatalogList({
         {rows.slice(0, all ? 40 : 10).map((model) => {
           const job = jobs[model.id]
           const errorText = downloadErrorText(job, t)
-          const active =
-            job && !['done', 'canceled', 'cancelled', 'error', 'failed'].includes(job.status)
+          const active = isActiveDownload(job)
+          const resumable = hasSavedProgress(job)
           const pct = job && job.total_bytes > 0 ? Math.round((job.done_bytes / job.total_bytes) * 100) : 0
           return (
             <div key={model.id} className="loom-catalog-row">
@@ -85,7 +91,9 @@ export function CatalogList({
                   </div>
                 ) : null}
                 {errorText ? (
-                  <p className="truncate text-[10px] text-[var(--error-text)]" title={errorText}>{errorText}</p>
+                  <p className="line-clamp-2 break-words text-[10px] text-[var(--error-text)]" title={errorText}>
+                    {errorText}
+                  </p>
                 ) : null}
               </div>
               <div className="loom-catalog-actions">
@@ -114,6 +122,19 @@ export function CatalogList({
                   <Button variant="secondary" disabled={busy === model.id} onClick={() => onApply(model)}>
                     {busy === model.id ? t('Loading…') : t('Load recommended')}
                   </Button>
+                ) : resumable && job ? (
+                  <>
+                    <Button
+                      variant="secondary"
+                      disabled={busy === model.id}
+                      onClick={() => onDownload(model)}
+                    >
+                      {t('Resume download ({size})', { size: savedSize(job.done_bytes) })}
+                    </Button>
+                    <Button variant="ghost" onClick={() => onCancel(model.id)}>
+                      {t('Clear partial')}
+                    </Button>
+                  </>
                 ) : (
                   <Button
                     variant="ghost"

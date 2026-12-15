@@ -17,12 +17,41 @@ export interface CatalogJob {
   status: string
   error: string
   errorCode?: string
+  mirror?: string
   filename?: string
   taskId?: string
   remote?: boolean
   done_bytes: number
   total_bytes: number
   speed_bps: number
+}
+
+export type Translate = (key: MessageKey, vars?: Record<string, string | number>) => string
+
+export function mirrorDisplayName(mirror: string | undefined, t: Translate): string {
+  if (mirror === 'hf') return t('Official HF')
+  if (mirror === 'modelscope') return 'ModelScope'
+  return 'HF-Mirror'
+}
+
+export function savedSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} KB`
+  return `${Math.round(bytes)} B`
+}
+
+export function isActiveDownload(job: CatalogJob | undefined): boolean {
+  return Boolean(
+    job && !['done', 'canceled', 'cancelled', 'error', 'failed', 'partial'].includes(job.status),
+  )
+}
+
+export function hasSavedProgress(job: CatalogJob | undefined): boolean {
+  return Boolean(
+    job && job.done_bytes > 0 && ['error', 'failed', 'partial', 'paused'].includes(job.status),
+  )
 }
 
 function localStatus(status: string): string {
@@ -48,6 +77,7 @@ export function toRemoteJob(task: RemoteDownloadTask): CatalogJob {
     speed_bps: task.speed_bps,
     error: task.error ?? '',
     errorCode: task.error_code ?? '',
+    mirror: task.mirror ?? '',
     filename: task.filename,
     taskId: task.id,
     remote: true,
@@ -61,12 +91,8 @@ export function downloadErrorKey(job: CatalogJob | undefined): MessageKey | null
   const low = job.error.toLowerCase()
   if (code === 'insufficient_disk' || low.includes('insufficient disk') || low.includes('no space'))
     return 'Insufficient disk space'
-  if (code === 'mirror_timeout' || low.includes('timed out') || low.includes('timeout'))
-    return 'Mirror connection timed out'
   if (code === 'mirror_not_found' || low.includes('not found') || low.includes('404'))
     return 'Mirror does not host this file'
-  if (code === 'transfer_interrupted' || low.includes('interrupted') || low.includes('transfer closed') || low.includes('recv failure'))
-    return 'Transfer interrupted'
   if (code === 'mirror_forbidden' || low.includes('forbidden') || low.includes('403') || low.includes('access denied'))
     return 'Mirror denied access to this file'
   if (code === 'mirror_auth' || low.includes('unauthorized') || low.includes('401'))
@@ -86,15 +112,48 @@ export function downloadErrorKey(job: CatalogJob | undefined): MessageKey | null
     low.includes('429')
   )
     return 'Mirror is temporarily unavailable'
+  if (code === 'mirror_timeout' || low.includes('timed out') || low.includes('timeout'))
+    return 'Mirror connection timed out'
+  if (
+    code === 'transfer_interrupted' ||
+    low.includes('interrupted') ||
+    low.includes('transfer closed') ||
+    low.includes('recv failure')
+  )
+    return 'Transfer interrupted'
   return 'Download failed'
 }
 
-export function downloadErrorText(
-  job: CatalogJob | undefined,
-  t: (key: MessageKey) => string,
-): string {
+export function downloadErrorText(job: CatalogJob | undefined, t: Translate): string {
+  if (!job?.error) return ''
+  const code = job.errorCode ?? ''
+  const low = job.error.toLowerCase()
+  const mirror = job.remote && job.mirror ? mirrorDisplayName(job.mirror, t) : ''
+  const sourceSuffix = mirror ? ` · ${t('Source: {mirror}', { mirror })}` : ''
+  if (
+    code === 'transfer_timeout' ||
+    code === 'transfer_interrupted' ||
+    low.includes('transfer interrupted')
+  ) {
+    return (
+      t('Transfer interrupted (saved {size}; click to resume)', {
+        size: savedSize(job.done_bytes),
+      }) + sourceSuffix
+    )
+  }
+  if (
+    code === 'mirror_connect_timeout' ||
+    code === 'mirror_timeout' ||
+    low.includes('connection timed out') ||
+    low.includes('timed out') ||
+    low.includes('timeout')
+  ) {
+    return mirror
+      ? t('Mirror connection timed out (source: {mirror})', { mirror })
+      : t('Mirror connection timed out')
+  }
   const key = downloadErrorKey(job)
-  return key ? t(key) : ''
+  return key ? t(key) + sourceSuffix : ''
 }
 
 export function useCatalogDownloads(

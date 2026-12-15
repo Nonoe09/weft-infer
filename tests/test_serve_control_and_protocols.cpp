@@ -345,6 +345,7 @@ struct LoopbackDownloadServer {
     std::atomic<bool> stop{false};
     std::atomic<int> drop_gets{0};
     std::atomic<int> flaky_gets{0};
+    std::atomic<std::size_t> last_range_start{0};
     std::thread thread;
 
     LoopbackDownloadServer() {
@@ -401,6 +402,7 @@ struct LoopbackDownloadServer {
             const bool missing = req.find("missing.gguf") != std::string::npos;
             const bool drop = req.find("drop.gguf") != std::string::npos;
             const bool flaky = req.find("flaky.gguf") != std::string::npos;
+            const bool stall = req.find("stall") != std::string::npos;
             if (missing) {
                 const std::string hdr =
                     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -424,12 +426,14 @@ struct LoopbackDownloadServer {
                 range_start =
                     static_cast<std::size_t>(std::strtoull(tail.c_str(), nullptr, 10));
                 if (range_start > body_size) range_start = body_size;
+                if (!is_head) last_range_start.store(range_start);
             }
             bool truncate_first = false;
             if (drop && !is_head) {
                 const int hit = drop_gets.fetch_add(1);
                 truncate_first = range_start == 0 && hit == 0;
             }
+            const bool stall_this = stall && !is_head && range_start == 0;
             std::string hdr;
             if (range_start > 0) {
                 hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " +
@@ -439,14 +443,15 @@ struct LoopbackDownloadServer {
                       "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
             } else {
                 hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body_size) +
-                      (drop ? "\r\nAccept-Ranges: bytes" : "") +
+                      (drop || stall ? "\r\nAccept-Ranges: bytes" : "") +
                       "\r\nConnection: close\r\n\r\n";
             }
             (void)::send(fd, hdr.data(), hdr.size(), 0);
             if (!is_head) {
                 const std::string chunk(16384, 'x');
-                const std::size_t limit = truncate_first ? 65536U : body_size;
-                std::size_t pos = truncate_first ? 0 : range_start;
+                const std::size_t limit =
+                    truncate_first ? 65536U : (stall_this ? 1024U : body_size);
+                std::size_t pos = (truncate_first || stall_this) ? 0 : range_start;
                 while (pos < limit && !stop.load()) {
                     const std::size_t take = std::min(chunk.size(), limit - pos);
                     const auto n = ::send(fd, chunk.data(), take, 0);
@@ -454,6 +459,12 @@ struct LoopbackDownloadServer {
                     pos += static_cast<std::size_t>(n);
                     if (slow) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                }
+                if (stall_this) {
+                    // Hold the connection without more bytes so curl hits its low-speed timeout.
+                    for (int i = 0; i < 34 && !stop.load(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
                 }
             }
@@ -469,8 +480,10 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     const fs::path root = base / "dl_lifecycle";
     fs::remove_all(root);
     fs::create_directories(root);
-    weft::ModelDownloader dl(root.string(),
-                             "http://127.0.0.1:" + std::to_string(server.port));
+    weft::DownloaderTestOptions dl_opts;
+    dl_opts.base_url = "http://127.0.0.1:" + std::to_string(server.port);
+    dl_opts.backoff_ms = {50, 50, 50, 50, 50, 50, 50};
+    weft::ModelDownloader dl(root.string(), dl_opts);
 
     expect(!weft::ModelDownloader::valid_repo_id("../repo"), "dl: traversal repo rejected");
     expect(!weft::ModelDownloader::valid_repo_id("https://evil.example/x"),
@@ -600,6 +613,115 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
                fs::file_size(root / "flaky.gguf") == 262144U,
            "dl: retried task has full size");
     dl.shutdown();
+
+    // Persistent resume: a timeout failure keeps `.part` + `.part.meta`; resubmitting the
+    // same target must send Range from the retained byte offset and finish atomically.
+    weft::DownloaderTestOptions stall_opts;
+    stall_opts.base_url = "http://127.0.0.1:" + std::to_string(server.port);
+    stall_opts.speed_time_sec = 1;
+    stall_opts.max_attempts = 1;
+    stall_opts.backoff_ms = {0};
+    weft::ModelDownloader dl_stall(root.string(), stall_opts);
+    req.filename = "stall.gguf";
+    req.model_id = "stall";
+    const auto stalled = dl_stall.start(req);
+    expect(stalled.ok && stalled.code == 202, "dl: timeout fixture accepted");
+    weft::DownloadTaskSnapshot stalled_snap;
+    for (int i = 0; i < 160; ++i) {
+        (void)dl_stall.find(stalled.task.id, &stalled_snap);
+        if (stalled_snap.status == "failed" || stalled_snap.status == "completed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    expect(stalled_snap.status == "failed", "dl: stalled transfer fails after timeout");
+    expect(stalled_snap.error_code == "transfer_timeout",
+           "dl: mid-transfer timeout maps to transfer_timeout");
+    expect(stalled_snap.error.find("source: hf-mirror") != std::string::npos,
+           "dl: timeout error names the mirror source");
+    expect(stalled_snap.downloaded_bytes == 1024U,
+           "dl: failed task snapshot keeps retained byte count");
+    expect(fs::is_regular_file(root / "stall.gguf.part") &&
+               fs::file_size(root / "stall.gguf.part") == 1024U,
+           "dl: timeout failure keeps the .part file");
+    expect(fs::is_regular_file(root / "stall.gguf.part.meta"),
+           "dl: timeout failure writes .part.meta");
+    expect(!fs::exists(root / "stall.gguf.hdr") && !fs::exists(root / "stall.gguf.log"),
+           "dl: timeout failure still cleans .hdr/.log");
+    {
+        std::ifstream meta_in(root / "stall.gguf.part.meta", std::ios::binary);
+        std::string meta_text((std::istreambuf_iterator<char>(meta_in)),
+                              std::istreambuf_iterator<char>());
+        expect(has(meta_text, "\"total_bytes\":262144") &&
+                   has(meta_text, "\"mirror\":\"hf-mirror\""),
+               "dl: .part.meta records total bytes and mirror");
+    }
+    server.last_range_start.store(0);
+    const auto resumed = dl_stall.start(req);
+    expect(resumed.ok && resumed.code == 202, "dl: resume task accepted");
+    expect(resumed.task.downloaded_bytes == 1024U && resumed.task.total_bytes == 262144U,
+           "dl: resumed task immediately exposes existing part bytes and total");
+    weft::DownloadTaskSnapshot resumed_snap;
+    for (int i = 0; i < 200; ++i) {
+        (void)dl_stall.find(resumed.task.id, &resumed_snap);
+        if (resumed_snap.status == "completed" || resumed_snap.status == "failed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    expect(resumed_snap.status == "completed", "dl: retained .part resumes to completion");
+    expect(server.last_range_start.load() == 1024U,
+           "dl: resumed download sent Range from the retained byte offset");
+    expect(fs::is_regular_file(root / "stall.gguf") &&
+               fs::file_size(root / "stall.gguf") == 262144U,
+           "dl: resumed file is assembled at full length");
+    expect(!fs::exists(root / "stall.gguf.part") &&
+               !fs::exists(root / "stall.gguf.part.meta"),
+           "dl: completion clears .part and .part.meta");
+
+    req.filename = "stall_clear.gguf";
+    req.model_id = "stall_clear";
+    const auto stalled2 = dl_stall.start(req);
+    expect(stalled2.ok && stalled2.code == 202, "dl: cleanup fixture accepted");
+    weft::DownloadTaskSnapshot stalled2_snap;
+    for (int i = 0; i < 160; ++i) {
+        (void)dl_stall.find(stalled2.task.id, &stalled2_snap);
+        if (stalled2_snap.status == "failed" || stalled2_snap.status == "completed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    expect(stalled2_snap.status == "failed" &&
+               fs::is_regular_file(root / "stall_clear.gguf.part"),
+           "dl: second timeout keeps its .part for explicit cleanup");
+    weft::DownloadTaskSnapshot cleared;
+    expect(dl_stall.cancel(stalled2.task.id, &cleared),
+           "dl: explicit cancel on failed task succeeds");
+    expect(cleared.status == "cancelled" &&
+               !fs::exists(root / "stall_clear.gguf.part") &&
+               !fs::exists(root / "stall_clear.gguf.part.meta"),
+           "dl: explicit DELETE removes retained .part and .part.meta");
+    dl_stall.shutdown();
+
+    // Server-restart scenario: orphan `.part` caches are discovered by list() from metadata.
+    write_text(root / "orphan.gguf.part", std::string(1234, 'y'));
+    write_text(root / "orphan.gguf.part.meta",
+               "{\"filename\":\"orphan.gguf\",\"repo_id\":\"org/repo\","
+               "\"model_id\":\"orphan\",\"mirror\":\"modelscope\",\"total_bytes\":9999}\n");
+    weft::DownloaderTestOptions scan_opts;
+    scan_opts.base_url = "http://127.0.0.1:" + std::to_string(server.port);
+    weft::ModelDownloader dl_scan(root.string(), scan_opts);
+    bool saw_orphan = false;
+    for (const auto& snap_item : dl_scan.list()) {
+        if (snap_item.id == "partial_orphan.gguf") {
+            saw_orphan = snap_item.status == "partial" &&
+                         snap_item.downloaded_bytes == 1234U &&
+                         snap_item.total_bytes == 9999U &&
+                         snap_item.mirror == "modelscope";
+        }
+    }
+    expect(saw_orphan, "dl: list exposes orphan .part with bytes, total and mirror");
+    weft::DownloadTaskSnapshot orphan_cleared;
+    expect(dl_scan.cancel("partial_orphan.gguf", &orphan_cleared) &&
+               orphan_cleared.status == "cancelled" &&
+               !fs::exists(root / "orphan.gguf.part") &&
+               !fs::exists(root / "orphan.gguf.part.meta"),
+           "dl: cancel cleans an orphan partial entry");
+    dl_scan.shutdown();
 }
 
 }  // namespace
@@ -1329,6 +1451,23 @@ int main() {
         expect(has(status_of(dlist), "200") && has(body_of(dlist), "\"models_dir\":") &&
                    has(body_of(dlist), "\"data\":["),
                "download list returns models_dir and tasks");
+        write_text(tmp / "http-orphan.gguf.part", std::string(2048, 'z'));
+        write_text(tmp / "http-orphan.gguf.part.meta",
+                   "{\"filename\":\"http-orphan.gguf\",\"repo_id\":\"org/repo\","
+                   "\"model_id\":\"http-orphan\",\"mirror\":\"hf-mirror\",\"total_bytes\":4096}\n");
+        const auto partial_list = auth_get("/v1/models/downloads");
+        expect(has(body_of(partial_list), "\"id\":\"partial_http-orphan.gguf\"") &&
+                   has(body_of(partial_list), "\"downloaded_bytes\":2048") &&
+                   has(body_of(partial_list), "\"total_bytes\":4096") &&
+                   has(body_of(partial_list), "\"mirror\":\"hf-mirror\""),
+               "download list exposes orphan .part bytes, total and mirror");
+        const auto partial_del =
+            auth_delete("/v1/models/downloads/partial_http-orphan.gguf");
+        expect(has(status_of(partial_del), "200") &&
+                   has(body_of(partial_del), "\"status\":\"cancelled\"") &&
+                   !fs::exists(tmp / "http-orphan.gguf.part") &&
+                   !fs::exists(tmp / "http-orphan.gguf.part.meta"),
+               "DELETE cleans orphan .part cache through the HTTP API");
         expect(has(status_of(auth_post("/v1/models/download",
                                        R"({"repo_id":"../escape","filename":"x.gguf"})")),
                        "400"),

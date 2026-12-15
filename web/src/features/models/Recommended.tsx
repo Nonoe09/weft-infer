@@ -23,7 +23,7 @@ import {
 } from './browserCatalog'
 import { CatalogList } from './CatalogList'
 import { SceneCards } from './SceneCards'
-import { useCatalogDownloads } from './useCatalogDownloads'
+import { mirrorDisplayName, useCatalogDownloads } from './useCatalogDownloads'
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -126,12 +126,12 @@ export function Recommended() {
 
   const toggleMirror = async (): Promise<void> => {
     const next = nextMirror(view?.mirror ?? readMirrorPref())
+    setView((current) => (current ? { ...current, mirror: next } : current))
     if (caps.isDesktop) {
       await desktop.models.saveSettings(null, next)
       void load()
     } else {
       writeMirrorPref(next)
-      setView((current) => (current ? { ...current, mirror: next } : current))
     }
   }
 
@@ -151,7 +151,7 @@ export function Recommended() {
 
   const hardware = view?.hardware
   const mirror = view?.mirror ?? 'mirror'
-  const mirrorName = mirror === 'hf' ? 'HF' : mirror === 'modelscope' ? 'ModelScope' : t('Mirror')
+  const mirrorName = t('Mirror: {name}', { name: mirrorDisplayName(mirror, t) })
   const mirrorHost = mirrorHostOf(mirror)
   return (
     <div className="loom-surface min-w-0 p-3 sm:p-4" data-testid="recommended-panel">
@@ -222,6 +222,7 @@ export function Recommended() {
           busy={busy}
           onLoad={(model) => void apply(model)}
           onDownload={(model) => void download(model)}
+          onCancel={(id) => void cancelJob(id)}
         />
       ) : null}
 

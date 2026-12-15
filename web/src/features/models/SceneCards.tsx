@@ -5,7 +5,14 @@ import type { SceneAdvice } from '../../api/desktop'
 import { Badge, Button } from '../../components/controls'
 import { useI18n } from '../../i18n'
 import type { MessageKey } from '../../i18n'
-import { downloadErrorText, type CatalogJob } from './useCatalogDownloads'
+import { fmtBytes } from '../../lib/format'
+import {
+  downloadErrorText,
+  hasSavedProgress,
+  isActiveDownload,
+  savedSize,
+  type CatalogJob,
+} from './useCatalogDownloads'
 
 const SCENES: Record<string, { label: MessageKey; en: string; icon: typeof Sparkles }> = {
   general: { label: 'Scene general', en: 'General', icon: Sparkles },
@@ -27,12 +34,14 @@ export function SceneCards({
   busy,
   onLoad,
   onDownload,
+  onCancel,
 }: {
   scenes: SceneAdvice[]
   jobs: Record<string, CatalogJob>
   busy: string
   onLoad: (advice: SceneAdvice['model']) => void
   onDownload: (advice: SceneAdvice['model']) => void
+  onCancel: (id: string) => void
 }) {
   const { t, locale } = useI18n()
   if (scenes.length === 0) return null
@@ -45,7 +54,11 @@ export function SceneCards({
         const { base, quant } = model
           ? splitQuant(model.name, model.quant)
           : { base: '', quant: '' }
-        const errorText = model ? downloadErrorText(jobs[model.id], t) : ''
+        const job = model ? jobs[model.id] : undefined
+        const errorText = downloadErrorText(job, t)
+        const active = isActiveDownload(job)
+        const resumable = hasSavedProgress(job)
+        const pct = job && job.total_bytes > 0 ? Math.round((job.done_bytes / job.total_bytes) * 100) : 0
         return (
           <div
             key={scene.scene}
@@ -103,6 +116,41 @@ export function SceneCards({
                   >
                     {busy === model.id ? t('Loading…') : t('Load recommended')}
                   </Button>
+                ) : active && job ? (
+                  <div className="mt-auto flex min-w-0 flex-col gap-1">
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-tertiary)]">
+                      <span className="tnum">
+                        {pct}% · {savedSize(job.done_bytes)}
+                      </span>
+                      <span className="tnum">{fmtBytes(job.speed_bps)}/s</span>
+                    </div>
+                    <div className="h-1 overflow-hidden rounded-full bg-[var(--bg-wash)]">
+                      <div className="h-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
+                    </div>
+                    <Button variant="ghost" className="w-full" onClick={() => onCancel(model.id)}>
+                      {t('Cancel')}
+                    </Button>
+                  </div>
+                ) : resumable && job ? (
+                  <div className="mt-auto flex min-w-0 flex-wrap items-center gap-1">
+                    <Button
+                      variant="secondary"
+                      className="min-w-0 flex-1"
+                      disabled={busy === model.id}
+                      onClick={() => onDownload(model)}
+                    >
+                      {t('Resume download ({size})', { size: savedSize(job.done_bytes) })}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      className="flex-none px-1.5"
+                      disabled={busy === model.id}
+                      title={t('Clear partial')}
+                      onClick={() => onCancel(model.id)}
+                    >
+                      {t('Clear partial')}
+                    </Button>
+                  </div>
                 ) : (
                   <Button
                     variant="ghost"
