@@ -62,6 +62,9 @@ struct ServeCliOptions {
     bool allow_extended_context = false;
     /// RoPE scaling method used when extending: auto (yarn) | yarn | linear | off.
     std::string rope_scaling = "yarn";
+    /// Default thinking mode for this load: auto | on | off. `off` injects an empty
+    /// think block on reasoning models unless a request explicitly overrides it.
+    std::string thinking_mode = "auto";
     bool show_help = false;
 };
 

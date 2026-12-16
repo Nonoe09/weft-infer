@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -22,6 +23,23 @@ const char* priority_name(udf::core::RequestPriority p) {
         case udf::core::RequestPriority::Agent: break;
     }
     return "agent";
+}
+
+const char* protocol_name(ServeProtocol proto) {
+    switch (proto) {
+        case ServeProtocol::OpenAiChat: return "openai_chat";
+        case ServeProtocol::OpenAiCompletion: return "openai_completion";
+        case ServeProtocol::AnthropicMessages: return "anthropic_messages";
+        case ServeProtocol::Responses: return "responses";
+    }
+    return "openai_chat";
+}
+
+bool is_blank_text(std::string_view text) {
+    for (const char c : text) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -51,8 +69,9 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
     ar.scratch_b.clear();
     if (ar.reasoner.enabled()) {
         ar.reasoner.finish(ar.scratch_a, ar.scratch_b);
-        ar.reasoning_text += ar.scratch_b;
-        if (!ar.scratch_a.empty()) emit_fragment(ar, ar.scratch_a);
+        if (!ar.scratch_b.empty()) emit_reasoning(ar, ar.scratch_b);
+        if (!ar.scratch_a.empty()) emit_content_piece(ar, ar.scratch_a);
+        ar.scratch_a.clear();
     }
     std::vector<ToolCall> calls;
     const std::vector<ToolCall>* calls_ptr = nullptr;
@@ -78,6 +97,19 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
                 (ar.full_text[begin] == '{' || ar.full_text[begin] == '[')) {
                 (void)extract_tool_calls(std::string_view(ar.full_text).substr(begin), calls);
             }
+        }
+    }
+
+    // Safety net for thinking models truncated inside `<think>` (or emitting only
+    // reasoning): never hand a client an empty visible answer when reasoning exists.
+    const bool thinking_open = ar.reasoner.enabled() && ar.reasoner.in_reasoning();
+    bool fallback_reasoning = false;
+    if (calls.empty() && is_blank_text(ar.full_text) && !is_blank_text(ar.reasoning_text)) {
+        fallback_reasoning = true;
+        if (ar.stream) {
+            emit_fragment(ar, ar.reasoning_text);
+        } else {
+            ar.full_text = ar.reasoning_text;
         }
     }
 
@@ -108,6 +140,34 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
     const char* reason = calls_ptr ? "tool_calls" : protocol_reason(ar.proto, finish_reason);
     const std::uint64_t conn = ar.conn_id;
     const bool keep_alive = ar.keep_alive;
+
+    {
+        const double now = now_ms();
+        const double ttft = (ar.first_token_ms > 0.0 && ar.started_ms > 0.0)
+                                ? ar.first_token_ms - ar.started_ms
+                                : 0.0;
+        const double decode_ms =
+            (ar.first_token_ms > 0.0) ? (now - ar.first_token_ms) : 0.0;
+        const double tps = (ar.emitted > 0U && decode_ms > 1.0)
+                               ? static_cast<double>(ar.emitted) * 1000.0 / decode_ms
+                               : 0.0;
+        const std::uint32_t logged_prompt =
+            ev.prompt_tokens != 0U ? ev.prompt_tokens : ar.prompt_tokens;
+        const char* model = ar.rt ? ar.rt->model_id().c_str()
+                                  : (ar.model_id_text.empty() ? "" : ar.model_id_text.c_str());
+        std::fprintf(
+            stderr,
+            "[weft serve] request id=%llu proto=%s model=%s stream=%d prompt_tokens=%u "
+            "cached_tokens=%u completion_tokens=%u finish_reason=%s ttft_ms=%.1f "
+            "decode_tok_s=%.2f content_chars=%zu reasoning_chars=%zu tool_calls=%zu "
+            "thinking_open=%d fallback=%d\n",
+            static_cast<unsigned long long>(ar.request_id), protocol_name(ar.proto), model,
+            ar.stream ? 1 : 0, logged_prompt, ev.prefix_cached_tokens, ev.generated_tokens,
+            reason, ttft, tps, ar.full_text.size(), ar.reasoning_text.size(),
+            calls.size(),
+            thinking_open ? 1 : 0, fallback_reasoning ? 1 : 0);
+        std::fflush(stderr);
+    }
 
     const std::string receipt = receipt_json(ar, ev.prefix_cached_tokens);
     if (ar.stream) {

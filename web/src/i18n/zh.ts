@@ -698,4 +698,7 @@ export const zh: Record<string, string> = {
   'f054': '{model} 已加载 · {note}',
   'rgws': '实际生效：{note}',
   'z2za': '显存余量不足，已自动启用分层 KV',
+  'zuu2': '启用思考',
+  '2mcw': '先思考再回复',
+  'h082': '非思考模型',
 }

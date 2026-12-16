@@ -88,6 +88,7 @@ struct HealthSnapshot {
     bool radix_enabled = false;
     bool vision = false;
     bool thinking = false;
+    bool thinking_default = false;
     bool offload_active = false;
     std::uint32_t offload_gpu_layers = 0;
     std::uint32_t offload_total_layers = 0;

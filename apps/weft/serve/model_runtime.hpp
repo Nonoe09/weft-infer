@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -85,6 +86,14 @@ public:
     [[nodiscard]] const std::string& profile_json() const { return profile_json_; }
     [[nodiscard]] udf::core::ChatTemplateKind chat_kind() const { return chat_kind_; }
     [[nodiscard]] bool has_thinking() const noexcept { return thinking_model_; }
+    /// Load-time default overrides for thinking (off -> false, on -> true, auto -> nullopt).
+    [[nodiscard]] std::optional<bool> default_enable_thinking() const {
+        return default_enable_thinking_;
+    }
+    [[nodiscard]] bool thinking_default_enabled() const noexcept {
+        return thinking_model_ &&
+               !(default_enable_thinking_.has_value() && !default_enable_thinking_.value());
+    }
     [[nodiscard]] const udf::core::BpeTokenizer& tokenizer() const { return *tokenizer_; }
     [[nodiscard]] const udf::core::FidelityState& fidelity() const { return fidelity_; }
     [[nodiscard]] HealthSnapshot& health() { return health_; }
@@ -111,6 +120,7 @@ private:
     std::string profile_json_;
     udf::core::ChatTemplateKind chat_kind_ = udf::core::ChatTemplateKind::ChatML;
     bool thinking_model_ = false;
+    std::optional<bool> default_enable_thinking_;
     udf::core::FidelityState fidelity_;
 
     std::unique_ptr<udf::core::BpeTokenizer> tokenizer_;

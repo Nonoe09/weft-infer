@@ -4,6 +4,7 @@
 // `response.*` SSE event sequence.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -20,7 +21,8 @@ namespace weft {
 [[nodiscard]] bool parse_responses_request(std::string_view body,
                                            udf::core::ChatTemplateKind chat_kind,
                                            ParsedOpenAiRequest& out,
-                                           bool thinking_model = false);
+                                           bool thinking_model = false,
+                                           std::optional<bool> default_thinking = std::nullopt);
 
 /// `response.created` + `response.in_progress`.
 [[nodiscard]] std::string responses_stream_start(const StreamIds& ids,

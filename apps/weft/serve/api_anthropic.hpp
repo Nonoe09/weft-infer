@@ -4,6 +4,7 @@
 // `event:`-framed SSE sequence Anthropic clients expect.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -18,7 +19,9 @@ namespace weft {
 /// string or block content, `stop_sequences`). Returns false with `out.error_msg` set.
 [[nodiscard]] bool parse_anthropic_request(std::string_view body,
                                            udf::core::ChatTemplateKind chat_kind,
-                                           ParsedOpenAiRequest& out);
+                                           ParsedOpenAiRequest& out,
+                                           bool thinking_model = false,
+                                           std::optional<bool> default_thinking = std::nullopt);
 
 /// `message_start` + `content_block_start`: opens the stream and the first text block.
 [[nodiscard]] std::string anthropic_stream_start(const StreamIds& ids, std::uint32_t input_tokens);

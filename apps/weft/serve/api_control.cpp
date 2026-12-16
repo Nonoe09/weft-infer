@@ -302,6 +302,7 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
     std::string quant = "GGUF";
     std::uint64_t hidden = 0, layers = 0, heads = 0, kv_heads = 0, vocab = 0, max_context = 0;
     bool ok = false;
+    bool thinking = false;
     auto region = udf::pal::open_mapped_file_ro(path.string());
     if (region.ok()) {
         udf::core::GgufModelLoader loader;
@@ -315,6 +316,7 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
             kv_heads = cfg.num_key_value_heads;
             vocab = cfg.vocab_size;
             max_context = cfg.max_position_embeddings;
+            thinking = udf::core::detect_thinking_model(cfg.model_name, name, "", false);
             bool q4k = false, q6k = false, q5_0 = false, q4_0 = false, q8_0 = false;
             for (const auto& t : loader.reader().tensors()) {
                 if (t.name.find("weight") == std::string::npos) continue;
@@ -347,6 +349,7 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
            ",\"num_key_value_heads\":" + std::to_string(kv_heads) +
            ",\"vocab_size\":" + std::to_string(vocab) +
            ",\"max_context\":" + std::to_string(max_context) +
+           ",\"thinking\":" + (thinking ? "true" : "false") +
            ",\"vision\":" + (has_mmproj ? "true" : "false") +
            ",\"has_mmproj\":" + (has_mmproj ? "true" : "false") +
            ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
@@ -386,6 +389,9 @@ std::string model_entry_json(const std::filesystem::path& dir, const std::string
                       ",\"vocab_size\":" + std::to_string(number_field(cfg, "vocab_size")) +
                       ",\"max_context\":" +
                       std::to_string(number_field(cfg, "max_position_embeddings")) +
+                      ",\"thinking\":" +
+                      (udf::core::detect_thinking_model(model_type, name, "", false) ? "true"
+                                                                                      : "false") +
                       ",\"vision\":" + (has_mmproj ? "true" : "false") +
                       ",\"has_mmproj\":" + (has_mmproj ? "true" : "false") +
                       ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
@@ -685,6 +691,52 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
             overrides.speculative.mode = spec.value;
             overridden = true;
         }
+        {
+            const auto tb = extract_bool_field(req.body, "thinking");
+            const auto ts = extract_string_field(req.body, {"thinking"});
+            const auto eb = extract_bool_field(req.body, "enable_thinking");
+            const auto es = extract_string_field(req.body, {"enable_thinking"});
+            auto parse_thinking_word = [](std::string raw, std::string& mode) -> bool {
+                for (char& c : raw) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+                if (raw == "auto") mode = "auto";
+                else if (raw == "on" || raw == "true" || raw == "enabled" || raw == "enable" ||
+                         raw == "1") mode = "on";
+                else if (raw == "off" || raw == "false" || raw == "disabled" ||
+                         raw == "disable" || raw == "0") mode = "off";
+                else return false;
+                return true;
+            };
+            bool handled = false;
+            std::string mode;
+            if (tb.present) {
+                if (tb.ok) { mode = tb.value ? "on" : "off"; handled = true; }
+                else if (ts.present && ts.ok && parse_thinking_word(ts.value, mode)) handled = true;
+                else return bad_request("thinking must be true, false, auto, on or off");
+            } else if (ts.present) {
+                if (!ts.ok || !parse_thinking_word(ts.value, mode)) {
+                    return bad_request("thinking must be true, false, auto, on or off");
+                }
+                handled = true;
+            }
+            if (!handled) {
+                if (eb.present) {
+                    if (eb.ok) { mode = eb.value ? "on" : "off"; handled = true; }
+                    else if (es.present && es.ok && parse_thinking_word(es.value, mode)) handled = true;
+                    else return bad_request("enable_thinking must be true or false");
+                } else if (es.present) {
+                    if (!es.ok || !parse_thinking_word(es.value, mode)) {
+                        return bad_request("enable_thinking must be true or false");
+                    }
+                    handled = true;
+                }
+            }
+            if (handled) {
+                overrides.thinking_mode = mode;
+                overridden = true;
+            }
+        }
 
         // Validate conflicts and compute the same transparent receipt the worker applies.
         std::uint64_t reclaimed = 0;
@@ -728,6 +780,9 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         body += ",\"kv_tier0_blocks\":" + std::to_string(receipt.kv_tier0_blocks);
         body += ",\"rope_extended\":";
         body += receipt.rope_extended ? "true" : "false";
+        body += ",\"thinking_mode\":\"" + json_escape(receipt.thinking_mode) + "\"";
+        body += ",\"thinking_default\":";
+        body += receipt.thinking_default ? "true" : "false";
         body += ",\"vram_budget_mib\":" + std::string(vram_buf);
         body += ",\"adjustments\":" + load_adjustments_json(receipt.adjustments);
         body += "}";

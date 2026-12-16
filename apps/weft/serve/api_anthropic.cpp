@@ -1,5 +1,6 @@
 #include "serve/api_anthropic.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <sstream>
 #include <utility>
@@ -141,7 +142,8 @@ std::string call_id_for(const StreamIds& ids) {
 }  // namespace
 
 bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind chat_kind,
-                             ParsedOpenAiRequest& out) {
+                             ParsedOpenAiRequest& out, bool thinking_model,
+                             std::optional<bool> default_thinking) {
     out.is_chat = true;
     std::size_t p = skip_ws(body, 0);
     if (p >= body.size() || body[p] != '{') {
@@ -152,6 +154,9 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
 
     std::vector<MsgIn> messages;
     std::string system;
+    std::optional<bool> template_thinking;
+    std::optional<bool> thinking_field;
+    std::optional<bool> effort_thinking;
     out.max_tokens = 0;
 
     while (p < body.size()) {
@@ -179,9 +184,22 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
             system = sys.text;
         } else if (key == "max_tokens" && p < body.size()) {
             const std::size_t end_v = skip_json_value(body, p);
-            out.max_tokens = static_cast<std::uint32_t>(
-                std::strtoul(std::string(body.substr(p, end_v - p)).c_str(), nullptr, 10));
+            const std::string raw(body.substr(p, end_v - p));
+            char* stop = nullptr;
+            const long long parsed = std::strtoll(raw.c_str(), &stop, 10);
+            out.max_tokens =
+                (stop != raw.c_str() && parsed > 0)
+                    ? static_cast<std::uint32_t>(std::min<long long>(parsed, 1LL << 20))
+                    : 0U;
             p = end_v;
+        } else if (key == "enable_thinking") {
+            parse_thinking_directive(body, p, out.enable_thinking);
+        } else if (key == "thinking") {
+            parse_thinking_directive(body, p, thinking_field);
+        } else if (key == "reasoning_effort") {
+            parse_reasoning_effort_directive(body, p, effort_thinking);
+        } else if (key == "chat_template_kwargs") {
+            parse_chat_template_kwargs_directive(body, p, template_thinking);
         } else if (key == "stream" && p < body.size()) {
             if (body.substr(p, 4) == "true") {
                 out.stream = true;
@@ -323,7 +341,19 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
         out.error_msg = "Missing or empty 'messages' array";
         return false;
     }
-    if (out.max_tokens == 0U) out.max_tokens = 512U;
+    if (!out.enable_thinking.has_value()) {
+        if (template_thinking.has_value()) {
+            out.enable_thinking = template_thinking;
+        } else if (thinking_field.has_value()) {
+            out.enable_thinking = thinking_field;
+        } else if (effort_thinking.has_value()) {
+            out.enable_thinking = effort_thinking;
+        } else if (thinking_model && default_thinking.has_value()) {
+            out.enable_thinking = default_thinking;
+        }
+    }
+    if (out.enable_thinking.value_or(false)) out.reasoning_requested = true;
+    if (out.max_tokens == 0U) out.max_tokens = kDefaultChatMaxTokens;
 
     out.tools_requested = !out.tools.empty();
     for (auto& def : out.tools) {
@@ -356,7 +386,8 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
             rendered.push_back(udf::core::ChatMessage{"user", msg.blocks.text, {}, {}});
         }
     }
-    out.prompt_text = udf::core::render_chat_prompt(chat_kind, rendered, system);
+    out.prompt_text = udf::core::render_chat_prompt_thinking(
+        chat_kind, rendered, system, thinking_model, out.enable_thinking);
     return true;
 }
 

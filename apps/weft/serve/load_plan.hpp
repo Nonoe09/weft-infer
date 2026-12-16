@@ -57,6 +57,8 @@ struct LoadReceipt {
     std::string kv_quant = "fp16";
     bool kv_tiered = false;
     bool rope_extended = false;
+    std::string thinking_mode = "auto";
+    bool thinking_default = false;
     std::uint32_t kv_tier0_blocks = 0;
     std::uint64_t effective_vram_budget_bytes = 0;
     std::vector<LoadAdjustment> adjustments;

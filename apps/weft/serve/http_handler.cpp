@@ -327,22 +327,28 @@ void WeftServeHandler::handle_inference(const udf::pal::HttpRequest& req,
                               : (cluster ? cluster->chat_kind()
                                          : udf::core::ChatTemplateKind::ChatML);
     const bool thinking_model = rt && rt->has_thinking();
+    const std::optional<bool> default_thinking =
+        rt ? rt->default_enable_thinking() : std::nullopt;
     ServeProtocol proto = ServeProtocol::OpenAiChat;
     ParsedOpenAiRequest parsed;
     bool ok = false;
 
     if (path == "/v1/chat/completions") {
         proto = ServeProtocol::OpenAiChat;
-        ok = parse_openai_request(req.body, true, chat_kind, parsed, thinking_model);
+        ok = parse_openai_request(req.body, true, chat_kind, parsed, thinking_model,
+                                  default_thinking);
     } else if (path == "/v1/completions") {
         proto = ServeProtocol::OpenAiCompletion;
-        ok = parse_openai_request(req.body, false, chat_kind, parsed, thinking_model);
+        ok = parse_openai_request(req.body, false, chat_kind, parsed, thinking_model,
+                                  default_thinking);
     } else if (path == "/v1/messages") {
         proto = ServeProtocol::AnthropicMessages;
-        ok = parse_anthropic_request(req.body, chat_kind, parsed);
+        ok = parse_anthropic_request(req.body, chat_kind, parsed, thinking_model,
+                                     default_thinking);
     } else if (path == "/v1/responses") {
         proto = ServeProtocol::Responses;
-        ok = parse_responses_request(req.body, chat_kind, parsed, thinking_model);
+        ok = parse_responses_request(req.body, chat_kind, parsed, thinking_model,
+                                     default_thinking);
     } else {
         send_error(req.conn_id, 404, "Not Found", "Not found", "not_found", req.keep_alive);
         return;
@@ -498,6 +504,7 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
     }
 
     const std::uint64_t rid = next_req_id_++;
+    const std::uint32_t prompt_count = static_cast<std::uint32_t>(prompt_tokens.size());
     auto& payload = rt->payload(static_cast<std::size_t>(slot));
     payload.spec.request_id = rid;
     payload.spec.prompt_tokens = std::move(prompt_tokens);
@@ -540,6 +547,7 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
     ar.keep_alive = req.keep_alive;
     ar.priority = parsed.priority;
     ar.include_usage = parsed.include_usage;
+    ar.prompt_tokens = prompt_count;
     ar.last_emit_ms = now_ms();
     ar.stop_strings = parsed.stop_strings;
     for (const auto& s : ar.stop_strings) {
@@ -708,6 +716,11 @@ void WeftServeHandler::handle_event(const std::shared_ptr<LoadedModelRuntime>& r
         return;
     }
     if (ev.kind == udf::core::StepEventKind::Error) {
+        std::fprintf(stderr,
+                     "[weft serve] request id=%llu error=\"%s\" prompt_tokens=%u\n",
+                     static_cast<unsigned long long>(ar.request_id), ev.error_msg,
+                     ar.prompt_tokens);
+        std::fflush(stderr);
         if (ar.stream) {
             server_->send_response_bytes(ar.conn_id,
                                          wrap_http_chunk("data: [DONE]\n\n") + "0\r\n\r\n", true);

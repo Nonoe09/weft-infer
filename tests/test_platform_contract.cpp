@@ -151,6 +151,41 @@ void test_reasoning_stream() {
     expect(c == "plain answer" && r.empty(), "reasoning: zero-overhead pass-through");
 }
 
+void test_reasoning_truncated_and_tail_flush() {
+    using namespace udf::core;
+    {
+        ReasoningStream p;
+        p.reset(ReasoningMarkers::ThinkTag);
+        std::string content, reasoning;
+        p.push("<think>only reasoning that hits max_tokens", content, reasoning);
+        expect(p.in_reasoning(), "reasoning truncated: still inside think block");
+        expect(reasoning == "only reasoning that hits max_tokens" && content.empty(),
+               "reasoning truncated: visible content stays empty");
+        p.finish(content, reasoning);
+        expect(p.in_reasoning(), "reasoning truncated: finish preserves open state");
+        expect(content.empty() && has(reasoning, "only reasoning"),
+               "reasoning truncated: finish does not invent content");
+    }
+    {
+        ReasoningStream p;
+        p.reset(ReasoningMarkers::ThinkTag);
+        std::string content, reasoning;
+        p.push("<think>ok</think>answer <thi", content, reasoning);
+        p.finish(content, reasoning);
+        expect(content == "answer <thi" && reasoning == "ok",
+               "reasoning tail: held-back marker bytes flushed to content");
+    }
+    {
+        ReasoningStream p;
+        p.reset(ReasoningMarkers::ThinkTag);
+        std::string content, reasoning;
+        p.push("<think>draft</thi", content, reasoning);
+        p.finish(content, reasoning);
+        expect(reasoning == "draft</thi" && content.empty(),
+               "reasoning tail: held-back close marker stays in reasoning");
+    }
+}
+
 void test_think_then_tool_call_across_chunks() {
     using namespace udf::core;
     const std::string stream =
@@ -314,6 +349,7 @@ int main() {
     test_tool_stream_llama();
     test_json_validator();
     test_reasoning_stream();
+    test_reasoning_truncated_and_tail_flush();
     test_think_then_tool_call_across_chunks();
     test_fidelity();
     test_priority_policy();

@@ -16,6 +16,11 @@
 
 namespace weft {
 
+/// Default completion budget when a client omits `max_tokens`. Thinking models spend
+/// part of the budget inside `<think>`, so a tiny default (formerly 128) produced empty
+/// `content` replies even though the model answered normally.
+inline constexpr std::uint32_t kDefaultChatMaxTokens = 4096U;
+
 /// One tool definition supplied by the client (function calling).
 struct ParsedToolDef {
     std::string name;
@@ -34,7 +39,7 @@ struct ParsedOpenAiRequest {
     bool is_chat = false;
     bool stream = false;
     std::string prompt_text;
-    std::uint32_t max_tokens = 128;
+    std::uint32_t max_tokens = kDefaultChatMaxTokens;
     float temperature = 0.0f;
     float top_p = 0.95f;
     std::uint32_t top_k = 40;
@@ -75,6 +80,16 @@ struct ParsedOpenAiRequest {
 [[nodiscard]] bool parse_openai_request(std::string_view body, bool is_chat,
                                         udf::core::ChatTemplateKind chat_kind,
                                         ParsedOpenAiRequest& out,
-                                        bool thinking_model = false);
+                                        bool thinking_model = false,
+                                        std::optional<bool> default_thinking = std::nullopt);
+
+/// Shared thinking-control value parsers for all three wire protocols. Each consumes the
+/// JSON value starting at `p` and sets `out` when the value expresses an enable/disable
+/// decision; `p` always advances past the value.
+void parse_thinking_directive(std::string_view body, std::size_t& p, std::optional<bool>& out);
+void parse_reasoning_effort_directive(std::string_view body, std::size_t& p,
+                                      std::optional<bool>& out);
+void parse_chat_template_kwargs_directive(std::string_view body, std::size_t& p,
+                                          std::optional<bool>& out);
 
 }  // namespace weft

@@ -115,6 +115,7 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.radix_enabled = h.radix_enabled;
         t.vision = h.vision;
         t.thinking = h.thinking;
+        t.thinking_default = h.thinking_default;
         t.offload_active = h.offload_active;
         t.offload_gpu_layers = h.offload_gpu_layers;
         t.offload_total_layers = h.offload_total_layers;

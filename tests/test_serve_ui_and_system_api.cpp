@@ -93,6 +93,7 @@ weft::SystemTelemetry sample_telemetry() {
     t.last_achieved_bw_gbps = 48.52;
     t.last_eta_bw = 0.6333;
     t.thinking = true;
+    t.thinking_default = true;
     t.models_dir = "/tmp/models";
     t.models_disk_free_bytes = 123456789ULL;
     t.max_seq_len = 40960;
@@ -220,6 +221,7 @@ void test_payloads() {
     expect(json_balanced(health), "health json: balanced");
     expect(has(health, "\"status\":\"ok\""), "health json: status ok");
     expect(has(health, "\"thinking\":true"), "health json: thinking capability");
+    expect(has(health, "\"thinking_default\":true"), "health json: thinking default");
     expect(has(health, "\"radix_tokens_reused\":512"), "health json: radix reuse");
     expect(has(health, "\"requested_max_seq_len\":65536"), "health json: requested context");
     expect(has(health, "\"effective_max_seq_len\":40960"), "health json: effective context");
@@ -235,6 +237,7 @@ void test_payloads() {
     }
     expect(has(tel, "\"template\":\"chatml\""), "telemetry json: template name");
     expect(has(tel, "\"thinking\":true"), "telemetry json: thinking flag");
+    expect(has(tel, "\"thinking_default\":true"), "telemetry json: thinking default");
     expect(has(tel, "\"eta_bw\":0.6333"), "telemetry json: bandwidth efficiency");
     expect(has(tel, "\"kind\":\"metal\""), "telemetry json: device kind");
     expect(has(tel, "\"models_dir\":\"/tmp/models\""), "telemetry json: models_dir exposed");
@@ -519,6 +522,22 @@ void test_load_plan_and_rope() {
     slots.max_concurrency = 0;
     expect(!weft::prepare_load_options(slots, prepared, err),
            "options: max_concurrency=0 rejected");
+
+    auto think_bad = p;
+    think_bad.thinking_mode = "sometimes";
+    expect(!weft::prepare_load_options(think_bad, prepared, err) &&
+               err.find("thinking") != std::string::npos,
+           "options: invalid thinking mode rejected");
+    auto think_off = p;
+    think_off.thinking_mode = "false";
+    expect(weft::prepare_load_options(think_off, prepared, err) &&
+               think_off.thinking_mode == "off",
+           "options: boolean false normalizes to thinking off");
+    auto think_on = p;
+    think_on.thinking_mode = "on";
+    expect(weft::prepare_load_options(think_on, prepared, err) &&
+               think_on.thinking_mode == "on",
+           "options: thinking on accepted");
 
     weft::SpeculativeOptions spec_opts;
     expect(!spec_opts.ngram_enabled(), "speculative: default mode is off");

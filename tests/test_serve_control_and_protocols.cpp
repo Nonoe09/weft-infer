@@ -1423,6 +1423,87 @@ int main() {
         expect(both.first && both.second.enable_thinking.value_or(false) &&
                    !has(both.second.prompt_text, "<think>"),
                "thinking: top-level flag wins over nested kwargs");
+        const auto silent = parse(base + "}", true);
+        expect(silent.first && silent.second.max_tokens == weft::kDefaultChatMaxTokens,
+               "max_tokens: omitted defaults to kDefaultChatMaxTokens");
+        const auto null_tokens = parse(base + R"(,"max_tokens":null})", true);
+        expect(null_tokens.first && null_tokens.second.max_tokens == weft::kDefaultChatMaxTokens,
+               "max_tokens: null falls back to default");
+        const auto tiny_tokens = parse(base + R"(,"max_tokens":8})", true);
+        expect(tiny_tokens.first && tiny_tokens.second.max_tokens == 8U,
+               "max_tokens: explicit small cap is preserved");
+        auto effort_off = parse(base + R"(,"reasoning_effort":"none"})", true);
+        expect(effort_off.first && effort_off.second.enable_thinking.has_value() &&
+                   !effort_off.second.enable_thinking.value() &&
+                   has(effort_off.second.prompt_text, "<think>\n</think>\n"),
+               "thinking: reasoning_effort=none disables thinking");
+        auto effort_high = parse(base + R"(,"reasoning_effort":"high"})", true);
+        expect(effort_high.first && effort_high.second.enable_thinking.value_or(false),
+               "thinking: reasoning_effort=high enables thinking");
+        auto thinking_off = parse(base + R"(,"thinking":{"type":"disabled"}})", true);
+        expect(thinking_off.first && thinking_off.second.enable_thinking.has_value() &&
+                   !thinking_off.second.enable_thinking.value(),
+               "thinking: object type=disabled parsed");
+        auto thinking_on = parse(base + R"(,"thinking":{"type":"enabled"}})", true);
+        expect(thinking_on.first && thinking_on.second.enable_thinking.value_or(false),
+               "thinking: object type=enabled parsed");
+        weft::ParsedOpenAiRequest default_off;
+        const bool default_off_ok = weft::parse_openai_request(
+            base + "}", true, ChatTemplateKind::ChatML, default_off, true, false);
+        expect(default_off_ok && default_off.enable_thinking.has_value() &&
+                   !default_off.enable_thinking.value() &&
+                   has(default_off.prompt_text, "<think>\n</think>\n"),
+               "thinking: load-time default off injects empty think block");
+        weft::ParsedOpenAiRequest default_off_non_thinking;
+        expect(weft::parse_openai_request(base + "}", true, ChatTemplateKind::ChatML,
+                                          default_off_non_thinking, false, false) &&
+                   !has(default_off_non_thinking.prompt_text, "<think>"),
+               "thinking: load-time default off ignored for non-thinking models");
+        weft::ParsedOpenAiRequest anth_default;
+        expect(weft::parse_anthropic_request(
+                   R"({"messages":[{"role":"user","content":"hi"}]})",
+                   ChatTemplateKind::ChatML, anth_default, true) &&
+                   anth_default.max_tokens == weft::kDefaultChatMaxTokens,
+               "anthropic: omitted max_tokens defaults to kDefaultChatMaxTokens");
+        weft::ParsedOpenAiRequest anth_off;
+        expect(weft::parse_anthropic_request(
+                   R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}})",
+                   ChatTemplateKind::ChatML, anth_off, true) &&
+                   anth_off.enable_thinking.has_value() && !anth_off.enable_thinking.value() &&
+                   has(anth_off.prompt_text, "<think>\n</think>\n"),
+               "anthropic: thinking type=disabled injects empty think block");
+        weft::ParsedOpenAiRequest anth_effort;
+        expect(weft::parse_anthropic_request(
+                   R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none","max_tokens":12})",
+                   ChatTemplateKind::ChatML, anth_effort, true) &&
+                   anth_effort.max_tokens == 12U && anth_effort.enable_thinking.has_value() &&
+                   !anth_effort.enable_thinking.value(),
+               "anthropic: reasoning_effort=none disables thinking");
+        weft::ParsedOpenAiRequest anth_default_off;
+        expect(weft::parse_anthropic_request(
+                   R"({"messages":[{"role":"user","content":"hi"}]})",
+                   ChatTemplateKind::ChatML, anth_default_off, true, false) &&
+                   has(anth_default_off.prompt_text, "<think>\n</think>\n"),
+               "anthropic: load-time default off applies");
+        weft::ParsedOpenAiRequest resp_default;
+        expect(weft::parse_responses_request(
+                   R"({"input":"hi"})", ChatTemplateKind::ChatML, resp_default, true) &&
+                   resp_default.max_tokens == weft::kDefaultChatMaxTokens,
+               "responses: omitted max_output_tokens defaults to kDefaultChatMaxTokens");
+        weft::ParsedOpenAiRequest resp_off;
+        expect(weft::parse_responses_request(
+                   R"({"input":"hi","reasoning_effort":"none"})",
+                   ChatTemplateKind::ChatML, resp_off, true) &&
+                   resp_off.enable_thinking.has_value() && !resp_off.enable_thinking.value() &&
+                   has(resp_off.prompt_text, "<think>\n</think>\n"),
+               "responses: reasoning_effort=none disables thinking");
+        weft::ParsedOpenAiRequest resp_on;
+        expect(weft::parse_responses_request(
+                   R"({"input":"hi","thinking":{"type":"enabled"}})",
+                   ChatTemplateKind::ChatML, resp_on, true) &&
+                   resp_on.enable_thinking.value_or(false) &&
+                   !has(resp_on.prompt_text, "<think>"),
+               "responses: thinking type=enabled keeps thinking on");
 
         weft::StreamIds ids;
         ids.request_id = 9;

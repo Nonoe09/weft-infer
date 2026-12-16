@@ -77,6 +77,7 @@ private:
         std::string stop_pending;
         std::string full_text;
         std::string message_id;
+        std::uint32_t prompt_tokens = 0;
         bool aborted = false;
         bool include_usage = false;
         double last_emit_ms = 0.0;
@@ -96,6 +97,7 @@ private:
         std::string scratch_b;
         std::string scratch_c;
         std::string scratch_d;
+        std::string scratch_e;
         // Cluster mode identity: the runtime may be remote, so the stream cannot ask it
         // for these after the fact.
         std::string model_id_text;
@@ -118,6 +120,8 @@ private:
     void handle_event(const std::shared_ptr<LoadedModelRuntime>& rt, const ServeOutboundEv& ev);
     void handle_text_piece(ActiveRequest& ar, const std::string& piece);
     void emit_fragment(ActiveRequest& ar, std::string_view frag);
+    void emit_reasoning(ActiveRequest& ar, std::string_view text);
+    void emit_content_piece(ActiveRequest& ar, std::string_view text);
     void route_piece(ActiveRequest& ar, std::string_view piece);
     void finish_stream(ActiveRequest& ar, const char* finish_reason, const ServeOutboundEv& ev);
     void record_perf(const ActiveRequest& ar);

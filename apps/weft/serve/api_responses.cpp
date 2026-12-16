@@ -1,5 +1,6 @@
 #include "serve/api_responses.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <sstream>
 #include <vector>
@@ -272,7 +273,8 @@ void parse_tool_object(std::string_view body, std::size_t& p, ParsedToolDef& out
 }  // namespace
 
 bool parse_responses_request(std::string_view body, udf::core::ChatTemplateKind chat_kind,
-                             ParsedOpenAiRequest& out, bool thinking_model) {
+                             ParsedOpenAiRequest& out, bool thinking_model,
+                             std::optional<bool> default_thinking) {
     out.is_chat = true;
     std::size_t p = skip_ws(body, 0);
     if (p >= body.size() || body[p] != '{') {
@@ -283,6 +285,10 @@ bool parse_responses_request(std::string_view body, udf::core::ChatTemplateKind 
 
     std::vector<udf::core::ChatMessage> turns;
     std::string instructions;
+    std::optional<bool> template_thinking;
+    std::optional<bool> thinking_field;
+    std::optional<bool> effort_thinking;
+    out.max_tokens = 0;
 
     while (p < body.size()) {
         p = skip_ws(body, p);
@@ -307,10 +313,16 @@ bool parse_responses_request(std::string_view body, udf::core::ChatTemplateKind 
             parse_input_value(body, p, turns);
         } else if (key == "instructions" && p < body.size() && body[p] == '"') {
             (void)parse_json_string(body, p, instructions);
-        } else if ((key == "max_output_tokens" || key == "max_tokens") && p < body.size()) {
+        } else if ((key == "max_output_tokens" || key == "max_tokens") &&
+                   p < body.size()) {
             const std::size_t end_v = skip_json_value(body, p);
-            out.max_tokens = static_cast<std::uint32_t>(
-                std::strtoul(std::string(body.substr(p, end_v - p)).c_str(), nullptr, 10));
+            const std::string raw(body.substr(p, end_v - p));
+            char* stop = nullptr;
+            const long long parsed = std::strtoll(raw.c_str(), &stop, 10);
+            out.max_tokens =
+                (stop != raw.c_str() && parsed > 0)
+                    ? static_cast<std::uint32_t>(std::min<long long>(parsed, 1LL << 20))
+                    : 0U;
             p = end_v;
         } else if (key == "stream" && p < body.size()) {
             if (body.substr(p, 4) == "true") {
@@ -347,16 +359,14 @@ bool parse_responses_request(std::string_view body, udf::core::ChatTemplateKind 
             out.seed = std::strtoull(std::string(body.substr(p, end_v - p)).c_str(),
                                      nullptr, 10);
             p = end_v;
-        } else if (key == "enable_thinking" && p < body.size()) {
-            if (body.substr(p, 4) == "true") {
-                out.enable_thinking = true;
-                p += 4;
-            } else if (body.substr(p, 5) == "false") {
-                out.enable_thinking = false;
-                p += 5;
-            } else {
-                p = skip_json_value(body, p);
-            }
+        } else if (key == "enable_thinking") {
+            parse_thinking_directive(body, p, out.enable_thinking);
+        } else if (key == "thinking") {
+            parse_thinking_directive(body, p, thinking_field);
+        } else if (key == "reasoning_effort") {
+            parse_reasoning_effort_directive(body, p, effort_thinking);
+        } else if (key == "chat_template_kwargs") {
+            parse_chat_template_kwargs_directive(body, p, template_thinking);
         } else if ((key == "priority" || key == "service_tier") && p < body.size()) {
             std::string tier;
             if (body[p] == '"') {
@@ -413,7 +423,19 @@ bool parse_responses_request(std::string_view body, udf::core::ChatTemplateKind 
     for (auto& def : out.tools) {
         def.input_schema = udf::core::canonicalize_tool_schema(def.input_schema);
     }
-    if (out.max_tokens == 0U) out.max_tokens = 512U;
+    if (out.max_tokens == 0U) out.max_tokens = kDefaultChatMaxTokens;
+    if (!out.enable_thinking.has_value()) {
+        if (template_thinking.has_value()) {
+            out.enable_thinking = template_thinking;
+        } else if (thinking_field.has_value()) {
+            out.enable_thinking = thinking_field;
+        } else if (effort_thinking.has_value()) {
+            out.enable_thinking = effort_thinking;
+        } else if (thinking_model && default_thinking.has_value()) {
+            out.enable_thinking = default_thinking;
+        }
+    }
+    if (out.enable_thinking.value_or(false)) out.reasoning_requested = true;
 
     std::vector<udf::core::ChatMessage> rendered;
     rendered.reserve(turns.size() + 1);

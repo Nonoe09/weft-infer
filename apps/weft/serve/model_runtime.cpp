@@ -387,6 +387,10 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         const std::int32_t think_close_id = rt->tokenizer_->token_id("</think>");
         rt->thinking_model_ = udf::core::detect_thinking_model(
             cfg.model_name, rt->model_id_, {}, think_open_id >= 0);
+        rt->default_enable_thinking_ =
+            opts.thinking_mode == "off" ? std::optional<bool>(false)
+            : opts.thinking_mode == "on" ? std::optional<bool>(true)
+                                          : std::nullopt;
         udf::core::SchedulerConfig scfg;
         scfg.max_active_seqs = opts.max_concurrency;
         scfg.engine_max_seqs = engine_max_seqs;
@@ -422,6 +426,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         h.backend = rt->session_->backend_name();
         h.model = rt->model_id_;
         h.thinking = rt->thinking_model_;
+        h.thinking_default = rt->thinking_default_enabled();
         h.kv_quant = udf::core::kv_cache_quant_name(opts.kv_quant);
         h.vram_used_mb = static_cast<double>(rt->session_->allocated_device_bytes() +
                                              (rt->vision_runtime_ ? rt->vision_runtime_->device_bytes() : 0ULL)) /
@@ -598,6 +603,10 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     const std::int32_t think_close_id = rt->tokenizer_->token_id("</think>");
     rt->thinking_model_ = udf::core::detect_thinking_model(
         cfg.model_name, rt->model_id_, tok_cfg_json, think_open_id >= 0);
+    rt->default_enable_thinking_ =
+        opts.thinking_mode == "off" ? std::optional<bool>(false)
+        : opts.thinking_mode == "on" ? std::optional<bool>(true)
+                                      : std::nullopt;
     udf::core::SchedulerConfig scfg;
     scfg.max_active_seqs = opts.max_concurrency;
     scfg.engine_max_seqs = engine_max_seqs;
@@ -645,6 +654,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     h.backend = rt->session_->backend_name();
     h.model = rt->model_id_;
     h.thinking = rt->thinking_model_;
+    h.thinking_default = rt->thinking_default_enabled();
     h.kv_quant = udf::core::kv_cache_quant_name(kv_quant);
     h.vram_used_mb = static_cast<double>(rt->session_->allocated_device_bytes() +
                                          rt->draft_->reserved_device_bytes) /

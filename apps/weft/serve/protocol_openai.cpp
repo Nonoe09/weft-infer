@@ -1,5 +1,6 @@
 #include "serve/protocol_openai.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <sstream>
 #include <utility>
@@ -305,9 +306,178 @@ std::string build_tools_preamble(udf::core::ChatTemplateKind chat_kind,
     return tools_preamble(chat_kind, tools);
 }
 
+namespace {
+
+std::string thinking_lower(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+        out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    return out;
+}
+
+bool take_bool_literal(std::string_view body, std::size_t& p, bool& value) {
+    if (p + 4 <= body.size() && body.substr(p, 4) == "true") {
+        value = true;
+        p += 4;
+        return true;
+    }
+    if (p + 5 <= body.size() && body.substr(p, 5) == "false") {
+        value = false;
+        p += 5;
+        return true;
+    }
+    return false;
+}
+
+bool take_quoted_string(std::string_view body, std::size_t& p, std::string& out) {
+    if (p >= body.size() || body[p] != '"') return false;
+    std::size_t q = p;
+    if (!parse_json_string(body, q, out)) return false;
+    p = q;
+    return true;
+}
+
+bool map_thinking_word(const std::string& word, bool& value) {
+    const std::string w = thinking_lower(word);
+    if (w == "none" || w == "off" || w == "disabled" || w == "disable" ||
+        w == "false" || w == "0" || w == "no") {
+        value = false;
+        return true;
+    }
+    if (w == "enabled" || w == "enable" || w == "on" || w == "true" ||
+        w == "1" || w == "yes" || w == "minimal" || w == "low" ||
+        w == "medium" || w == "high" || w == "xhigh") {
+        value = true;
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+void parse_thinking_directive(std::string_view body, std::size_t& p,
+                              std::optional<bool>& out) {
+    if (p >= body.size()) return;
+    const char c = body[p];
+    if (c == '{') {
+        const std::size_t end = std::max(p + 1, skip_json_value(body, p));
+        if (end <= p || end > body.size()) {
+            p = std::min(body.size(), p + 1);
+            return;
+        }
+        std::size_t q = p + 1;
+        while (q < end) {
+            q = skip_ws(body, q);
+            if (q >= end || body[q] == '}') break;
+            if (body[q] == ',') {
+                ++q;
+                continue;
+            }
+            std::string key;
+            if (!parse_json_string(body, q, key)) break;
+            q = skip_ws(body, q);
+            if (q >= end || body[q] != ':') break;
+            q = skip_ws(body, q + 1);
+            if (key == "type") {
+                std::string word;
+                if (!take_quoted_string(body, q, word)) break;
+                bool value = false;
+                if (map_thinking_word(word, value)) out = value;
+            } else if (key == "enabled") {
+                bool value = false;
+                if (take_bool_literal(body, q, value)) out = value;
+                else break;
+            } else {
+                const std::size_t next = skip_json_value(body, q);
+                if (next <= q) break;
+                q = next;
+            }
+        }
+        p = end;
+        return;
+    }
+    if (c == '"') {
+        std::string word;
+        if (take_quoted_string(body, p, word)) {
+            bool value = false;
+            if (map_thinking_word(word, value)) out = value;
+        }
+        return;
+    }
+    bool value = false;
+    if (take_bool_literal(body, p, value)) {
+        out = value;
+        return;
+    }
+    const std::size_t next = skip_json_value(body, p);
+    p = next > p ? next : std::min(body.size(), p + 1);
+}
+
+void parse_reasoning_effort_directive(std::string_view body, std::size_t& p,
+                                      std::optional<bool>& out) {
+    if (p >= body.size()) return;
+    if (body[p] == '"') {
+        std::string word;
+        if (take_quoted_string(body, p, word)) {
+            const std::string w = thinking_lower(word);
+            if (w == "none" || w == "off" || w == "disabled" || w == "false" || w == "0") {
+                out = false;
+            } else if (!w.empty() && w != "auto" && w != "default") {
+                out = true;
+            }
+        }
+        return;
+    }
+    bool value = false;
+    if (take_bool_literal(body, p, value)) {
+        out = value;
+        return;
+    }
+    const std::size_t next = skip_json_value(body, p);
+    p = next > p ? next : std::min(body.size(), p + 1);
+}
+
+void parse_chat_template_kwargs_directive(std::string_view body, std::size_t& p,
+                                          std::optional<bool>& out) {
+    if (p >= body.size() || body[p] != '{') {
+        const std::size_t next = skip_json_value(body, p);
+        p = next > p ? next : std::min(body.size(), p + 1);
+        return;
+    }
+    const std::size_t end = std::max(p + 1, skip_json_value(body, p));
+    if (end <= p || end > body.size()) {
+        p = std::min(body.size(), p + 1);
+        return;
+    }
+    std::size_t q = p + 1;
+    while (q < end) {
+        q = skip_ws(body, q);
+        if (q >= end || body[q] == '}') break;
+        if (body[q] == ',') {
+            ++q;
+            continue;
+        }
+        std::string key;
+        if (!parse_json_string(body, q, key)) break;
+        q = skip_ws(body, q);
+        if (q >= end || body[q] != ':') break;
+        q = skip_ws(body, q + 1);
+        if (key == "enable_thinking" || key == "thinking") {
+            parse_thinking_directive(body, q, out);
+        } else {
+            const std::size_t next = skip_json_value(body, q);
+            if (next <= q) break;
+            q = next;
+        }
+    }
+    p = end;
+}
+
 bool parse_openai_request(std::string_view body, bool is_chat,
                           udf::core::ChatTemplateKind chat_kind, ParsedOpenAiRequest& out,
-                          bool thinking_model) {
+                          bool thinking_model, std::optional<bool> default_thinking) {
     out.is_chat = is_chat;
     std::size_t p = skip_ws(body, 0);
     if (p >= body.size() || body[p] != '{') {
@@ -319,6 +489,8 @@ bool parse_openai_request(std::string_view body, bool is_chat,
     std::vector<ChatMsgIn> messages;
     std::string completion_prompt;
     std::optional<bool> template_thinking;
+    std::optional<bool> thinking_field;
+    std::optional<bool> effort_thinking;
 
     while (p < body.size()) {
         p = skip_ws(body, p);
@@ -342,47 +514,14 @@ bool parse_openai_request(std::string_view body, bool is_chat,
 
         if (key == "prompt" && p < body.size() && body[p] == '"') {
             (void)parse_json_string(body, p, completion_prompt);
-        } else if (key == "enable_thinking" && p < body.size()) {
-            if (body.substr(p, 4) == "true") {
-                out.enable_thinking = true;
-                p += 4;
-            } else if (body.substr(p, 5) == "false") {
-                out.enable_thinking = false;
-                p += 5;
-            } else {
-                p = skip_json_value(body, p);
-            }
-        } else if (key == "chat_template_kwargs" && p < body.size() && body[p] == '{') {
-            ++p;
-            while (p < body.size()) {
-                p = skip_ws(body, p);
-                if (p >= body.size()) break;
-                if (body[p] == '}') {
-                    ++p;
-                    break;
-                }
-                if (body[p] == ',') {
-                    ++p;
-                    continue;
-                }
-                std::string mk;
-                if (!parse_json_string(body, p, mk)) break;
-                p = skip_ws(body, p);
-                if (p < body.size() && body[p] == ':') p = skip_ws(body, p + 1);
-                if (mk == "enable_thinking" && p < body.size()) {
-                    if (body.substr(p, 4) == "true") {
-                        template_thinking = true;
-                        p += 4;
-                    } else if (body.substr(p, 5) == "false") {
-                        template_thinking = false;
-                        p += 5;
-                    } else {
-                        p = skip_json_value(body, p);
-                    }
-                } else {
-                    p = skip_json_value(body, p);
-                }
-            }
+        } else if (key == "enable_thinking") {
+            parse_thinking_directive(body, p, out.enable_thinking);
+        } else if (key == "thinking") {
+            parse_thinking_directive(body, p, thinking_field);
+        } else if (key == "reasoning_effort") {
+            parse_reasoning_effort_directive(body, p, effort_thinking);
+        } else if (key == "chat_template_kwargs") {
+            parse_chat_template_kwargs_directive(body, p, template_thinking);
         } else if (key == "stream" && p < body.size()) {
             if (body.substr(p, 4) == "true") {
                 out.stream = true;
@@ -393,10 +532,16 @@ bool parse_openai_request(std::string_view body, bool is_chat,
             } else {
                 p = skip_json_value(body, p);
             }
-        } else if ((key == "max_tokens" || key == "max_completion_tokens") && p < body.size()) {
+        } else if ((key == "max_tokens" || key == "max_completion_tokens") &&
+                   p < body.size()) {
             const std::size_t end_v = skip_json_value(body, p);
-            out.max_tokens = static_cast<std::uint32_t>(
-                std::strtoul(std::string(body.substr(p, end_v - p)).c_str(), nullptr, 10));
+            const std::string raw(body.substr(p, end_v - p));
+            char* stop = nullptr;
+            const long long parsed = std::strtoll(raw.c_str(), &stop, 10);
+            out.max_tokens =
+                (stop != raw.c_str() && parsed > 0)
+                    ? static_cast<std::uint32_t>(std::min<long long>(parsed, 1LL << 20))
+                    : 0U;
             p = end_v;
         } else if (key == "temperature" && p < body.size()) {
             const std::size_t end_v = skip_json_value(body, p);
@@ -562,6 +707,19 @@ bool parse_openai_request(std::string_view body, bool is_chat,
     for (auto& tool : out.tools) {
         tool.input_schema = udf::core::canonicalize_tool_schema(tool.input_schema);
     }
+    if (out.max_tokens == 0U) out.max_tokens = kDefaultChatMaxTokens;
+    if (!out.enable_thinking.has_value()) {
+        if (template_thinking.has_value()) {
+            out.enable_thinking = template_thinking;
+        } else if (thinking_field.has_value()) {
+            out.enable_thinking = thinking_field;
+        } else if (effort_thinking.has_value()) {
+            out.enable_thinking = effort_thinking;
+        } else if (thinking_model && default_thinking.has_value()) {
+            out.enable_thinking = default_thinking;
+        }
+    }
+    if (out.enable_thinking.value_or(false)) out.reasoning_requested = true;
 
     if (!is_chat) {
         if (completion_prompt.empty()) {

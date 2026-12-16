@@ -700,3 +700,6 @@ export type MessageKey =
   | 'Loaded {model} · {note}'
   | 'Applied: {note}'
   | 'Tiered KV auto-enabled (VRAM headroom)'
+  | 'Enable thinking'
+  | 'reason before replying'
+  | 'not a thinking model'

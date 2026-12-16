@@ -27,6 +27,7 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
   const [ramBudget, setRamBudget] = useState('')
   const [sparse, setSparse] = useState('off')
   const [allowExt, setAllowExt] = useState(false)
+  const [thinking, setThinking] = useState(model.thinking !== false)
   const [error, setError] = useState('')
 
   const ctx = telemetry.data?.context
@@ -36,9 +37,7 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
       : (ctx?.model_native_max_seq_len ?? ctx?.model_max_context ?? 0)
   const serverConc = ctx?.max_concurrency ?? 0
   const vramCap = Math.round(telemetry.data?.memory?.vram_budget_mb ?? 0)
-  const contextValues = Array.from(new Set([...CONTEXTS, ...(native > 0 ? [native] : [])])).sort(
-    (a, b) => a - b,
-  )
+  const contextValues = Array.from(new Set([...CONTEXTS, ...(native > 0 ? [native] : [])])).sort((a, b) => a - b)
   const selected = context === 'auto' ? 0 : Number(context)
   const overNative = native > 0 && selected > native
   const sparseHint = tiered
@@ -46,14 +45,9 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
     : kvType !== 'fp16'
       ? t('int8 needs FP16 KV')
       : t('int8 sets Radix off')
-  const contextHint =
-    selected === 0
-      ? native > 0
-        ? t('auto · native {n}', { n: fmtTokens(native) })
-        : t('from VRAM budget')
-      : overNative && allowExt
-        ? t('YaRN ×{f}', { f: (selected / native).toFixed(2) })
-        : t('explicit window')
+  const contextHint = selected === 0
+    ? native > 0 ? t('auto · native {n}', { n: fmtTokens(native) }) : t('from VRAM budget')
+    : overNative && allowExt ? t('YaRN ×{f}', { f: (selected / native).toFixed(2) }) : t('explicit window')
 
   const submit = (): void => {
     const okRange = (value: string, lo: number, hi: number): boolean => {
@@ -87,6 +81,7 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
       knobs.allow_extended_context = true
       knobs.rope_scaling = 'yarn'
     }
+    if (model.thinking !== false) knobs.thinking = thinking ? 'on' : 'off'
     void loadModel(model.path, knobs).then((ok) => {
       if (ok) onDone()
     })
@@ -218,6 +213,21 @@ export function LoadOptions({ model, onDone }: { model: LocalModel; onDone: () =
             className="h-3.5 w-3.5 accent-[var(--chart-1)]"
           />
           <span className="truncate">{t('Allow > native')}</span>
+        </label>
+      </Field>
+      <Field
+        label={t('Thinking mode')}
+        hint={model.thinking === false ? t('not a thinking model') : t('reason before replying')}
+      >
+        <label className="flex h-8 min-w-0 items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+          <input
+            type="checkbox"
+            checked={thinking}
+            disabled={model.thinking === false}
+            onChange={(event) => setThinking(event.target.checked)}
+            className="h-3.5 w-3.5 accent-[var(--chart-1)]"
+          />
+          <span className="truncate">{t('Enable thinking')}</span>
         </label>
       </Field>
       {error ? (

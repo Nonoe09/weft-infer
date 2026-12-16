@@ -109,6 +109,7 @@ export interface ContextInfo {
   model_native_max_seq_len?: number
   max_concurrency?: number
   rope_extended?: boolean
+  thinking_default?: boolean
   ram_kv_budget_mb?: number
   kv_sparse_topk?: number
   kv_quant?: string
@@ -136,6 +137,7 @@ export interface Telemetry {
   models_disk_free_bytes?: number
   vision?: boolean
   thinking?: boolean
+  thinking_default?: boolean
   vision_backend?: string
   vision_encode_ms?: number
   state: TelemetryState
@@ -169,6 +171,7 @@ export interface LocalModel {
   max_context?: number
   config_ok: boolean
   vision?: boolean
+  thinking?: boolean
   has_mmproj?: boolean
   mmproj?: string
 }
@@ -317,6 +320,7 @@ export interface Health {
   model: string
   vision?: boolean
   thinking?: boolean
+  thinking_default?: boolean
   vram_used_mb: number
   vram_budget_mb: number
   kv_blocks_free: number
@@ -451,6 +455,8 @@ export interface LoadRequest {
   kv_type?: string
   gpu_layers?: number
   hot_experts?: number
+  /** auto | on | off (or boolean); selects thinking mode for this load. */
+  thinking?: string | boolean
 }
 
 export interface LoadResponse {
@@ -466,6 +472,8 @@ export interface LoadResponse {
   kv_tiered?: boolean
   kv_tier0_blocks?: number
   rope_extended?: boolean
+  thinking_mode?: string
+  thinking_default?: boolean
   vram_budget_mib?: number
   adjustments?: LoadAdjustment[]
 }

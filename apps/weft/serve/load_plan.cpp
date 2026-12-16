@@ -9,6 +9,7 @@
 
 #include "serve/json_util.hpp"
 #include "udf/backends/compute_backend.hpp"
+#include "udf/core/chat_template.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/kv_tier_manager.hpp"
@@ -117,6 +118,14 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
         return false;
     }
     opts.rope_scaling = rope_mode;
+    std::string thinking_mode = opts.thinking_mode.empty() ? "auto" : opts.thinking_mode;
+    if (thinking_mode == "true") thinking_mode = "on";
+    if (thinking_mode == "false") thinking_mode = "off";
+    if (thinking_mode != "auto" && thinking_mode != "on" && thinking_mode != "off") {
+        err = "thinking must be auto, on or off";
+        return false;
+    }
+    opts.thinking_mode = thinking_mode;
     if (opts.kv_tier0_blocks_set && opts.kv_tier0_blocks > (1U << 20)) {
         err = "kv_tier0_blocks must be between 0 and 1048576";
         return false;
@@ -377,6 +386,12 @@ LoadReceipt preview_load_receipt(const ServeCliOptions& opts_in, const std::stri
     out.kv_quant = udf::core::kv_cache_quant_name(prepared.kv_quant);
     out.kv_tiered = prepared.tiered_active;
     out.rope_extended = plan.context.rope_extended;
+    out.thinking_mode = opts.thinking_mode;
+    out.thinking_default =
+        udf::core::detect_thinking_model(
+            spec.base_cfg.model_name,
+            std::filesystem::path(model_dir).filename().string(), "", false) &&
+        opts.thinking_mode != "off";
     out.kv_tier0_blocks = plan.context.kv_tier0_blocks;
     out.effective_vram_budget_bytes = prepared.device_budget_bytes;
     out.adjustments = prepared.adjustments;
