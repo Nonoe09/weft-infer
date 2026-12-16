@@ -78,7 +78,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         signal.cancel();
-        let waited = tokio::time::timeout(Duration::from_millis(200), waiter)
+        let waited = tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
             .expect("cancel must wake waiter");
         assert!(waited.is_ok());

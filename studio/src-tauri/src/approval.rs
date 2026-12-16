@@ -170,7 +170,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             view.ask(request("x", "s"), Arc::new(AtomicBool::new(false)), |_| {}).await
         });
-        for _ in 0..50 {
+        for _ in 0..500 {
             if approvals.pending_ids().contains(&"x".to_string()) {
                 break;
             }

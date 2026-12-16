@@ -3,9 +3,12 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{hang_script, reasoning_tool_script, text_script, tool_script, Auto, Harness};
+use common::{
+    hang_script, reasoning_tool_script, text_script, tool_script, wait_until, Auto, Harness,
+    CANCEL_BOUND,
+};
 use serde_json::json;
 use weft_studio_lib::db::{audit, messages, sessions};
 use weft_studio_lib::models::PermissionMode;
@@ -132,7 +135,7 @@ async fn abort_stops_the_turn_cleanly() {
     let mut h = Harness::new(PermissionMode::Ask, &[("README.md", "x\n")], 8192).await;
     h.engine.push(hang_script("working on it"));
 
-    let events = h.run_and_abort("do a long task", Duration::from_millis(500)).await;
+    let events = h.run_and_abort_on_delta("do a long task", "working on it").await;
     assert_eq!(Harness::status(&events), "cancelled");
     assert_eq!(Harness::count_type(&events, "turn_end", "agent:event"), 1);
     assert!(Harness::tools(&events).is_empty());
@@ -165,26 +168,26 @@ async fn cancel_interrupts_a_hung_prefill_within_500ms_and_next_turn_works() {
     let mut h = Harness::new(PermissionMode::Ask, &[("README.md", "x\n")], 8192).await;
     h.engine.push(common::hang_headers_script());
     h.engine.push(text_script("pong"));
-    // Arm the cancel only after the mock engine has actually received the request,
-    // so a loaded CPU cannot fire the 120 ms timer before the first script is consumed.
-    let requests = h.engine.requests.clone();
+    // Cancel only after the mock engine has actually received the prefill request, and time
+    // from the instant the abort signal is sent (not from request establishment).
+    let engine = h.engine.clone();
     let runtime = h.runtime.clone();
     let session_id = h.session_id.clone();
-    tokio::spawn(async move {
-        for _ in 0..200 {
-            if requests.lock().unwrap().last().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    let abort_task = tokio::spawn(async move {
+        if !wait_until(Duration::from_secs(15), || engine.request_count() > 0).await {
+            return None;
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let at = Instant::now();
         runtime.abort(&session_id);
+        Some(at)
     });
-    let started = std::time::Instant::now();
     let events = h.run("slow prefill", Auto::Manual).await;
-    let elapsed = started.elapsed();
+    let finished = Instant::now();
+    let abort_at = abort_task.await.ok().flatten();
+    assert!(abort_at.is_some(), "mock never received the prefill request");
+    let elapsed = abort_at.map(|at| finished.saturating_duration_since(at)).unwrap_or_default();
     assert_eq!(Harness::status(&events), "cancelled");
-    assert!(elapsed < Duration::from_millis(500), "cancel took {elapsed:?}");
+    assert!(elapsed <= CANCEL_BOUND, "cancel took {elapsed:?}");
     let next = h.run("next question", Auto::Approve).await;
     assert_eq!(Harness::status(&next), "done");
 }

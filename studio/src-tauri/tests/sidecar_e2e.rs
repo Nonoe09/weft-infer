@@ -69,11 +69,16 @@ async fn the_local_engine_starts_answers_health_and_is_reaped() {
 
     assert!(side.stop().await);
     assert!(!side.is_running());
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(
-        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
-        "the engine must not survive stop() holding the port"
-    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut freed = false;
+    while tokio::time::Instant::now() < deadline {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(freed, "the engine must not survive stop() holding the port");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

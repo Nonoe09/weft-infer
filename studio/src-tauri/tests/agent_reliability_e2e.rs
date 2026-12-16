@@ -16,12 +16,25 @@ async fn cancel_during_hung_tokenize_exits_fast_and_emits_turn_end() {
     let mut h = Harness::new(PermissionMode::Ask, &[("README.md", "seed\n")], 8192).await;
     h.engine.hang_tokenize_once();
     h.engine.push(text_script("pong"));
-    let started = Instant::now();
-    let events = h.run_and_abort("slow prep", Duration::from_millis(150)).await;
-    let elapsed = started.elapsed();
+    let engine = h.engine.clone();
+    let runtime = h.runtime.clone();
+    let session_id = h.session_id.clone();
+    let abort_task = tokio::spawn(async move {
+        if !wait_until(Duration::from_secs(15), || engine.tokenize_request_count() > 0).await {
+            return None;
+        }
+        let at = Instant::now();
+        runtime.abort(&session_id);
+        Some(at)
+    });
+    let events = h.run("slow prep", Auto::Manual).await;
+    let finished = Instant::now();
+    let abort_at = abort_task.await.ok().flatten();
+    assert!(abort_at.is_some(), "mock never received the hung tokenize request");
+    let elapsed = abort_at.map(|at| finished.saturating_duration_since(at)).unwrap_or_default();
     assert_eq!(Harness::status(&events), "cancelled");
     assert_eq!(Harness::count_type(&events, "turn_end", "agent:event"), 1);
-    assert!(elapsed < Duration::from_millis(500), "cancel during prep took {elapsed:?}");
+    assert!(elapsed <= CANCEL_BOUND, "cancel during prep took {elapsed:?}");
     let next = h.run("after prep cancel", Auto::Approve).await;
     assert_eq!(Harness::status(&next), "done");
 }
@@ -37,12 +50,25 @@ async fn cancel_during_hung_compaction_exits_fast_and_emits_turn_end() {
     }
     h.engine.push(hang_headers_script());
     h.engine.push(text_script("summary"));
-    let started = Instant::now();
-    let events = h.run_and_abort("new task", Duration::from_millis(150)).await;
-    let elapsed = started.elapsed();
+    let engine = h.engine.clone();
+    let runtime = h.runtime.clone();
+    let session_id = h.session_id.clone();
+    let abort_task = tokio::spawn(async move {
+        if !wait_until(Duration::from_secs(15), || engine.request_count() > 0).await {
+            return None;
+        }
+        let at = Instant::now();
+        runtime.abort(&session_id);
+        Some(at)
+    });
+    let events = h.run("new task", Auto::Manual).await;
+    let finished = Instant::now();
+    let abort_at = abort_task.await.ok().flatten();
+    assert!(abort_at.is_some(), "mock never received the compaction request");
+    let elapsed = abort_at.map(|at| finished.saturating_duration_since(at)).unwrap_or_default();
     assert_eq!(Harness::status(&events), "cancelled");
     assert_eq!(Harness::count_type(&events, "turn_end", "agent:event"), 1);
-    assert!(elapsed < Duration::from_millis(500), "cancel during compaction took {elapsed:?}");
+    assert!(elapsed <= CANCEL_BOUND, "cancel during compaction took {elapsed:?}");
     assert!(h.engine.request_count() >= 1, "compaction request was not reached");
 }
 

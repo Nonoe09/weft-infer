@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::{text_script, tool_script, Auto, Harness};
+use common::{text_script, tool_script, wait_until, Auto, Harness};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -191,8 +191,8 @@ async fn stdio_server_is_discovered_called_and_reaped() {
     let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
     assert!(process_alive(pid), "the server should be running");
     h.mcp.shutdown().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!process_alive(pid), "shutdown left the MCP child alive (pid {pid})");
+    let exited = wait_until(Duration::from_secs(15), || !process_alive(pid)).await;
+    assert!(exited, "shutdown left the MCP child alive (pid {pid})");
 
     let _ = std::fs::remove_dir_all(&h.dir);
     let _ = mcp_db::delete(&h.db, &saved.id);

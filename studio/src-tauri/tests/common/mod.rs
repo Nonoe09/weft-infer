@@ -211,6 +211,26 @@ impl Harness {
         attachments: Vec<weft_studio_lib::attachments::Attachment>,
         skills: Vec<String>,
     ) -> Vec<(String, Value)> {
+        self.run_inner(prompt, auto, attachments, skills, None).await
+    }
+
+    /// Abort as soon as the event stream delivers a delta containing `needle`.
+    pub async fn run_and_abort_on_delta(
+        &mut self,
+        prompt: &str,
+        needle: &str,
+    ) -> Vec<(String, Value)> {
+        self.run_inner(prompt, Auto::Manual, Vec::new(), Vec::new(), Some(needle)).await
+    }
+
+    async fn run_inner(
+        &mut self,
+        prompt: &str,
+        auto: Auto,
+        attachments: Vec<weft_studio_lib::attachments::Attachment>,
+        skills: Vec<String>,
+        abort_delta: Option<&str>,
+    ) -> Vec<(String, Value)> {
         self.turn += 1;
         let turn_id = format!("turn_{}", self.turn);
         // Mirror the production command layer: arm the cancel channel before spawning.
@@ -240,6 +260,13 @@ impl Harness {
             }
             events.push((name, payload.clone()));
             match payload["type"].as_str() {
+                Some("delta")
+                    if abort_delta.is_some_and(|needle| {
+                        payload["text"].as_str().is_some_and(|text| text.contains(needle))
+                    }) =>
+                {
+                    self.runtime.abort(&self.session_id);
+                }
                 Some("approval") if auto != Auto::Manual => {
                     let id = payload["request"]["id"].as_str().unwrap_or("").to_string();
                     let decision = if auto == Auto::Approve {
@@ -285,16 +312,6 @@ impl Harness {
             }
         }
         events
-    }
-
-    pub async fn run_and_abort(&mut self, prompt: &str, after: Duration) -> Vec<(String, Value)> {
-        let runtime = self.runtime.clone();
-        let session_id = self.session_id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            runtime.abort(&session_id);
-        });
-        self.run(prompt, Auto::Manual).await
     }
 
     /// Where a stored `rel_path` really lives: generated media uses `weft_media/` inside

@@ -259,12 +259,11 @@ async fn cancelling_a_comfyui_job_interrupts_the_server() {
     let running = tokio::spawn(async move { jobs.run(job, provider_clone).await });
 
     // Give the adapter time to submit and start polling.
-    for _ in 0..50 {
-        if mock.count("/prompt") > 0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    assert!(
+        wait_until(std::time::Duration::from_secs(15), || mock.count("/prompt") > 0).await,
+        "adapter never submitted the prompt: {:?}",
+        mock.paths()
+    );
     assert_eq!(harness.jobs.cancel(&id), true);
     let finished = tokio::time::timeout(std::time::Duration::from_secs(20), running)
         .await
@@ -274,12 +273,11 @@ async fn cancelling_a_comfyui_job_interrupts_the_server() {
     assert_eq!(finished.error, "canceled");
     let _ = finished.error;
     // ComfyUI was told to stop, not just abandoned.
-    for _ in 0..20 {
-        if mock.count("/interrupt") > 0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    assert!(
+        wait_until(std::time::Duration::from_secs(15), || mock.count("/interrupt") > 0).await,
+        "adapter never interrupted: {:?}",
+        mock.paths()
+    );
     assert_eq!(mock.count("/interrupt"), 1, "{:?}", mock.paths());
     let _ = std::fs::remove_dir_all(&harness.dir);
 }

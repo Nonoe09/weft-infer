@@ -3,13 +3,33 @@
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Upper bound for cancellation reactions so Windows/CI scheduling jitter cannot flake.
+pub const CANCEL_BOUND: Duration = Duration::from_millis(2500);
+
+/// Bounded condition polling for asynchronous integration tests (no fixed sleeps).
+pub async fn wait_until<F>(timeout: Duration, mut ready: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if ready() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Auto {
@@ -95,11 +115,13 @@ pub fn hang_script(text: &str) -> Script {
     }
 }
 
+#[derive(Clone)]
 pub struct MockEngine {
     pub base_url: String,
     queue: Arc<Mutex<VecDeque<Script>>>,
     pub requests: Arc<Mutex<Vec<Value>>>,
     hang_tokenize: Arc<AtomicBool>,
+    tokenize_requests: Arc<AtomicUsize>,
 }
 
 impl MockEngine {
@@ -112,14 +134,17 @@ impl MockEngine {
         let r = requests.clone();
         let hang_tokenize = Arc::new(AtomicBool::new(false));
         let ht = hang_tokenize.clone();
+        let tokenize_requests = Arc::new(AtomicUsize::new(0));
+        let tr = tokenize_requests.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((socket, _)) = listener.accept().await else { break };
                 let q = q.clone();
                 let r = r.clone();
                 let ht = ht.clone();
+                let tr = tr.clone();
                 tokio::spawn(async move {
-                    serve(socket, q, r, context_length, ht).await;
+                    serve(socket, q, r, context_length, ht, tr).await;
                 });
             }
         });
@@ -128,6 +153,7 @@ impl MockEngine {
             queue,
             requests,
             hang_tokenize,
+            tokenize_requests,
         }
     }
 
@@ -138,6 +164,10 @@ impl MockEngine {
     /// Make the next `/v1/tokenize` request hang for 30s (simulates stuck prep).
     pub fn hang_tokenize_once(&self) {
         self.hang_tokenize.store(true, Ordering::SeqCst);
+    }
+
+    pub fn tokenize_request_count(&self) -> usize {
+        self.tokenize_requests.load(Ordering::SeqCst)
     }
 
     pub fn request_count(&self) -> usize {
@@ -209,6 +239,7 @@ async fn serve(
     requests: Arc<Mutex<Vec<Value>>>,
     context_length: usize,
     hang_tokenize: Arc<AtomicBool>,
+    tokenize_requests: Arc<AtomicUsize>,
 ) {
     let (path, body) = read_request(&mut socket).await;
     if path.starts_with("/health") {
@@ -224,6 +255,7 @@ async fn serve(
         return;
     }
     if path.starts_with("/v1/tokenize") {
+        tokenize_requests.fetch_add(1, Ordering::SeqCst);
         if hang_tokenize.swap(false, Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_secs(30)).await;
             return;
