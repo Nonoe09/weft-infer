@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "serve/context_window.hpp"
 #include "serve/http_wire.hpp"
 
 namespace weft {
@@ -63,6 +64,13 @@ struct SystemTelemetry {
     /// Context window actually in effect and the model's native ceiling.
     std::uint32_t max_seq_len = 0;
     std::uint32_t model_max_context = 0;
+    std::uint32_t requested_max_seq_len = 0;
+    std::uint32_t model_native_max_seq_len = 0;
+    std::uint32_t max_concurrency = 0;
+    bool rope_extended = false;
+    double ram_kv_budget_mb = 0.0;
+    std::uint32_t kv_sparse_topk = 0;
+    std::vector<LoadAdjustment> load_adjustments;
     std::uint32_t kv_tier0_blocks = 0;
     std::uint32_t kv_tier1_blocks = 0;
     std::uint32_t kv_tier2_blocks = 0;

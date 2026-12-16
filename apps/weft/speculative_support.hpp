@@ -19,8 +19,9 @@ struct SpeculativeOptions {
     std::string draft_model;
     std::uint32_t max_draft = 6;
     float stop_prob = 0.1f;
-    /// auto (default ngram at B=1) | ngram | off
-    std::string mode = "auto";
+    /// auto | ngram | off (default: off; ngram scanning costs extra host work on
+    /// non-repetitive text, so it must be opted into explicitly).
+    std::string mode = "off";
 
     [[nodiscard]] bool ngram_enabled() const noexcept {
         return draft_model.empty() && mode != "off";
@@ -54,7 +55,7 @@ inline int parse_speculative_option(int& i, int argc, char** argv, SpeculativeOp
     return 1;
 }
 inline constexpr const char* speculative_usage =
-    "  --speculative <mode>   Self-speculation mode: auto | off | ngram (default: auto)\n"
+    "  --speculative <mode>   Self-speculation mode: auto | off | ngram (default: off)\n"
     "  --draft-model <dir>   Independent draft model with the same tokenizer\n"
     "  --spec-max-draft <N>  Maximum proposals per round, 1..6 (default: 6)\n"
     "  --spec-stop-prob <P>  Draft confidence stopping threshold, 0..1 (default: 0.1)\n";

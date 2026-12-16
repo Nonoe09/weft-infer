@@ -19,6 +19,8 @@ enum class ModelArchKind : std::uint8_t {
 enum class RopeScalingKind : std::uint8_t {
     None = 0,
     Llama3 = 1,
+    Linear = 2,
+    Yarn = 3,
 };
 
 struct RopeScaling {
@@ -27,6 +29,8 @@ struct RopeScaling {
     float low_freq_factor = 1.0f;
     float high_freq_factor = 4.0f;
     std::uint32_t original_max_position_embeddings = 8192;
+    float beta_fast = 32.0f;
+    float beta_slow = 1.0f;
 };
 
 /// Pure C++20 transformer model hyperparameters covering Qwen2.5/Qwen3, Llama 3

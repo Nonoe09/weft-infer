@@ -9,7 +9,7 @@ import { useStore } from '../../stores/createStore'
 import { catalogStore, refreshCatalog, unloadModel } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
 import { fmtBytes, fmtInt } from '../../lib/format'
-import { loadFailureAdvice } from '../../lib/loadAdvice'
+import { loadAdjustmentSummary, loadFailureAdvice } from '../../lib/loadAdvice'
 import { LoadOptions } from './LoadOptions'
 
 const LOAD_STAGES = ['unloading', 'reading_weights', 'allocating_vram', 'warming_up', 'ready'] as const
@@ -27,6 +27,7 @@ export function LocalModels() {
   const swapping = lp?.active === true || phase === 'loading'
   const pct = Math.max(0, Math.min(100, lp?.progress ?? 0))
   const elapsed = ((lp?.elapsed_ms ?? 0) / 1000).toFixed(1)
+  const adjustmentNote = phase === 'ready' ? loadAdjustmentSummary(telemetry.data?.context) : ''
 
   return (
     <Card className="min-w-0 p-3 sm:p-4">
@@ -95,6 +96,14 @@ export function LocalModels() {
           <p>{t('load failed: {error}', { error: lastError })}</p>
           <p className="mt-1 opacity-80">{loadFailureAdvice(lastError)}</p>
         </div>
+      ) : null}
+      {phase === 'ready' && adjustmentNote ? (
+        <p
+          data-testid="load-adjustments"
+          className="mb-2 rounded-[var(--radius-sm)] bg-[var(--amber-wash)] px-2.5 py-2 text-[11px] text-[var(--amber)]"
+        >
+          {t('Applied: {note}', { note: adjustmentNote })}
+        </p>
       ) : null}
       {phase === 'ready' && telemetry.data?.kv.tiering ? (
         <p

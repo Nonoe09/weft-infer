@@ -1,6 +1,7 @@
 #include "serve/model_runtime.hpp"
 
 #include "serve/context_window.hpp"
+#include "serve/load_plan.hpp"
 #include "serve/session_factory.hpp"
 
 #include <algorithm>
@@ -205,85 +206,47 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     auto rt = std::make_shared<LoadedModelRuntime>();
     rt->model_dir_ = std::move(model_dir);
     const std::filesystem::path dir(rt->model_dir_);
-    const bool cuda_backend =
-        opts.backend == "cuda" ||
-        (opts.backend == "auto" && udf::backends::is_cuda_device_available());
-    udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16;
-    auto resolve_kv_quant = [&](bool kv_tiered) -> bool {
-        if (opts.kv_type == "fp16") {
-            kv_quant = udf::core::KvCacheQuant::Fp16;
-            opts.kv_quant = kv_quant;
-            return true;
-        }
-        const bool explicit_q8 = opts.kv_type == "q8_0" || opts.kv_type == "q8";
-        const bool auto_q8 = opts.kv_type == "auto" && cuda_backend &&
-                             (opts.max_concurrency >= 4U ||
-                              (opts.max_seq_len_set && opts.max_seq_len >= 8192U) ||
-                              kv_tiered);
-        if (explicit_q8 || auto_q8) {
-            if (!cuda_backend) {
-                if (explicit_q8) {
-                    err = "Q8_0 KV cache requires the CUDA backend";
-                    return false;
-                }
-            } else {
-                kv_quant = udf::core::KvCacheQuant::Q8_0;
-                opts.kv_quant = kv_quant;
-                return true;
-            }
-        }
-        kv_quant = udf::core::KvCacheQuant::Fp16;
-        opts.kv_quant = kv_quant;
-        return true;
-    };
-
-    // Resolve the hardware profile once so the context plan can see the real VRAM
-    // budget instead of guessing. Empty stays empty when probing is unavailable.
-    if (opts.profile_path.empty()) {
-        opts.profile_path = resolve_or_auto_profile("", false);
-    }
-    std::uint64_t profile_budget = 0;
-    if (opts.vram_budget_bytes > 0) {
-        profile_budget = opts.vram_budget_bytes;
-    } else if (!opts.profile_path.empty()) {
-        std::string txt;
-        if (read_text_file(opts.profile_path, txt)) {
-            profile_budget = udf::core::advisor_hardware_from_profile_json(txt).device_budget_bytes;
-        }
-    }
-    if (opts.backend != "cpu") {
-        const auto live = udf::backends::probe_live_hardware();
-        if (live.available && live.safe_working_set_bytes > 0 &&
-            (profile_budget == 0 || live.safe_working_set_bytes < profile_budget)) {
-            profile_budget = live.safe_working_set_bytes;
-        }
-    }
-    const std::uint64_t device_budget_bytes = static_cast<std::uint64_t>(profile_budget);
-    // Keep the live-clamped budget in opts so the backend session constructor uses the
-    // same ceiling after the old runtime has released its weights and KV arena.
-    if (device_budget_bytes > 0) opts.vram_budget_bytes = device_budget_bytes;
-    const std::uint32_t engine_max_seqs = (opts.max_concurrency < 8U)
-                                              ? (opts.max_concurrency + 1U)
-                                              : opts.max_concurrency;
-    const auto apply_context_window = [&](const udf::core::ModelConfig& cfg,
-                                         std::uint64_t weight_bytes) {
-        // A caller-supplied window is honoured verbatim (`max_seq_len_set`) unless it does
-        // not fit the live VRAM budget; then plan_context_window converges it downward.
-        rt->context_ = plan_context_window(cfg, opts.max_seq_len_set ? opts.max_seq_len : 0U,
-                                          device_budget_bytes, weight_bytes, opts.kv_tiered,
-                                          opts.ram_kv_budget_bytes, engine_max_seqs, kv_quant);
+    PreparedLoad prepared;
+    if (!prepare_load_options(opts, prepared, err)) return nullptr;
+    const bool cuda_backend = prepared.cuda_backend;
+    const udf::core::KvCacheQuant kv_quant = prepared.kv_quant;
+    const std::uint32_t engine_max_seqs = prepared.engine_max_seqs;
+    auto apply_model_plan = [&](const ModelLoadPlanResult& plan) {
+        rt->context_ = plan.context;
+        rt->context_.adjustments.insert(rt->context_.adjustments.begin(),
+                                        prepared.adjustments.begin(),
+                                        prepared.adjustments.end());
         opts.max_seq_len = rt->context_.max_seq_len;
-        if (opts.kv_tiered && !opts.kv_tier0_blocks_set &&
+        if (prepared.tiered_active && opts.kv_cache_dir.empty()) {
+            opts.kv_cache_dir = default_kv_cache_dir();
+        }
+        if (prepared.tiered_active && !opts.kv_tier0_blocks_set &&
             rt->context_.kv_tier0_blocks > 0U) {
             opts.kv_tier0_blocks = rt->context_.kv_tier0_blocks;
             opts.kv_tier0_blocks_set = true;
         }
-        if (opts.kv_tiered && opts.kv_cache_dir.empty()) {
-            opts.kv_cache_dir = default_kv_cache_dir();
+        if (plan.hybrid) {
+            opts.gpu_layers = plan.gpu_layers;
+            opts.gguf_moe_hybrid = plan.moe_hybrid;
+            opts.hot_expert_slots = plan.hot_expert_slots;
         }
-        // HiRadix keeps Radix sharing alive across tiered KV (CUDA global block IDs);
-        // non-CUDA backends still disable Radix when tiering owns the KV pool.
-        if (opts.kv_tiered && !cuda_backend) opts.enable_radix_cache = false;
+    };
+    auto reconcile_arena = [&]() {
+        if (!rt->session_) return;
+        const auto arena = rt->session_->arena_telemetry();
+        if (arena.kv_tiering_active && !prepared.tiered_active) {
+            rt->context_.adjustments.push_back(LoadAdjustment{
+                "kv_tiered", "false", "true", "auto_tiering_visible",
+                "KV overflowed live VRAM headroom so tiered KV activated automatically"});
+        }
+        if (prepared.tiered_active && arena.kv_tiering_active &&
+            rt->context_.kv_tier0_blocks != arena.kv_tier0_capacity_blocks) {
+            rt->context_.adjustments.push_back(LoadAdjustment{
+                "kv_tier0_blocks", std::to_string(rt->context_.kv_tier0_blocks),
+                std::to_string(arena.kv_tier0_capacity_blocks), "clamped_tier0_blocks",
+                "Backend pinned Tier-0 blocks differ from the planner estimate"});
+            rt->context_.kv_tier0_blocks = arena.kv_tier0_capacity_blocks;
+        }
     };
 
     if (std::filesystem::is_regular_file(dir) && dir.extension() == ".gguf") {
@@ -305,13 +268,13 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             err = "Failed to init GGUF tokenizer: " + st.message();
             return nullptr;
         }
-        const auto& cfg = loader.config();
+        const udf::core::ModelConfig base_cfg = loader.config();
         std::uint64_t gguf_weight_bytes = 0;
         for (const auto& t : loader.reader().tensors()) gguf_weight_bytes += t.byte_size;
         std::string companion_mmproj;
         if (!opts.mmproj_path.empty()) {
             companion_mmproj = opts.mmproj_path;
-        } else if (is_qwen25_vl_arch(cfg.model_name)) {
+        } else if (is_qwen25_vl_arch(base_cfg.model_name)) {
             companion_mmproj = find_companion_mmproj(dir);
         }
         if (!companion_mmproj.empty()) {
@@ -319,65 +282,29 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             const auto v_sz = std::filesystem::file_size(companion_mmproj, v_ec);
             if (!v_ec) gguf_weight_bytes += static_cast<std::uint64_t>(v_sz);
         }
-        const std::uint32_t max_batch_tokens =
-            std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
-        if (!resolve_kv_quant(opts.kv_tiered)) {
+        if (!cuda_backend && opts.gpu_layers >= 0 &&
+            static_cast<std::uint32_t>(opts.gpu_layers) < base_cfg.num_hidden_layers &&
+            opts.gpu_layers > 0) {
+            err = "GGUF hybrid gpu_layers requires the CUDA backend";
             return nullptr;
         }
+        ModelLoadSpec spec;
+        spec.is_gguf = true;
+        spec.base_cfg = base_cfg;
+        spec.weight_bytes = gguf_weight_bytes;
         if (cuda_backend) {
-            GgufWeightLayout layout = gguf_weight_layout(loader);
-            std::uint64_t host_total = 0, host_avail = 0;
-            if (auto sys = udf::pal::create_sys_probe()) {
-                if (auto mem = sys->probe_host_memory(); mem.ok()) {
-                    host_total = mem.value().total_ram_bytes;
-                    host_avail = mem.value().available_ram_bytes;
-                }
-            }
-            if (host_total == 0 && !opts.profile_path.empty()) {
-                std::string ptxt;
-                if (read_text_file(opts.profile_path, ptxt)) {
-                    host_total = udf::core::advisor_hardware_from_profile_json(ptxt).ram_bytes;
-                }
-            }
-            auto plan = plan_gguf_offload(
-                cfg, layout, opts.max_seq_len_set ? opts.max_seq_len : 0U, device_budget_bytes,
-                host_total, host_avail, opts.kv_tiered, opts.ram_kv_budget_bytes,
-                engine_max_seqs, max_batch_tokens, opts.gpu_layers, kv_quant,
-                opts.kv_tier0_blocks_set ? opts.kv_tier0_blocks : 0U,
-                opts.hot_expert_slots_set ? opts.hot_expert_slots : 0U);
-            if (!plan.feasible) {
-                err = plan.error.empty() ? "GGUF load plan is not feasible" : plan.error;
-                return nullptr;
-            }
-            if (plan.hybrid) {
-                rt->context_.model_max_context =
-                    std::clamp<std::uint32_t>(cfg.max_position_embeddings, 512U, 1U << 20);
-                rt->context_.max_seq_len = plan.max_seq_len;
-                rt->context_.auto_selected = plan.auto_selected;
-                rt->context_.kv_tier0_blocks = plan.kv_tier0_blocks;
-                opts.max_seq_len = plan.max_seq_len;
-                opts.gpu_layers = static_cast<std::int32_t>(plan.gpu_layers);
-                opts.gguf_moe_hybrid = plan.moe_hybrid;
-                opts.hot_expert_slots = plan.hot_expert_slots;
-                if (opts.kv_tiered && opts.kv_cache_dir.empty()) {
-                    opts.kv_cache_dir = default_kv_cache_dir();
-                }
-                if (opts.kv_tiered && !opts.kv_tier0_blocks_set && plan.kv_tier0_blocks > 0U) {
-                    opts.kv_tier0_blocks = plan.kv_tier0_blocks;
-                    opts.kv_tier0_blocks_set = true;
-                }
-            } else {
-                apply_context_window(cfg, gguf_weight_bytes);
-            }
-        } else {
-            if (opts.gpu_layers >= 0 &&
-                static_cast<std::uint32_t>(opts.gpu_layers) < cfg.num_hidden_layers &&
-                opts.gpu_layers > 0) {
-                err = "GGUF hybrid gpu_layers requires the CUDA backend";
-                return nullptr;
-            }
-            apply_context_window(cfg, gguf_weight_bytes);
+            spec.layout = gguf_weight_layout(loader);
+            probe_host_memory_for_load(opts, spec.host_total_bytes, spec.host_available_bytes);
         }
+        const ModelLoadPlanResult plan = plan_model_load(opts, prepared, spec);
+        if (!plan.ok) {
+            err = plan.error.empty() ? "GGUF load plan is not feasible" : plan.error;
+            return nullptr;
+        }
+        apply_model_plan(plan);
+        const udf::core::ModelConfig& cfg = plan.final_cfg;
+        const std::uint32_t max_batch_tokens =
+            std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
         udf::backends::KvTierOptions kv_tier;
         kv_tier.kv_cache_dir = opts.kv_cache_dir;
         kv_tier.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
@@ -391,11 +318,12 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             return nullptr;
         }
         rt->session_ = create_gguf_session(
-            opts, loader, kv_tier, engine_max_seqs, max_batch_tokens, err,
+            opts, loader, cfg, kv_tier, engine_max_seqs, max_batch_tokens, err,
             [&report](int pct) {
                 report("reading_weights", 5 + (std::clamp(pct, 0, 100) * 70) / 100);
             });
         if (!rt->session_) return nullptr;
+        reconcile_arena();
         report("allocating_vram", 82);
         rt->engine_ = std::make_unique<udf::core::MvpEngine>();
         if (auto st = rt->engine_->initialize(cfg, rt->session_->model_weights(),
@@ -556,6 +484,19 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         h.max_seq_len = rt->context_.max_seq_len;
         h.model_max_context = rt->context_.model_max_context;
         h.radix_enabled = scfg.enable_radix_cache;
+        h.requested_max_seq_len = rt->context_.requested_max_seq_len;
+        h.native_max_seq_len = rt->context_.native_max_seq_len;
+        h.rope_extended = rt->context_.rope_extended;
+        h.max_concurrency = opts.max_concurrency;
+        h.ram_kv_budget_mb =
+            prepared.tiered_active
+                ? static_cast<double>(opts.ram_kv_budget_bytes > 0
+                                          ? opts.ram_kv_budget_bytes
+                                          : (512ULL * 1024ULL * 1024ULL)) /
+                      (1024.0 * 1024.0)
+                : 0.0;
+        h.kv_sparse_topk = opts.kv_sparse_topk;
+        h.adjustments = rt->context_.adjustments;
         rt->engine_max_seqs_ = engine_max_seqs;
         report("ready", 100);
         rt->start_engine(server);
@@ -594,16 +535,24 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
 
     std::uint64_t hf_weight_bytes = 0;
     for (const auto& t : loader.weights().list_tensors()) hf_weight_bytes += t.byte_size;
-    if (!resolve_kv_quant(opts.kv_tiered)) {
+    const udf::core::ModelConfig base_cfg = loader.config();
+    ModelLoadSpec spec;
+    spec.is_gguf = false;
+    spec.base_cfg = base_cfg;
+    spec.weight_bytes = hf_weight_bytes;
+    const ModelLoadPlanResult plan = plan_model_load(opts, prepared, spec);
+    if (!plan.ok) {
+        err = plan.error.empty() ? "HF load plan is not feasible" : plan.error;
         return nullptr;
     }
-    apply_context_window(loader.config(), hf_weight_bytes);
+    apply_model_plan(plan);
+    const udf::core::ModelConfig& cfg = plan.final_cfg;
 
     const std::uint32_t max_batch_tokens =
         std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
 
     rt->draft_ = std::make_unique<DraftRuntime>();
-    if (auto st = rt->draft_->load(opts.speculative, rt->model_dir_, loader.config(),
+    if (auto st = rt->draft_->load(opts.speculative, rt->model_dir_, cfg,
                                    opts.backend, opts.profile_path, opts.max_seq_len,
                                    engine_max_seqs, max_batch_tokens, opts.vram_budget_bytes,
                                    opts.threads);
@@ -623,15 +572,16 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
 
     report("reading_weights", 5);
     rt->session_ = create_session(
-        opts, loader, kv_tier, engine_max_seqs, max_batch_tokens, err,
+        opts, loader, cfg, kv_tier, engine_max_seqs, max_batch_tokens, err,
         [&report](int pct) {
             report("reading_weights", 5 + (std::clamp(pct, 0, 100) * 70) / 100);
         });
     if (!rt->session_) return nullptr;
+    reconcile_arena();
 
     report("allocating_vram", 82);
     rt->engine_ = std::make_unique<udf::core::MvpEngine>();
-    if (auto st = rt->engine_->initialize(loader.config(), rt->session_->model_weights(),
+    if (auto st = rt->engine_->initialize(cfg, rt->session_->model_weights(),
                                           rt->session_.get(), max_batch_tokens, engine_max_seqs,
                                           opts.max_seq_len, kv_quant);
         !st.ok()) {
@@ -643,11 +593,11 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     rt->model_id_ = opts.served_model_name.empty() ? dir.filename().string()
                                                    : opts.served_model_name;
     rt->chat_kind_ =
-        udf::core::detect_chat_template(loader.config().model_name, tok_cfg_json);
+        udf::core::detect_chat_template(cfg.model_name, tok_cfg_json);
     const std::int32_t think_open_id = rt->tokenizer_->token_id("<think>");
     const std::int32_t think_close_id = rt->tokenizer_->token_id("</think>");
     rt->thinking_model_ = udf::core::detect_thinking_model(
-        loader.config().model_name, rt->model_id_, tok_cfg_json, think_open_id >= 0);
+        cfg.model_name, rt->model_id_, tok_cfg_json, think_open_id >= 0);
     udf::core::SchedulerConfig scfg;
     scfg.max_active_seqs = opts.max_concurrency;
     scfg.engine_max_seqs = engine_max_seqs;
@@ -708,7 +658,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         h.offload_active = off.active;
         h.offload_gpu_layers = off.total_layers > 0 ? off.gpu_layers : 0U;
         h.offload_total_layers =
-            off.total_layers > 0 ? off.total_layers : loader.config().num_hidden_layers;
+            off.total_layers > 0 ? off.total_layers : cfg.num_hidden_layers;
         h.offload_ram_weights_mb = off.ram_weights_mb;
         h.offload_moe_hybrid = off.moe_hybrid;
         h.offload_gpu_experts = off.gpu_experts;
@@ -757,6 +707,19 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
     h.max_seq_len = rt->context_.max_seq_len;
     h.model_max_context = rt->context_.model_max_context;
     h.radix_enabled = scfg.enable_radix_cache;
+    h.requested_max_seq_len = rt->context_.requested_max_seq_len;
+    h.native_max_seq_len = rt->context_.native_max_seq_len;
+    h.rope_extended = rt->context_.rope_extended;
+    h.max_concurrency = opts.max_concurrency;
+    h.ram_kv_budget_mb =
+        prepared.tiered_active
+            ? static_cast<double>(opts.ram_kv_budget_bytes > 0
+                                      ? opts.ram_kv_budget_bytes
+                                      : (512ULL * 1024ULL * 1024ULL)) /
+                  (1024.0 * 1024.0)
+            : 0.0;
+    h.kv_sparse_topk = opts.kv_sparse_topk;
+    h.adjustments = rt->context_.adjustments;
 
     rt->engine_max_seqs_ = engine_max_seqs;
     report("warming_up", 94);

@@ -317,6 +317,15 @@ Status parse_hf_config_json(std::string_view json_text,
             out_cfg.rope_scaling.high_freq_factor = get_f32(*rs, "high_freq_factor", 4.0f);
             out_cfg.rope_scaling.original_max_position_embeddings =
                 get_u32(*rs, "original_max_position_embeddings", 8192);
+        } else if (rope_type == "linear" || rope_type == "yarn") {
+            out_cfg.rope_scaling.kind =
+                rope_type == "linear" ? RopeScalingKind::Linear : RopeScalingKind::Yarn;
+            out_cfg.rope_scaling.factor = get_f32(*rs, "factor", 2.0f);
+            out_cfg.rope_scaling.beta_fast = get_f32(*rs, "beta_fast", 32.0f);
+            out_cfg.rope_scaling.beta_slow = get_f32(*rs, "beta_slow", 1.0f);
+            out_cfg.rope_scaling.original_max_position_embeddings =
+                get_u32(*rs, "original_max_position_embeddings",
+                        out_cfg.max_position_embeddings);
         }
     }
 

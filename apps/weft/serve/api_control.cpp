@@ -1,17 +1,20 @@
 #include "serve/api_control.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <mutex>
 #include <sstream>
 #include <system_error>
 #include <vector>
 
 #include "serve/json_util.hpp"
+#include "serve/load_plan.hpp"
 #include "udf/core/chat_template.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/pal/mapped_file.hpp"
@@ -23,11 +26,17 @@ namespace weft {
 namespace {
 
 /// Pulls the first present string field among `keys` out of a flat JSON object.
-std::string extract_string_field(std::string_view body, std::initializer_list<const char*> keys) {
+struct StringField {
+    bool present = false;
+    bool ok = false;
+    std::string value;
+};
+
+StringField extract_string_field(std::string_view body, std::initializer_list<const char*> keys) {
+    StringField out;
     std::size_t p = skip_ws(body, 0);
-    if (p >= body.size() || body[p] != '{') return {};
+    if (p >= body.size() || body[p] != '{') return out;
     ++p;
-    std::string found;
     while (p < body.size()) {
         p = skip_ws(body, p);
         if (p >= body.size() || body[p] == '}') break;
@@ -42,21 +51,31 @@ std::string extract_string_field(std::string_view body, std::initializer_list<co
         p = skip_ws(body, p + 1);
         const bool wanted =
             std::any_of(keys.begin(), keys.end(), [&](const char* k) { return key == k; });
-        if (wanted && p < body.size() && body[p] == '"') {
-            (void)parse_json_string(body, p, found);
-            return found;
+        if (wanted) {
+            out.present = true;
+            if (p < body.size() && body[p] == '"') {
+                std::string parsed;
+                if (parse_json_string(body, p, parsed)) {
+                    out.ok = true;
+                    out.value = std::move(parsed);
+                }
+            }
+            return out;
         }
         p = skip_json_value(body, p);
     }
-    return found;
+    return out;
 }
 
 struct NumberField {
     bool present = false;
+    bool ok = false;
+    bool negative = false;
     std::uint64_t value = 0;
 };
 
-/// Reads one numeric field out of a flat JSON object (absent or non-numeric => not set).
+/// Reads one integer field; records `present` even for malformed values so callers never
+/// silently drop a supplied option.
 NumberField extract_number_field(std::string_view body, std::string_view wanted) {
     NumberField out;
     std::size_t p = skip_ws(body, 0);
@@ -76,13 +95,27 @@ NumberField extract_number_field(std::string_view body, std::string_view wanted)
         p = skip_ws(body, p + 1);
         const std::size_t end = skip_json_value(body, p);
         if (key == wanted) {
+            out.present = true;
             const std::string text(body.substr(p, end - p));
-            char* stop = nullptr;
-            const unsigned long long parsed = std::strtoull(text.c_str(), &stop, 10);
-            if (stop != text.c_str()) {
-                out.present = true;
-                out.value = parsed;
+            std::size_t b = 0, e = text.size();
+            while (b < e && std::isspace(static_cast<unsigned char>(text[b])) != 0) ++b;
+            while (e > b && std::isspace(static_cast<unsigned char>(text[e - 1])) != 0) --e;
+            if (b >= e) return out;
+            if (text[b] == '-') {
+                out.negative = true;
+                ++b;
             }
+            if (b >= e) return out;
+            std::uint64_t value = 0;
+            for (; b < e; ++b) {
+                const char c = text[b];
+                if (c < '0' || c > '9') return out;
+                const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+                if (value > (~0ULL - digit) / 10ULL) return out;
+                value = value * 10ULL + digit;
+            }
+            out.ok = true;
+            out.value = value;
             return out;
         }
         p = end;
@@ -92,6 +125,7 @@ NumberField extract_number_field(std::string_view body, std::string_view wanted)
 
 struct BoolField {
     bool present = false;
+    bool ok = false;
     bool value = false;
 };
 
@@ -115,16 +149,17 @@ BoolField extract_bool_field(std::string_view body, std::string_view wanted) {
         p = skip_ws(body, p + 1);
         const std::size_t end = skip_json_value(body, p);
         if (key == wanted) {
+            out.present = true;
             std::string text(body.substr(p, end - p));
             text.erase(std::remove_if(text.begin(), text.end(), [](char c) {
                            return c == '"' || std::isspace(static_cast<unsigned char>(c)) != 0;
                        }),
                        text.end());
-            if (text == "true" || text == "1") {
-                out.present = true;
+            if (text == "true") {
+                out.ok = true;
                 out.value = true;
-            } else if (text == "false" || text == "0") {
-                out.present = true;
+            } else if (text == "false") {
+                out.ok = true;
                 out.value = false;
             }
             return out;
@@ -265,7 +300,7 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
     std::string model_type = "gguf";
     std::string chat_template = "raw";
     std::string quant = "GGUF";
-    std::uint64_t hidden = 0, layers = 0, heads = 0, kv_heads = 0, vocab = 0;
+    std::uint64_t hidden = 0, layers = 0, heads = 0, kv_heads = 0, vocab = 0, max_context = 0;
     bool ok = false;
     auto region = udf::pal::open_mapped_file_ro(path.string());
     if (region.ok()) {
@@ -279,6 +314,7 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
             heads = cfg.num_attention_heads;
             kv_heads = cfg.num_key_value_heads;
             vocab = cfg.vocab_size;
+            max_context = cfg.max_position_embeddings;
             bool q4k = false, q6k = false, q5_0 = false, q4_0 = false, q8_0 = false;
             for (const auto& t : loader.reader().tensors()) {
                 if (t.name.find("weight") == std::string::npos) continue;
@@ -310,6 +346,7 @@ std::string gguf_entry_json(const std::filesystem::path& path, const std::string
            ",\"num_attention_heads\":" + std::to_string(heads) +
            ",\"num_key_value_heads\":" + std::to_string(kv_heads) +
            ",\"vocab_size\":" + std::to_string(vocab) +
+           ",\"max_context\":" + std::to_string(max_context) +
            ",\"vision\":" + (has_mmproj ? "true" : "false") +
            ",\"has_mmproj\":" + (has_mmproj ? "true" : "false") +
            ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
@@ -347,6 +384,8 @@ std::string model_entry_json(const std::filesystem::path& dir, const std::string
                       ",\"num_key_value_heads\":" +
                       std::to_string(number_field(cfg, "num_key_value_heads")) +
                       ",\"vocab_size\":" + std::to_string(number_field(cfg, "vocab_size")) +
+                      ",\"max_context\":" +
+                      std::to_string(number_field(cfg, "max_position_embeddings")) +
                       ",\"vision\":" + (has_mmproj ? "true" : "false") +
                       ",\"has_mmproj\":" + (has_mmproj ? "true" : "false") +
                       ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
@@ -436,8 +475,9 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
     }
 
     if (req.method == "POST" && path == "/v1/models/load") {
-        const std::string requested =
-            extract_string_field(req.body, {"model_dir", "model", "path"});
+        const auto model_req = extract_string_field(req.body, {"model_dir", "model", "path"});
+        if (model_req.present && !model_req.ok) return bad_request("model_dir must be a string");
+        const std::string requested = model_req.value;
         if (requested.empty()) return bad_request("Missing 'model_dir'");
         if (supervisor.state() == ModelState::Loading) {
             ControlResult r;
@@ -486,54 +526,87 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         ServeCliOptions overrides = supervisor.options();
         overrides.mmproj_path.clear();
         bool overridden = false;
-        if (const auto budget = extract_number_field(req.body, "vram_budget_mib"); budget.present) {
+        const auto budget = extract_number_field(req.body, "vram_budget_mib");
+        if (budget.present) {
+            if (!budget.ok || budget.negative || budget.value > (1ULL << 20)) {
+                return bad_request("vram_budget_mib must be an integer between 0 and 1048576");
+            }
             overrides.vram_budget_bytes = budget.value * 1024ULL * 1024ULL;
             overridden = true;
         }
-        if (const auto conc = extract_number_field(req.body, "max_concurrency"); conc.present) {
-            overrides.max_concurrency = static_cast<std::uint32_t>(
-                std::clamp<std::uint64_t>(conc.value, 1U, 16U));
+        const auto conc = extract_number_field(req.body, "max_concurrency");
+        if (conc.present) {
+            if (!conc.ok || conc.negative || conc.value < 1ULL || conc.value > 16ULL) {
+                return bad_request("max_concurrency must be between 1 and 16");
+            }
+            overrides.max_concurrency = static_cast<std::uint32_t>(conc.value);
             overridden = true;
         }
-        if (const auto gl = extract_number_field(req.body, "gpu_layers"); gl.present) {
-            const bool minus_one = gl.value == ~0ULL;
-            if (!minus_one && gl.value > 4096ULL) {
+        const auto gl = extract_number_field(req.body, "gpu_layers");
+        if (gl.present) {
+            if (!gl.ok || (gl.negative && gl.value != 1ULL) ||
+                (!gl.negative && gl.value > 4096ULL)) {
                 return bad_request("gpu_layers must be -1 (auto) or between 0 and 4096");
             }
-            overrides.gpu_layers =
-                minus_one ? -1 : static_cast<std::int32_t>(gl.value);
+            overrides.gpu_layers = gl.negative ? -1 : static_cast<std::int32_t>(gl.value);
             overridden = true;
         }
-        if (const auto seq = extract_number_field(req.body, "max_seq_len"); seq.present) {
-            if (seq.value < 64 || seq.value > (1ULL << 20)) {
+        const auto seq = extract_number_field(req.body, "max_seq_len");
+        if (seq.present) {
+            if (!seq.ok || seq.negative || seq.value < 64ULL || seq.value > (1ULL << 20)) {
                 return bad_request("max_seq_len must be between 64 and 1048576");
             }
             overrides.max_seq_len = static_cast<std::uint32_t>(seq.value);
             overrides.max_seq_len_set = true;
             overridden = true;
         }
-        if (const auto tiered = extract_bool_field(req.body, "kv_tiered"); tiered.present) {
+        const auto tiered = extract_bool_field(req.body, "kv_tiered");
+        if (tiered.present) {
+            if (!tiered.ok) return bad_request("kv_tiered must be true or false");
             overrides.kv_tiered = tiered.value;
             overridden = true;
         }
-        if (const auto blocks = extract_number_field(req.body, "kv_tier0_blocks"); blocks.present) {
+        const auto blocks = extract_number_field(req.body, "kv_tier0_blocks");
+        if (blocks.present) {
+            if (!blocks.ok || blocks.negative || blocks.value > (1ULL << 20)) {
+                return bad_request("kv_tier0_blocks must be an integer between 0 and 1048576");
+            }
             overrides.kv_tier0_blocks = static_cast<std::uint32_t>(blocks.value);
-            overrides.kv_tier0_blocks_set = true;
+            overrides.kv_tier0_blocks_set = blocks.value > 0;
             overridden = true;
         }
-        if (const auto ram = extract_number_field(req.body, "ram_kv_budget_mb"); ram.present) {
+        const auto ram = extract_number_field(req.body, "ram_kv_budget_mb");
+        if (ram.present) {
+            if (!ram.ok || ram.negative || ram.value > (1ULL << 24)) {
+                return bad_request("ram_kv_budget_mb must be an integer between 0 and 16777216");
+            }
             overrides.ram_kv_budget_bytes = ram.value * 1024ULL * 1024ULL;
             overridden = true;
         }
-        if (const auto hot = extract_number_field(req.body, "hot_experts"); hot.present) {
+        const auto hot = extract_number_field(req.body, "hot_experts");
+        if (hot.present) {
+            if (!hot.ok || hot.negative || hot.value > 65536ULL) {
+                return bad_request("hot_experts must be an integer between 0 and 65536");
+            }
             overrides.hot_expert_slots = static_cast<std::uint32_t>(hot.value);
-            overrides.hot_expert_slots_set = true;
+            overrides.hot_expert_slots_set = hot.value > 0;
             overridden = true;
         }
-        const std::string mmproj_req = extract_string_field(req.body, {"mmproj_path", "mmproj"});
-        if (!mmproj_req.empty()) {
+        const auto topk = extract_number_field(req.body, "kv_sparse_topk");
+        if (topk.present) {
+            if (!topk.ok || topk.negative || topk.value < 1ULL || topk.value > 4096ULL) {
+                return bad_request("kv_sparse_topk must be between 1 and 4096");
+            }
+            overrides.kv_sparse_topk = static_cast<std::uint32_t>(topk.value);
+            overridden = true;
+        }
+        const auto mmproj_req = extract_string_field(req.body, {"mmproj_path", "mmproj"});
+        if (mmproj_req.present && !mmproj_req.ok) {
+            return bad_request("mmproj_path must be a string");
+        }
+        if (!mmproj_req.value.empty()) {
             std::error_code m_ec;
-            std::filesystem::path mp = std::filesystem::path(mmproj_req);
+            std::filesystem::path mp = std::filesystem::path(mmproj_req.value);
             if (mp.is_relative()) {
                 std::filesystem::path cand = std::filesystem::current_path(m_ec) / mp;
                 if (!std::filesystem::exists(cand, m_ec)) {
@@ -559,26 +632,72 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
             overrides.mmproj_path = ms;
             overridden = true;
         }
-        const std::string kv_type_req = extract_string_field(req.body, {"kv_type", "kv_quant"});
-        if (!kv_type_req.empty()) {
-            if (kv_type_req != "auto" && kv_type_req != "fp16" && kv_type_req != "q8_0" &&
-                kv_type_req != "q8") {
+        const auto kv_type_req = extract_string_field(req.body, {"kv_type", "kv_quant"});
+        if (kv_type_req.present) {
+            if (!kv_type_req.ok ||
+                (kv_type_req.value != "auto" && kv_type_req.value != "fp16" &&
+                 kv_type_req.value != "q8_0" && kv_type_req.value != "q8")) {
                 return bad_request("Invalid kv_type (expected auto|fp16|q8_0)");
             }
-            overrides.kv_type = kv_type_req;
+            overrides.kv_type = kv_type_req.value;
             overridden = true;
         }
-        const std::string kv_dir = extract_string_field(req.body, {"kv_cache_dir"});
-        if (!kv_dir.empty()) {
-            overrides.kv_cache_dir = kv_dir;
+        const auto kv_dir = extract_string_field(req.body, {"kv_cache_dir"});
+        if (kv_dir.present) {
+            if (!kv_dir.ok) return bad_request("kv_cache_dir must be a string");
+            if (!kv_dir.value.empty()) {
+                overrides.kv_cache_dir = kv_dir.value;
+                overridden = true;
+            }
+        }
+        const auto sparse = extract_string_field(req.body, {"kv_sparse_offload"});
+        if (sparse.present) {
+            if (!sparse.ok) return bad_request("kv_sparse_offload must be a string");
+            if (!sparse.value.empty()) {
+                auto parsed = udf::core::parse_kv_sparse_offload_string(sparse.value);
+                if (!parsed.ok()) return bad_request(parsed.status().message());
+                overrides.kv_sparse_offload = parsed.value();
+                overridden = true;
+            }
+        }
+        const auto ext = extract_bool_field(req.body, "allow_extended_context");
+        if (ext.present) {
+            if (!ext.ok) return bad_request("allow_extended_context must be true or false");
+            overrides.allow_extended_context = ext.value;
             overridden = true;
         }
-        const std::string sparse = extract_string_field(req.body, {"kv_sparse_offload"});
-        if (!sparse.empty()) {
-            auto parsed = udf::core::parse_kv_sparse_offload_string(sparse);
-            if (!parsed.ok()) return bad_request(parsed.status().message());
-            overrides.kv_sparse_offload = parsed.value();
+        const auto rope = extract_string_field(req.body, {"rope_scaling"});
+        if (rope.present) {
+            if (!rope.ok ||
+                (rope.value != "auto" && rope.value != "yarn" && rope.value != "linear" &&
+                 rope.value != "off" && rope.value != "none")) {
+                return bad_request("rope_scaling must be auto, yarn, linear or off");
+            }
+            overrides.rope_scaling = rope.value == "none" ? "off" : rope.value;
             overridden = true;
+        }
+        const auto spec = extract_string_field(req.body, {"speculative"});
+        if (spec.present) {
+            if (!spec.ok || (spec.value != "auto" && spec.value != "off" &&
+                             spec.value != "ngram")) {
+                return bad_request("speculative must be auto, off or ngram");
+            }
+            overrides.speculative.mode = spec.value;
+            overridden = true;
+        }
+
+        // Validate conflicts and compute the same transparent receipt the worker applies.
+        std::uint64_t reclaimed = 0;
+        if (auto current = supervisor.current()) {
+            std::lock_guard<std::mutex> lk(current->health().mu);
+            const auto& h = current->health();
+            if (h.vram_used_mb > 0.0) {
+                reclaimed = static_cast<std::uint64_t>(h.vram_used_mb * 1024.0 * 1024.0);
+            }
+        }
+        const LoadReceipt receipt = preview_load_receipt(overrides, canon_str, reclaimed);
+        if (!receipt.ok) {
+            return bad_request(receipt.error.empty() ? "invalid load options" : receipt.error);
         }
 
         std::string err;
@@ -592,12 +711,31 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         }
 
         // 202: the swap runs on the supervisor's worker thread; progress is visible in
-        // /v1/system/telemetry (state.loading_stage).
+        // /v1/system/telemetry (state.loading_stage). The body carries the decision receipt.
+        char vram_buf[32];
+        std::snprintf(vram_buf, sizeof(vram_buf), "%.1f",
+                      static_cast<double>(receipt.effective_vram_budget_bytes) /
+                          (1024.0 * 1024.0));
+        std::string body = "{\"status\":\"loading\",\"model_dir\":\"" + json_escape(canon_str) + "\"";
+        body += ",\"backend\":\"" + json_escape(receipt.backend) + "\"";
+        body += ",\"requested_max_seq_len\":" + std::to_string(receipt.requested_max_seq_len);
+        body += ",\"effective_max_seq_len\":" + std::to_string(receipt.effective_max_seq_len);
+        body += ",\"model_native_max_seq_len\":" + std::to_string(receipt.model_native_max_seq_len);
+        body += ",\"max_concurrency\":" + std::to_string(receipt.max_concurrency);
+        body += ",\"kv_quant\":\"" + json_escape(receipt.kv_quant) + "\"";
+        body += ",\"kv_tiered\":";
+        body += receipt.kv_tiered ? "true" : "false";
+        body += ",\"kv_tier0_blocks\":" + std::to_string(receipt.kv_tier0_blocks);
+        body += ",\"rope_extended\":";
+        body += receipt.rope_extended ? "true" : "false";
+        body += ",\"vram_budget_mib\":" + std::string(vram_buf);
+        body += ",\"adjustments\":" + load_adjustments_json(receipt.adjustments);
+        body += "}";
         ControlResult r;
         r.handled = true;
         r.code = 202;
         r.status_text = "Accepted";
-        r.body = "{\"status\":\"loading\",\"model_dir\":\"" + json_escape(canon_str) + "\"}";
+        r.body = std::move(body);
         return r;
     }
 

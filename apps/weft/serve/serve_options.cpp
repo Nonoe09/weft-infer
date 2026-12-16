@@ -22,7 +22,9 @@ void print_serve_usage(const char* argv0) {
               << "  --port <N>            Listen port (default: 8080)\n"
               << "  --max-concurrency <N> Max concurrent sequences 1..16 (default: 8)\n"
               << "  --max-seq-len <N>     Max KV tokens per sequence (default: auto from VRAM)\n"
-              << "  --kv-tiered           Tier-0 VRAM pin + RAM/SSD spill KV (disables Radix)\n"
+              << "  --kv-tiered           Tier-0 VRAM pin + RAM/SSD spill KV (HiRadix on CUDA)\n"
+              << "  --allow-extended-context  Allow context beyond the native RoPE ceiling\n"
+              << "  --rope-scaling <mode> RoPE extension: auto | yarn | linear | off (default: yarn)\n"
               << "  --prefill-chunk <N>   Interleaved chunk size (default: 512)\n"
               << "  --kv-type <type>     KV precision: auto | fp16 | q8_0 (default: auto)\n"
               << "  --backend <mode>      auto | cpu | metal | cuda (default: auto)\n"
@@ -76,6 +78,20 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
         }
         if (arg == "--kv-tiered") {
             opts.kv_tiered = true;
+            continue;
+        }
+        if (arg == "--allow-extended-context") {
+            opts.allow_extended_context = true;
+            continue;
+        }
+        if (arg == "--rope-scaling" && i + 1 < argc) {
+            const std::string val = argv[++i];
+            if (val != "auto" && val != "yarn" && val != "linear" && val != "off") {
+                std::cerr << "Invalid --rope-scaling (expected auto|yarn|linear|off): " << val
+                          << "\n";
+                return false;
+            }
+            opts.rope_scaling = val;
             continue;
         }
         if (arg == "--prefill-chunk" && i + 1 < argc) {

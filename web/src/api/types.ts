@@ -93,12 +93,29 @@ export interface PerfPoint {
   tok_s: number
 }
 
+export interface LoadAdjustment {
+  field: string
+  requested: string
+  effective: string
+  reason_code: string
+  detail: string
+}
+
 export interface ContextInfo {
   max_seq_len: number
+  requested_max_seq_len?: number
+  effective_max_seq_len?: number
   model_max_context: number
+  model_native_max_seq_len?: number
+  max_concurrency?: number
+  rope_extended?: boolean
+  ram_kv_budget_mb?: number
+  kv_sparse_topk?: number
+  kv_quant?: string
   kv_tiered: boolean
   kv_tier0_blocks: number
   radix_enabled: boolean
+  adjustments?: LoadAdjustment[]
 }
 
 export interface OffloadInfo {
@@ -149,6 +166,7 @@ export interface LocalModel {
   num_attention_heads: number
   num_key_value_heads: number
   vocab_size: number
+  max_context?: number
   config_ok: boolean
   vision?: boolean
   has_mmproj?: boolean
@@ -286,6 +304,15 @@ export interface AdvisorReport {
 export interface Health {
   status: string
   max_seq_len: number
+  effective_max_seq_len?: number
+  requested_max_seq_len?: number
+  model_native_max_seq_len?: number
+  max_concurrency?: number
+  rope_extended?: boolean
+  ram_kv_budget_mb?: number
+  kv_sparse_topk?: number
+  kv_quant?: string
+  adjustments?: LoadAdjustment[]
   backend: string
   model: string
   vision?: boolean
@@ -411,8 +438,12 @@ export interface LoadRequest {
   vram_budget_mib?: number
   max_concurrency?: number
   kv_sparse_offload?: string
+  kv_sparse_topk?: number
   /** 0/absent = auto (server derives from the model limit and the KV budget). */
   max_seq_len?: number
+  allow_extended_context?: boolean
+  rope_scaling?: string
+  speculative?: string
   kv_tiered?: boolean
   kv_tier0_blocks?: number
   ram_kv_budget_mb?: number
@@ -426,6 +457,17 @@ export interface LoadResponse {
   status: string
   model?: string
   model_dir?: string
+  backend?: string
+  requested_max_seq_len?: number
+  effective_max_seq_len?: number
+  model_native_max_seq_len?: number
+  max_concurrency?: number
+  kv_quant?: string
+  kv_tiered?: boolean
+  kv_tier0_blocks?: number
+  rope_extended?: boolean
+  vram_budget_mib?: number
+  adjustments?: LoadAdjustment[]
 }
 
 export interface UnloadResponse {

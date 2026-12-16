@@ -55,9 +55,13 @@ struct ServeCliOptions {
     std::uint32_t kv_sparse_topk = 64;
     std::uint32_t kv_tier0_blocks = 0;
     bool kv_tier0_blocks_set = false; // explicit cap forces Mode A/B tiering
-    /// Tiered KV (VRAM pin + RAM/SSD spill). Automatically disables the Radix
-    /// prefix cache, which would otherwise pin whole prefixes in Tier-0.
+    /// Tiered KV (VRAM pin + RAM/SSD spill). On CUDA this keeps the Radix prefix cache
+    /// active as HiRadix (global block IDs); non-CUDA backends still disable Radix.
     bool kv_tiered = false;
+    /// Explicit opt-in to extend RoPE beyond the model's native ceiling (YaRN/linear).
+    bool allow_extended_context = false;
+    /// RoPE scaling method used when extending: auto (yarn) | yarn | linear | off.
+    std::string rope_scaling = "yarn";
     bool show_help = false;
 };
 

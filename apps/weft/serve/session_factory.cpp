@@ -12,6 +12,7 @@ namespace weft {
 std::unique_ptr<udf::backends::IExecutionSession> create_session(
     const ServeCliOptions& opts,
     const udf::core::HfModelLoader& loader,
+    const udf::core::ModelConfig& cfg,
     const udf::backends::KvTierOptions& kv_tier,
     std::uint32_t engine_max_seqs,
     std::uint32_t max_batch_tokens,
@@ -33,9 +34,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cpu_execution_session(copts);
         if (session) session->set_progress_callback(progress);
-        return session
-            ->load_from_safetensors(loader.config(), loader.weights(), max_batch_tokens)
-            .ok();
+        return session && session->load_from_safetensors(cfg, loader.weights(), max_batch_tokens).ok();
     };
 
     if (opts.backend == "cuda" ||
@@ -59,7 +58,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         if (session) session->set_progress_callback(progress);
         auto st =
             session
-                ->load_from_safetensors(loader.config(), loader.weights(), max_batch_tokens);
+                ->load_from_safetensors(cfg, loader.weights(), max_batch_tokens);
         if (!st.ok()) {
             if (opts.backend == "cuda" || opts.vram_budget_bytes > 0) {
                 err = "CUDA init failed: " + st.message();
@@ -82,7 +81,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         if (session) session->set_progress_callback(progress);
         auto st =
             session
-                ->load_from_safetensors(loader.config(), loader.weights(), max_batch_tokens);
+                ->load_from_safetensors(cfg, loader.weights(), max_batch_tokens);
         if (!st.ok()) {
             if (opts.backend == "metal" || opts.vram_budget_bytes > 0) {
                 err = "Metal init failed: " + st.message();
@@ -103,6 +102,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
 std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
     const ServeCliOptions& opts,
     const udf::core::GgufModelLoader& loader,
+    const udf::core::ModelConfig& cfg,
     const udf::backends::KvTierOptions& kv_tier,
     std::uint32_t engine_max_seqs,
     std::uint32_t max_batch_tokens,
@@ -125,7 +125,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         session = udf::backends::create_cpu_execution_session(copts);
         if (session) session->set_progress_callback(progress);
         return session &&
-               session->load_from_gguf(loader.config(), loader, max_batch_tokens).ok();
+               session->load_from_gguf(cfg, loader, max_batch_tokens).ok();
     };
     if (opts.backend == "cuda" ||
         (opts.backend == "auto" && udf::backends::is_cuda_device_available())) {
@@ -145,7 +145,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         session = udf::backends::create_cuda_execution_session(copts);
         if (session) session->set_progress_callback(progress);
         auto st = session
-                      ? session->load_from_gguf(loader.config(), loader, max_batch_tokens)
+                      ? session->load_from_gguf(cfg, loader, max_batch_tokens)
                       : udf::core::Status::NotSupported("CUDA unavailable");
         if (!st.ok()) {
             if (opts.backend == "cuda" || opts.vram_budget_bytes > 0) {
@@ -168,7 +168,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         session = udf::backends::create_metal_execution_session(mopts);
         if (session) session->set_progress_callback(progress);
         auto st = session
-                      ? session->load_from_gguf(loader.config(), loader, max_batch_tokens)
+                      ? session->load_from_gguf(cfg, loader, max_batch_tokens)
                       : udf::core::Status::NotSupported("Metal unavailable");
         if (!st.ok()) {
             if (opts.backend == "metal" || opts.vram_budget_bytes > 0) {

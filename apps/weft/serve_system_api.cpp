@@ -135,7 +135,23 @@ std::string build_health_json(const SystemTelemetry& t) {
     out += ',';
     append_bool(out, "kv_tiering_active", t.kv_tiering_active);
     out += ',';
+    append_bool(out, "radix_enabled", t.radix_enabled);
+    out += ',';
     append_u64(out, "max_seq_len", t.max_seq_len);
+    out += ',';
+    append_u64(out, "effective_max_seq_len", t.max_seq_len);
+    out += ',';
+    append_u64(out, "requested_max_seq_len", t.requested_max_seq_len);
+    out += ',';
+    append_u64(out, "model_native_max_seq_len", t.model_native_max_seq_len);
+    out += ',';
+    append_u64(out, "max_concurrency", t.max_concurrency);
+    out += ',';
+    append_bool(out, "rope_extended", t.rope_extended);
+    out += ',';
+    append_num(out, "ram_kv_budget_mb", t.ram_kv_budget_mb, 1);
+    out += ',';
+    append_u64(out, "kv_sparse_topk", t.kv_sparse_topk);
     out += ',';
     append_bool(out, "auth_required", t.auth_required);
     out += ',';
@@ -206,6 +222,9 @@ std::string build_health_json(const SystemTelemetry& t) {
     append_offload(out, t);
     out += ',';
     append_loading(out, t);
+    out += ',';
+    out += "\"adjustments\":";
+    out += load_adjustments_json(t.load_adjustments);
     out += '}';
     return out;
 }
@@ -237,6 +256,19 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_num(out, "vision_encode_ms", t.vision_encode_ms, 1);
     out += ',';
     append_num(out, "vision_peak_mb", t.vision_peak_mb, 1);
+    out += ',';
+    append_u64(out, "requested_max_seq_len", t.requested_max_seq_len);
+    out += ',';
+    append_u64(out, "effective_max_seq_len", t.max_seq_len);
+    out += ',';
+    append_u64(out, "model_native_max_seq_len", t.model_native_max_seq_len);
+    out += ',';
+    append_u64(out, "max_concurrency", t.max_concurrency);
+    out += ',';
+    append_bool(out, "rope_extended", t.rope_extended);
+    out += ',';
+    out += "\"adjustments\":";
+    out += load_adjustments_json(t.load_adjustments);
     out += ',';
     append_offload(out, t);
 
@@ -292,6 +324,20 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     out += ",\"context\":{";
     append_u64(out, "max_seq_len", t.max_seq_len);
     out += ',';
+    append_u64(out, "effective_max_seq_len", t.max_seq_len);
+    out += ',';
+    append_u64(out, "requested_max_seq_len", t.requested_max_seq_len);
+    out += ',';
+    append_u64(out, "model_native_max_seq_len", t.model_native_max_seq_len);
+    out += ',';
+    append_u64(out, "max_concurrency", t.max_concurrency);
+    out += ',';
+    append_bool(out, "rope_extended", t.rope_extended);
+    out += ',';
+    append_num(out, "ram_kv_budget_mb", t.ram_kv_budget_mb, 1);
+    out += ',';
+    append_u64(out, "kv_sparse_topk", t.kv_sparse_topk);
+    out += ',';
     append_kv(out, "kv_quant", t.kv_quant);
     out += ',';
     append_u64(out, "model_max_context", t.model_max_context);
@@ -301,6 +347,9 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
     append_u64(out, "kv_tier0_blocks", t.kv_tier0_blocks);
     out += ',';
     append_bool(out, "radix_enabled", t.radix_enabled);
+    out += ',';
+    out += "\"adjustments\":";
+    out += load_adjustments_json(t.load_adjustments);
     out += '}';
 
     out += ",\"kv\":{";

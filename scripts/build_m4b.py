@@ -117,6 +117,7 @@ WEFT_CLI_SOURCES = [
     "serve/model_runtime.cpp",
     "serve/session_factory.cpp",
     "serve/context_window.cpp",
+    "serve/load_plan.cpp",
     "serve/tool_choice.cpp",
     "serve/model_supervisor.cpp",
     "serve/calibration.cpp",

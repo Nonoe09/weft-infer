@@ -864,6 +864,61 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
 
+    // 3b2. Transparent load receipts: explicit over-native context reports the clamp and
+    // adjustment; explicit allow_extended_context attaches YaRN; invalid options are 400.
+    {
+        const auto load = http_post(
+            port, "/v1/models/load", R"({"model_dir":"m1","max_seq_len":4096})");
+        expect(has(status_of(load), "202"), "over-native load accepted with receipt");
+        const std::string receipt = body_of(load);
+        expect(has(receipt, "\"requested_max_seq_len\":4096"), "receipt: requested context");
+        expect(has(receipt, "\"effective_max_seq_len\":256"), "receipt: effective native 256");
+        expect(has(receipt, "\"model_native_max_seq_len\":256"), "receipt: native context");
+        expect(has(receipt, "\"clamped_by_native_rope\""), "receipt: native clamp reason");
+        expect(has(receipt, "\"adjustments\":["), "receipt: adjustments array");
+        expect(wait_ready(port), "receipt load reaches ready");
+        const auto health = http_get(port, "/health");
+        expect(has(body_of(health), "\"requested_max_seq_len\":4096"), "health: requested");
+        expect(has(body_of(health), "\"effective_max_seq_len\":256"), "health: effective");
+        expect(has(body_of(health), "\"model_native_max_seq_len\":256"), "health: native");
+        expect(has(body_of(health), "\"max_concurrency\":2"), "health: concurrency");
+        expect(has(body_of(health), "\"clamped_by_native_rope\""), "health: adjustment");
+        const auto telemetry = http_get(port, "/v1/system/telemetry");
+        expect(has(body_of(telemetry), "\"requested_max_seq_len\":4096"),
+               "telemetry: requested context");
+        expect(has(body_of(telemetry), "\"rope_extended\":false"), "telemetry: rope flag");
+        expect(has(body_of(telemetry), "\"clamped_by_native_rope\""), "telemetry: adjustment");
+        const auto local = http_get(port, "/v1/models/local");
+        expect(has(body_of(local), "\"max_context\":256"), "local models: native max_context");
+        (void)http_post(port, "/v1/models/unload", "{}");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+        const auto ext = http_post(
+            port, "/v1/models/load",
+            R"({"model_dir":"m1","max_seq_len":512,"allow_extended_context":true,"rope_scaling":"yarn"})");
+        expect(has(status_of(ext), "202"), "extended-context load accepted");
+        expect(has(body_of(ext), "\"effective_max_seq_len\":512"), "receipt: YaRN effective 512");
+        expect(has(body_of(ext), "\"rope_extended\":true"), "receipt: rope_extended true");
+        expect(!has(body_of(ext), "clamped_by_native_rope"), "receipt: no native clamp with YaRN");
+        expect(wait_ready(port), "extended-context model ready");
+        const auto health2 = http_get(port, "/health");
+        expect(has(body_of(health2), "\"rope_extended\":true"), "health: rope_extended true");
+        expect(has(body_of(health2), "\"effective_max_seq_len\":512"), "health: effective 512");
+        (void)http_post(port, "/v1/models/unload", "{}");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+        for (const char* bad : {
+                 R"({"model_dir":"m1","max_concurrency":0})",
+                 R"({"model_dir":"m1","ram_kv_budget_mb":-1})",
+                 R"({"model_dir":"m1","kv_sparse_offload":"auto"})",
+                 R"({"model_dir":"m1","kv_sparse_offload":"int8","kv_tiered":true})",
+                 R"({"model_dir":"m1","max_seq_len":128,"rope_scaling":"bogus"})",
+             }) {
+            const auto res = http_post(port, "/v1/models/load", bad);
+            expect(has(status_of(res), "400"), "invalid load option rejected with 400");
+        }
+    }
+
     // 3c. Exact /v1/tokenize counts, disconnect abort and calibrated advisor.
     {
         const auto load =

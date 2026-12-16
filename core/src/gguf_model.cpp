@@ -155,6 +155,16 @@ Status GgufModelLoader::open(const std::uint8_t* data, std::size_t size) {
                 static_cast<float>(meta.f64("rope.scaling.high_freq_factor", 4.0));
             cfg_.rope_scaling.original_max_position_embeddings = static_cast<std::uint32_t>(
                 meta.u64("rope.scaling.original_context_length", 8192));
+        } else if (kind == "linear" || kind == "yarn") {
+            cfg_.rope_scaling.kind =
+                kind == "linear" ? RopeScalingKind::Linear : RopeScalingKind::Yarn;
+            cfg_.rope_scaling.factor = static_cast<float>(meta.f64("rope.scaling.factor", 2.0));
+            cfg_.rope_scaling.beta_fast =
+                static_cast<float>(meta.f64("rope.scaling.beta_fast", 32.0));
+            cfg_.rope_scaling.beta_slow =
+                static_cast<float>(meta.f64("rope.scaling.beta_slow", 1.0));
+            cfg_.rope_scaling.original_max_position_embeddings = static_cast<std::uint32_t>(
+                meta.u64("rope.scaling.original_context_length", cfg_.max_position_embeddings));
         } else if (!kind.empty() && kind != "none") {
             return Status::NotSupported("GGUF rope scaling '" + std::string(kind) +
                                         "' is not supported yet");

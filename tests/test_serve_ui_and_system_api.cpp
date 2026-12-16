@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -15,8 +16,12 @@
 #include <vector>
 
 #include "serve/context_window.hpp"
+#include "serve/load_plan.hpp"
 #include "serve_system_api.hpp"
+#include "speculative_support.hpp"
+#include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_advisor.hpp"
+#include "udf/core/rope.hpp"
 #include "udf/pal/http_server.hpp"
 
 #if defined(_WIN32)
@@ -90,6 +95,16 @@ weft::SystemTelemetry sample_telemetry() {
     t.thinking = true;
     t.models_dir = "/tmp/models";
     t.models_disk_free_bytes = 123456789ULL;
+    t.max_seq_len = 40960;
+    t.requested_max_seq_len = 65536;
+    t.model_max_context = 40960;
+    t.model_native_max_seq_len = 40960;
+    t.max_concurrency = 4;
+    t.rope_extended = false;
+    t.ram_kv_budget_mb = 1024.0;
+    t.kv_sparse_topk = 64;
+    t.load_adjustments.push_back(
+        {"max_seq_len", "65536", "40960", "clamped_by_native_rope", "native limit"});
     return t;
 }
 
@@ -206,6 +221,12 @@ void test_payloads() {
     expect(has(health, "\"status\":\"ok\""), "health json: status ok");
     expect(has(health, "\"thinking\":true"), "health json: thinking capability");
     expect(has(health, "\"radix_tokens_reused\":512"), "health json: radix reuse");
+    expect(has(health, "\"requested_max_seq_len\":65536"), "health json: requested context");
+    expect(has(health, "\"effective_max_seq_len\":40960"), "health json: effective context");
+    expect(has(health, "\"model_native_max_seq_len\":40960"), "health json: native context");
+    expect(has(health, "\"max_concurrency\":4"), "health json: concurrency");
+    expect(has(health, "\"radix_enabled\":false"), "health json: radix flag");
+    expect(has(health, "\"clamped_by_native_rope\""), "health json: adjustment reason");
 
     const std::string tel = weft::build_telemetry_json(sample_telemetry());
     expect(json_balanced(tel), "telemetry json: balanced");
@@ -218,6 +239,11 @@ void test_payloads() {
     expect(has(tel, "\"kind\":\"metal\""), "telemetry json: device kind");
     expect(has(tel, "\"models_dir\":\"/tmp/models\""), "telemetry json: models_dir exposed");
     expect(has(tel, "\"disk_free_bytes\":123456789"), "telemetry json: models disk free exposed");
+    expect(has(tel, "\"requested_max_seq_len\":65536"), "telemetry json: requested context");
+    expect(has(tel, "\"effective_max_seq_len\":40960"), "telemetry json: effective context");
+    expect(has(tel, "\"model_native_max_seq_len\":40960"), "telemetry json: native context");
+    expect(has(tel, "\"rope_extended\":false"), "telemetry json: rope extension flag");
+    expect(has(tel, "\"clamped_by_native_rope\""), "telemetry json: adjustment reason");
 
     const auto report = udf::core::advise(udf::core::advisor_hardware_from_profile_json("{}"));
     const std::string rec_json = udf::core::advisor_report_to_json(report, false);
@@ -327,11 +353,233 @@ void test_context_first_planner() {
     expect(moe.pooled_kv_tokens >= 16384ULL, "planner: MoE pooled KV covers floor");
 }
 
+bool has_adjustment(const std::vector<weft::LoadAdjustment>& list, const char* reason) {
+    for (const auto& a : list) {
+        if (a.reason_code == reason) return true;
+    }
+    return false;
+}
+
+void test_load_plan_and_rope() {
+    using namespace udf::core;
+    constexpr std::uint64_t MiB = 1024ULL * 1024ULL;
+    constexpr std::uint64_t GiB = 1024ULL * MiB;
+
+    ModelConfig d;
+    d.model_name = "Qwen3-8B";
+    d.hidden_size = 4096;
+    d.intermediate_size = 12288;
+    d.num_hidden_layers = 36;
+    d.num_attention_heads = 32;
+    d.num_key_value_heads = 8;
+    d.head_dim = 128;
+    d.max_position_embeddings = 40960;
+    weft::GgufWeightLayout dl;
+    dl.layer_bytes.assign(36, 118ULL * MiB);
+    dl.layer_expert_bytes.assign(36, 0);
+    dl.embed_bytes = 348ULL * MiB;
+    dl.lm_head_bytes = 348ULL * MiB;
+    dl.final_norm_bytes = 8192;
+    dl.total_bytes = dl.embed_bytes + dl.lm_head_bytes + dl.final_norm_bytes + 36ULL * 118ULL * MiB;
+
+    weft::ModelLoadSpec spec;
+    spec.is_gguf = true;
+    spec.base_cfg = d;
+    spec.layout = dl;
+    spec.weight_bytes = dl.total_bytes;
+    spec.host_total_bytes = 128ULL * GiB;
+    spec.host_available_bytes = 120ULL * GiB;
+
+    weft::ServeCliOptions opts;
+    opts.backend = "cuda";
+    opts.prefill_chunk = 256;
+    opts.gpu_layers = -1;
+    opts.rope_scaling = "yarn";
+    opts.max_concurrency = 4;
+    opts.max_seq_len = 65536;
+    opts.max_seq_len_set = true;
+
+    weft::PreparedLoad prep;
+    prep.cuda_backend = true;
+    prep.kv_quant = KvCacheQuant::Q8_0;
+    prep.device_budget_bytes = 23ULL * GiB;
+    prep.engine_max_seqs = 4;
+    prep.tiered_active = false;
+
+    // Explicit 64K on a 40960-native model: no silent 32K; 40K + native reason.
+    opts.allow_extended_context = false;
+    auto plan = weft::plan_model_load(opts, prep, spec);
+    expect(plan.ok, "load plan: native clamp feasible");
+    expect(plan.context.max_seq_len == 40960U, "load plan: 64K clamps to native 40K (not 32K)");
+    expect(plan.context.requested_max_seq_len == 65536U, "load plan: requested recorded");
+    expect(plan.context.native_max_seq_len == 40960U, "load plan: native recorded");
+    expect(!plan.context.rope_extended, "load plan: native clamp not rope extension");
+    expect(has_adjustment(plan.context.adjustments, "clamped_by_native_rope"),
+           "load plan: clamped_by_native_rope reported");
+    expect(plan.final_cfg.max_position_embeddings == 40960U, "load plan: final cfg keeps native");
+
+    // Explicit opt-in YaRN extension at concurrency 1 fits 64K.
+    opts.allow_extended_context = true;
+    prep.engine_max_seqs = 1;
+    auto ext = weft::plan_model_load(opts, prep, spec);
+    expect(ext.ok, "load plan: extended feasible");
+    expect(ext.context.max_seq_len == 65536U, "load plan: YaRN reaches 64K at c1");
+    expect(ext.context.rope_extended, "load plan: rope_extended true");
+    expect(ext.final_cfg.max_position_embeddings == 65536U, "load plan: extended ceiling");
+    expect(ext.final_cfg.rope_scaling.kind == RopeScalingKind::Yarn,
+           "load plan: YaRN scaling attached");
+    expect(std::fabs(ext.final_cfg.rope_scaling.factor - 1.6f) < 0.001f,
+           "load plan: YaRN factor 65536/40960");
+    expect(!has_adjustment(ext.context.adjustments, "clamped_by_native_rope"),
+           "load plan: explicit extension has no native clamp");
+
+    // Extended 64K at concurrency 4 exceeds the pure-VRAM budget: transparent clamp.
+    prep.engine_max_seqs = 4;
+    auto ext4 = weft::plan_model_load(opts, prep, spec);
+    expect(ext4.ok, "load plan: extended c4 feasible");
+    expect(ext4.context.max_seq_len < 65536U, "load plan: c4 extended budget clamp");
+    expect(has_adjustment(ext4.context.adjustments, "clamped_by_vram_budget"),
+           "load plan: clamped_by_vram_budget reported");
+
+    // Tiered KV + RAM budget keeps 64K with HiRadix and Tier-0 blocks > 0.
+    opts.kv_tiered = true;
+    opts.ram_kv_budget_bytes = 2ULL * GiB;
+    prep.tiered_active = true;
+    auto tiered = weft::plan_model_load(opts, prep, spec);
+    expect(tiered.ok, "load plan: tiered extended feasible");
+    expect(tiered.context.max_seq_len == 65536U, "load plan: tiered keeps 64K");
+    expect(tiered.context.rope_extended, "load plan: tiered rope_extended true");
+    expect(tiered.context.kv_tier0_blocks > 0U, "load plan: tiered selects Tier-0 blocks");
+
+    // Tier-0 cap clamps to pinned minimum / total blocks with transparent adjustments.
+    auto cap_low = weft::plan_context_window(d, 32768, 23ULL * GiB, dl.total_bytes, true, 0, 4,
+                                             KvCacheQuant::Q8_0, 40960, 7);
+    expect(cap_low.kv_tier0_blocks == 11U, "planner: tier0 cap floors at pinned minimum 11");
+    expect(has_adjustment(cap_low.adjustments, "clamped_tier0_blocks"),
+           "planner: tier0 cap adjustment reported");
+    auto cap_high = weft::plan_context_window(d, 32768, 23ULL * GiB, dl.total_bytes, true, 0, 1,
+                                              KvCacheQuant::Q8_0, 40960, 999999);
+    expect(cap_high.kv_tier0_blocks == 32768U / udf::core::kKvBlockTokens,
+           "planner: tier0 cap clamps to total KV blocks");
+    expect(has_adjustment(cap_high.adjustments, "clamped_tier0_blocks"),
+           "planner: tier0 high adjustment reported");
+
+    // Tiered + tiny RAM budget reports clamped_by_ram_budget.
+    auto ram_clamp = weft::plan_context_window(
+        d, 16384, dl.total_bytes + 300ULL * MiB, dl.total_bytes, true, 16ULL * MiB, 4,
+        KvCacheQuant::Q8_0, 40960, 0);
+    expect(ram_clamp.max_seq_len < 16384U, "planner: tiny RAM budget clamps context");
+    expect(has_adjustment(ram_clamp.adjustments, "clamped_by_ram_budget"),
+           "planner: clamped_by_ram_budget reported");
+
+    auto no_kv_room = weft::plan_context_window(d, 32768, dl.total_bytes, dl.total_bytes, false,
+                                                0, 4, KvCacheQuant::Q8_0, 40960, 0);
+    expect(no_kv_room.max_seq_len < 32768U, "planner: zero KV headroom clamps context");
+    expect(has_adjustment(no_kv_room.adjustments, "clamped_by_vram_budget"),
+           "planner: zero KV headroom reports clamped_by_vram_budget");
+
+    // Option validation & conflict handling.
+    weft::ServeCliOptions p;
+    p.backend = "cuda";
+    p.profile_path = "/nonexistent/weft_profile.json";
+    p.vram_budget_bytes = 16ULL * GiB;
+    p.max_concurrency = 4;
+    p.kv_type = "fp16";
+    p.kv_sparse_offload = KvSparseOffloadMode::Int8;
+    weft::PreparedLoad prepared;
+    std::string err;
+    expect(weft::prepare_load_options(p, prepared, err), "options: sparse fp16 accepted");
+    expect(!p.enable_radix_cache, "options: sparse disables radix");
+    expect(prepared.engine_max_seqs == 4U, "options: concurrency 4 needs no extra pad slot");
+    expect(has_adjustment(prepared.adjustments, "sparse_kv_disables_radix"),
+           "options: sparse radix adjustment");
+
+    auto q8_conflict = p;
+    q8_conflict.kv_type = "q8_0";
+    expect(!weft::prepare_load_options(q8_conflict, prepared, err), "options: sparse+q8 rejected");
+    expect(err.find("Q8_0") != std::string::npos, "options: sparse+q8 error names Q8_0");
+
+    auto tier_conflict = p;
+    tier_conflict.kv_tiered = true;
+    expect(!weft::prepare_load_options(tier_conflict, prepared, err),
+           "options: sparse+tiered rejected");
+    expect(err.find("tiered") != std::string::npos, "options: sparse+tiered error names tiered");
+
+    auto slots = p;
+    slots.kv_sparse_offload = KvSparseOffloadMode::Off;
+    slots.max_concurrency = 3;
+    expect(weft::prepare_load_options(slots, prepared, err) && prepared.engine_max_seqs == 4U,
+           "options: concurrency 3 reserves one pad slot");
+    slots.max_concurrency = 5;
+    expect(weft::prepare_load_options(slots, prepared, err) && prepared.engine_max_seqs == 6U,
+           "options: concurrency 5 reserves one pad slot");
+    slots.max_concurrency = 8;
+    expect(weft::prepare_load_options(slots, prepared, err) && prepared.engine_max_seqs == 8U,
+           "options: concurrency 8 is exact");
+    slots.max_concurrency = 0;
+    expect(!weft::prepare_load_options(slots, prepared, err),
+           "options: max_concurrency=0 rejected");
+
+    weft::SpeculativeOptions spec_opts;
+    expect(!spec_opts.ngram_enabled(), "speculative: default mode is off");
+    spec_opts.mode = "ngram";
+    expect(spec_opts.ngram_enabled(), "speculative: explicit ngram still enabled");
+
+    // RoPE frequency math: linear divides frequencies, YaRN keeps high freq and divides low.
+    ModelConfig rc;
+    rc.head_dim = 128;
+    rc.rope_theta = 1000000.0f;
+    const auto base_freq = compute_rope_inv_freq(rc);
+    expect(base_freq.size() == 64U, "rope: base frequency table size");
+    expect(std::fabs(base_freq.front() - 1.0f) < 1e-6f, "rope: d=0 frequency is 1");
+    for (std::size_t i = 1; i < base_freq.size(); ++i) {
+        expect(base_freq[i] < base_freq[i - 1], "rope: base frequencies decrease");
+    }
+    ModelConfig lin = rc;
+    lin.rope_scaling.kind = RopeScalingKind::Linear;
+    lin.rope_scaling.factor = 2.0f;
+    lin.rope_scaling.original_max_position_embeddings = 40960;
+    const auto lin_freq = compute_rope_inv_freq(lin);
+    for (std::size_t i = 0; i < base_freq.size(); ++i) {
+        expect(std::fabs(lin_freq[i] - base_freq[i] / 2.0f) < 1e-5f,
+               "rope: linear divides every frequency by factor");
+    }
+    ModelConfig yarn = rc;
+    yarn.rope_scaling.kind = RopeScalingKind::Yarn;
+    yarn.rope_scaling.factor = 2.0f;
+    yarn.rope_scaling.original_max_position_embeddings = 40960;
+    yarn.rope_scaling.beta_fast = 32.0f;
+    yarn.rope_scaling.beta_slow = 1.0f;
+    const auto yarn_freq = compute_rope_inv_freq(yarn);
+    expect(std::fabs(yarn_freq.front() - base_freq.front()) < 1e-6f,
+           "rope: YaRN extrapolates high frequencies");
+    expect(std::fabs(yarn_freq.back() - base_freq.back() / 2.0f) < 1e-5f,
+           "rope: YaRN interpolates low frequencies by factor");
+    // Qwen3-8B parameters (theta 1e6, ctx 40960, dim 128): low=24, high=41.
+    expect(std::fabs(yarn_freq[24] - base_freq[24]) < 1e-6f,
+           "rope: YaRN keeps high-frequency index 24 extrapolated");
+    expect(std::fabs(yarn_freq[41] - base_freq[41] / 2.0f) < 1e-6f,
+           "rope: YaRN interpolates low-frequency index 41");
+    {
+        const float ramp = (32.0f - 24.0f) / (41.0f - 24.0f);
+        const float expected = base_freq[32] * ((1.0f - ramp) + ramp / 2.0f);
+        expect(std::fabs(yarn_freq[32] - expected) < 1e-5f,
+               "rope: YaRN blends the middle frequencies linearly");
+    }
+    for (std::size_t i = 0; i < base_freq.size(); ++i) {
+        expect(yarn_freq[i] >= base_freq[i] / 2.0f - 1e-6f &&
+                   yarn_freq[i] <= base_freq[i] + 1e-6f,
+               "rope: YaRN stays between interpolated and extrapolated");
+        if (i > 0) expect(yarn_freq[i] <= yarn_freq[i - 1] + 1e-9f, "rope: YaRN monotonic");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_payloads();
     test_context_first_planner();
+    test_load_plan_and_rope();
     test_endpoints();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d serve ui/system api checks failed\n", g_failures);

@@ -97,6 +97,13 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.kv_sparse_active = h.kv_sparse_active;
         t.max_seq_len = h.max_seq_len;
         t.model_max_context = h.model_max_context;
+        t.requested_max_seq_len = h.requested_max_seq_len;
+        t.model_native_max_seq_len = h.native_max_seq_len;
+        t.max_concurrency = h.max_concurrency;
+        t.rope_extended = h.rope_extended;
+        t.ram_kv_budget_mb = h.ram_kv_budget_mb;
+        t.kv_sparse_topk = h.kv_sparse_topk;
+        t.load_adjustments = h.adjustments;
         t.kv_tier0_blocks = h.kv_tier0_blocks;
         t.kv_tier1_blocks = h.kv_tier1_blocks;
         t.kv_tier2_blocks = h.kv_tier2_blocks;
@@ -203,6 +210,7 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         }
     }
     if (t.model.empty() && lp.active && !lp.target_model.empty()) t.model = lp.target_model;
+    if (t.max_concurrency == 0U) t.max_concurrency = supervisor_.options().max_concurrency;
     t.auth_required = !api_key_.empty();
     t.models_dir = models_dir_;
     t.models_disk_free_bytes = downloader_ ? downloader_->disk_free_bytes() : 0;

@@ -4,8 +4,9 @@
 
 import { ApiError, api } from '../api/client'
 import { weftConsole } from '../api/hostBridge'
-import type { AdvisorReport, LoadingInfo, LoadRequest, LocalModel } from '../api/types'
+import type { AdvisorReport, Health, LoadingInfo, LoadRequest, LocalModel } from '../api/types'
 import { t } from '../i18n'
+import { loadAdjustmentSummary } from '../lib/loadAdvice'
 import { createStore } from './createStore'
 import { refreshTelemetry } from './telemetry'
 import { ui } from './ui'
@@ -114,6 +115,18 @@ function failLoad(modelDir: string, knobs: Omit<LoadRequest, 'model_dir'>, messa
   })
 }
 
+function notifyLoaded(target: string, health: Health): void {
+  const note = loadAdjustmentSummary(health)
+  ui.toast(
+    note ? t('Loaded {model} · {note}', { model: target, note }) : t('Loaded {model}', { model: target }),
+    'success',
+    {
+      action: { label: t('Go to chat'), onClick: () => ui.setView('workspace') },
+      duration: note ? 9000 : 7000,
+    },
+  )
+}
+
 async function pollLoad(
   epoch: number,
   modelDir: string,
@@ -138,19 +151,13 @@ async function pollLoad(
         if (!lp.active && lp.stage === 'ready') {
           catalogStore.set((s) => ({ ...s, busyModel: '', progress: null }))
           await Promise.all([refreshCatalog(), refreshHardware(), refreshTelemetry()])
-          ui.toast(t('Loaded {model}', { model: target }), 'success', {
-            action: { label: t('Go to chat'), onClick: () => ui.setView('workspace') },
-            duration: 7000,
-          })
+          notifyLoaded(target, health)
           return
         }
       } else if (health.model && (health.model === target || health.model === resolvedName)) {
         catalogStore.set((s) => ({ ...s, busyModel: '', progress: null }))
         await Promise.all([refreshCatalog(), refreshHardware(), refreshTelemetry()])
-        ui.toast(t('Loaded {model}', { model: target }), 'success', {
-          action: { label: t('Go to chat'), onClick: () => ui.setView('workspace') },
-          duration: 7000,
-        })
+        notifyLoaded(target, health)
         return
       }
     } catch {

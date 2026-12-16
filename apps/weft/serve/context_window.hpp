@@ -17,15 +17,34 @@
 
 namespace weft {
 
+/// One concrete parameter adjustment made while planning a load. Surfaced verbatim by
+/// `/v1/models/load`, `/health` and telemetry so no clamp or fallback is silent.
+struct LoadAdjustment {
+    std::string field;
+    std::string requested;
+    std::string effective;
+    std::string reason_code;
+    std::string detail;
+};
+
+[[nodiscard]] std::string load_adjustments_json(const std::vector<LoadAdjustment>& adjustments);
+
 struct ContextWindowPlan {
     /// Window the engine, scheduler, KV pool and protocol layer all use.
     std::uint32_t max_seq_len = 2048;
-    /// Native ceiling from `max_position_embeddings` (never exceeded).
+    /// Effective model ceiling for this load (native unless RoPE extension is active).
     std::uint32_t model_max_context = 2048;
+    /// Original `max_position_embeddings` before any runtime RoPE extension.
+    std::uint32_t native_max_seq_len = 2048;
+    /// Explicit caller request (0 when auto).
+    std::uint32_t requested_max_seq_len = 0;
     /// True when the value came from the budget heuristic rather than the caller.
     bool auto_selected = false;
+    /// True when the load extended RoPE beyond the model's native context ceiling.
+    bool rope_extended = false;
     /// Tier-0 KV block cap actually handed to the session (0 = full residency).
     std::uint32_t kv_tier0_blocks = 0;
+    std::vector<LoadAdjustment> adjustments;
 };
 
 /// Bytes of KV state per cached token: two tensors (K and V), every layer.
@@ -50,7 +69,9 @@ struct ContextWindowPlan {
                                                     std::uint64_t ram_kv_budget_bytes,
                                                     std::uint32_t max_seqs,
                                                     udf::core::KvCacheQuant kv_quant =
-                                                        udf::core::KvCacheQuant::Fp16);
+                                                        udf::core::KvCacheQuant::Fp16,
+                                                    std::uint32_t native_max_seq_len = 0,
+                                                    std::uint32_t kv_tier0_blocks_cap = 0);
 
 /// Measured per-layer GGUF footprint (weights + float norms) used for joint
 /// VRAM + Host-RAM offload planning.
@@ -88,6 +109,11 @@ struct GgufOffloadPlan {
     /// Context-First planner outputs: Tier-0 active KV block cap and pooled three-tier tokens.
     std::uint32_t kv_tier0_blocks = 0;
     std::uint64_t pooled_kv_tokens = 0;
+    std::uint32_t requested_max_seq_len = 0;
+    std::uint32_t model_max_context = 0;
+    std::uint32_t native_max_seq_len = 0;
+    bool rope_extended = false;
+    std::vector<LoadAdjustment> adjustments;
     std::string error;
 };
 
@@ -101,6 +127,7 @@ struct GgufOffloadPlan {
     std::uint32_t max_batch_tokens, std::int32_t requested_gpu_layers,
     udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16,
     std::uint32_t kv_tier0_blocks_cap = 0,
-    std::uint32_t requested_hot_experts = 0);
+    std::uint32_t requested_hot_experts = 0,
+    std::uint32_t native_max_seq_len = 0);
 
 }  // namespace weft
