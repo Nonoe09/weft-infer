@@ -182,7 +182,7 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
           <Field label={t('Base URL')} hint="http(s)://host:port">
             <TextInput
               value={form.baseUrl}
-              placeholder="http://192.168.1.102:8080"
+              placeholder="http://<SERVER_IP>:8080"
               onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
             />
           </Field>

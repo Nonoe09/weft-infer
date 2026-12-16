@@ -165,8 +165,23 @@ async fn cancel_interrupts_a_hung_prefill_within_500ms_and_next_turn_works() {
     let mut h = Harness::new(PermissionMode::Ask, &[("README.md", "x\n")], 8192).await;
     h.engine.push(common::hang_headers_script());
     h.engine.push(text_script("pong"));
+    // Arm the cancel only after the mock engine has actually received the request,
+    // so a loaded CPU cannot fire the 120 ms timer before the first script is consumed.
+    let requests = h.engine.requests.clone();
+    let runtime = h.runtime.clone();
+    let session_id = h.session_id.clone();
+    tokio::spawn(async move {
+        for _ in 0..200 {
+            if requests.lock().unwrap().last().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        runtime.abort(&session_id);
+    });
     let started = std::time::Instant::now();
-    let events = h.run_and_abort("slow prefill", Duration::from_millis(120)).await;
+    let events = h.run("slow prefill", Auto::Manual).await;
     let elapsed = started.elapsed();
     assert_eq!(Harness::status(&events), "cancelled");
     assert!(elapsed < Duration::from_millis(500), "cancel took {elapsed:?}");

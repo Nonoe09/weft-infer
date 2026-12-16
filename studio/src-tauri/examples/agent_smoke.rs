@@ -1,7 +1,7 @@
 // Real-engine smoke: drives the full ReAct loop against a live Weft server.
 //
-//   WEFT_SMOKE_BASE=http://192.168.1.102:8080 \
-//   WEFT_SMOKE_KEY=$(cat /tmp/weft_dev_key.txt) \
+//   WEFT_SMOKE_BASE=http://localhost:8080 \
+//   WEFT_SMOKE_KEY=<YOUR_API_KEY> \
 //   cargo run --example agent_smoke
 //
 // It creates a throwaway git project in /tmp, asks the agent to fix a failing test,
@@ -136,7 +136,7 @@ fn git_dirty(dir: &PathBuf) -> String {
 
 #[tokio::main]
 async fn main() {
-    let base = std::env::var("WEFT_SMOKE_BASE").unwrap_or_else(|_| "http://192.168.1.102:8080".into());
+    let base = std::env::var("WEFT_SMOKE_BASE").unwrap_or_else(|_| "http://localhost:8080".into());
     let key = std::env::var("WEFT_SMOKE_KEY").expect("WEFT_SMOKE_KEY must be exported");
     assert!(!key.trim().is_empty(), "empty key");
     let dir = temp_project();

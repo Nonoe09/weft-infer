@@ -18,6 +18,7 @@ import argparse
 import gzip
 import hashlib
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -57,6 +58,34 @@ def gzip_escape(data: bytes) -> str:
     # Every byte is a separate \xNN escape: a backslash terminates the previous hex
     # escape, so consecutive bytes never merge into one escape sequence.
     return "".join(f"\\x{byte:02x}" for byte in data)
+
+
+def embedded_payload(header_text: str):
+    """Decode the generated header's gzip parts back to the original HTML bytes.
+
+    `--check` uses this to validate the embedded payload across platforms whose zlib
+    versions may produce different (but equivalent) gzip streams for the same input.
+    """
+    try:
+        start = header_text.index("kIndexHtmlGzipParts")
+        block_start = header_text.index("{", start)
+        block_end = header_text.index("};", block_start)
+    except ValueError:
+        return None
+    block = header_text[block_start + 1:block_end]
+    chunks = re.findall(r'"((?:\\x[0-9a-fA-F]{2})+)"', block)
+    if not chunks:
+        return None
+    packed = bytearray()
+    for chunk in chunks:
+        for i in range(0, len(chunk), 4):
+            if chunk[i:i + 2] != "\\x":
+                return None
+            packed.append(int(chunk[i + 2:i + 4], 16))
+    try:
+        return gzip.decompress(bytes(packed))
+    except Exception:
+        return None
 
 
 def main() -> int:
@@ -106,8 +135,15 @@ def main() -> int:
     if args.check:
         current = DST.read_text(encoding="utf-8") if DST.exists() else ""
         if current != rendered:
-            print("embedded header is stale; re-run scripts/embed_web_ui.py", file=sys.stderr)
-            return 1
+            # Different zlib builds can produce different gzip byte streams for the
+            # same HTML. Accept the header only when its embedded payload decompresses
+            # to byte-identical current HTML and the fresh gzip is within the cap.
+            if embedded_payload(current) != raw:
+                print("embedded header is stale; re-run scripts/embed_web_ui.py", file=sys.stderr)
+                return 1
+            print(f"embedded header is up to date ({size} bytes raw, {gzip_size} bytes gzip; "
+                  "embedded gzip stream differs only by zlib implementation)")
+            return 0
         print(f"embedded header is up to date ({size} bytes raw, {gzip_size} bytes gzip)")
         return 0
 

@@ -12,7 +12,7 @@
   3. 阶段间激活可选 **FP16 / INT8 / FP8-E4M3** 压缩传输，默认 FP16 且必须可回退；
   4. 节点断线时**只丢未提交工作**，已提交 Token 不重复、不丢失，能降级或给出明确错误。
 
-> **证据边界（必须如实标注）**：机器事实来自 `profile.json`（Apple M3：8 核 4P+4E、24 GiB 统一内存、Metal 安全工作集约 17.7–18.2 GiB、近期实测 Metal 带宽约 68.7–72.2 GB/s、host STREAM 约 76.2 GB/s（不同测量批次有波动））与 RFC-003 记录的 RTX 3090 历史实测（24 GB、H2D 12.23 GB/s、CPU GEMV 17.40 GB/s）。**当前 profile 的 `network_probe.executed=false`，`payload_curves` 为空**——链路 RTT/带宽尚未测量；RTX 3090 主机 `192.168.1.102` 在本轮实施期间 SSH 多次连接超时，其现状清单未复核。因此下文任何链路数字只能由 5A 实测补齐，不得预先写入验收结论。
+> **证据边界（必须如实标注）**：机器事实来自 `profile.json`（Apple M3：8 核 4P+4E、24 GiB 统一内存、Metal 安全工作集约 17.7–18.2 GiB、近期实测 Metal 带宽约 68.7–72.2 GB/s、host STREAM 约 76.2 GB/s（不同测量批次有波动））与 RFC-003 记录的 RTX 3090 历史实测（24 GB、H2D 12.23 GB/s、CPU GEMV 17.40 GB/s）。**当前 profile 的 `network_probe.executed=false`，`payload_curves` 为空**——链路 RTT/带宽尚未测量；远端 RTX 3090 工作站在当时实施周期内未完成现状复核。因此下文任何链路数字只能由 5A 实测补齐，不得预先写入验收结论。
 
 ---
 
@@ -179,7 +179,7 @@ class IStageExecutor {
 
 ## Milestone 5A 实测：M3 ↔ RTX 3090 真实局域网链路标定
 
-命令：Linux 侧 `weft profile --net-listen 47500 --psk ...`，macOS M3 侧 `weft profile --net-peer 192.168.1.102:47500 --psk ...`。
+命令：Linux 侧 `weft profile --net-listen 47500 --psk ...`，macOS M3 侧 `weft profile --net-peer <SERVER_IP>:47500 --psk ...`。
 单条已认证 TCP 长连接（PSK/HMAC-SHA256 握手），Data 帧 + 32B Control ACK，`TCP_NODELAY`。
 
 ### M3 → 3090
@@ -222,7 +222,7 @@ class IStageExecutor {
 
 # M3（head：tokenizer + embed + layers [0,12)，Metal）
 ./build/m4b/weft pp --role head --model models/Qwen2.5-0.5B-Instruct-AWQ \
-    --split 12 --backend metal --peer 192.168.1.102:47812 --psk ... \
+    --split 12 --backend metal --peer <SERVER_IP>:47812 --psk ... \
     --prompt 'Explain in three sentences why the sky is blue.' --max-tokens 32 --temp 0
 ```
 

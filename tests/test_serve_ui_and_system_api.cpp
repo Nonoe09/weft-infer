@@ -11,14 +11,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "serve/context_window.hpp"
 #include "serve/load_plan.hpp"
+#include "serve/serve_options.hpp"
 #include "serve_system_api.hpp"
 #include "speculative_support.hpp"
+#include "weft_version.hpp"
 #include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_advisor.hpp"
 #include "udf/core/rope.hpp"
@@ -220,6 +224,7 @@ void test_payloads() {
     const std::string health = weft::build_health_json(sample_telemetry());
     expect(json_balanced(health), "health json: balanced");
     expect(has(health, "\"status\":\"ok\""), "health json: status ok");
+    expect(has(health, "\"version\":\"0.1.0\""), "health json: version 0.1.0");
     expect(has(health, "\"thinking\":true"), "health json: thinking capability");
     expect(has(health, "\"thinking_default\":true"), "health json: thinking default");
     expect(has(health, "\"radix_tokens_reused\":512"), "health json: radix reuse");
@@ -236,6 +241,7 @@ void test_payloads() {
         expect(has(tel, key), "telemetry json: section present");
     }
     expect(has(tel, "\"template\":\"chatml\""), "telemetry json: template name");
+    expect(has(tel, "\"version\":\"0.1.0\""), "telemetry json: version 0.1.0");
     expect(has(tel, "\"thinking\":true"), "telemetry json: thinking flag");
     expect(has(tel, "\"thinking_default\":true"), "telemetry json: thinking default");
     expect(has(tel, "\"eta_bw\":0.6333"), "telemetry json: bandwidth efficiency");
@@ -482,6 +488,28 @@ void test_load_plan_and_rope() {
            "planner: zero KV headroom reports clamped_by_vram_budget");
 
     // Option validation & conflict handling.
+    // CLI --api-key-file trims the first non-empty line and rejects missing files.
+    {
+        expect(std::string(weft::kWefVersion) == "0.1.0", "cli: engine version is 0.1.0");
+        const auto key_path = std::filesystem::temp_directory_path() / "weft-test-api-key.txt";
+        {
+            std::ofstream out(key_path, std::ios::trunc);
+            out << "\n  test-key-value  \n";
+        }
+        std::string a0 = "serve", a1 = "--api-key-file", a2 = key_path.string();
+        char* argv[] = {a0.data(), a1.data(), a2.data()};
+        weft::ServeCliOptions key_opts;
+        expect(weft::parse_serve_cli(3, argv, key_opts) && key_opts.api_key == "test-key-value",
+               "options: --api-key-file reads first non-empty trimmed line");
+        std::error_code ec;
+        std::filesystem::remove(key_path, ec);
+        std::string b0 = "serve", b1 = "--api-key-file", b2 = "/nonexistent/weft-key.txt";
+        char* missing_argv[] = {b0.data(), b1.data(), b2.data()};
+        weft::ServeCliOptions missing_opts;
+        expect(!weft::parse_serve_cli(3, missing_argv, missing_opts),
+               "options: --api-key-file rejects unreadable file");
+    }
+
     weft::ServeCliOptions p;
     p.backend = "cuda";
     p.profile_path = "/nonexistent/weft_profile.json";

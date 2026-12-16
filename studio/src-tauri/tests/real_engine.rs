@@ -1,7 +1,7 @@
 // Live-engine checks for the desktop HTTP proxy. Ignored by default because they need a
 // reachable Weft server and its key:
 //
-//   WEFT_REAL_BASE=http://192.168.1.102:8080 WEFT_REAL_KEY=$(cat /tmp/key) \
+//   WEFT_REAL_BASE=http://localhost:8080 WEFT_REAL_KEY=<YOUR_API_KEY> \
 //     cargo test --test real_engine -- --ignored --nocapture
 
 use std::collections::HashMap;

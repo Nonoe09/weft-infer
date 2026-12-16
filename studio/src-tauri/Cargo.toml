@@ -2,6 +2,7 @@
 name = "weft-studio"
 version = "0.1.0"
 description = "Weft Studio: cross-platform desktop shell for the Weft engine"
+license = "Apache-2.0"
 edition = "2021"
 rust-version = "1.77"
 publish = false

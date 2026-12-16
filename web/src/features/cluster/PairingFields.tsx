@@ -51,7 +51,7 @@ export function PairingFields({ draft, models, visible, set, toggleVisible }: Pa
       <Field label={t('peer host')}>
         <TextInput
           value={draft.peerHost}
-          placeholder="192.168.1.102"
+          placeholder="<SERVER_IP>"
           spellCheck={false}
           onChange={(e) => set('peerHost', e.target.value)}
         />

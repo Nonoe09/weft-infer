@@ -15,7 +15,7 @@ there is one UI to maintain; the desktop build adds capabilities the browser can
 | Snapshot / per-turn revert | no | yes |
 | Permission modes (plan / ask / auto-edit) | no | yes |
 | Audited shell execution | no | yes |
-| External MCP clients | no | checkpoint 4B |
+| External MCP clients | no | yes |
 
 `web/src/api/hostBridge.ts` exposes the capability bits. In a browser (including mobile)
 every desktop-only surface evaluates `false` and renders nothing.

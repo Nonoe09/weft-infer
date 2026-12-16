@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Web & Embedded UI Gate
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Type-check web console
+        working-directory: web
+        run: npx tsc --noEmit
+      - name: Build single-file web console
+        working-directory: web
+        run: npm run build
+      - name: Verify embedded UI header and gzip cap
+        run: python3 scripts/embed_web_ui.py --check
+      - name: Upload built console
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist/index.html
+          retention-days: 1
+
+  rust:
+    name: Rust Desktop & Security Tests (${{ matrix.os }})
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download built web console
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Install Tauri Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libxdo-dev libssl-dev build-essential \
+            curl wget file
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio/src-tauri -> target
+      - name: Run Rust tests (warnings are errors)
+        working-directory: studio/src-tauri
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test
+
+  cpp:
+    name: C++ Engine & Tests (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64 (Metal)
+            os: macos-14
+          - name: Linux x86_64 (CPU, -Werror)
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build zlib1g-dev curl
+      - name: Configure (macOS Metal)
+        if: runner.os == 'macOS'
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF \
+            -DCMAKE_CXX_FLAGS="-Werror" -DCMAKE_OBJCXX_FLAGS="-Werror"
+      - name: Configure (Linux CPU)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DUDF_ENABLE_CUDA=OFF -DUDF_ENABLE_METAL=OFF -DUDF_ENABLE_IO_URING=OFF \
+            -DCMAKE_CXX_FLAGS="-Werror"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Run C++ test suite
+        run: ctest --test-dir build --output-on-failure
+      - name: Check CLI version
+        run: |
+          ./build/weft --version
+          test "$(./build/weft --version)" = "weft 0.1.0"

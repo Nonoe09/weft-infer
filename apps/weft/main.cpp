@@ -1,4 +1,5 @@
 #include "weft_commands.hpp"
+#include "weft_version.hpp"
 
 #include <iostream>
 #include <string>
@@ -15,6 +16,7 @@ void print_root_usage() {
               << "  bench     Run standardized hardware & model bandwidth checkup\n\n"
               << "  recommend What runs well on THIS machine, with copy-paste launch flags\n"
               << "  pp        Split a model across two nodes (head: embed+layers, tail: layers+lm_head)\n\n"
+              << "  --version Show the weft version\n\n"
               << "Run 'weft <command> --help' for command-specific options.\n";
 }
 
@@ -26,6 +28,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string sub = argv[1];
+    if (sub == "--version" || sub == "-V" || sub == "version") {
+        std::cout << "weft " << weft::kWefVersion << "\n";
+        return 0;
+    }
     if (sub == "--help" || sub == "-h" || sub == "help") {
         print_root_usage();
         return 0;

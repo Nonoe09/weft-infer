@@ -82,7 +82,7 @@ export function AuthModal() {
               autoFocus
               spellCheck={false}
               autoComplete="off"
-              placeholder="weft-dev-…"
+              placeholder="<YOUR_API_KEY>"
               className="pr-8 font-mono"
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {

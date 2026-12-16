@@ -50,7 +50,7 @@ export function mirrorHostOf(mirror: string): string {
   return 'hf-mirror.com'
 }
 
-/** Clipboard with a legacy fallback for insecure LAN origins (http://192.168.x.x). */
+/** Clipboard with a legacy fallback for insecure LAN origins (http://<SERVER_IP>). */
 export async function copyText(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {

@@ -1,243 +1,289 @@
-# weft
+# weft-infer
 
-**Local LLM inference that treats your machine as a topology, not a GPU.**
+[English](README.md) | [简体中文](README_ZH.md)
 
-weft is a C++20 inference engine for the hardware people actually own: a discrete
-24 GB GPU behind a PCIe Gen3 slot, an Apple Silicon laptop with unified memory, a
-SATA SSD, 32 GB of RAM. Instead of assuming HBM + NVLink, it measures the L0–L4
-latency/bandwidth ladder, plans around it, and keeps the fast path allocation free.
+**A lightweight C++20 inference engine and desktop workbench for local and remote LLM workstations.**
+`weft-infer` turns consumer hardware — a 24 GB discrete GPU, Apple Silicon unified memory, host RAM and an NVMe SSD — into a practical serving stack for coding agents and OpenAI-compatible clients. It ships as a single `weft` binary with a native three-protocol HTTP/SSE server, an embedded single-file Web UI, and **Weft Studio**, a Tauri v2 desktop shell for profiles, workspaces and an audited coding agent.
 
-```bash
-weft profile          # measure this machine (~2 s)
-weft recommend        # what runs well here, with copy-paste launch flags
-weft run -i           # multi-turn chat in the terminal
-weft serve            # OpenAI-compatible API + built-in dashboard at http://127.0.0.1:8080/
-```
+Licensed under [Apache-2.0](LICENSE). Version `0.1.0`.
 
 ---
 
-## Why it is different
+## Architecture overview
 
-| | |
-|---|---|
-| **`core/` is pure C++20** | No `<cuda_runtime.h>`, no `<Metal/Metal.h>`, no sockets, no threads, no `<filesystem>`. The engine (planner, sampler, KV allocator, framing, recovery) compiles and is tested with zero platform headers; a runtime audit in CTest fails the build if one leaks in. |
-| **Roofline hardware profile** | Decisions come from measured numbers: W4A8 GEMV bandwidth, STREAM, VRAM bandwidth, PCIe pinned H2D/D2H, NVMe random-read curves, `crossover_batch_size`. No hard-coded device table. |
-| **Unified VRAM arena** | One budget, one allocator, watermark guard. Weights, KV slabs and hot experts share the arena, so `--vram-budget` is actually enforced. |
-| **Dual-track cold experts** | For sparse MoE, hot experts stay resident and cold experts stream from host RAM (unified) or over PCIe (discrete), with the crossover measured rather than assumed. |
-| **Tiered KV with 64 KiB discipline** | Block=16 KV pages sit exactly in the 16–64 KiB range where consumer NVMe hits peak IOPS, so lossless tiering needs no compromise. |
-| **Heterogeneous PP across vendors** | A Metal head and a CUDA tail form one pipeline over authenticated frames (HMAC-SHA256), with `--split auto` placement, credit-bounded microbatch pipelining, INT8 large-frame compression, and committed-transcript recovery. |
-| **Failure is a first-class state** | `kill -9` the remote stage: the head bumps the epoch, drops every stale frame, returns all credits, and either rebuilds the KV locally or refuses with a structured error. Never hangs, never silently reuses unverified KV. |
+```text
++-----------------------------------------------------------------------------------+
+|  Agents & OpenAI-compatible clients                                               |
+|  Claude Code /v1/messages    Codex CLI /v1/responses    Cursor/Cline/WorkBuddy   |
+|                                                          /v1/chat/completions     |
++----------------------------------------+------------------------------------------+
+                                         | HTTP / SSE, API key auth
++----------------------------------------v------------------------------------------+
+|  weft serve (single C++20 binary)                                                 |
+|                                                                                   |
+|  1. Protocol adapters: OpenAI Chat/Completions, Anthropic Messages, Responses     |
+|     streaming SSE, tool calls, thinking controls, usage + fidelity receipts       |
+|                                                                                   |
+|  2. Concurrency & prefix layer: Continuous Batching, Chunked Prefill,             |
+|     Thinking-Aware KV, Delay Hit, HiRadix prefix cache, optional n-gram draft     |
+|                                                                                   |
+|  3. Tiered heterogeneous KV: [VRAM Q8_0 block=16] <-> [Host RAM] <-> [NVMe SSD]   |
+|                                                                                   |
+|  4. Context-First joint planner: VRAM+RAM+NVMe budget, Dense layered offload,     |
+|     GGUF MoE dynamic hot experts, optional YaRN, transparent adjustments receipt  |
++----------------------------------------+------------------------------------------+
+                                         | CUDA / Metal / CPU execution sessions
++----------------------------------------v------------------------------------------+
+|  Backends: CUDA (sm 75/80/86/89)  |  Apple Metal  |  CPU (NEON/AVX2/AVX-512)      |
+|  Weft Studio (Tauri v2 + React)   |  Embedded single-file Web UI (gzip <= 280 KiB) |
++-----------------------------------------------------------------------------------+
+```
+
+The `core/` library is pure C++20 with no platform or GPU headers; `pal/` isolates OS services; `backends/` provides CPU, Metal and CUDA execution sessions. There is no Python, PyTorch or ONNX runtime requirement.
 
 ---
 
-## Benchmarks — measured on the two machines in this repo
+## Core capabilities
 
-> Every row is reproduced from `docs/rfc-00*.md` or from a run recorded here.
-> Hardware: **RTX 3090 (24 GB, PCIe Gen3 x16) + Xeon E5-2680 v4**,
-> **Apple M3 (24 GB unified, 17.76 GiB wired limit)**.
+### Tiered heterogeneous KV stack (`Q8_0 + Tiered + HiRadix`)
 
-### Dense decode
+- **Block=16 KV pages** with native `Q8_0` KV cache (`--kv-type q8_0`) that halves KV memory versus FP16.
+- **Three-tier lossless paging** (`--kv-tiered`): hot KV blocks stay in VRAM, cold blocks page to host RAM and then to NVMe (`--kv-cache-dir`, `--ram-kv-budget`, `--kv-tier0-blocks`) without recomputing the prompt.
+- **HiRadix prefix cache on CUDA**: full blocks are promoted into a radix tree with global block identifiers and can be restored across sessions and tiers, so shared system prompts and repository context survive agent turns and tool waits.
+- Independent tests verify that greedy (`temperature=0`) output through the tiered path is byte-identical to the full-VRAM baseline.
 
-| Model | Machine | Throughput | Detail |
-|---|---|---|---|
-| Qwen2.5-7B-AWQ (28L) | RTX 3090 | **164.83 tok/s** | 6.067 ms/token, 743.63 GB/s, **η<sub>bw</sub> = 88.51 %** of the measured 840 GB/s |
-| Qwen2.5-0.5B-AWQ | RTX 3090 | **768.74 – 824.69 tok/s** | CUDA Graphs, bucketed |
-| Qwen2.5-0.5B-AWQ | Apple M3 (Metal) | **116.28 – 118.82 tok/s** | unified memory, zero-copy session |
+### Multi-agent concurrency and thinking optimization
 
-### Radix prefix reuse
+- **Continuous batching + Chunked Prefill** (`--max-concurrency`, `--prefill-chunk`) keeps 4–16 concurrent requests moving without long prompt prefill freezing active streams; interactive / agent / background priority classes are exposed through `X-Weft-Priority`.
+- **In-flight prefix deduplication (`Delay Hit`)** lets a request wait briefly for an already-running matching prefill instead of recomputing it.
+- **Thinking-Aware KV and Shadow Prefill** optimize models that emit long `<think>` traces: reasoning-only blocks are not pinned in the radix cache, while post-thinking visible history is prefilled for the next turn.
+- **Optional lossless n-gram self-speculation** (`--speculative ngram`) accelerates repetitive code and structured edits; every request reports a fidelity receipt (`exact` / speculative details).
+- **Unified thinking controls** across OpenAI Chat, Anthropic Messages and Responses: `enable_thinking`, `thinking`, `reasoning_effort` and `chat_template_kwargs` at request time, plus load-time `--thinking auto|on|off` (also exposed through `/v1/models/load` and the Weft Studio load panel). Responses default to 4096 output tokens when `max_tokens` is omitted, and a visible fallback prevents blank replies if a small explicit cap ends inside `<think>`.
 
-Same 224-token prompt sent twice to `weft serve` on the M3, non-streaming, greedy:
+### Context-First joint planner
 
-| | TTFT | tok/s | tokens reused |
-|---|---|---|---|
-| cold | 546.21 ms | 92.25 | 0 |
-| warm (Radix hit) | **15.90 ms** | 95.19 | **224** |
+- One planner budgets **VRAM + host RAM + NVMe** together before deciding how much context, how many GPU layers and how many expert slots a model receives.
+- For Dense models: automatic GGUF layer offload; for sparse MoE GGUF models: attention layers stay resident and a configurable set of **dynamic hot experts** is placed on the GPU while cold experts stream from host memory.
+- The planner reserves an active-context floor first (for example, 16K Q8_0 context for a 30B-A3B MoE under a 12 GB budget) instead of filling VRAM with weights and leaving only a tiny window.
+- Optional standard **YaRN** extended context (`--allow-extended-context --rope-scaling yarn`) with clear clamping when the model's native RoPE ceiling is reached.
+- Every load decision returns a transparent receipt with the effective values and `adjustments` (`field`, `requested`, `effective`, `reason_code`, `detail`); `/health` and `/v1/system/telemetry` expose the same state.
 
-**34.4× TTFT reduction** on the second identical prefix.
+### Native three protocols and remote-workstation loop
 
-### Expert offload crossover (discrete GPU)
-
-| Batch | CPU in-place W4A8 | PCIe H2D + GPU | Winner |
-|---|---|---|---|
-| B=1 | **0.3783 ms** | 1.1377 ms | CPU, 3.0× |
-| B=4 | 1.5238 ms | **1.2820 ms** | GPU — measured `crossover_batch_size = 4` |
-
-weft routes per batch size on this measurement instead of always choosing the GPU.
-
-### Storage tier
-
-| Block size (QD32) | Apple M3 NVMe |
-|---|---|
-| 4 KiB | 108.31 MB/s |
-| 16 KiB | 1,091.54 MB/s (10×, 66,622 IOPS) |
-| 64 KiB | **2,228.99 MB/s (20.6×)** |
-
-Block=16 KV pages land in the 16–64 KiB sweet spot by construction.
-
-### Heterogeneous pipeline (M3 Metal head ↔ 3090 CUDA tail, 7B, split=13)
-
-| Concurrency | TTFT mean | TPOT p50 | Aggregate tok/s |
-|---|---|---|---|
-| 1 | 488 ms | 36.7 ms | 10.75 |
-| 4 | 1605 ms | 112.7 ms | 13.56 |
-| 8 | 3064 ms | 227.8 ms | 13.96 |
-
-Planner predicted 40.0 ms/token vs 36.6 measured — **+9.4 % deviation**. Network RTT
-is fully hidden behind other requests' compute (12.64 → 0.18 ms/step).
-
-### INT8 large-frame compression (same 7B pipeline)
-
-| Prompt | Codec | Wire bytes | seal | codec+wire path | TTFT |
-|---|---|---|---|---|---|
-| 1044 tok | FP16 | 7,483,392 | 23.01 ms | 626.9 ms | 13813.8 ms |
-| 1044 tok | INT8 | 3,743,784 | 11.23 ms | **447.2 ms (−27 %)** | 13544.5 ms |
-
-Logits cosine FP16 vs INT8: **0.998526 / 0.998342** (gate ≥ 0.995).
-
-### Fault recovery (`kill -9` on the CUDA tail, 61 tokens committed)
-
-| | |
-|---|---|
-| Replay rows | 72 (prompt 11 + committed 61) |
-| Output | **byte-identical** to the no-fault run |
-| Detection → first recovered token | **618.0 ms** |
-| Capacity refusal (7B under `--vram-budget 3000MiB`) | structured `insufficient_capacity`, exit 3, no hang |
-
-> **Not published yet:** end-to-end sparse-MoE throughput on real Mixtral weights and
-> 64K–128K long-context end-to-end numbers. The designs and the primitive
-> measurements are in `docs/rfc-003`; we only publish figures we can re-run.
+- One server exposes `/v1/chat/completions`, `/v1/messages` and `/v1/responses` (plus `/v1/completions`, `/v1/models`, `/v1/tokenize`, `/v1/models/local`, `/v1/models/load`, `/v1/models/unload`, `/v1/system/telemetry`, `/v1/system/recommend` and download/cluster APIs).
+- API key authentication (`--api-key`, `--api-key-file` or `WEFT_API_KEY`) protects `/v1/*` with constant-time comparison (`Authorization: Bearer` and `x-api-key`).
+- **Safe remote model library**: `/v1/models/download` accepts a mirror whitelist (`hf`, `hf-mirror`, `modelscope`), validates repo/file paths, supports persistent `.part` resume across failures and server restarts, and surfaces localized mirror/transfer error categories in the UI.
+- `weft serve` embeds the single-file dashboard in the binary (no Node.js or CDN needed at runtime) and exposes model loading, telemetry, cluster topology, download and advisor views.
 
 ---
 
-## Install
+## RTX 3090 (24 GB) benchmark results
 
-Requirements: CMake ≥ 3.24, a C++20 compiler, and optionally CUDA 11.8+ or macOS
-with Metal. No Python, no PyTorch, no ONNX at runtime.
+All figures below are measured results from this repository's build on an **NVIDIA GeForce RTX 3090 (24 GB)**. No synthetic or interpolated values are included; configurations are stated per row.
 
-### macOS (Apple Silicon, Metal)
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(sysctl -n hw.ncpu)
-ctest --test-dir build --output-on-failure
-```
-
-### Linux (CUDA)
-
-```bash
-SM_CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.')
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-      -DUDF_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${SM_CAP}
-cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure
-```
-
----
-
-## Quickstart
-
-```bash
-# 1. Learn this machine (writes ~/.cache/weft/profile.json)
-./build/apps/weft/weft profile
-
-# 2. Ask what to run here — tiers, context, decode estimate, launch flags
-./build/apps/weft/weft recommend
-./build/apps/weft/weft recommend --json | jq .
-
-# 3. Chat in the terminal, KV cache kept across turns
-./build/apps/weft/weft run --model Qwen/Qwen2.5-0.5B-Instruct-AWQ --backend metal --chat -i
-
-# 4. Serve the OpenAI API + the built-in dashboard
-./build/apps/weft/weft serve --model Qwen/Qwen2.5-0.5B-Instruct-AWQ --port 8080
-open http://127.0.0.1:8080/
-```
-
-### Cross-machine pipeline
-
-```bash
-# on the CUDA box (tail: layers [split, L) + lm_head)
-./weft pp --role tail --model Qwen/Qwen2.5-7B-Instruct-AWQ --split auto \
-          --policy capacity --port 47820 --psk-file ./psk
-
-# on the Mac (head: embed + layers [0, split))
-./weft pp --role head --model Qwen/Qwen2.5-7B-Instruct-AWQ --split auto \
-          --policy capacity --peer 192.168.1.102:47820 --psk-file ./psk \
-          --concurrency 4 --chat --prompt "Explain RoPE in one paragraph"
-```
-
-`--split auto` runs the same exhaustive oracle on both sides over exchanged device
-profiles; `--vram-budget` is enforced at load, and a dead peer triggers the recovery
-state machine described above.
-
----
-
-## Models
-
-| Family | `model_type` | Notes |
+| Model / workload | Configuration | Measured result |
 |---|---|---|
-| Qwen2.5 / Qwen3 | `qwen2`, `qwen3` | ChatML, QKV bias for Qwen2, QK-norm for Qwen3 |
-| Qwen MoE | `qwen2_moe`, `qwen3_moe` | sparse experts + optional shared expert |
-| Llama 3 / 3.1 / 3.3 | `llama` | `rope_scaling.rope_type = "llama3"` piecewise scaling, no QKV bias |
-| Mistral | `mistral` | dense GQA, `[INST]` template |
-| Mixtral | `mixtral` | `block_sparse_moe` / `experts.<i>.w1,w2,w3` mapped onto the internal MoE tables |
+| `Qwen3-8B-Q4_K_M` | Full GPU, `Q8_0` KV, 32K–40K context | Single-stream decode **103.5–107 tok/s**; code-refactor workloads with high repetition reach **~196 tok/s** with `--speculative ngram`; 64K YaRN extension passes an **41,618-token** needle-in-a-haystack test with an exact hit |
+| `Qwen3-8B-Q4_K_M` with `Q8_0 + Tiered + HiRadix` | 8 GB VRAM budget, 6 sessions × 4.1K context | Tier-0 prefix hit **0.06 s**; RAM refill **0.62 s** vs **5.77 s** cold recompute (**9.3×** faster); NVMe refill **1.29 s** (**4.5×** faster); `temperature=0` output byte-identical to the full-VRAM run |
+| `Qwen3-30B-A3B-Q4_K_M` two-round agent conversation | 24 GB GPU, 40K context, ~33K-token system prompt + tool definitions | Round 1 cold prefill TTFT **117.97 s**; round 2 hit **32,944 tokens** in HiRadix and TTFT dropped to **1.65 s** (**71.7×** TTFT speedup) |
+| `Qwen3-30B-A3B-Q4_K_M` Context-First hybrid | 12 GB VRAM budget | Planner allocated **16K** active Q8_0 context and **2,304 / 6,144** hot experts, streaming remaining experts from host memory |
 
-Weights: HuggingFace `safetensors`, AWQ or GPTQ 4-bit group-128. Tokenizer:
-`tokenizer.json` BPE with a regex-free UTF-8 pre-tokenizer.
+> Notes: measurements used the repository's Qwen3-8B and Qwen3-30B-A3B GGUF files with `--kv-type q8_0` where stated. The tiered-KV comparison uses the same greedy prompt across full-VRAM, VRAM/RAM and VRAM/NVMe paths.
 
-## Bundled advisor
+---
 
-`weft recommend` scores 14 mainstream 4-bit checkpoints (Qwen2.5 0.5B–72B, Qwen3 8B /
-30B-A3B, Llama 3.1 8B / 3.3 70B, Mistral 7B, Mixtral 8x7B / 8x22B) against this
-machine and assigns one of:
+## Quick start
 
-- `FullResident` — weights + KV fit the device budget
-- `HeteroMoE` — only the active experts fit; the rest streams (RFC-003 two-track model)
-- `TieredLongContext` — KV or weights spill to host RAM / NVMe
-- `NeedsCluster` — nothing local can hold it
+### Prerequisites
 
-Rules enforced by tests, not just documented: nothing above **80 % of physical RAM**
-is ever called local, sparse MoE is costed on **active** parameters, and the "most
-capable" pick must reach **≥ 5 tok/s** or the whole table is too slow.
+- CMake **3.22+** (or `python3 scripts/build_m4b.py` on macOS without CMake), a C++20 compiler (Clang 15+ or GCC 11+), and zlib development headers.
+- Optional: **CUDA 11.8+** for NVIDIA GPUs, **Apple Metal** on macOS.
+- Optional: **Node.js 22+** to rebuild the Web UI or Weft Studio; **Rust 1.77+** with Tauri v2 tooling for Weft Studio.
+- `curl` on the server host if you use server-side model downloads.
 
-## Built-in dashboard
+### Build from source
 
-`weft serve` serves a single-file dashboard from the binary (`GET /`), no build step
-and no CDN — it works on a headless box:
+**macOS (Apple Silicon / Metal):**
 
-- **Chat · Telemetry** — SSE chat with temperature/top-p/max-tokens, plus live
-  tok/s, TTFT, η<sub>bw</sub>, VRAM arena level, Radix reuse and KV tiering.
-- **Hardware · Advisor** — the machine's Roofline profile, the three recommendations
-  with copy-ready commands, and the full model compatibility table
-  (`GET /v1/system/recommend`).
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/weft --version          # weft 0.1.0
+```
+
+Without CMake on a macOS host, the source-only build script mirrors the same flags:
+
+```bash
+python3 scripts/build_m4b.py -j 8
+```
+
+**Linux (NVIDIA CUDA):**
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DUDF_ENABLE_CUDA=ON -DUDF_ENABLE_METAL=OFF
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/weft --version
+```
+
+Set `-DCMAKE_CUDA_ARCHITECTURES=86` (or your GPU's SM) to shorten compile time; the default target list is `75;80;86;89`. CUDA 11.8 with GCC 11 is the validated toolchain.
+
+**Linux (CPU only):**
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DUDF_ENABLE_CUDA=OFF -DUDF_ENABLE_METAL=OFF
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+### Start `weft serve`
+
+```bash
+printf '%s\n' '<YOUR_API_KEY>' > ./weft.key
+chmod 600 ./weft.key
+
+./build/weft serve \
+  --model /path/to/models/Qwen3-8B-Q4_K_M.gguf \
+  --models-dir /path/to/models \
+  --host 0.0.0.0 --port 8080 \
+  --api-key-file ./weft.key \
+  --kv-type q8_0 \
+  --thinking auto \
+  --speculative off
+```
+
+Open `http://localhost:8080/` for the built-in dashboard, or verify the server:
+
+```bash
+curl -s http://localhost:8080/health | jq '{status, version, model, max_seq_len, kv_quant}'
+# {"status":"ok","version":"0.1.0", ...}
+```
+
+Common options:
+
+| Option | Meaning |
+|---|---|
+| `--api-key-file <path>` | Read the API key from the first non-empty line of a file. Also `--api-key <key>` or environment `WEFT_API_KEY`; `/v1/*` requires Bearer or `x-api-key`. |
+| `--models-dir <dir>` | Root directory allowed for model discovery and `/v1/models/load`. |
+| `--kv-type auto\|fp16\|q8_0` | KV cache precision; `q8_0` enables compressed KV (recommended on CUDA). |
+| `--thinking auto\|on\|off` | Default thinking mode for reasoning models; request-level overrides always win. |
+| `--speculative off\|auto\|ngram` | Optional self-speculation; `ngram` is a lossless draft mode for repetitive text/code. |
+| `--kv-tiered` | Enable the three-tier KV store (VRAM + host RAM + NVMe) and HiRadix on CUDA. |
+| `--ram-kv-budget <size>` | Host RAM KV budget for tiered mode (for example `8G`). |
+| `--kv-cache-dir <path>` | NVMe/SSD directory for Tier-2 cold KV blocks. |
+| `--kv-tier0-blocks <n>` | Cap on pinned Tier-0 VRAM KV blocks. |
+| `--max-concurrency <n>` | Concurrent sequence slots, 1–16. |
+| `--max-seq-len <n>` | Requested context window; omitted means plan from available memory. |
+| `--allow-extended-context --rope-scaling yarn` | Enable YaRN context extension beyond the model's native RoPE limit. |
+| `--vram-budget <size>` | Hard GPU/unified-memory ceiling (for example `12G` or `8192MiB`). |
+| `--backend auto\|cpu\|metal\|cuda` | Force or select an execution backend. |
+
+If `--host` is bound to a non-loopback address and no API key is configured, `weft serve` prints a warning and every `/v1/*` endpoint is reachable by anyone who can reach the port — always set `--api-key-file` (or `WEFT_API_KEY`) on shared networks.
+
+---
+
+## Connect external agents
+
+All three protocol entry points share the same loaded model, scheduler, KV tiers and API key validation. Use `GET /v1/models` to discover the served model id (for GGUF it defaults to the file name unless `--served-model-name` is set).
+
+### Claude Code (`/v1/messages`)
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8080
+export ANTHROPIC_AUTH_TOKEN=<YOUR_API_KEY>
+claude --model Qwen3-8B-Q4_K_M.gguf
+```
+
+For a remote workstation, use `ANTHROPIC_BASE_URL=http://<SERVER_IP>:8080`.
+
+### Codex CLI (`/v1/responses`)
+
+```toml
+# ~/.codex/config.toml
+model = "Qwen3-8B-Q4_K_M.gguf"
+model_provider = "weft"
+
+[model_providers.weft]
+name = "Weft"
+base_url = "http://localhost:8080/v1"
+env_key = "WEFT_API_KEY"
+wire_api = "responses"
+```
+
+```bash
+export WEFT_API_KEY=<YOUR_API_KEY>
+codex
+```
+
+### Cursor / Cline / WorkBuddy (`/v1/chat/completions`)
+
+Choose the OpenAI-compatible provider in the client and configure:
+
+```text
+Base URL:  http://localhost:8080/v1     (remote: http://<SERVER_IP>:8080/v1)
+API Key:   <YOUR_API_KEY>
+Model:     the id returned by GET /v1/models (for example Qwen3-8B-Q4_K_M.gguf)
+```
+
+Tool schemas are canonicalized identically across OpenAI, Anthropic and Responses, and streaming responses include `reasoning_content`, `content`, `tool_calls` and usage fields where the protocol defines them. For reasoning models, clients can send `enable_thinking: false`, `thinking: {"type":"disabled"}`, or `reasoning_effort: "none"` to disable a thinking trace per request.
+
+---
+
+## Weft Studio desktop app
+
+**Weft Studio** wraps the same `web/dist/index.html` console in a Tauri v2 + Rust desktop shell and adds native capabilities: service profiles stored in a local SQLite database, workspace binding, attachment handling, an audited coding agent with snapshot/revert, permission modes and MCP/media integrations.
+
+Security defaults:
+
+- The database directory is created with `0700` permissions and the DB/WAL/SHM files with `0600`; API keys are stored locally and never serialized back to the webview (only `has_key` booleans cross IPC).
+- File and shell tools run through sandboxed Rust commands confined to the bound workspace; symlink escapes and path traversal are refused, and shell processes run with timeouts and process-tree cleanup.
+- The `qa-harness` Cargo feature is **off by default** and disabled in release builds.
+- The embedded Web UI is gzip-compressed to `<= 280 KiB` and guarded by `scripts/embed_web_ui.py --check` in CI.
+
+Build the console and desktop bundle:
+
+```bash
+cd web
+npm ci
+npm run build
+cd ..
+python3 scripts/embed_web_ui.py
+python3 scripts/embed_web_ui.py --check
+
+cd studio/src-tauri
+cargo test
+cargo tauri build --bundles app        # macOS .app; on Linux use --bundles appimage,deb
+```
+
+---
 
 ## Repository layout
 
+```text
+core/           C++20 core: scheduler, KV allocator/tiering, radix, samplers, tokenizer, planner, protocols
+pal/            OS abstraction: HTTP server, sockets, mapped files, async block stores, system probes
+backends/       CPU, Apple Metal, CUDA execution sessions and kernels
+apps/weft/      `weft` CLI, serve runtime, protocol adapters, embedded UI header
+web/            Single-file React/TypeScript console (built into the engine binary)
+studio/         Weft Studio Tauri v2 + Rust desktop shell
+tests/          C++ unit/integration suite (22 tests on macOS, 25 on Linux CUDA)
+scripts/        Build, UI embedding and verification helpers
+docs/           Architecture RFCs, design notes and release notes
 ```
-core/      pure C++20: planner, engine, KV allocator, sampler, framing, recovery, advisor
-pal/       std::thread + POSIX/Win32 only: sockets, files, io, sys probe, http server
-backends/  CPU (NEON SDOT / AVX2 / AVX-512), Metal, CUDA, Vulkan stub
-apps/weft/ CLI (`run`, `serve`, `pp`, `profile`, `recommend`, `bench`) + embedded UI
-tests/     17 CTest binaries, incl. core isolation and 0-allocation hot-path audits
-docs/      rfc-001 … rfc-005, each with the measurements that drove it
-```
 
-## Engineering discipline
+---
 
-- `-Wall -Wextra -Wpedantic -Werror` on both platforms, **0 warnings**.
-- Tests build with `-UNDEBUG`; zero heap allocation is asserted inside
-  `MvpEngine::step`, the scheduler loop, the framing hot path and the recovery replay.
-- The `core/` purity audit runs as part of `ctest` on every commit.
+## Roadmap
 
-## Roadmap (v0.2)
+- **v0.1.1** — adaptive thinking-budget handling that automatically closes `</think>` when an explicitly small output cap is reached.
+- **v0.2.0** — next-generation hybrid linear attention support and Split-GGUF model architecture.
 
-- **GGUF loader** — llama.cpp-compatible quantized files, so existing model dirs work
-- **DeepSeek MLA** — multi-head latent attention with compressed KV
-- **Marlin tiled kernels** — higher-throughput 4-bit GEMM on Ampere/Ada
-- **OS mDNS** — zero-config `weft pp` peer discovery on the LAN
+---
 
 ## License
 
-See `LICENSE`. Specifications live in [`docs/`](docs/); start with
-[`docs/rfc-005-heterogeneous-pp-cluster.md`](docs/rfc-005-heterogeneous-pp-cluster.md)
-for the distributed story and
-[`docs/v0.1-phase-a.md`](docs/v0.1-phase-a.md) for the model/advisor surface.
+[Apache License 2.0](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history and [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md) for the v0.1.0 release notes.

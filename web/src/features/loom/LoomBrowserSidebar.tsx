@@ -140,6 +140,7 @@ export function LoomBrowserSidebar({ drawer = false, onClose }: { drawer?: boole
             {themeLabel}
           </button>
         </div>
+        <p className="mt-1 px-1 text-[10px] text-[var(--text-tertiary)] opacity-70">Weft Loom · v0.1.0</p>
       </div>
     </aside>
   )

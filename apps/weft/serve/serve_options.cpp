@@ -1,14 +1,34 @@
 #include "serve/serve_options.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 
 #include "weft_commands.hpp"
 
 namespace weft {
+
+namespace {
+
+bool read_api_key_file(const std::string& path, std::string& out) {
+    std::ifstream in(path);
+    if (!in.is_open()) return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto begin = line.find_first_not_of(" \t\r\n");
+        if (begin == std::string::npos) continue;
+        const auto end = line.find_last_not_of(" \t\r\n");
+        out = line.substr(begin, end - begin + 1);
+        return !out.empty();
+    }
+    return false;
+}
+
+}  // namespace
 
 void print_serve_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [--model <hf_model_dir>] [options]\n"
@@ -19,6 +39,7 @@ void print_serve_usage(const char* argv0) {
               << "  --served-model-name <n> Model ID reported in /v1/models (default: dir name)\n"
               << "  --host <ip>           Listen address (default: 127.0.0.1)\n"
               << "  --api-key <key>       Require Bearer/x-api-key on /v1/* (env: WEFT_API_KEY)\n"
+              << "  --api-key-file <path> Read the API key from the first non-empty line of a file\n"
               << "  --port <N>            Listen port (default: 8080)\n"
               << "  --max-concurrency <N> Max concurrent sequences 1..16 (default: 8)\n"
               << "  --max-seq-len <N>     Max KV tokens per sequence (default: auto from VRAM)\n"
@@ -62,6 +83,14 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
         }
         if (arg == "--host" && i + 1 < argc) { opts.host = argv[++i]; continue; }
         if (arg == "--api-key" && i + 1 < argc) { opts.api_key = argv[++i]; continue; }
+        if (arg == "--api-key-file" && i + 1 < argc) {
+            const std::string path = argv[++i];
+            if (!read_api_key_file(path, opts.api_key)) {
+                std::cerr << "Failed to read a non-empty API key from " << path << "\n";
+                return false;
+            }
+            continue;
+        }
         if (arg == "--port" && i + 1 < argc) {
             opts.port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
             continue;

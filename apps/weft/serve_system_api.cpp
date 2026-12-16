@@ -9,6 +9,7 @@
 #include <zlib.h>
 
 #include "ui/weft_ui_embedded.hpp"
+#include "weft_version.hpp"
 
 namespace weft {
 
@@ -114,6 +115,8 @@ void append_loading(std::string& out, const SystemTelemetry& t) {
 std::string build_health_json(const SystemTelemetry& t) {
     std::string out = "{";
     append_kv(out, "status", "ok");
+    out += ',';
+    append_kv(out, "version", kWefVersion);
     out += ',';
     append_kv(out, "backend", t.backend);
     out += ',';
@@ -234,6 +237,8 @@ std::string build_health_json(const SystemTelemetry& t) {
 std::string build_telemetry_json(const SystemTelemetry& t) {
     std::string out = "{";
     append_kv(out, "status", "ok");
+    out += ',';
+    append_kv(out, "version", kWefVersion);
     out += ',';
     append_kv(out, "backend", t.backend);
     out += ',';

@@ -138,6 +138,7 @@ export interface Telemetry {
   vision?: boolean
   thinking?: boolean
   thinking_default?: boolean
+  version?: string
   vision_backend?: string
   vision_encode_ms?: number
   state: TelemetryState
@@ -306,6 +307,7 @@ export interface AdvisorReport {
 
 export interface Health {
   status: string
+  version?: string
   max_seq_len: number
   effective_max_seq_len?: number
   requested_max_seq_len?: number

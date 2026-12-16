@@ -13,6 +13,7 @@
 #include "serve/model_supervisor.hpp"
 #include "udf/pal/http_server.hpp"
 #include "weft_commands.hpp"
+#include "weft_version.hpp"
 
 namespace weft {
 
@@ -55,6 +56,7 @@ int run_serve(const ServeCliOptions& opts_in) {
 
     std::cerr << "[weft serve] listening on http://" << opts.host << ":"
               << http_server->bound_port() << " backend=" << opts.backend
+              << " version=" << kWefVersion
               << " model=" << supervisor.current_model_id()
               << " models_dir=" << supervisor.models_root()
               << " max_concurrency=" << opts.max_concurrency

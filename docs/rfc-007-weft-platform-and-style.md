@@ -168,7 +168,7 @@ for both single-node and mesh states.
 ## 8. Field report — Checkpoint 2B (M3 head ↔ RTX 3090 tail)
 
 Measured on 2026-12-13. Head: Apple M3, `weft serve --models-dir models` started empty on
-port 8090 (Metal, `backend=auto`). Tail: `zcp@192.168.1.102`, RTX 3090,
+port 8090 (Metal, `backend=auto`). Tail: a remote RTX 3090 workstation (`<SERVER_IP>`),
 `weft pp --role tail --model models/Qwen2.5-0.5B-Instruct-AWQ --split auto --backend cuda
 --port 47830 --pp-allow-reconnect`. Both nodes ran the same checkpoint bytes (Qwen2.5
 0.5B AWQ, 24 layers).
@@ -195,7 +195,7 @@ The 5B-1 oracle cut after layer 0: the head keeps `embed + [0,1)`, the tail runs
     "vram_used_mb": 0.0, "step_ms": 13.715
   },
   "peer_node": {
-    "host": "192.168.1.102", "port": 47830,
+    "host": "<SERVER_IP>", "port": 47830,
     "device": "cuda", "backend": "cuda",
     "layer_begin": 1, "layer_end": 24,
     "has_embed": false, "has_lm_head": true,
@@ -231,7 +231,7 @@ frames had arrived. Result:
 {
   "mode": "degraded_local",
   "session_epoch": 2,
-  "peer_node": { "host": "192.168.1.102", "port": 47830, "alive": false },
+  "peer_node": { "host": "<SERVER_IP>", "port": 47830, "alive": false },
   "link": { "bandwidth_mbps": 7.62, "rtt_p95_ms": 4.115, "active_codec": "fp16" },
   "recovery": {
     "last_fault": "closed",

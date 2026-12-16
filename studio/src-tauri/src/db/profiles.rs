@@ -194,8 +194,8 @@ mod tests {
         assert_eq!(all.len(), 1, "seed must be idempotent");
         assert!(all[0].is_active);
 
-        let second = upsert(&db, &input("102", "http://192.168.1.102:8080/")).unwrap();
-        assert_eq!(second.base_url, "http://192.168.1.102:8080");
+        let second = upsert(&db, &input("remote", "http://server.example:8080/")).unwrap();
+        assert_eq!(second.base_url, "http://server.example:8080");
         assert!(!second.is_active);
 
         let now = activate(&db, &second.id).unwrap();

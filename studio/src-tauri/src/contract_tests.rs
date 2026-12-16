@@ -49,7 +49,7 @@ fn profile_input_matches_the_dialog_payload() {
     // `api_key: undefined` is dropped by JSON.stringify; the key is kept on edit.
     let create: ProfileInput = serde_json::from_value(json!({
         "name": "2090",
-        "base_url": "http://192.168.1.102:8080",
+        "base_url": "http://server.example:8080",
         "api_key": "sk-test",
     }))
     .unwrap();
