@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -45,69 +46,81 @@ public:
             return;
         }
         workers_.reserve(n_ - 1);
-        for (std::uint32_t tid = 1; tid < n_; ++tid) {
-            workers_.emplace_back([this, sys_probe, prefer_p_cores]() {
-                if (sys_probe) {
-                    pal::ThreadPinRequest pin;
-                    pin.prefer_performance_cores = prefer_p_cores;
-                    sys_probe->pin_current_thread(pin);
-                }
-                ready_.fetch_add(1, std::memory_order_release);
-                std::uint64_t next_epoch = 1;
-                for (;;) {
-                    std::uint32_t spins = 0;
-                    while (epoch_.load(std::memory_order_acquire) < next_epoch) {
-                        if (++spins < kWorkerSpinIters) {
-                            cpu_spin_pause();
-                        } else {
-                            sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
-#if defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L)
-                            const std::uint64_t seen = epoch_.load(std::memory_order_seq_cst);
-                            if (seen < next_epoch) {
-                                epoch_.wait(seen, std::memory_order_acquire);
-                            }
-#else
-                            {
-                                std::unique_lock<std::mutex> lk(wait_mu_);
-                                worker_cv_.wait(lk, [&]() {
-                                    return epoch_.load(std::memory_order_acquire) >= next_epoch;
-                                });
-                            }
-#endif
-                            sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
-                            spins = 0;
-                        }
+        try {
+            for (std::uint32_t tid = 1; tid < n_; ++tid) {
+                workers_.emplace_back([this, sys_probe, prefer_p_cores]() {
+                    if (sys_probe) {
+                        pal::ThreadPinRequest pin;
+                        pin.prefer_performance_cores = prefer_p_cores;
+                        sys_probe->pin_current_thread(pin);
                     }
-                    if (stop_.load(std::memory_order_relaxed)) {
-                        return;
-                    }
-                    const std::size_t items = work_items_;
-                    const std::size_t chunk = chunk_size_;
+                    ready_.fetch_add(1, std::memory_order_release);
+                    std::uint64_t next_epoch = 1;
                     for (;;) {
-                        const std::size_t begin = next_idx_.fetch_add(chunk, std::memory_order_relaxed);
-                        if (begin >= items) {
-                            break;
-                        }
-                        const std::size_t end = std::min(items, begin + chunk);
-                        if (fn_) {
-                            fn_(ctx_, begin, end);
-                        }
-                    }
-                    if (done_.fetch_add(1, std::memory_order_seq_cst) + 1U == (n_ - 1U)) {
-                        if (coordinator_waiting_.load(std::memory_order_seq_cst) > 0U) {
+                        std::uint32_t spins = 0;
+                        while (epoch_.load(std::memory_order_acquire) < next_epoch) {
+                            if (++spins < kWorkerSpinIters) {
+                                cpu_spin_pause();
+                            } else {
+                                sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
 #if defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L)
-                            done_.notify_one();
+                                const std::uint64_t seen = epoch_.load(std::memory_order_seq_cst);
+                                if (seen < next_epoch) {
+                                    epoch_.wait(seen, std::memory_order_acquire);
+                                }
 #else
-                            {
-                                std::lock_guard<std::mutex> lk(wait_mu_);
-                            }
-                            coord_cv_.notify_one();
+                                {
+                                    std::unique_lock<std::mutex> lk(wait_mu_);
+                                    worker_cv_.wait(lk, [&]() {
+                                        return epoch_.load(std::memory_order_acquire) >= next_epoch;
+                                    });
+                                }
 #endif
+                                sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+                                spins = 0;
+                            }
                         }
+                        if (stop_.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        const std::size_t items = work_items_;
+                        const std::size_t chunk = chunk_size_;
+                        for (;;) {
+                            const std::size_t begin = next_idx_.fetch_add(chunk, std::memory_order_relaxed);
+                            if (begin >= items) {
+                                break;
+                            }
+                            const std::size_t end = std::min(items, begin + chunk);
+                            if (fn_) {
+                                fn_(ctx_, begin, end);
+                            }
+                        }
+                        if (done_.fetch_add(1, std::memory_order_seq_cst) + 1U == (n_ - 1U)) {
+                            if (coordinator_waiting_.load(std::memory_order_seq_cst) > 0U) {
+#if defined(__cpp_lib_atomic_wait) && (__cpp_lib_atomic_wait >= 201907L)
+                                done_.notify_one();
+#else
+                                {
+                                    std::lock_guard<std::mutex> lk(wait_mu_);
+                                }
+                                coord_cv_.notify_one();
+#endif
+                            }
+                        }
+                        ++next_epoch;
                     }
-                    ++next_epoch;
-                }
-            });
+                });
+            }
+        } catch (const std::system_error&) {
+            // Thread resource exhaustion (common in heavily oversubscribed CI
+            // sandboxes): keep however many workers started, or degrade to
+            // in-thread execution, instead of leaving joinable threads behind
+            // during stack unwinding (which would call std::terminate).
+            if (workers_.empty()) {
+                n_ = 1;
+                return;
+            }
+            n_ = static_cast<std::uint32_t>(workers_.size() + 1U);
         }
         if (sys_probe) {
             pal::ThreadPinRequest pin;

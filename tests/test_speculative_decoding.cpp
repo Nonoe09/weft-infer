@@ -21,19 +21,23 @@
 #include "udf/core/radix_cache.hpp"
 #include "udf/core/scheduler.hpp"
 #include "udf/pal/mapped_file.hpp"
+#include "test_temp_dir.hpp"
 namespace {
 
 thread_local bool t_track_allocs = false;
 std::atomic<std::size_t> g_tracked_allocs{0};
-const void* g_self_fbase = nullptr;
+std::atomic<const void*> g_self_fbase{nullptr};
 
 struct AllocationScopeGuard {
     AllocationScopeGuard() {
 #if !defined(_WIN32)
-        if (!g_self_fbase) {
+        if (g_self_fbase.load(std::memory_order_acquire) == nullptr) {
             Dl_info info{};
             if (::dladdr(reinterpret_cast<const void*>(&g_tracked_allocs), &info) != 0) {
-                g_self_fbase = info.dli_fbase;
+                const void* expected = nullptr;
+                g_self_fbase.compare_exchange_strong(expected, info.dli_fbase,
+                                                     std::memory_order_release,
+                                                     std::memory_order_relaxed);
             }
         }
 #endif
@@ -52,10 +56,11 @@ void* operator new(std::size_t sz) {
     if (t_track_allocs) {
 #if !defined(_WIN32)
         Dl_info info{};
-        if (g_self_fbase && ::dladdr(__builtin_return_address(0), &info) != 0 &&
-            info.dli_fbase == g_self_fbase) {
+        const void* self_fbase = g_self_fbase.load(std::memory_order_acquire);
+        if (self_fbase && ::dladdr(__builtin_return_address(0), &info) != 0 &&
+            info.dli_fbase == self_fbase) {
             g_tracked_allocs.fetch_add(1, std::memory_order_relaxed);
-        } else if (!g_self_fbase) {
+        } else if (!self_fbase) {
             g_tracked_allocs.fetch_add(1, std::memory_order_relaxed);
         }
 #else
@@ -184,12 +189,15 @@ void write_dense_awq_fixture(const std::filesystem::path& path, const udf::core:
     while ((hdr.size() % 8ULL) != 0ULL) hdr.push_back(' ');
 
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    assert(ofs.is_open());
     const std::uint64_t hsz = hdr.size();
     ofs.write(reinterpret_cast<const char*>(&hsz), 8);
     ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
     for (const auto& e : ents) {
         ofs.write(reinterpret_cast<const char*>(e.data.data()), static_cast<std::streamsize>(e.data.size()));
     }
+    ofs.flush();
+    assert(ofs.good());
 }
 
 using namespace udf::core;
@@ -692,8 +700,9 @@ int main() {
     cfg.num_key_value_heads = 2; cfg.head_dim = 32;
     cfg.max_position_embeddings = 512; cfg.group_size = 128;
     cfg.quant_zero_mode = QuantZeroMode::AsymmetricPerGroup;
-    const auto dir = std::filesystem::temp_directory_path() / "udf_speculative_tests";
-    std::filesystem::create_directories(dir);
+    test_support::ScopedTempDir dir_guard("udf_speculative_tests");
+    assert(dir_guard.ok());
+    const auto& dir = dir_guard.path();
     const auto path = dir / "dense.safetensors";
     write_dense_awq_fixture(path, cfg);
     SafetensorsWeightLoader loader([](const std::string& p) {
@@ -734,6 +743,6 @@ int main() {
             return udf::backends::create_cuda_execution_session(opts);
         });
     } else std::cout << "[SKIP] CUDA speculative engine (no device)\n";
-    std::filesystem::remove_all(dir);
     std::cout << "All speculative decoding tests passed.\n";
+    return 0;
 }

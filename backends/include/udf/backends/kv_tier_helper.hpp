@@ -24,6 +24,16 @@ struct TieredKvRuntime {
     PalKvDiskAdapter disk_adapter;
     core::KvTierManager mgr;
 
+    TieredKvRuntime() = default;
+    ~TieredKvRuntime() {
+        // Stop and join disk worker threads while `mgr` and its staging buffers
+        // are still alive; otherwise completed async reads could write into freed
+        // memory after manager destruction.
+        disk_adapter.close_and_cleanup();
+    }
+    TieredKvRuntime(const TieredKvRuntime&) = delete;
+    TieredKvRuntime& operator=(const TieredKvRuntime&) = delete;
+
     std::uint32_t tier0_pool_slots = 0;   // Active seq physical KV block slots (excluding stage)
     std::uint32_t stage_slots_total = 0;  // 2 * stage_cap physical staging slots for Mode A/B
     std::uint32_t total_phys_slots = 0;   // tier0_pool_slots + stage_slots_total

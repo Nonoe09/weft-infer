@@ -54,7 +54,7 @@ public:
     [[nodiscard]] virtual Result<KvDiskBatchHandle> submit_batch(const KvDiskIoReq* reqs,
                                                                  std::size_t count) = 0;
     [[nodiscard]] virtual Status wait_batch(KvDiskBatchHandle handle,
-                                            std::uint32_t timeout_ms = 10000) = 0;
+                                            std::uint32_t timeout_ms = 30000) = 0;
 };
 
 struct KvTierConfig {

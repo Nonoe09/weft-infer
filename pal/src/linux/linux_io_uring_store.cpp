@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 
@@ -68,7 +69,17 @@ public:
         const std::uint32_t num_workers = std::clamp<std::uint32_t>(config.queue_depth, 4, 16);
         workers_.reserve(num_workers);
         for (std::uint32_t i = 0; i < num_workers; ++i) {
-            workers_.emplace_back([this]() { worker_loop(); });
+            try {
+                workers_.emplace_back([this]() { worker_loop(); });
+            } catch (const std::system_error&) {
+                // Keep the workers that started; never unwind with joinable
+                // std::thread members (which would std::terminate / SIGABRT).
+                break;
+            }
+        }
+        if (workers_.empty()) {
+            close();
+            return core::Status::InternalError("Failed to start async block store worker thread");
         }
         return core::Status::Ok();
     }
@@ -350,7 +361,7 @@ public:
     }
 
     core::Status wait_batch_status(BlockBatchHandle handle,
-                                   std::uint32_t timeout_ms = 10000) override {
+                                   std::uint32_t timeout_ms = 30000) override {
         if (!handle.valid() || handle.expected_count == 0) {
             return core::Status::Ok();
         }

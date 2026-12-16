@@ -29,18 +29,23 @@
 #include "udf/pal/async_block_store.hpp"
 #include "udf/pal/mapped_file.hpp"
 
+#include "test_temp_dir.hpp"
+
 namespace {
 thread_local bool t_track_allocs = false;
 std::atomic<std::size_t> g_tracked_alloc_count{0};
-const void* g_self_fbase = nullptr;
+std::atomic<const void*> g_self_fbase{nullptr};
 
 struct AllocationScopeGuard {
     AllocationScopeGuard() {
 #if defined(__unix__) || defined(__APPLE__)
-        if (!g_self_fbase) {
+        if (g_self_fbase.load(std::memory_order_acquire) == nullptr) {
             Dl_info info{};
             if (::dladdr(reinterpret_cast<const void*>(&g_tracked_alloc_count), &info) != 0) {
-                g_self_fbase = info.dli_fbase;
+                const void* expected = nullptr;
+                g_self_fbase.compare_exchange_strong(expected, info.dli_fbase,
+                                                     std::memory_order_release,
+                                                     std::memory_order_relaxed);
             }
         }
 #endif
@@ -58,7 +63,8 @@ void* operator new(std::size_t sz) {
     if (t_track_allocs) {
 #if defined(__unix__) || defined(__APPLE__)
         Dl_info info{};
-        if (::dladdr(__builtin_return_address(0), &info) != 0 && info.dli_fbase == g_self_fbase) {
+        if (::dladdr(__builtin_return_address(0), &info) != 0 &&
+            info.dli_fbase == g_self_fbase.load(std::memory_order_acquire)) {
             g_tracked_alloc_count.fetch_add(1, std::memory_order_relaxed);
         }
 #else
@@ -200,6 +206,8 @@ public:
             ofs.write(reinterpret_cast<const char*>(e.bytes.data()),
                       static_cast<std::streamsize>(e.bytes.size()));
         }
+        ofs.flush();
+        assert(ofs.good());
     }
 
 private:
@@ -376,7 +384,7 @@ void write_moe_awq_fixture(const std::filesystem::path& path, const udf::core::M
 void test_pal_batch_async_qd16(const std::filesystem::path& tmp_dir) {
     using namespace udf::pal;
     const std::filesystem::path io_file = tmp_dir / "pal_batch_qd16.bin";
-    std::filesystem::remove(io_file);
+    test_support::remove_test_path(io_file);
 
     auto store = create_async_block_store();
     assert(store != nullptr);
@@ -410,9 +418,12 @@ void test_pal_batch_async_qd16(const std::filesystem::path& tmp_dir) {
             BlockIoRequest{100 + i + 1, BlockIoOp::Read, i * kBlkBytes, kBlkBytes, rd_bufs[i]};
     }
 
+    // Virtualized CI disks can be heavily contended; keep the wait generous while
+    // still asserting every request completes successfully with the full payload.
+    constexpr std::uint32_t kBatchWaitTimeoutMs = 30000;
     auto wr_handle = store->submit_batch(wr_reqs);
     assert(wr_handle.ok());
-    auto wr_comp = store->wait_batch(wr_handle.value(), 10000);
+    auto wr_comp = store->wait_batch(wr_handle.value(), kBatchWaitTimeoutMs);
     assert(wr_comp.ok() && wr_comp.value().size() == kQd);
     for (const auto& c : wr_comp.value()) {
         assert(c.status.ok() && c.bytes_transferred == kBlkBytes);
@@ -420,7 +431,7 @@ void test_pal_batch_async_qd16(const std::filesystem::path& tmp_dir) {
 
     auto rd_handle = store->submit_batch(rd_reqs);
     assert(rd_handle.ok());
-    auto rd_comp = store->wait_batch(rd_handle.value(), 10000);
+    auto rd_comp = store->wait_batch(rd_handle.value(), kBatchWaitTimeoutMs);
     assert(rd_comp.ok() && rd_comp.value().size() == kQd);
     for (const auto& c : rd_comp.value()) {
         assert(c.status.ok() && c.bytes_transferred == kBlkBytes);
@@ -439,7 +450,7 @@ void test_pal_batch_async_qd16(const std::filesystem::path& tmp_dir) {
     free_4k_aligned(one_page);
 
     store->close();
-    std::filesystem::remove(io_file);
+    test_support::remove_test_path(io_file);
     std::cout << "[PASS] test_pal_batch_async_qd16\n";
 }
 
@@ -503,9 +514,8 @@ void verify_mode_a_on_backend(const char* label,
     }
 
     // 2) Mode A tiered execution: force prefix block 0 to Disk, then Decode 2 steps (0 malloc).
+    assert(test_support::reset_empty_dir(cache_dir));
     {
-        std::filesystem::remove_all(cache_dir);
-        std::filesystem::create_directories(cache_dir);
         auto sess = create_fn(true, cache_dir.string());
         assert(sess && sess->load_from_safetensors(cfg, loader, max_batch).ok());
         udf::core::MvpEngine engine;
@@ -559,8 +569,8 @@ void verify_mode_a_on_backend(const char* label,
         assert(tel.kv_tier_swaps_out >= 1);
         assert(tel.kv_tier_swaps_in >= 1);
         assert(tel.kv_disk_read_bytes > 0);
-        std::filesystem::remove_all(cache_dir);
     }
+    test_support::remove_test_path(cache_dir);
 }
 
 void test_mode_a_lossless_roundtrip(const std::filesystem::path& tmp_dir) {
@@ -582,71 +592,73 @@ void test_mode_a_lossless_roundtrip(const std::filesystem::path& tmp_dir) {
     const std::filesystem::path st_path = tmp_dir / "mode_a_dense.safetensors";
     write_dense_awq_fixture(st_path, cfg);
 
-    SafetensorsWeightLoader loader([](const std::string& p) {
-        auto r = udf::pal::open_mapped_file_ro(p);
-        if (!r.ok()) {
-            return Result<std::unique_ptr<IByteRegion>>(r.status());
-        }
-        return Result<std::unique_ptr<IByteRegion>>(std::move(r.value()));
-    });
-    assert(loader.open(st_path.string()).ok());
-
-    verify_mode_a_on_backend(
-        "CPU", cfg, loader, tmp_dir / "kv_mode_a_cpu", 1e-4f,
-        [](bool tiered, const std::string& dir) {
-            udf::backends::CpuSessionOptions opts;
-            opts.max_seq_len = 128;
-            opts.max_seqs = 1;
-            opts.threads_override = 2;
-            if (tiered) {
-                opts.kv_tier.kv_cache_dir = dir;
-                opts.kv_tier.ram_kv_budget_bytes = 1; // <1 block -> force Tier-2 Disk spill directly
-                opts.kv_tier.require_direct_io = false;
-                opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Off;
+    {
+        SafetensorsWeightLoader loader([](const std::string& p) {
+            auto r = udf::pal::open_mapped_file_ro(p);
+            if (!r.ok()) {
+                return Result<std::unique_ptr<IByteRegion>>(r.status());
             }
-            return udf::backends::create_cpu_execution_session(opts);
+            return Result<std::unique_ptr<IByteRegion>>(std::move(r.value()));
         });
+        assert(loader.open(st_path.string()).ok());
 
-    if (udf::backends::is_cuda_device_available()) {
         verify_mode_a_on_backend(
-            "CUDA", cfg, loader, tmp_dir / "kv_mode_a_cuda", 1e-3f,
+            "CPU", cfg, loader, tmp_dir / "kv_mode_a_cpu", 1e-4f,
             [](bool tiered, const std::string& dir) {
-                udf::backends::CudaSessionOptions opts;
+                udf::backends::CpuSessionOptions opts;
                 opts.max_seq_len = 128;
                 opts.max_seqs = 1;
-                opts.enable_cuda_graphs = !tiered;
+                opts.threads_override = 2;
                 if (tiered) {
                     opts.kv_tier.kv_cache_dir = dir;
-                    opts.kv_tier.ram_kv_budget_bytes = 1;
+                    opts.kv_tier.ram_kv_budget_bytes = 1; // <1 block -> force Tier-2 Disk spill directly
                     opts.kv_tier.require_direct_io = false;
                     opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Off;
                 }
-                return udf::backends::create_cuda_execution_session(opts);
+                return udf::backends::create_cpu_execution_session(opts);
             });
-    } else {
-        std::cout << "  [SKIP] CUDA Mode A engine test (no CUDA device)\n";
+
+        if (udf::backends::is_cuda_device_available()) {
+            verify_mode_a_on_backend(
+                "CUDA", cfg, loader, tmp_dir / "kv_mode_a_cuda", 1e-3f,
+                [](bool tiered, const std::string& dir) {
+                    udf::backends::CudaSessionOptions opts;
+                    opts.max_seq_len = 128;
+                    opts.max_seqs = 1;
+                    opts.enable_cuda_graphs = !tiered;
+                    if (tiered) {
+                        opts.kv_tier.kv_cache_dir = dir;
+                        opts.kv_tier.ram_kv_budget_bytes = 1;
+                        opts.kv_tier.require_direct_io = false;
+                        opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Off;
+                    }
+                    return udf::backends::create_cuda_execution_session(opts);
+                });
+        } else {
+            std::cout << "  [SKIP] CUDA Mode A engine test (no CUDA device)\n";
+        }
+
+        if (udf::backends::is_metal_device_available()) {
+            verify_mode_a_on_backend(
+                "Metal", cfg, loader, tmp_dir / "kv_mode_a_metal", 1e-3f,
+                [](bool tiered, const std::string& dir) {
+                    udf::backends::MetalSessionOptions opts;
+                    opts.max_seq_len = 128;
+                    opts.max_seqs = 1;
+                    if (tiered) {
+                        opts.kv_tier.kv_cache_dir = dir;
+                        opts.kv_tier.ram_kv_budget_bytes = 1;
+                        opts.kv_tier.require_direct_io = false;
+                        opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Off;
+                    }
+                    return udf::backends::create_metal_execution_session(opts);
+                });
+        } else {
+            std::cout << "  [SKIP] Metal Mode A engine test (no Metal device)\n";
+        }
     }
 
-    if (udf::backends::is_metal_device_available()) {
-        verify_mode_a_on_backend(
-            "Metal", cfg, loader, tmp_dir / "kv_mode_a_metal", 1e-3f,
-            [](bool tiered, const std::string& dir) {
-                udf::backends::MetalSessionOptions opts;
-                opts.max_seq_len = 128;
-                opts.max_seqs = 1;
-                if (tiered) {
-                    opts.kv_tier.kv_cache_dir = dir;
-                    opts.kv_tier.ram_kv_budget_bytes = 1;
-                    opts.kv_tier.require_direct_io = false;
-                    opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Off;
-                }
-                return udf::backends::create_metal_execution_session(opts);
-            });
-    } else {
-        std::cout << "  [SKIP] Metal Mode A engine test (no Metal device)\n";
-    }
-
-    std::filesystem::remove(st_path);
+    test_support::remove_test_path(st_path);
     std::cout << "[PASS] test_mode_a_lossless_roundtrip\n";
 }
 
@@ -676,7 +688,7 @@ void test_arena_expert_kv_closed_loop_zero_alloc(const std::filesystem::path& tm
         assert(arena.stats().free_pages == 1);
 
         const std::filesystem::path dir = tmp_dir / "kv_closed_loop_core";
-        std::filesystem::remove_all(dir);
+        assert(test_support::reset_empty_dir(dir));
         udf::backends::PalKvDiskAdapter disk;
         assert(disk.open_for_directory(dir.string(), false).ok());
 
@@ -741,7 +753,9 @@ void test_arena_expert_kv_closed_loop_zero_alloc(const std::filesystem::path& tm
         assert(arena.stats().kv_slab_pages == 0);
         assert(arena.stats().active_kv_blocks == 0);
         assert(arena.stats().external_fragmentation_bytes == 0);
-        std::filesystem::remove_all(dir);
+        tier.reset();
+        disk.close_and_cleanup();
+        test_support::remove_test_path(dir);
     }
 
     // Part B: Real GPU SparseMoE tight `--vram-budget` + KV Tier closed loop on CUDA if present.
@@ -766,7 +780,10 @@ void test_arena_expert_kv_closed_loop_zero_alloc(const std::filesystem::path& tm
 
         const std::filesystem::path st_path = tmp_dir / "closed_loop_moe.safetensors";
         write_moe_awq_fixture(st_path, cfg);
+        const std::filesystem::path dir = tmp_dir / "kv_closed_loop_cuda";
+        assert(test_support::reset_empty_dir(dir));
 
+        {
         SafetensorsWeightLoader loader([](const std::string& p) {
             auto r = udf::pal::open_mapped_file_ro(p);
             if (!r.ok()) {
@@ -776,8 +793,6 @@ void test_arena_expert_kv_closed_loop_zero_alloc(const std::filesystem::path& tm
         });
         assert(loader.open(st_path.string()).ok());
 
-        const std::filesystem::path dir = tmp_dir / "kv_closed_loop_cuda";
-        std::filesystem::remove_all(dir);
         udf::backends::CudaSessionOptions opts;
         opts.max_seq_len = 96;
         opts.max_seqs = 1;
@@ -845,9 +860,9 @@ void test_arena_expert_kv_closed_loop_zero_alloc(const std::filesystem::path& tm
                   << " after_reset_blks=" << tel_after.active_kv_blocks << "\n";
         assert(tel_after.active_kv_blocks ==
                tel_baseline.active_kv_blocks + cfg.num_hidden_layers);
-
-        std::filesystem::remove_all(dir);
-        std::filesystem::remove(st_path);
+        }
+        test_support::remove_test_path(dir);
+        test_support::remove_test_path(st_path);
     }
 
     std::cout << "[PASS] test_arena_expert_kv_closed_loop_zero_alloc\n";
@@ -863,7 +878,7 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
     // sparse disk reads, and 0 malloc).
     {
         const std::filesystem::path dir = tmp_dir / "kv_mode_b_algo";
-        std::filesystem::remove_all(dir);
+        assert(test_support::reset_empty_dir(dir));
         udf::backends::PalKvDiskAdapter disk;
         assert(disk.open_for_directory(dir.string(), false).ok());
 
@@ -995,7 +1010,9 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
         assert(mode_b_allocs == 0);
         assert(tel.prefetch_hit_rate_pct() > 50.0);
         assert(tel.disk_read_bytes < full_scan_bytes);
-        std::filesystem::remove_all(dir);
+        mgr.reset();
+        disk.close_and_cleanup();
+        test_support::remove_test_path(dir);
     }
 
     // Part B: End-to-end MvpEngine Mode B Parity vs Lossless Oracle + 0 Malloc.
@@ -1017,6 +1034,7 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
         const std::filesystem::path st_path = tmp_dir / "mode_b_dense.safetensors";
         write_dense_awq_fixture(st_path, cfg);
 
+        {
         SafetensorsWeightLoader loader([](const std::string& p) {
             auto r = udf::pal::open_mapped_file_ro(p);
             if (!r.ok()) {
@@ -1067,7 +1085,8 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
         auto verify_mode_b_e2e = [&](const char* label, const std::string& cache_subdir,
                                      auto&& make_session_fn) {
             const std::filesystem::path dir = tmp_dir / cache_subdir;
-            std::filesystem::remove_all(dir);
+            assert(test_support::reset_empty_dir(dir));
+            {
             auto sess = make_session_fn(dir.string());
             assert(sess && sess->load_from_safetensors(cfg, loader, 144).ok());
             MvpEngine engine;
@@ -1118,8 +1137,8 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
             assert(tel.kv_disk_read_bytes > 0);
             // Warm Tier-0 Staging LRU must prevent redundant SSD reads on steps 1 & 2!
             assert(tel.kv_disk_read_bytes == disk_after_step0);
-
-            std::filesystem::remove_all(dir);
+            }
+            test_support::remove_test_path(dir);
         };
 
         verify_mode_b_e2e("CPU", "kv_mode_b_e2e_cpu", [&](const std::string& dir) {
@@ -1172,8 +1191,8 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
         } else {
             std::cout << "  [SKIP] Metal Mode B E2E test (no Metal device)\n";
         }
-
-        std::filesystem::remove(st_path);
+        }
+        test_support::remove_test_path(st_path);
     }
 
     std::cout << "[PASS] test_mode_b_sparse_prefetch_and_sink_protection\n";
@@ -1186,7 +1205,7 @@ void test_hdd_isolation_and_snapshot_cost_model(const std::filesystem::path& tmp
     using namespace udf::core;
 
     const std::filesystem::path hdd_dir = tmp_dir / "hdd_sim";
-    std::filesystem::remove_all(hdd_dir);
+    assert(test_support::reset_empty_dir(hdd_dir));
     udf::backends::PalKvDiskAdapter disk;
     assert(disk.open_for_directory(hdd_dir.string(), false, 1 /*SequentialSnapshotOnly*/).ok());
     assert(disk.disk_tier_policy() == TierPolicy::SequentialSnapshotOnly);
@@ -1290,14 +1309,16 @@ void test_hdd_isolation_and_snapshot_cost_model(const std::filesystem::path& tmp
         assert(dec.action == SnapshotAction::RestoreSnapshot);
     }
 
-    std::filesystem::remove_all(hdd_dir);
+    mgr.reset();
+    disk.close_and_cleanup();
+    test_support::remove_test_path(hdd_dir);
     std::cout << "[PASS] test_hdd_isolation_and_snapshot_cost_model\n";
 }
 
 void test_q8_hiradix_global_roundtrip(const std::filesystem::path& tmp_dir) {
     using namespace udf::core;
     const std::filesystem::path dir = tmp_dir / "q8_hiradix_global";
-    std::filesystem::remove_all(dir);
+    assert(test_support::reset_empty_dir(dir));
     udf::backends::PalKvDiskAdapter disk;
     assert(disk.open_for_directory(dir.string(), false).ok());
 
@@ -1364,14 +1385,14 @@ void test_q8_hiradix_global_roundtrip(const std::filesystem::path& tmp_dir) {
     }
     mgr.reset();
     disk.close_and_cleanup();
-    std::filesystem::remove_all(dir);
+    test_support::remove_test_path(dir);
     std::cout << "[PASS] test_q8_hiradix_global_roundtrip\n";
 }
 
 void test_q8_hiradix_batch_roundtrip(const std::filesystem::path& tmp_dir) {
     using namespace udf::core;
     const std::filesystem::path dir = tmp_dir / "q8_hiradix_batch";
-    std::filesystem::remove_all(dir);
+    assert(test_support::reset_empty_dir(dir));
     udf::backends::PalKvDiskAdapter disk;
     assert(disk.open_for_directory(dir.string(), false).ok());
 
@@ -1449,17 +1470,17 @@ void test_q8_hiradix_batch_roundtrip(const std::filesystem::path& tmp_dir) {
     }
     mgr.reset();
     disk.close_and_cleanup();
-    std::filesystem::remove_all(dir);
+    test_support::remove_test_path(dir);
     std::cout << "[PASS] test_q8_hiradix_batch_roundtrip\n";
 }
 
 } // namespace
 
 int main() {
-    const std::filesystem::path tmp_dir =
-        std::filesystem::temp_directory_path() / "weft_test_kv_tiering";
-    std::filesystem::remove_all(tmp_dir);
-    std::filesystem::create_directories(tmp_dir);
+    test_support::ScopedTempDir tmp_guard("weft_test_kv_tiering");
+    assert(tmp_guard.ok());
+    assert(test_support::reset_empty_dir(tmp_guard.path()));
+    const std::filesystem::path tmp_dir = tmp_guard.path();
 
     test_pal_batch_async_qd16(tmp_dir);
     test_mode_a_lossless_roundtrip(tmp_dir);
@@ -1469,7 +1490,6 @@ int main() {
     test_q8_hiradix_global_roundtrip(tmp_dir);
     test_q8_hiradix_batch_roundtrip(tmp_dir);
 
-    std::filesystem::remove_all(tmp_dir);
     std::cout << "ALL test_kv_tiering checks PASSED.\n";
     return 0;
 }

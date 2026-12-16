@@ -416,6 +416,9 @@ void KvTierManager::reset() noexcept {
     free_disk_top_ = total_uids;
 
     for (auto& b : pending_layer_batches_) {
+        if (b.handle.valid() && disk_store_) {
+            (void)disk_store_->wait_batch(b.handle);
+        }
         b.handle = KvDiskBatchHandle{};
         b.count = 0;
         b.bank_idx = 0;
@@ -1290,7 +1293,17 @@ Status KvTierManager::submit_layer_restore_prefetch(std::uint32_t seq_slot,
     }
 
     auto& pb = pending_layer_batches_[layer];
-    pb.handle = KvDiskBatchHandle{};
+    if (pb.handle.valid()) {
+        if (disk_store_) {
+            if (auto st = disk_store_->wait_batch(pb.handle); !st.ok()) {
+                pb.handle = KvDiskBatchHandle{};
+                pb.lbs.clear();
+                return st;
+            }
+        }
+        pb.handle = KvDiskBatchHandle{};
+        pb.lbs.clear();
+    }
     pb.count = static_cast<std::uint32_t>(count);
     pb.bank_idx = stage_bank_idx & 1U;
     pb.lbs.assign(lbs, lbs + count);
@@ -1400,7 +1413,7 @@ void KvTierManager::free_sequence(std::uint32_t seq_slot) noexcept {
     }
     for (auto& b : pending_layer_batches_) {
         if (b.handle.valid() && disk_store_) {
-            (void)disk_store_->wait_batch(b.handle, 1000);
+            (void)disk_store_->wait_batch(b.handle);
         }
         b.handle = KvDiskBatchHandle{};
         b.lbs.clear();

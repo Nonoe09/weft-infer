@@ -36,10 +36,24 @@ public:
                                     std::uint32_t queue_depth = 32) {
         close_and_cleanup();
 
-        const std::string target_dir =
-            cache_dir.empty() ? std::filesystem::temp_directory_path().string() : cache_dir;
         std::error_code ec;
+        std::string target_dir;
+        if (cache_dir.empty()) {
+            const auto tmp = std::filesystem::temp_directory_path(ec);
+            if (ec || tmp.empty()) {
+                return core::Status::IoError(
+                    "Failed to resolve temp directory for KV disk tier" +
+                    (ec ? (": " + ec.message()) : std::string()));
+            }
+            target_dir = tmp.string();
+        } else {
+            target_dir = cache_dir;
+        }
         std::filesystem::create_directories(target_dir, ec);
+        if (ec) {
+            return core::Status::IoError("Failed to create KV disk cache directory '" +
+                                         target_dir + "': " + ec.message());
+        }
 
         // Probe physical storage attributes unless overridden (e.g. rotational HDD tests).
         tier_policy_ = core::TierPolicy::HotKvAllowed;
@@ -75,13 +89,21 @@ public:
                 .string();
 
         store_ = pal::create_async_block_store();
+        if (!store_) {
+            swap_file_path_.clear();
+            return core::Status::NotSupported("Async block store unavailable on this platform");
+        }
         pal::BlockStoreConfig cfg;
         cfg.target_file_path = swap_file_path_;
         cfg.create_if_missing = true;
         cfg.require_direct_io = require_direct_io;
         cfg.queue_depth = queue_depth;
         cfg.alignment_bytes = core::KvTierManager::kDiskAlignBytes;
-        return store_->open(cfg);
+        const auto st = store_->open(cfg);
+        if (!st.ok()) {
+            close_and_cleanup();
+        }
+        return st;
     }
 
     void close_and_cleanup() noexcept {

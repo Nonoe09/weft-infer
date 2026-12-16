@@ -73,11 +73,11 @@ public:
 
     /// Waits for all requests belonging to `handle` to finish without dropping other batches.
     [[nodiscard]] virtual core::Result<std::vector<BlockIoCompletion>> wait_batch(
-        BlockBatchHandle handle, std::uint32_t timeout_ms = 10000) = 0;
+        BlockBatchHandle handle, std::uint32_t timeout_ms = 30000) = 0;
 
     /// Zero-allocation wait returning Ok() or the first failing status for `handle`.
     [[nodiscard]] virtual core::Status wait_batch_status(BlockBatchHandle handle,
-                                                         std::uint32_t timeout_ms = 10000) {
+                                                         std::uint32_t timeout_ms = 30000) {
         auto res = wait_batch(handle, timeout_ms);
         if (!res.ok()) {
             return res.status();
