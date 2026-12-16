@@ -7,11 +7,17 @@ import { FolderOpen, Server } from 'lucide-react'
 import { Button } from '../../components/controls'
 import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
-import { bindWorkspace, desktopStore } from '../../stores/desktop'
+import { bindWorkspace, caps, desktopStore } from '../../stores/desktop'
+import { isLocalProfile, localEngineStore } from '../../stores/localEngine'
 
 export function FirstRunCard() {
-  const { profiles } = useStore(desktopStore)
+  const { profiles, activeProfileId } = useStore(desktopStore)
+  const { status } = useStore(localEngineStore)
   const { t } = useI18n()
+  const active =
+    profiles.find((profile) => profile.id === activeProfileId) ?? profiles.find((profile) => profile.is_active) ?? null
+  // A bundled local engine owns its own lifecycle/profile; never point it at the profile dialog.
+  if (caps.isDesktop && isLocalProfile(active) && status?.sidecar_available === true) return null
   const hasKey = profiles.some((profile) => profile.has_key)
 
   return (

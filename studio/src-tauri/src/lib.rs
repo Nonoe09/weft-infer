@@ -194,6 +194,7 @@ macro_rules! build_app {
                 commands_models::download_cancel,
                 commands_models::model_settings,
                 commands_models::model_settings_set,
+                commands_models::set_local_models_dir,
                 commands_models::models_dir_pick,
                 commands_sidecar::sidecar_status,
                 commands_sidecar::sidecar_start,

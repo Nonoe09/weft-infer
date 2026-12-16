@@ -279,14 +279,37 @@ pub fn model_settings(state: State<'_, AppState>) -> ModelSettings {
     view(&state)
 }
 
+async fn apply_models_dir(app: &AppHandle, state: &AppState, value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    let path = downloader::configured_dir(&data_dir(app), trimmed);
+    std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let before = crate::local_engine::effective_models_dir(app, state);
+    settings::set(&state.db, settings::MODELS_DIR, trimmed).map_err(|e| e.to_string())?;
+    if before != path {
+        crate::local_engine::restart_if_managed(app, state).await?;
+    }
+    Ok(path.display().to_string())
+}
+
+/// Save the local models directory and restart a Studio-managed sidecar with the new path.
 #[tauri::command]
-pub fn model_settings_set(
+pub async fn set_local_models_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    models_dir: String,
+) -> Result<String, String> {
+    apply_models_dir(&app, &state, &models_dir).await
+}
+
+#[tauri::command]
+pub async fn model_settings_set(
+    app: AppHandle,
     state: State<'_, AppState>,
     models_dir: Option<String>,
     mirror: Option<String>,
-) -> ModelSettings {
+) -> Result<ModelSettings, String> {
     if let Some(dir) = models_dir {
-        let _ = settings::set(&state.db, settings::MODELS_DIR, dir.trim());
+        apply_models_dir(&app, &state, &dir).await?;
     }
     if let Some(value) = mirror {
         let normalized = match value.trim() {
@@ -296,7 +319,7 @@ pub fn model_settings_set(
         };
         let _ = settings::set(&state.db, settings::MIRROR, normalized);
     }
-    view(&state)
+    Ok(view(&state))
 }
 
 /// Folder picker for the models directory (same native dialog the workspace uses).

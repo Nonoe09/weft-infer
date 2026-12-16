@@ -2,7 +2,7 @@
 
 ## Highlights
 
-- **Out-of-the-box Weft Studio on macOS and Linux** — the compiled `weft` engine is bundled as a built-in sidecar inside the `.app`, `.deb` and `.AppImage`. Switching to **Local weft** starts a loopback-only (`127.0.0.1`) engine automatically or with one click, reuses an existing external `weft serve` on that port, shares the default models directory with the "This machine" download page, and shuts down gracefully on app exit. The generated local key is stored in SQLite and attached by the Rust proxy, so no manual key entry is required.
+- **Out-of-the-box Weft Studio on macOS and Linux** — the compiled `weft` engine is bundled as a built-in sidecar inside the `.app`, `.deb` and `.AppImage`. Switching to **Local weft** starts a loopback-only (`127.0.0.1`) engine automatically or with one click, reuses an existing external `weft serve` on that port, shares the default models directory with the "This machine" download page, and shuts down gracefully on app exit. The generated local key is stored in SQLite and attached by the Rust proxy, so no manual key entry is required. Choosing a local models directory from the Models page restarts a managed sidecar with the new `--models-dir` and refreshes the discovered models immediately; startup probes and launches the local engine before any Models-page visit, without a misleading first-run profile card.
 - **Windows Weft Studio packages** — Windows x64 builds ship as `.msi` and NSIS `.exe` installers. Windows has no bundled engine; Weft Studio guides users to connect a remote Linux/CUDA host or a local WSL2 `weft serve` instance.
 - **Cleaner offline model library** — a single friendly status card replaces repeated raw `advisor unavailable` / `cannot list local models` errors, with local start/reuse controls on macOS/Linux, retry + profile switching for remote hosts, and a WSL2 hint on Windows. Empty states now document both `.gguf` files and HuggingFace model folders (`config.json` + weights).
 - **Cross-platform desktop CI and security gates** — Rust tests run on `ubuntu-22.04`, `macos-15` and `windows-latest` with warnings denied; release builds verify zero QA-harness strings and confirm the bundled engine is present in macOS/Linux installers. The embedded Web UI remains gzip-compressed to `<= 280 KiB`.
@@ -56,7 +56,7 @@ cargo tauri build --bundles app       # macOS; Linux: --bundles appimage,deb
 
 ## 亮点
 
-- **macOS / Linux 版 Weft Studio 开箱即用**：编译好的 `weft` 引擎作为内置 Sidecar 打入 `.app`、`.deb` 与 `.AppImage`。切换到「本机 Weft」会自动或一键启动仅绑定 `127.0.0.1` 的回环引擎，若该端口已有外部 `weft serve` 则直接复用，使用与「本机」模型下载页一致的默认模型目录，并在应用退出时优雅终止托管子进程。自动生成的本地 Key 保存在 SQLite 中由 Rust 代理附带，无需手工填 Key。
+- **macOS / Linux 版 Weft Studio 开箱即用**：编译好的 `weft` 引擎作为内置 Sidecar 打入 `.app`、`.deb` 与 `.AppImage`。切换到「本机 Weft」会自动或一键启动仅绑定 `127.0.0.1` 的回环引擎，若该端口已有外部 `weft serve` 则直接复用，使用与「本机」模型下载页一致的默认模型目录，并在应用退出时优雅终止托管子进程。自动生成的本地 Key 保存在 SQLite 中由 Rust 代理附带，无需手工填 Key。在模型库选择本地模型目录后，托管的 Sidecar 会以新的 `--models-dir` 自动重启并刷新模型列表；应用启动即自动探测并拉起本机引擎，不再显示误导性的首次运行配置卡片。
 - **Windows 版 Weft Studio 安装包**：Windows x64 提供 `.msi` 与 NSIS `.exe` 安装包。Windows 不内置引擎，界面会引导连接远程 Linux/CUDA 主机或本机 WSL2 中的 `weft serve`。
 - **更干净的离线模型库体验**：模型库顶部以统一友好状态卡片替代重复的原始英文 `advisor unavailable` / `cannot list local models` 报错；macOS/Linux 提供启动/复用本机引擎与切换配置，远程离线提供重试与切换连接配置，Windows 额外给出远程 Linux 或 WSL2 提示。空态文案同步说明 `.gguf` 文件与 HuggingFace 模型目录（`config.json` 与权重）。
 - **跨平台桌面 CI 与安全门禁**：Rust 测试覆盖 `ubuntu-22.04`、`macos-15` 与 `windows-latest`（警告即错误）；发布流水线校验 QA 字符串为 0，并确认 macOS/Linux 安装包内真实包含 `weft` 引擎。嵌入式 Web UI 继续满足 gzip `<= 280 KiB`。

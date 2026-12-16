@@ -709,4 +709,5 @@ export const zh: Record<string, string> = {
   '3liy': 'Windows：请连接远程 Linux 服务器或本机 WSL2。',
   '1rpn': '重试连接',
   'h0tv': '切换连接配置',
+  '6g03': '选择目录',
 }

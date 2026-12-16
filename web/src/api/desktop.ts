@@ -697,6 +697,7 @@ export const desktop = {
         mirror: mirror ?? null,
       }),
     pickDir: () => invokeHost<string | null>('models_dir_pick'),
+    setLocalDir: (modelsDir: string) => invokeHost<string>('set_local_models_dir', { modelsDir }),
     downloads: () => invokeHost<DownloadProgress[]>('downloads_list'),
     download: (id: string) => invokeHost<string>('download_start', { id, sha256: null }),
     pauseDownload: (id: string) => invokeHost<void>('download_pause', { id }),

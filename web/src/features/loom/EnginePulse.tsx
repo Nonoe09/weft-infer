@@ -85,7 +85,7 @@ export function EnginePulse({ compat }: { compat: boolean }) {
         </span>
         {!connected ? (
           <span data-testid="engine-offline" className="tnum hidden text-[10px] text-[var(--error-text)] sm:inline">
-            {data ? t('Reconnecting…') : t('Offline')}
+            {phase === 'starting' || sidecar?.starting ? t('Starting…') : data ? t('Reconnecting…') : t('Offline')}
           </span>
         ) : null}
         {loading ? (

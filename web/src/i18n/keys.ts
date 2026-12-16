@@ -711,3 +711,4 @@ export type MessageKey =
   | 'Windows: connect a remote Linux server or local WSL2.'
   | 'Retry connection'
   | 'Switch connection'
+  | 'Choose directory'

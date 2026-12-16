@@ -145,6 +145,24 @@ struct ProfileTarget {
     default_model: String,
 }
 
+/// Only an engine owned by Studio can be restarted when the models directory changes.
+pub fn should_restart_local(status: &SidecarStatus) -> bool {
+    status.running && status.managed
+}
+
+/// Restart the managed sidecar after a models-dir change so it scans the new directory.
+pub async fn restart_if_managed(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<Option<SidecarStatus>, String> {
+    if !should_restart_local(&state.sidecar.status()) {
+        return Ok(None);
+    }
+    let _ = state.sidecar.stop().await;
+    let status = start_engine(app, state, None, None, None).await?;
+    Ok(Some(status))
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_loopback_base(base: &str) -> bool {
     let base = base.trim().to_ascii_lowercase();
@@ -278,5 +296,27 @@ mod tests {
         assert_eq!(wanted_port(&db, None), 8080);
         settings::set(&db, settings::SIDECAR_PORT, "18080").unwrap();
         assert_eq!(wanted_port(&db, None), 18080);
+    }
+
+    #[test]
+    fn models_dir_change_restarts_only_a_managed_local_engine() {
+        let side = crate::sidecar::Sidecar::new();
+        assert!(!should_restart_local(&side.status()));
+        let external = side.adopt_external(19301, "prof_ext").unwrap();
+        assert!(!should_restart_local(&external));
+        let mut managed = crate::sidecar::SidecarStatus::stopped();
+        managed.running = true;
+        managed.managed = true;
+        assert!(should_restart_local(&managed));
+    }
+
+    #[test]
+    fn models_dir_setting_is_read_back_for_the_next_start() {
+        let db = crate::db::Db::memory().unwrap();
+        let app_data = std::env::temp_dir().join(format!("weft-dir-{}", uuid::Uuid::new_v4().simple()));
+        let picked = app_data.join("models-picked");
+        settings::set(&db, settings::MODELS_DIR, &picked.display().to_string()).unwrap();
+        let saved = settings::get(&db, settings::MODELS_DIR);
+        assert_eq!(downloader::configured_dir(&app_data, &saved), picked);
     }
 }

@@ -28,6 +28,19 @@ async fn status_of(port: u16, path: &str, key: Option<&str>) -> u16 {
     request.send().await.map(|r| r.status().as_u16()).unwrap_or(0)
 }
 
+async fn local_models(port: u16, key: &str) -> serde_json::Value {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+    client
+        .get(format!("http://127.0.0.1:{port}/v1/models/local"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn the_local_engine_starts_answers_health_and_is_reaped() {
     let Some(binary) = engine() else {
@@ -62,6 +75,40 @@ async fn the_local_engine_starts_answers_health_and_is_reaped() {
         "the engine must not survive stop() holding the port"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn switching_the_models_dir_restarts_sidecar_with_the_new_models_dir() {
+    let Some(binary) = engine() else {
+        eprintln!("skip: build/m4b/weft is absent");
+        return;
+    };
+    let tag = format!("weft-side-dir-{}", std::process::id());
+    let dir_a = std::env::temp_dir().join(format!("{tag}-a"));
+    let dir_b = std::env::temp_dir().join(format!("{tag}-b"));
+    let picked = dir_b.join("picked-model");
+    std::fs::create_dir_all(&picked).unwrap();
+    std::fs::write(picked.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    let port = free_port(19192);
+    let key = new_key();
+    let side = Sidecar::new();
+
+    side.start(&binary, &dir_a, port, &key, "prof_dir").await.expect("first start");
+    let before = local_models(port, &key).await;
+    assert!(before["root"].as_str().unwrap_or("").ends_with(&format!("{tag}-a")));
+    assert!(before["data"].as_array().map(|items| items.is_empty()).unwrap_or(false));
+
+    assert!(side.stop().await);
+    side.start(&binary, &dir_b, port, &key, "prof_dir").await.expect("restart with new dir");
+    let after = local_models(port, &key).await;
+    assert!(after["root"].as_str().unwrap_or("").ends_with(&format!("{tag}-b")));
+    assert!(
+        after["data"].as_array().map(|items| items.iter().any(|item| item["id"] == "picked-model")).unwrap_or(false),
+        "new models-dir must be scanned: {after}"
+    );
+    assert!(side.stop().await);
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }
 
 #[tokio::test]

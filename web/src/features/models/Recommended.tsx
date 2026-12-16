@@ -10,17 +10,11 @@ import { Button } from '../../components/controls'
 import { useI18n } from '../../i18n'
 import { fmtBytes } from '../../lib/format'
 import { catalogStore, loadModel, refreshAll } from '../../stores/catalog'
-import { caps } from '../../stores/desktop'
+import { useStore } from '../../stores/createStore'
+import { caps, desktopStore } from '../../stores/desktop'
+import { isLocalProfile, localEngineStore, refreshLocalEngine } from '../../stores/localEngine'
 import { ui } from '../../stores/ui'
-import {
-  copyText,
-  loadBrowserCatalog,
-  mirrorHostOf,
-  mirrorWire,
-  nextMirror,
-  readMirrorPref,
-  writeMirrorPref,
-} from './browserCatalog'
+import { copyText, loadBrowserCatalog, mirrorHostOf, mirrorWire, nextMirror, readMirrorPref, writeMirrorPref } from './browserCatalog'
 import { CatalogList } from './CatalogList'
 import { SceneCards } from './SceneCards'
 import { mirrorDisplayName, useCatalogDownloads } from './useCatalogDownloads'
@@ -30,30 +24,32 @@ function describe(error: unknown): string {
 }
 
 export function Recommended() {
+  const { profiles, activeProfileId } = useStore(desktopStore)
+  const { status } = useStore(localEngineStore)
   const [scope, setScope] = useState<'active_profile' | 'local_machine'>('active_profile')
   const [view, setView] = useState<CatalogView | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const { t } = useI18n()
+  const active = profiles.find((p) => p.id === activeProfileId) ?? profiles.find((p) => p.is_active) ?? null
+  const local = caps.isDesktop && isLocalProfile(active) && status?.sidecar_available === true
+  const effective = local ? 'local_machine' : scope
+
+  useEffect(() => { if (caps.isDesktop && !status) void refreshLocalEngine() }, [status])
 
   const load = useCallback(async () => {
     try {
-      setView(caps.isDesktop ? await desktop.models.catalog(scope) : await loadBrowserCatalog(readMirrorPref()))
+      setView(caps.isDesktop ? await desktop.models.catalog(effective) : await loadBrowserCatalog(readMirrorPref()))
       setError('')
     } catch (err) {
       setError(describe(err))
     }
-  }, [scope])
+  }, [effective])
 
-  useEffect(() => {
-    if (!caps.isDesktop && scope !== 'active_profile') setScope('active_profile')
-  }, [scope])
+  useEffect(() => { if (!caps.isDesktop && scope !== 'active_profile') setScope('active_profile') }, [scope])
+  useEffect(() => { void load() }, [load])
 
-  useEffect(() => {
-    void load()
-  }, [load])
-
-  const { jobs, cancelJob, trackRemoteTask } = useCatalogDownloads(scope, view, () => void load())
+  const { jobs, cancelJob, trackRemoteTask } = useCatalogDownloads(effective, view, () => void load())
 
   const apply = async (advice: CatalogAdvice | null): Promise<void> => {
     if (!advice) return
@@ -91,7 +87,7 @@ export function Recommended() {
     if (!advice) return
     setBusy(advice.id)
     try {
-      if (scope === 'active_profile') {
+      if (effective === 'active_profile') {
         const task = await api.startRemoteDownload({
           repo_id: advice.hf_repo,
           filename: advice.filename,
@@ -136,10 +132,13 @@ export function Recommended() {
   }
 
   const folder = async (): Promise<void> => {
-    const dir = await desktop.models.pickDir()
-    if (dir) {
-      await desktop.models.saveSettings(dir, null)
-      void load()
+    try {
+      const dir = await desktop.models.pickDir()
+      if (!dir) return
+      await desktop.models.setLocalDir(dir)
+      await Promise.all([refreshAll(), load()])
+    } catch (err) {
+      setError(describe(err))
     }
   }
 
@@ -172,41 +171,40 @@ export function Recommended() {
       </div>
 
       <div className="mt-2.5 flex min-w-0 flex-wrap items-center gap-1.5">
-        {caps.isDesktop
-          ? (['active_profile', 'local_machine'] as const).map((value) => (
-              <Button
-                key={value}
-                variant={scope === value ? 'secondary' : 'ghost'}
-                onClick={() => setScope(value)}
-              >
-                {value === 'active_profile' ? t('Current server') : t('This machine')}
-              </Button>
-            ))
-          : (
-              <Button variant="secondary">{t('Current server')}</Button>
-            )}
+        {caps.isDesktop ? (
+          local ? null : (['active_profile', 'local_machine'] as const).map((value) => (
+            <Button key={value} variant={effective === value ? 'secondary' : 'ghost'} onClick={() => setScope(value)}>
+              {value === 'active_profile' ? t('Current server') : t('This machine')}
+            </Button>
+          ))
+        ) : (
+          <Button variant="secondary">{t('Current server')}</Button>
+        )}
         <span className="min-w-0 flex-1" />
         {caps.isDesktop ? (
-          <Button variant="ghost" onClick={() => void updateCatalog()}>
-            {t('Update catalog')}
-          </Button>
+          <Button variant="ghost" onClick={() => void updateCatalog()}>{t('Update catalog')}</Button>
         ) : null}
         <Button variant="ghost" title={`${t('Download host')}: ${mirrorHost}`} onClick={() => void toggleMirror()}>
           {mirrorName}
         </Button>
-        {scope === 'local_machine' && caps.isDesktop ? (
-          <Button variant="ghost" title={view?.models_dir || t('models directory')} onClick={() => void folder()}>
-            {t('Folder')}
-          </Button>
-        ) : null}
       </div>
 
-      {scope === 'active_profile' ? (
-        <div data-testid="remote-models-dir" className="mt-1.5 flex min-w-0 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--bg-wash)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
+      {caps.isDesktop || effective === 'active_profile' ? (
+        <div
+          data-testid={effective === 'active_profile' ? 'remote-models-dir' : 'local-models-dir'}
+          className="mt-1.5 flex min-w-0 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--bg-wash)] px-2 py-1 text-[10px] text-[var(--text-secondary)]"
+        >
           <span className="min-w-0 flex-1 truncate" title={view?.models_dir}>
-            {t('Server models dir')}: {view?.models_dir || '—'}
-            {view?.disk_free_bytes ? ` · ${fmtBytes(view.disk_free_bytes)} ${t('free')}` : ''}
+            {effective === 'active_profile' ? t('Server models dir') : t('models directory')}: {view?.models_dir || '—'}
+            {effective === 'active_profile' && view?.disk_free_bytes
+              ? ` · ${fmtBytes(view.disk_free_bytes)} ${t('free')}`
+              : ''}
           </span>
+          {caps.isDesktop && effective === 'local_machine' ? (
+            <Button variant="ghost" title={view?.models_dir || t('models directory')} onClick={() => void folder()}>
+              {t('Choose directory')}
+            </Button>
+          ) : null}
           <Button variant="ghost" onClick={() => void copyDir()}>
             {t('Copy path')}
           </Button>

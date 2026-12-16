@@ -23,7 +23,7 @@ import {
 import { createStore } from './createStore'
 import { catalogStore, refreshAll, refreshRemoteModels, resetCatalog } from './catalog'
 import { refreshCluster, resetCluster } from './cluster'
-import { maybeAutoStartLocalEngine } from './localEngine'
+import { maybeAutoStartLocalEngine, refreshLocalEngine } from './localEngine'
 import { restartTelemetry, stopTelemetry } from './telemetry'
 import { ui, uiStore } from './ui'
 import { seedTodos } from './agent'
@@ -185,6 +185,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('weft:profiles-changed', () => {
     void refreshProfiles().then(() => refreshBackendViews())
   })
+  window.addEventListener('weft:engine-reconnected', () => patch({ reachable: true, error: '' }))
 }
 
 export async function bootDesktop(): Promise<void> {
@@ -192,14 +193,15 @@ export async function bootDesktop(): Promise<void> {
   patch({ busy: true })
   try {
     await refreshProfiles()
+    // Boot stage: probe the active profile and launch the bundled local engine before sessions.
+    const active = activeProfileForProbe()
+    await refreshLocalEngine()
+    const probe = active ? await desktop.profiles.probe(active.id).catch(() => null) : null
     let sessions = await desktop.sessions.list()
     if (sessions.length === 0) {
       await desktop.sessions.create()
       sessions = await desktop.sessions.list()
     }
-    // One probe decides whether the empty state is "start typing" or "fix the profile".
-    const active = activeProfileForProbe()
-    const probe = active ? await desktop.profiles.probe(active.id).catch(() => null) : null
     patch({ booted: true, sessions, reachable: probe?.ok ?? false })
     if (!probe?.ok) void maybeAutoStartLocalEngine(active, true)
     if (sessions[0]) await selectSession(sessions[0].id)
@@ -313,6 +315,7 @@ async function refreshBackendViews(): Promise<void> {
     resetCatalog()
     resetCluster()
     await refreshRemoteModels()
+    patch({ reachable: !catalogStore.get().offline })
     keepViewForKind()
     return
   }
@@ -320,6 +323,7 @@ async function refreshBackendViews(): Promise<void> {
   resetCatalog()
   resetCluster()
   await Promise.all([refreshAll(), refreshCluster()])
+  patch({ reachable: !catalogStore.get().offline })
   keepViewForKind()
 }
 
