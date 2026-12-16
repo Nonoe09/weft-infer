@@ -27,6 +27,7 @@ Out-of-the-box desktop polish and Windows packaging; core inference operators ar
 
 ### Fixed
 
+- Windows Rust builds compile warning-free under `RUSTFLAGS="-D warnings"`; the Unix-only `std::fs` import in attachment path helpers is now platform-gated.
 - Changing the local models directory from the desktop Models page now saves the path, restarts a Studio-managed sidecar with the new `--models-dir`, and refreshes the local model list; managed local connections no longer show the redundant server/local scope tabs.
 - Desktop startup now probes and launches the bundled local engine at App initialization for the local profile, and suppresses the misleading `FirstRunCard` whenever a bundled sidecar is available (remote/Windows offline guidance remains).
 - Offline cold starts no longer repeat transport fallbacks across hardware, local-model and advisor panels.

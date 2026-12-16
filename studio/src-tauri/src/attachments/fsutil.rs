@@ -1,5 +1,6 @@
 // Path, naming and permission helpers for the attachment sandbox.
 
+#[cfg(unix)]
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
