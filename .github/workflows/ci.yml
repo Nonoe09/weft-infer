@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15]
+        os: [ubuntu-22.04, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -68,6 +68,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: studio/src-tauri -> target
+      - name: Stage sidecar placeholder for desktop config
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p studio/src-tauri/binaries
+          printf '#!/bin/sh\nexit 0\n' > "studio/src-tauri/binaries/weft-${TRIPLE}"
+          chmod +x "studio/src-tauri/binaries/weft-${TRIPLE}"
       - name: Run Rust tests (warnings are errors)
         working-directory: studio/src-tauri
         env:
@@ -111,4 +119,4 @@ jobs:
       - name: Check CLI version
         run: |
           ./build/weft --version
-          test "$(./build/weft --version)" = "weft 0.1.0"
+          test "$(./build/weft --version)" = "weft 0.1.1"

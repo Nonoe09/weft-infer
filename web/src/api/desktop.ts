@@ -423,6 +423,12 @@ export interface ModelSettings {
 
 export interface SidecarStatus {
   running: boolean
+  starting: boolean
+  managed: boolean
+  external: boolean
+  sidecar_available: boolean
+  platform: string
+  hint: string
   port: number
   binary: string
   profile_id: string
@@ -701,6 +707,12 @@ export const desktop = {
     status: () => invokeHost<SidecarStatus>('sidecar_status'),
     start: () => invokeHost<SidecarStatus>('sidecar_start', { binaryPath: null, modelsDir: null, port: null }),
     stop: () => invokeHost<SidecarStatus>('sidecar_stop'),
+  },
+
+  localEngine: {
+    status: () => invokeHost<SidecarStatus>('local_engine_status'),
+    start: () => invokeHost<SidecarStatus>('start_local_engine', { binaryPath: null, modelsDir: null, port: null }),
+    stop: () => invokeHost<SidecarStatus>('stop_local_engine'),
   },
 
   proxy: {

@@ -5,7 +5,7 @@
 **面向本地与远端 LLM 工作站、轻量且零重依赖的 C++20 推理引擎与桌面工作台。**
 `weft-infer` 把消费级硬件——24 GB 独立显卡、Apple Silicon 统一内存、主机内存与 NVMe SSD——变成可用于编码 Agent 和 OpenAI 兼容客户端的实用推理底座。它以单个 `weft` 二进制交付，内置原生三协议 HTTP/SSE 服务、嵌入式单文件 Web UI，以及基于 Tauri v2 的 **Weft Studio** 桌面端（服务配置、工作区与受审计的编码 Agent）。
 
-采用 [Apache-2.0](LICENSE) 协议开源。当前版本 `0.1.0`。
+采用 [Apache-2.0](LICENSE) 协议开源。当前版本 `0.1.1`。
 
 ---
 
@@ -110,7 +110,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
       -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/weft --version          # weft 0.1.0
+./build/weft --version          # weft 0.1.1
 ```
 
 macOS 主机没有 CMake 时，可使用等价编译参数的脚本：
@@ -160,7 +160,7 @@ chmod 600 ./weft.key
 
 ```bash
 curl -s http://localhost:8080/health | jq '{status, version, model, max_seq_len, kv_quant}'
-# {"status":"ok","version":"0.1.0", ...}
+# {"status":"ok","version":"0.1.1", ...}
 ```
 
 常用参数：
@@ -237,6 +237,21 @@ Model:     GET /v1/models 返回的 id（例如 Qwen3-8B-Q4_K_M.gguf）
 
 **Weft Studio** 使用 Tauri v2 + Rust 封装同一份 `web/dist/index.html` 控制台，并补充桌面能力：本地 SQLite 服务配置、工作区绑定、附件处理、带快照/回滚的受审计编码 Agent、权限模式，以及 MCP/媒体集成。
 
+**macOS 与 Linux 版 Weft Studio 已内置 `weft` 引擎 Sidecar，开箱即用。** 切换到「本机 Weft」会自动或一键启动回环引擎（仅绑定 `127.0.0.1`），若该端口已有外部 `weft serve` 运行则直接复用，并使用与「本机」模型下载页一致的默认模型目录，应用退出时优雅终止由 Studio 拉起的子进程。本机 API Key 保存在 SQLite 并由 Rust 代理自动附带，无需手工填写密钥。
+
+**Windows 版 Weft Studio 不内置 Linux/CUDA 引擎**，可直连运行 `weft serve` 的远程 Linux/CUDA 主机，或连接本机 **WSL2** 中的 `weft serve`；当前服务离线时，模型库页面会给出切换连接配置入口与简短提示。
+
+安装发行版本：
+
+- **macOS（Apple Silicon）：** 打开 `Weft-Studio_0.1.1_aarch64.dmg`，将 **Weft Studio.app** 拖入 `/Applications`；若首次启动被 Gatekeeper 拦截，执行以下命令清除隔离属性：
+
+```bash
+xattr -cr "/Applications/Weft Studio.app"
+```
+
+- **Linux x86_64：** 安装 `Weft-Studio_0.1.1_amd64.deb`，或运行 `Weft-Studio_0.1.1_amd64.AppImage`。
+- **Windows x86_64：** 安装 `Weft-Studio_0.1.1_x64.msi` 或 `Weft-Studio_0.1.1_x64-setup.exe`，然后连接远程 Linux/CUDA 主机或本机 WSL2。
+
 安全默认值：
 
 - 数据库目录权限为 `0700`，DB/WAL/SHM 文件权限为 `0600`；API Key 仅保存在本机数据库，绝不回传到 WebView（IPC 只传递 `has_key` 布尔值）。
@@ -253,6 +268,9 @@ npm run build
 cd ..
 python3 scripts/embed_web_ui.py
 python3 scripts/embed_web_ui.py --check
+
+# macOS / Linux：将编译好的引擎拷贝到 studio/src-tauri/binaries/weft-<triple>
+python3 scripts/stage_sidecar.py
 
 cd studio/src-tauri
 cargo test
@@ -279,11 +297,11 @@ docs/           架构 RFC、设计说明与发行说明
 
 ## Roadmap
 
-- **v0.1.1** — 自适应思考预算：当显式输出上限过小时自动闭合 `</think>`。
+- **v0.1.1** — macOS/Linux 内置引擎 Sidecar、统一离线模型库体验、Windows 版 Weft Studio 打包与跨平台 CI。
 - **v0.2.0** — 新一代混合线性注意力与 Split-GGUF 架构支持。
 
 ---
 
 ## 开源协议
 
-[Apache License 2.0](LICENSE)。历史变更见 [CHANGELOG.md](CHANGELOG.md)，`v0.1.0` 发行说明见 [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)。
+[Apache License 2.0](LICENSE)。历史变更见 [CHANGELOG.md](CHANGELOG.md)，`v0.1.1` 发行说明见 [docs/RELEASE_NOTES_v0.1.1.md](docs/RELEASE_NOTES_v0.1.1.md)（`v0.1.0` 见 [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)）。

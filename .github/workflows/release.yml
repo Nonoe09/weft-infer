@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag including the leading v (for example v0.1.0)'
+        description: 'Release tag including the leading v (for example v0.1.1)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.1.1'
 
 permissions:
   contents: write
@@ -77,6 +77,7 @@ jobs:
 
   studio:
     name: Weft Studio (${{ matrix.platform }})
+    needs: engine
     strategy:
       fail-fast: false
       matrix:
@@ -84,11 +85,18 @@ jobs:
           - platform: macos-arm64
             os: macos-15
             bundles: app,dmg
+            triple: aarch64-apple-darwin
+            sidecar: true
           - platform: linux-x86_64
             os: ubuntu-22.04
             bundles: appimage,deb
-        # Windows installers are intentionally not enabled yet: the C++ test
-        # harness is POSIX-only and Windows packaging will be added in a later release.
+            triple: x86_64-unknown-linux-gnu
+            sidecar: true
+          - platform: windows-x86_64
+            os: windows-latest
+            bundles: msi,nsis
+            triple: x86_64-pc-windows-msvc
+            sidecar: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -118,11 +126,31 @@ jobs:
         run: npm install --global @tauri-apps/cli@2.13.1
       - name: Check qa-harness stays disabled
         working-directory: studio/src-tauri
+        shell: bash
         run: |
           if grep -Eq '^default[[:space:]]*=.*qa-harness' Cargo.toml; then
             echo "qa-harness must not be a default feature" >&2
             exit 1
           fi
+      - name: Download engine artifact
+        if: matrix.sidecar
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-${{ matrix.platform }}
+          path: engine-dist
+      - name: Stage bundled engine sidecar
+        if: matrix.sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARBALL=$(find engine-dist -maxdepth 1 -name 'weft-*.tar.gz' | head -n1)
+          test -n "$TARBALL"
+          mkdir -p engine-unpack
+          tar -xzf "$TARBALL" -C engine-unpack
+          BIN=$(find engine-unpack -type f -name weft | head -n1)
+          test -n "$BIN"
+          python3 scripts/stage_sidecar.py --binary "$BIN" --triple ${{ matrix.triple }}
+          ls -lh studio/src-tauri/binaries
       - name: Build Weft Studio bundles
         working-directory: studio/src-tauri
         env:
@@ -135,28 +163,39 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           mkdir -p dist
           BIN="studio/src-tauri/target/release/weft-studio"
-          if strings "$BIN" | grep -qiE 'WEFT_QA|qa_harness|qa-script'; then
-            echo "QA harness strings must not appear in release binary" >&2
-            exit 1
-          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN="${BIN}.exe"; fi
+          test -f "$BIN"
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/check_release_binary.py "$BIN"
           if [ "$RUNNER_OS" = "macOS" ]; then
-            PLIST="studio/src-tauri/target/release/bundle/macos/Weft Studio.app/Contents/Info.plist"
+            APP="studio/src-tauri/target/release/bundle/macos/Weft Studio.app"
+            PLIST="$APP/Contents/Info.plist"
             PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
             test "$PLIST_VER" = "$VERSION"
+            SIDECAR="$APP/Contents/MacOS/weft"
+            test -x "$SIDECAR"
+            test "$($SIDECAR --version)" = "weft ${VERSION}"
             DMG=$(find studio/src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n1)
             test -n "$DMG"
             cp "$DMG" "dist/Weft-Studio_${VERSION}_aarch64.dmg"
             ditto -c -k --sequesterRsrc --keepParent \
-              "studio/src-tauri/target/release/bundle/macos/Weft Studio.app" \
+              "$APP" \
               "dist/Weft-Studio_${VERSION}_aarch64.app.zip"
-          else
+          elif [ "$RUNNER_OS" = "Linux" ]; then
             APPIMAGE=$(find studio/src-tauri/target/release/bundle -type f -name '*.AppImage' | head -n1)
             DEB=$(find studio/src-tauri/target/release/bundle -type f -name '*.deb' | head -n1)
             test -n "$APPIMAGE" && test -n "$DEB"
             DEB_VER=$(dpkg-deb -f "$DEB" Version)
             test "$DEB_VER" = "$VERSION"
+            dpkg-deb -c "$DEB" | grep -qE '/weft$'
             cp "$APPIMAGE" "dist/Weft-Studio_${VERSION}_amd64.AppImage"
             cp "$DEB" "dist/Weft-Studio_${VERSION}_amd64.deb"
+          else
+            MSI=$(find studio/src-tauri/target/release/bundle/msi -maxdepth 1 -type f -name '*.msi' | head -n1)
+            EXE=$(find studio/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*.exe' | head -n1)
+            test -n "$MSI" && test -n "$EXE"
+            cp "$MSI" "dist/Weft-Studio_${VERSION}_x64.msi"
+            cp "$EXE" "dist/Weft-Studio_${VERSION}_x64-setup.exe"
           fi
           ls -lh dist
       - name: Upload Studio artifacts

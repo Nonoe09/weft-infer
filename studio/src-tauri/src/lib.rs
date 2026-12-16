@@ -44,6 +44,7 @@ pub mod llm;
 pub mod llm_stream;
 pub mod llm_think;
 pub mod llm_tokenize;
+pub mod local_engine;
 pub mod mcp;
 pub mod media;
 pub mod media_server;
@@ -197,6 +198,9 @@ macro_rules! build_app {
                 commands_sidecar::sidecar_status,
                 commands_sidecar::sidecar_start,
                 commands_sidecar::sidecar_stop,
+                commands_sidecar::local_engine_status,
+                commands_sidecar::start_local_engine,
+                commands_sidecar::stop_local_engine,
                 $($extra),*
             ])
     };
@@ -224,7 +228,7 @@ pub fn run() {
                 state.jobs.cancel_all();
                 state.downloads.shutdown();
                 commands_mcp::shutdown(&state);
-                state.sidecar.stop_now();
+                commands_sidecar::shutdown(&state);
             }
         });
 }

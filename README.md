@@ -5,7 +5,7 @@
 **A lightweight C++20 inference engine and desktop workbench for local and remote LLM workstations.**
 `weft-infer` turns consumer hardware — a 24 GB discrete GPU, Apple Silicon unified memory, host RAM and an NVMe SSD — into a practical serving stack for coding agents and OpenAI-compatible clients. It ships as a single `weft` binary with a native three-protocol HTTP/SSE server, an embedded single-file Web UI, and **Weft Studio**, a Tauri v2 desktop shell for profiles, workspaces and an audited coding agent.
 
-Licensed under [Apache-2.0](LICENSE). Version `0.1.0`.
+Licensed under [Apache-2.0](LICENSE). Version `0.1.1`.
 
 ---
 
@@ -110,7 +110,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
       -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/weft --version          # weft 0.1.0
+./build/weft --version          # weft 0.1.1
 ```
 
 Without CMake on a macOS host, the source-only build script mirrors the same flags:
@@ -160,7 +160,7 @@ Open `http://localhost:8080/` for the built-in dashboard, or verify the server:
 
 ```bash
 curl -s http://localhost:8080/health | jq '{status, version, model, max_seq_len, kv_quant}'
-# {"status":"ok","version":"0.1.0", ...}
+# {"status":"ok","version":"0.1.1", ...}
 ```
 
 Common options:
@@ -237,6 +237,21 @@ Tool schemas are canonicalized identically across OpenAI, Anthropic and Response
 
 **Weft Studio** wraps the same `web/dist/index.html` console in a Tauri v2 + Rust desktop shell and adds native capabilities: service profiles stored in a local SQLite database, workspace binding, attachment handling, an audited coding agent with snapshot/revert, permission modes and MCP/media integrations.
 
+**Weft Studio on macOS and Linux ships with the `weft` engine bundled as a built-in sidecar and works out of the box.** Switching to **Local weft** starts the loopback engine (`127.0.0.1`) automatically or with one click, reuses an already-running external `weft serve` on that port, serves the same default models directory used by the **This machine** download page, and shuts the managed child down when the app exits. Local API keys are stored in SQLite and attached by the Rust proxy, so no manual key entry is needed.
+
+**The Windows build of Weft Studio has no bundled Linux/CUDA engine.** Connect it to a remote Linux/CUDA host running `weft serve`, or to a local **WSL2** instance of `weft serve`; the Models page shows a shortcut to connection profiles when the active service is offline.
+
+Install a release build:
+
+- **macOS (Apple Silicon):** open `Weft-Studio_0.1.1_aarch64.dmg`, copy **Weft Studio.app** into `/Applications`, then clear Gatekeeper's quarantine attribute if macOS blocks the first launch:
+
+```bash
+xattr -cr "/Applications/Weft Studio.app"
+```
+
+- **Linux x86_64:** install `Weft-Studio_0.1.1_amd64.deb` or run `Weft-Studio_0.1.1_amd64.AppImage`.
+- **Windows x86_64:** install `Weft-Studio_0.1.1_x64.msi` or `Weft-Studio_0.1.1_x64-setup.exe`, then connect to a remote Linux/CUDA host or local WSL2.
+
 Security defaults:
 
 - The database directory is created with `0700` permissions and the DB/WAL/SHM files with `0600`; API keys are stored locally and never serialized back to the webview (only `has_key` booleans cross IPC).
@@ -253,6 +268,9 @@ npm run build
 cd ..
 python3 scripts/embed_web_ui.py
 python3 scripts/embed_web_ui.py --check
+
+# macOS / Linux: stage the built engine into studio/src-tauri/binaries/weft-<triple>
+python3 scripts/stage_sidecar.py
 
 cd studio/src-tauri
 cargo test
@@ -279,11 +297,11 @@ docs/           Architecture RFCs, design notes and release notes
 
 ## Roadmap
 
-- **v0.1.1** — adaptive thinking-budget handling that automatically closes `</think>` when an explicitly small output cap is reached.
+- **v0.1.1** — built-in macOS/Linux engine sidecar, unified offline model-library UX, Windows Weft Studio packaging, and cross-platform CI.
 - **v0.2.0** — next-generation hybrid linear attention support and Split-GGUF model architecture.
 
 ---
 
 ## License
 
-[Apache License 2.0](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history and [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md) for the v0.1.0 release notes.
+[Apache License 2.0](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history and [docs/RELEASE_NOTES_v0.1.1.md](docs/RELEASE_NOTES_v0.1.1.md) for the v0.1.1 release notes (v0.1.0 notes are in [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)).

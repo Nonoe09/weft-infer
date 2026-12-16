@@ -8,11 +8,12 @@ import { catalogStore, refreshAll } from '../../stores/catalog'
 import { telemetryStore } from '../../stores/telemetry'
 import { fmtBytes, fmtNum } from '../../lib/format'
 import { AdvisorPanel } from './AdvisorPanel'
+import { LocalEngineCard } from './LocalEngineCard'
 import { LocalModels } from './LocalModels'
 import { Recommended } from './Recommended'
 
 export function ModelsView() {
-  const { report, hardwareError, loading } = useStore(catalogStore)
+  const { report, hardwareError, loading, offline } = useStore(catalogStore)
   const telemetry = useStore(telemetryStore)
   const { t } = useI18n()
   const hardware = report?.hardware
@@ -40,7 +41,8 @@ export function ModelsView() {
         </Button>
       </div>
 
-      {hardwareError ? <ErrorBanner message={hardwareError} /> : null}
+      <LocalEngineCard />
+      {hardwareError && !offline ? <ErrorBanner message={hardwareError} /> : null}
 
       <div className="loom-kpi-grid">
         {loading && !hardware ? (
@@ -96,7 +98,7 @@ export function ModelsView() {
 
       <p className="loom-soft-note flex items-start gap-1.5">
         <HardDrive size={11} strokeWidth={1.5} className="mt-[2px] flex-none" />
-        <span>{t('Table rows come from /v1/models/local (config.json + on-disk size). No estimates.')}</span>
+        <span>{t('Table rows come from /v1/models/local (.gguf and HuggingFace config.json + on-disk size). No estimates.')}</span>
       </p>
     </div>
   )

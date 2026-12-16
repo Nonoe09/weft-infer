@@ -15,6 +15,11 @@ use tokio::net::TcpListener;
 use weft_studio_lib::db::{audit, mcp as mcp_db, sessions};
 use weft_studio_lib::models::{McpServerInput, PermissionMode};
 
+/// Python fixture interpreter (`python` on Windows runners).
+fn python_exe() -> &'static str {
+    if cfg!(windows) { "python" } else { "python3" }
+}
+
 /// A minimal MCP server. `echo` is explicitly read-only; `bump` writes a file and declares
 /// no annotation, so it must always need a human.
 const SERVER_PY: &str = r#"
@@ -55,7 +60,7 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}]}})
         elif name == "bump":
-            with open(args.get("path", "/dev/null"), "a") as handle:
+            with open(args.get("path", os.devnull), "a") as handle:
                 handle.write("bump\n")
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": "bumped"}]}})
@@ -94,7 +99,7 @@ async fn stdio_server_is_discovered_called_and_reaped() {
     let (script, pidfile) = stdio_server(&h.dir);
     let saved = mcp_db::upsert(
         &h.db,
-        &server_input("qa stdio", "python3", vec![script], &pidfile),
+        &server_input("qa stdio", python_exe(), vec![script], &pidfile),
     )
     .unwrap();
 
@@ -198,9 +203,12 @@ fn process_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-#[cfg(not(unix))]
-fn process_alive(_pid: i32) -> bool {
-    false
+#[cfg(windows)]
+fn process_alive(pid: i32) -> bool {
+    let needle = format!("\"{pid}\"");
+    std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output().map(|out| String::from_utf8_lossy(&out.stdout).split(',').any(|v| v.trim() == needle))
+        .unwrap_or(false)
 }
 
 /// One loopback server answering both a JSON endpoint and an SSE endpoint.
@@ -334,7 +342,7 @@ async fn a_disabled_server_is_never_advertised() {
         &h.db,
         &McpServerInput {
             enabled: Some(false),
-            ..server_input("off", "python3", vec![script.clone()], &pidfile)
+            ..server_input("off", python_exe(), vec![script.clone()], &pidfile)
         },
     )
     .unwrap();
@@ -353,7 +361,7 @@ async fn a_disabled_server_is_never_advertised() {
 async fn plan_mode_catalog_only_contains_read_only_tools() {
     let h = Harness::chat("mock-7b").await;
     let (script, pidfile) = stdio_server(&h.dir);
-    mcp_db::upsert(&h.db, &server_input("qa plan", "python3", vec![script], &pidfile)).unwrap();
+    mcp_db::upsert(&h.db, &server_input("qa plan", python_exe(), vec![script], &pidfile)).unwrap();
     let catalog = h.mcp.catalog(&h.db, PermissionMode::Plan).await;
     assert!(catalog.errors.is_empty(), "{:?}", catalog.errors);
     assert!(catalog.names.iter().any(|n| n.ends_with("__echo")));
@@ -368,14 +376,10 @@ async fn plan_mode_catalog_only_contains_read_only_tools() {
 async fn a_dead_server_fails_fast_with_its_stderr() {
     let h = Harness::chat("mock-7b").await;
     let pidfile = h.dir.join("crasher.pid");
+    let boom = "import sys; sys.stderr.write('boom\\n'); sys.exit(3)".to_string();
     let saved = mcp_db::upsert(
         &h.db,
-        &server_input(
-            "crasher",
-            "sh",
-            vec!["-c".to_string(), "echo boom >&2; exit 3".to_string()],
-            &pidfile,
-        ),
+        &server_input("crasher", python_exe(), vec!["-c".into(), boom], &pidfile),
     )
     .unwrap();
     let started = std::time::Instant::now();

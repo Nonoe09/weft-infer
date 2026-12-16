@@ -286,6 +286,16 @@ pub fn default_dir(app_data: &Path) -> PathBuf {
     app_data.join("models")
 }
 
+/// Resolve the effective models directory from a saved preference and app-data default.
+pub fn configured_dir(app_data: &Path, saved: &str) -> PathBuf {
+    let saved = saved.trim();
+    if saved.is_empty() {
+        default_dir(app_data)
+    } else {
+        PathBuf::from(saved)
+    }
+}
+
 #[cfg(test)]
 #[path = "downloader_tests.rs"]
 mod tests;

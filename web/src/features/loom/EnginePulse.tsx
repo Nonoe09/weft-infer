@@ -1,7 +1,6 @@
 // The Engine Pulse: a compact live capsule that opens a deliberate engine console.
 import { ChevronDown, Eye, Gauge, Power, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { desktop, type SidecarStatus } from '../../api/desktop'
 import { FixedPopover } from '../../components/FixedPopover'
 import { HybridStatus } from '../../components/HybridStatus'
 import { WeftMark } from '../../components/WeftMark'
@@ -9,6 +8,7 @@ import { loadingStageKey, useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { catalogStore, unloadModel } from '../../stores/catalog'
 import { caps, desktopStore } from '../../stores/desktop'
+import { localEngineStore, refreshLocalEngine, startLocalEngine, stopLocalEngine } from '../../stores/localEngine'
 import { telemetryStore } from '../../stores/telemetry'
 import { ui } from '../../stores/ui'
 import { LoadingStrip } from './LoadingStrip'
@@ -22,10 +22,10 @@ export function EnginePulse({ compat }: { compat: boolean }) {
   const { data, connected } = useStore(telemetryStore)
   const { progress } = useStore(catalogStore)
   const { session } = useStore(desktopStore)
+  const { status: sidecar, phase } = useStore(localEngineStore)
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [sidecar, setSidecar] = useState<SidecarStatus | null>(null)
   const anchor = useRef<HTMLButtonElement>(null)
   const lp = progress ?? data?.loading ?? null
   const loading = lp?.active === true
@@ -48,8 +48,7 @@ export function EnginePulse({ compat }: { compat: boolean }) {
         ? 'warn'
         : 'ok'
   useEffect(() => {
-    if (!open || !caps.isDesktop) return
-    void desktop.sidecar.status().then(setSidecar).catch(() => setSidecar(null))
+    if (open && caps.isDesktop) void refreshLocalEngine()
   }, [open])
 
   if (compat) {
@@ -203,18 +202,18 @@ export function EnginePulse({ compat }: { compat: boolean }) {
           </div>
 
           <div className="loom-popover-section flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2" title={sidecar?.hint || undefined}>
               <span className={`loom-dot ${sidecar?.running ? 'ok' : ''}`} />
               <span className="truncate text-[11px] text-[var(--text-secondary)]">
-                {t('Local sidecar')} · {sidecar?.running ? t('Running') : t('Stopped')}
+                {t('Local sidecar')} · {phase === 'starting' || sidecar?.starting ? t('Starting…') : sidecar?.running ? t('Running') : t('Stopped')}
               </span>
             </div>
-            {sidecar?.running ? (
-              <button className="loom-dock-tool" onClick={() => void desktop.sidecar.stop().then(setSidecar)}>
+            {sidecar?.sidecar_available === false || sidecar?.external ? null : sidecar?.running ? (
+              <button className="loom-dock-tool" onClick={() => void stopLocalEngine()}>
                 <Power size={11} /> {t('Stop')}
               </button>
             ) : (
-              <button className="loom-dock-tool" onClick={() => void desktop.sidecar.start().then(setSidecar)}>
+              <button className="loom-dock-tool" onClick={() => void startLocalEngine()}>
                 <Power size={11} /> {t('Start')}
               </button>
             )}

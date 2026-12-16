@@ -22,6 +22,8 @@ export interface CatalogState {
   busyModel: string
   hardwareError: string
   progress: LoadingInfo | null
+  /** The last transport failure was a disconnected server, not an HTTP error. */
+  offline: boolean
 }
 
 const EMPTY_CATALOG: CatalogState = {
@@ -34,6 +36,7 @@ const EMPTY_CATALOG: CatalogState = {
   busyModel: '',
   hardwareError: '',
   progress: null,
+  offline: false,
 }
 
 export const catalogStore = createStore<CatalogState>({ ...EMPTY_CATALOG })
@@ -58,20 +61,22 @@ export function resetCatalog(): void {
  * A generic endpoint only answers `/v1/models`: a flat id list, no paths or quantisation.
  * They are shaped like catalogue rows so the existing switcher can render them.
  */
-export async function refreshRemoteModels(): Promise<void> {
+export async function refreshRemoteModels(): Promise<boolean> {
   try {
     const ids = await api.models()
-    catalogStore.set((s) => ({ ...s, remote: ids, models: [], loading: false, error: '' }))
+    catalogStore.set((s) => ({ ...s, remote: ids, models: [], loading: false, offline: false, error: '' }))
+    return true
   } catch (err) {
+    const offline = !(err instanceof ApiError)
     const message = err instanceof ApiError ? err.message : 'cannot list models'
-    catalogStore.set((s) => ({ ...s, remote: [], models: [], loading: false, error: message }))
+    catalogStore.set((s) => ({ ...s, remote: [], models: [], loading: false, offline, error: offline ? '' : message }))
+    return false
   }
 }
 
-export async function refreshCatalog(): Promise<void> {
+export async function refreshCatalog(): Promise<boolean> {
   if (!weftConsole()) {
-    await refreshRemoteModels()
-    return
+    return refreshRemoteModels()
   }
   catalogStore.set((s) => ({ ...s, loading: true, error: '' }))
   try {
@@ -81,20 +86,33 @@ export async function refreshCatalog(): Promise<void> {
       models: response.data,
       root: response.root,
       loading: false,
+      offline: false,
+      error: '',
     }))
+    return true
   } catch (err) {
+    const offline = !(err instanceof ApiError)
     const message = err instanceof ApiError ? err.message : 'cannot list local models'
-    catalogStore.set((s) => ({ ...s, loading: false, error: message }))
+    catalogStore.set((s) => ({
+      ...s,
+      loading: false,
+      offline,
+      error: offline ? '' : message,
+    }))
+    return false
   }
 }
 
-export async function refreshHardware(): Promise<void> {
+export async function refreshHardware(): Promise<boolean> {
   try {
     const report: AdvisorReport = await api.recommend()
-    catalogStore.set((s) => ({ ...s, report, hardwareError: '' }))
+    catalogStore.set((s) => ({ ...s, report, hardwareError: '', offline: false }))
+    return true
   } catch (err) {
+    const offline = !(err instanceof ApiError)
     const message = err instanceof ApiError ? err.message : 'advisor unavailable'
-    catalogStore.set((s) => ({ ...s, report: null, hardwareError: message }))
+    catalogStore.set((s) => ({ ...s, report: null, hardwareError: offline ? '' : message, offline }))
+    return false
   }
 }
 
@@ -103,7 +121,10 @@ export async function refreshAll(): Promise<void> {
     await refreshRemoteModels()
     return
   }
-  await Promise.all([refreshCatalog(), refreshHardware()])
+  const [catalogOk, hardwareOk] = await Promise.all([refreshCatalog(), refreshHardware()])
+  if (catalogOk || hardwareOk) {
+    catalogStore.set((s) => ({ ...s, offline: false }))
+  }
 }
 
 function failLoad(modelDir: string, knobs: Omit<LoadRequest, 'model_dir'>, message: string): void {

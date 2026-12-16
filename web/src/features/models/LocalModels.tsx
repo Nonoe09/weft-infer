@@ -15,7 +15,7 @@ import { LoadOptions } from './LoadOptions'
 const LOAD_STAGES = ['unloading', 'reading_weights', 'allocating_vram', 'warming_up', 'ready'] as const
 
 export function LocalModels() {
-  const { models, loading, error, busyModel, progress } = useStore(catalogStore)
+  const { models, loading, error, offline, busyModel, progress } = useStore(catalogStore)
   const telemetry = useStore(telemetryStore)
   const { t } = useI18n()
   const [expanded, setExpanded] = useState('')
@@ -47,7 +47,7 @@ export function LocalModels() {
         {t('Local checkpoints')}
       </SectionTitle>
 
-      {error ? <p className="mb-2 text-[11px] text-[var(--error-text)]">{error}</p> : null}
+      {error && !offline ? <p className="mb-2 text-[11px] text-[var(--error-text)]">{error}</p> : null}
       {swapping ? (
         <div className="mb-3 min-w-0 rounded-[var(--radius-sm)] bg-[var(--bg-wash)] px-2.5 py-2 text-[11px] text-[var(--text-secondary)]">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -123,7 +123,7 @@ export function LocalModels() {
         <EmptyState
           title={t('No checkpoints discovered')}
           body={t(
-            'Start weft serve with --models-dir pointing at a directory whose children are HuggingFace model folders (config.json + weights).',
+            'Start weft serve with --models-dir pointing at a directory of .gguf files or HuggingFace model folders (config.json + weights).',
           )}
         />
       ) : (

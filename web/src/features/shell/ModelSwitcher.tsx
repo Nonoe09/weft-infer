@@ -145,7 +145,7 @@ export function ModelSwitcher({ open, onClose }: { open: boolean; onClose: () =>
 
       {!loading && filtered.length === 0 ? (
         <p className="px-1 py-3 text-[12px] text-[var(--text-secondary)]">
-          {t('No checkpoints found. Start the server with --models-dir pointing at a directory of HuggingFace model folders.')}
+          {t('No checkpoints found. Start the server with --models-dir pointing at .gguf files or HuggingFace model folders.')}
         </p>
       ) : null}
 

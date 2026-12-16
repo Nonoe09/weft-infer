@@ -2,35 +2,40 @@
 import { Check, ChevronDown, Server } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
-import { desktop, type SidecarStatus } from '../../api/desktop'
 import { FixedPopover } from '../../components/FixedPopover'
 import { useI18n } from '../../i18n'
 import { useStore } from '../../stores/createStore'
 import { activateProfile, caps, desktopStore } from '../../stores/desktop'
+import {
+  localEngineStore,
+  refreshLocalEngine,
+  startLocalEngine,
+  stopLocalEngine,
+} from '../../stores/localEngine'
 import { ProfileDialog } from './ProfileDialog'
 
 export function ProfileSwitcher() {
   const { profiles, activeProfileId } = useStore(desktopStore)
+  const { status: sidecar, phase } = useStore(localEngineStore)
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [manage, setManage] = useState(false)
-  const [sidecar, setSidecar] = useState<SidecarStatus | null>(null)
   const [sideBusy, setSideBusy] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const active = profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null
 
   useEffect(() => {
-    if (!caps.isDesktop) return
-    void desktop.sidecar.status().then(setSidecar).catch(() => setSidecar(null))
-  }, [])
+    if (caps.isDesktop && open) void refreshLocalEngine()
+  }, [open])
 
   const toggleEngine = async (): Promise<void> => {
+    if (!caps.isDesktop) return
     setSideBusy(true)
     try {
-      setSidecar(sidecar?.running ? await desktop.sidecar.stop() : await desktop.sidecar.start())
-    } catch {
-      setSidecar(await desktop.sidecar.status().catch(() => null))
+      if (sidecar?.running && !sidecar.external) await stopLocalEngine()
+      else await startLocalEngine()
     } finally {
+      await refreshLocalEngine()
       setSideBusy(false)
     }
   }
@@ -103,18 +108,27 @@ export function ProfileSwitcher() {
         ))}
         <div className="my-1 border-t border-[var(--border-subtle)]" />
         <div className="flex items-center gap-1.5 px-2 py-1">
-          <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--text-tertiary)]">
-            {t('Local engine')} ·{' '}
-            {sidecar?.running ? `${t('running')} :${sidecar.port}` : t('stopped')}
-          </span>
-          <button
-            type="button"
-            disabled={sideBusy}
-            onClick={() => void toggleEngine()}
-            className="rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          <span
+            className="min-w-0 flex-1 truncate text-[10px] text-[var(--text-tertiary)]"
+            title={sidecar?.hint || undefined}
           >
-            {sideBusy ? '…' : sidecar?.running ? t('Stop') : t('Start')}
-          </button>
+            {t('Local engine')} ·{' '}
+            {phase === 'starting' || sidecar?.starting
+              ? t('Starting…')
+              : sidecar?.running
+                ? `${t('running')} :${sidecar.port}`
+                : t('stopped')}
+          </span>
+          {sidecar?.sidecar_available === false || sidecar?.external ? null : (
+            <button
+              type="button"
+              disabled={sideBusy || phase === 'starting' || sidecar?.starting === true}
+              onClick={() => void toggleEngine()}
+              className="rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              {sideBusy ? '…' : sidecar?.running ? t('Stop') : t('Start')}
+            </button>
+          )}
         </div>
         <div className="my-1 border-t border-[var(--border-subtle)]" />
         <button

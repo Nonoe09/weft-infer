@@ -1,5 +1,6 @@
 // Lifecycle test for the local engine: a real `weft serve` child, a real /health poll, a
 // real kill, and no zombie holding the port afterwards.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::PathBuf;
 use std::time::Duration;

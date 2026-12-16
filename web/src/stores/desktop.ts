@@ -21,8 +21,9 @@ import {
   weftConsole,
 } from '../api/hostBridge'
 import { createStore } from './createStore'
-import { refreshAll, refreshRemoteModels, resetCatalog } from './catalog'
+import { catalogStore, refreshAll, refreshRemoteModels, resetCatalog } from './catalog'
 import { refreshCluster, resetCluster } from './cluster'
+import { maybeAutoStartLocalEngine } from './localEngine'
 import { restartTelemetry, stopTelemetry } from './telemetry'
 import { ui, uiStore } from './ui'
 import { seedTodos } from './agent'
@@ -200,6 +201,7 @@ export async function bootDesktop(): Promise<void> {
     const active = activeProfileForProbe()
     const probe = active ? await desktop.profiles.probe(active.id).catch(() => null) : null
     patch({ booted: true, sessions, reachable: probe?.ok ?? false })
+    if (!probe?.ok) void maybeAutoStartLocalEngine(active, true)
     if (sessions[0]) await selectSession(sessions[0].id)
   } catch (error) {
     patch({ error: describe(error) })
@@ -337,6 +339,7 @@ export async function activateProfile(id: string): Promise<void> {
     // Switching target re-points the current session, which is the whole point of the pill.
     if (session) await updateActiveSession({ profile_id: id, model: '' })
     await refreshBackendViews()
+    void maybeAutoStartLocalEngine(activeProfile(), catalogStore.get().offline)
   } catch (error) {
     patch({ error: describe(error) })
   }

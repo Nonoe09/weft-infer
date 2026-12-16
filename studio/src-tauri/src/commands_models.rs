@@ -45,11 +45,7 @@ fn data_dir(app: &AppHandle) -> PathBuf {
 
 fn models_dir(app: &AppHandle, state: &AppState) -> PathBuf {
     let saved = settings::get(&state.db, settings::MODELS_DIR);
-    if saved.trim().is_empty() {
-        downloader::default_dir(&data_dir(app))
-    } else {
-        PathBuf::from(saved)
-    }
+    downloader::configured_dir(&data_dir(app), &saved)
 }
 
 fn mirror_of(state: &AppState) -> String {

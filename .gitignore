@@ -19,6 +19,7 @@ web/dist/
 studio/src-tauri/target/
 studio/src-tauri/gen/
 studio/src-tauri/icons/icon.iconset/
+studio/src-tauri/binaries/
 *.app
 *.dmg
 

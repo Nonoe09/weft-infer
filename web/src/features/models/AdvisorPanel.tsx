@@ -66,7 +66,7 @@ function PickCard({
 }
 
 export function AdvisorPanel() {
-  const { report, models, hardwareError } = useStore(catalogStore)
+  const { report, models, hardwareError, offline } = useStore(catalogStore)
   const { t } = useI18n()
   const [family, setFamily] = useState('all')
 
@@ -108,7 +108,7 @@ export function AdvisorPanel() {
       <Card className="min-w-0 p-3 sm:p-4">
         <SectionTitle>{t('Advisor')}</SectionTitle>
         <p className="text-[12px] text-[var(--text-tertiary)]">
-          {hardwareError || t('Waiting for /v1/system/recommend…')}
+          {hardwareError || (offline ? t('Offline') : t('Waiting for /v1/system/recommend…'))}
         </p>
       </Card>
     )

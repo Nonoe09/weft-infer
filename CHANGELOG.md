@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-16
+
+Out-of-the-box desktop polish and Windows packaging; core inference operators are unchanged.
+
+### Added
+
+- **Built-in local engine on macOS/Linux** — Weft Studio bundles the compiled `weft` executable as a Tauri `externalBin` sidecar (platform configs only on macOS/Linux). The local engine manager probes `127.0.0.1:<port>/health` before starting, adopts an already-running external `weft serve` without owning or killing it, binds loopback only, shares the default models directory with the "This machine" download page, stores the generated loopback key in SQLite for the Rust proxy, and gracefully terminates managed children on exit.
+- **Local engine commands and lifecycle UX** — `local_engine_status`, `start_local_engine` and `stop_local_engine` expose managed/external/starting state and logs; switching to an offline **Local weft** profile auto-attempts startup and offers one-click start, with live startup logs and error feedback.
+- **Unified offline model-library card** — the Models page replaces repeated raw `advisor unavailable` / `cannot list local models` banners with one friendly card: macOS/Linux local-engine start plus profile switching, or offline retry plus a Windows remote-Linux/WSL2 hint.
+- **Windows Weft Studio packaging** — `windows-x86_64` release jobs build `.msi` and NSIS `.exe` installers (without a sidecar), check the release binary for zero QA-harness strings, and add Windows to the Rust CI matrix.
+- **Sidecar staging helpers** — `scripts/stage_sidecar.py` copies a built engine to `studio/src-tauri/binaries/weft-<target-triple>` for local/release builds; `scripts/check_release_binary.py` provides a cross-platform QA-string gate.
+
+### Changed
+
+- Windows Weft Studio has no bundled engine and guides users to a remote Linux/CUDA server or local WSL2; Rust path/permission/process handling and tests are platform-gated for MSVC.
+- Empty-state and model-table copy now explains both `.gguf` files and HuggingFace model directories (`config.json` + weights) in English and Chinese.
+- Release workflow depends the macOS/Linux Studio builds on the engine archive and verifies the bundled engine inside the `.app` and `.deb`; version bumped to `0.1.1` across CMake, C++, Studio and Web.
+- README and README_ZH document the macOS `xattr -cr "/Applications/Weft Studio.app"` quarantine step, built-in macOS/Linux engine, and Windows remote-Linux/WSL2 workflow.
+
+### Fixed
+
+- Offline cold starts no longer repeat transport fallbacks across hardware, local-model and advisor panels.
+- Local engine defaults to the same models directory as the desktop downloader, so models downloaded on the "This machine" page are discovered immediately by the bundled engine.
+
 ## [0.1.0] - 2026-12-16
 
 First public release of `weft-infer` and **Weft Studio**, licensed under Apache-2.0.
@@ -33,3 +57,4 @@ First public release of `weft-infer` and **Weft Studio**, licensed under Apache-
 - Constant-time API key comparison on `/v1/*` (`Authorization: Bearer` and `x-api-key`), path traversal and SSRF guards for model loading and downloads, and strict workspace confinement for desktop tools.
 
 [0.1.0]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.1.0
+[0.1.1]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.1.1
