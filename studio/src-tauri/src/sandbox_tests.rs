@@ -2,7 +2,7 @@
 mod tests {
     use crate::sandbox::*;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -80,6 +80,10 @@ mod tests {
         assert_eq!(strip_verbatim_string(r"\\?\C:\ws\a.txt"), r"C:\ws\a.txt");
         assert_eq!(strip_verbatim_string(r"\\?\UNC\host\share\a"), r"\\host\share\a");
         assert_eq!(strip_verbatim_string("/tmp/a"), "/tmp/a");
+        assert_eq!(normalize_path_for_display(Path::new(r"\\?\C:\ws\a.txt")), r"C:\ws\a.txt");
+        assert!(path_text_eq(r"\\?\C:\ws\a.txt", r"C:\ws\a.txt"));
+        assert!(path_text_eq("/tmp/ws", "/tmp/ws"));
+        assert!(!path_text_eq("/tmp/ws", "/tmp/other"));
     }
 
     #[tokio::test]

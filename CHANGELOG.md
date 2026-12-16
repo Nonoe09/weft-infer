@@ -27,6 +27,8 @@ Out-of-the-box desktop polish and Windows packaging; core inference operators ar
 
 ### Fixed
 
+- Windows path comparisons now consistently strip `\\?\` verbatim prefixes and normalize separators/case (`normalize_path_for_display`, `path_text_eq`) across workspace summaries, revert checks, skills, media serving, QA reads and tests; fixes the Windows `project_context_reports_stack_and_docs` assertion.
+- Remote downloader finalization now commits the `.part` rename and removes `.part.meta` synchronously before publishing `completed`; the serve control test uses bounded condition polling and a deterministic multi-connection stall fixture instead of fixed sleeps.
 - Windows Rust builds compile warning-free under `RUSTFLAGS="-D warnings"`; the Unix-only `std::fs` import in attachment path helpers is now platform-gated.
 - Changing the local models directory from the desktop Models page now saves the path, restarts a Studio-managed sidecar with the new `--models-dir`, and refreshes the local model list; managed local connections no longer show the redundant server/local scope tabs.
 - Desktop startup now probes and launches the bundled local engine at App initialization for the local profile, and suppresses the misleading `FirstRunCard` whenever a bundled sidecar is available (remote/Windows offline guidance remains).

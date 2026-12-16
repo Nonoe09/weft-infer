@@ -995,6 +995,17 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
         }
         return total;
     };
+    auto commit_final_file = [](const std::filesystem::path& final_path,
+                                const std::filesystem::path& part_path,
+                                const std::filesystem::path& meta_path) {
+        std::error_code rename_ec;
+        std::filesystem::rename(part_path, final_path, rename_ec);
+        if (rename_ec) return rename_ec;
+        // Rename + sidecar cleanup happen synchronously before any terminal status.
+        remove_file_quiet(meta_path);
+        remove_hdr_and_log(final_path);
+        return rename_ec;
+    };
 
     for (const auto& [name, url] : files) {
         if (is_cancelled()) {
@@ -1111,10 +1122,9 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
             }
             const std::uint64_t part_existing_now = regular_file_size(part_path);
             if (!ignore_part && file_total > 0 && part_existing_now == file_total) {
-                std::filesystem::rename(part_path, final_path, ec);
-                if (!ec) {
-                    remove_file_quiet(meta_path);
-                    remove_hdr_and_log(final_path);
+                const std::error_code rename_ec =
+                    commit_final_file(final_path, part_path, meta_path);
+                if (!rename_ec) {
                     finalized.push_back(final_path);
                     base_done += regular_file_size(final_path);
                     base_total = std::max(base_total, base_done);
@@ -1229,15 +1239,14 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
             const bool grew = part_after > attempt_base;
             if (exit_code == 0) {
                 const std::uint64_t final_size = part_after;
-                std::filesystem::rename(part_path, final_path, ec);
-                if (ec) {
+                const std::error_code rename_ec =
+                    commit_final_file(final_path, part_path, meta_path);
+                if (rename_ec) {
                     error = "Failed to finalize download";
                     error_code = "finalize_failed";
                     failed = true;
                     break;
                 }
-                remove_file_quiet(meta_path);
-                remove_hdr_and_log(final_path);
                 finalized.push_back(final_path);
                 base_done += final_size;
                 base_total = std::max(base_total, base_done);
@@ -1327,6 +1336,8 @@ void ModelDownloader::run_task(const std::shared_ptr<Task>& task) {
             remove_hdr_and_log(final_path);
         }
     }
+    // All file-system commits and temp-file cleanup are synchronous and complete before the
+    // terminal snapshot below becomes visible through find()/list().
     const std::uint64_t final_progress = progress_on_disk();
     {
         std::lock_guard<std::mutex> lk(mu_);

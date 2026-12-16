@@ -286,13 +286,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn canonical_lenient(path: &Path) -> PathBuf {
-    let cleaned = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
-    PathBuf::from(cleaned)
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    crate::sandbox::strip_verbatim(&real)
 }
 
 fn pct_encode(input: &str) -> String {

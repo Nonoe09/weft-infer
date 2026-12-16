@@ -77,6 +77,30 @@ pub fn strip_verbatim(path: &Path) -> PathBuf {
     PathBuf::from(strip_verbatim_string(&path.to_string_lossy()))
 }
 
+/// Canonical/display string for a path with any Windows verbatim prefix removed.
+pub fn normalize_path_for_display(path: &Path) -> String {
+    strip_verbatim(path).to_string_lossy().into_owned()
+}
+
+/// Compare two recorded path strings across platforms: verbatim prefixes are always
+/// stripped, and Windows also folds separators and ASCII case.
+pub fn path_text_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a = strip_verbatim_string(a);
+    let b = strip_verbatim_string(b);
+    #[cfg(windows)]
+    {
+        let norm = |s: &str| s.replace('/', "\\").to_ascii_lowercase();
+        norm(&a) == norm(&b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 fn is_absolute_like(value: &str) -> bool {
     let bytes = value.as_bytes();
     value.starts_with('/')

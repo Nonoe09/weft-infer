@@ -227,7 +227,9 @@ pub fn delete_target(root: &Path, slug: &str) -> Result<(PathBuf, PathBuf), Stri
         return Err("SKILL.md must not be a symlink".into());
     }
     if nested.is_file() {
-        let real = fs::canonicalize(&nested).map_err(|e| e.to_string())?;
+        let real = crate::sandbox::strip_verbatim(
+            &fs::canonicalize(&nested).map_err(|e| e.to_string())?,
+        );
         if !inside(&real, &real_root) {
             return Err("skill path escapes its root".into());
         }
@@ -235,7 +237,9 @@ pub fn delete_target(root: &Path, slug: &str) -> Result<(PathBuf, PathBuf), Stri
     }
     let single = real_root.join(format!("{slug}.md"));
     if single.is_file() {
-        let real = fs::canonicalize(&single).map_err(|e| e.to_string())?;
+        let real = crate::sandbox::strip_verbatim(
+            &fs::canonicalize(&single).map_err(|e| e.to_string())?,
+        );
         if !inside(&real, &real_root) {
             return Err("skill path escapes its root".into());
         }

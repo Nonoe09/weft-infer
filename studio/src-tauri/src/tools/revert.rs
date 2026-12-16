@@ -29,10 +29,10 @@ pub fn revert_turn(
         return Ok(report);
     }
 
-    let root = workspace.root().to_string_lossy().to_string();
+    let root = crate::sandbox::normalize_path_for_display(workspace.root());
     let mut mismatch = false;
     for row in &rows {
-        if row.workspace_root.is_empty() || !same_root(&row.workspace_root, &root) {
+        if row.workspace_root.is_empty() || !crate::sandbox::path_text_eq(&row.workspace_root, &root) {
             report
                 .conflicts
                 .push(format!("{}: recorded in a different workspace", row.rel_path));
@@ -114,16 +114,6 @@ pub fn revert_turn(
             .map_err(|e| format!("could not mark the turn reverted: {e}"))?;
     }
     Ok(report)
-}
-
-#[cfg(windows)]
-fn same_root(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
-}
-
-#[cfg(not(windows))]
-fn same_root(a: &str, b: &str) -> bool {
-    a == b
 }
 
 #[cfg(test)]
@@ -261,7 +251,10 @@ mod tests {
         .unwrap();
         let rows = snapshots::for_turn(&db, &session.id, "t1").unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].workspace_root, ws.root().to_string_lossy());
+        assert_eq!(
+            rows[0].workspace_root,
+            crate::sandbox::normalize_path_for_display(ws.root())
+        );
         assert_eq!(rows[0].post_hash, sha256_hex(b"alpha\ngamma\n"));
         fs::remove_dir_all(&dir).ok();
     }

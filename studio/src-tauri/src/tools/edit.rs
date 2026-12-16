@@ -41,7 +41,7 @@ fn snapshot(
     previous: Option<&str>,
     post_content: &str,
 ) -> Result<(), String> {
-    let root = ctx.workspace.root().to_string_lossy().to_string();
+    let root = crate::sandbox::normalize_path_for_display(ctx.workspace.root());
     crate::db::snapshots::record(
         &ctx.db,
         &ctx.session_id,

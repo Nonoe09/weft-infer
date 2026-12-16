@@ -119,7 +119,9 @@ pub fn session_update(
     let updated = sessions::update(&state.db, &id, &patch)
         .map_err(err)?
         .ok_or_else(|| format!("session {id} not found"))?;
-    if updated.workspace_root != before.workspace_root || updated.profile_id != before.profile_id {
+    if !crate::sandbox::path_text_eq(&updated.workspace_root, &before.workspace_root)
+        || updated.profile_id != before.profile_id
+    {
         // A turn bound to the old directory/profile must not keep writing.
         state.runtime.abort(&id);
         state.approvals.cancel_session(&id);

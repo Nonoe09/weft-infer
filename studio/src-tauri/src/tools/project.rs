@@ -76,7 +76,7 @@ pub async fn workspace_summary(ctx: &ToolCtx) -> WorkspaceSummary {
         })
         .unwrap_or(0);
     WorkspaceSummary {
-        root: root.display().to_string(),
+        root: crate::sandbox::normalize_path_for_display(root),
         stack,
         git_branch,
         git_status,
@@ -98,7 +98,10 @@ fn read_head(root: &Path, rel: &str, limit: usize) -> Option<String> {
 pub async fn project_context(ctx: &ToolCtx) -> ToolResult {
     let root = ctx.workspace.root();
     let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("workspace: {}", root.display()));
+    lines.push(format!(
+        "workspace: {}",
+        crate::sandbox::normalize_path_for_display(root)
+    ));
 
     let stack = stack_markers(root);
     if stack.is_empty() {
@@ -185,7 +188,10 @@ mod tests {
 
         let summary = workspace_summary(&c).await;
         let canonical = dir.canonicalize().unwrap();
-        assert_eq!(summary.root, canonical.display().to_string());
+        assert_eq!(
+            summary.root,
+            crate::sandbox::normalize_path_for_display(&canonical)
+        );
         assert!(summary.stack.iter().any(|s| s.contains("Cargo")));
         assert!(summary.docs.contains(&"README.md".to_string()));
         assert!(summary.entries >= 2);

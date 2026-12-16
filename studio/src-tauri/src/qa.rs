@@ -209,8 +209,12 @@ pub async fn qa_tokenize_probe(
 #[tauri::command]
 pub fn qa_read_file(path: String) -> Result<String, String> {
     let root = env("WEFT_QA_WORKSPACE").ok_or_else(|| "QA file reads are disabled".to_string())?;
-    let root = std::fs::canonicalize(&root).map_err(|e| format!("{root}: {e}"))?;
-    let target = std::fs::canonicalize(root.join(&path)).map_err(|e| format!("{path}: {e}"))?;
+    let root = crate::sandbox::strip_verbatim(
+        &std::fs::canonicalize(&root).map_err(|e| format!("{root}: {e}"))?,
+    );
+    let target = crate::sandbox::strip_verbatim(
+        &std::fs::canonicalize(root.join(&path)).map_err(|e| format!("{path}: {e}"))?,
+    );
     if !target.starts_with(&root) {
         return Err(format!("{path} escapes the QA workspace"));
     }

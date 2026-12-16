@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -49,6 +50,29 @@ void expect(bool cond, const char* what) {
         std::fprintf(stderr, "FAIL: %s\n", what);
         ++g_failures;
     }
+}
+
+template <typename Pred>
+bool wait_until(int timeout_ms, Pred pred) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        if (pred()) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+bool wait_terminal(const weft::ModelDownloader& dl, const std::string& id,
+                   weft::DownloadTaskSnapshot* out, int timeout_ms = 15000) {
+    (void)wait_until(timeout_ms, [&]() {
+        (void)dl.find(id, out);
+        return out->status == "completed" || out->status == "failed" ||
+               out->status == "cancelled";
+    });
+    (void)dl.find(id, out);
+    return out->status == "completed" || out->status == "failed" ||
+           out->status == "cancelled";
 }
 
 bool has(const std::string& haystack, const char* needle) {
@@ -316,12 +340,14 @@ std::string body_of(const std::string& response) {
     return pos == std::string::npos ? std::string() : response.substr(pos + 4);
 }
 
-bool wait_ready(std::uint16_t port, int attempts = 100) {
-    for (int i = 0; i < attempts; ++i) {
+bool wait_ready(std::uint16_t port, int timeout_ms = 15000) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
         const auto body = body_of(http_get(port, "/v1/system/telemetry"));
         if (body.find("\"phase\":\"ready\"") != std::string::npos) return true;
         if (body.find("\"phase\":\"failed\"") != std::string::npos) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     return false;
 }
@@ -346,6 +372,8 @@ struct LoopbackDownloadServer {
     std::atomic<int> drop_gets{0};
     std::atomic<int> flaky_gets{0};
     std::atomic<std::size_t> last_range_start{0};
+    std::mutex workers_mu;
+    std::vector<std::thread> workers;
     std::thread thread;
 
     LoopbackDownloadServer() {
@@ -375,10 +403,20 @@ struct LoopbackDownloadServer {
             addr.sin_family = AF_INET;
             addr.sin_port = htons(port);
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            (void)::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-            if (fd >= 0) ::close(fd);
+            if (fd >= 0) {
+                (void)::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+                ::close(fd);
+            }
         }
         if (thread.joinable()) thread.join();
+        std::vector<std::thread> pending;
+        {
+            std::lock_guard<std::mutex> lk(workers_mu);
+            pending.swap(workers);
+        }
+        for (auto& worker : pending) {
+            if (worker.joinable()) worker.join();
+        }
         if (listen_fd >= 0) ::close(listen_fd);
     }
 
@@ -389,87 +427,98 @@ struct LoopbackDownloadServer {
                 if (stop.load()) break;
                 continue;
             }
-            std::string req;
-            char buf[2048];
-            while (req.find("\r\n\r\n") == std::string::npos) {
-                const auto n = ::recv(fd, buf, sizeof(buf), 0);
-                if (n <= 0) break;
-                req.append(buf, static_cast<std::size_t>(n));
-                if (req.size() > 8192) break;
-            }
-            const bool is_head = req.rfind("HEAD ", 0) == 0;
-            const bool slow = req.find("slow.gguf") != std::string::npos;
-            const bool missing = req.find("missing.gguf") != std::string::npos;
-            const bool drop = req.find("drop.gguf") != std::string::npos;
-            const bool flaky = req.find("flaky.gguf") != std::string::npos;
-            const bool stall = req.find("stall") != std::string::npos;
-            if (missing) {
-                const std::string hdr =
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                (void)::send(fd, hdr.data(), hdr.size(), 0);
+            if (stop.load()) {
                 ::close(fd);
-                continue;
+                break;
             }
-            if (flaky && !is_head && flaky_gets.fetch_add(1) == 0) {
-                const std::string hdr =
-                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                (void)::send(fd, hdr.data(), hdr.size(), 0);
-                ::close(fd);
-                continue;
-            }
-            const std::size_t body_size = slow ? 1048576U : 262144U;
-            std::size_t range_start = 0;
-            const std::string range_marker = "Range: bytes=";
-            const auto range_pos = req.find(range_marker);
-            if (range_pos != std::string::npos) {
-                const std::string tail = req.substr(range_pos + range_marker.size());
-                range_start =
-                    static_cast<std::size_t>(std::strtoull(tail.c_str(), nullptr, 10));
-                if (range_start > body_size) range_start = body_size;
-                if (!is_head) last_range_start.store(range_start);
-            }
-            bool truncate_first = false;
-            if (drop && !is_head) {
-                const int hit = drop_gets.fetch_add(1);
-                truncate_first = range_start == 0 && hit == 0;
-            }
-            const bool stall_this = stall && !is_head && range_start == 0;
-            std::string hdr;
-            if (range_start > 0) {
-                hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " +
-                      std::to_string(range_start) + "-" + std::to_string(body_size - 1) + "/" +
-                      std::to_string(body_size) + "\r\nContent-Length: " +
-                      std::to_string(body_size - range_start) +
-                      "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
-            } else {
-                hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body_size) +
-                      (drop || stall ? "\r\nAccept-Ranges: bytes" : "") +
-                      "\r\nConnection: close\r\n\r\n";
-            }
-            (void)::send(fd, hdr.data(), hdr.size(), 0);
-            if (!is_head) {
-                const std::string chunk(16384, 'x');
-                const std::size_t limit =
-                    truncate_first ? 65536U : (stall_this ? 1024U : body_size);
-                std::size_t pos = (truncate_first || stall_this) ? 0 : range_start;
-                while (pos < limit && !stop.load()) {
-                    const std::size_t take = std::min(chunk.size(), limit - pos);
-                    const auto n = ::send(fd, chunk.data(), take, 0);
-                    if (n <= 0) break;
-                    pos += static_cast<std::size_t>(n);
-                    if (slow) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                    }
-                }
-                if (stall_this) {
-                    // Hold the connection without more bytes so curl hits its low-speed timeout.
-                    for (int i = 0; i < 34 && !stop.load(); ++i) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    }
-                }
-            }
-            ::close(fd);
+            std::thread worker([this, fd]() { handle_client(fd); });
+            std::lock_guard<std::mutex> lk(workers_mu);
+            workers.emplace_back(std::move(worker));
         }
+    }
+
+    void handle_client(int fd) {
+        std::string req;
+        char buf[2048];
+        while (req.find("\r\n\r\n") == std::string::npos) {
+            const auto n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<std::size_t>(n));
+            if (req.size() > 8192) break;
+        }
+        const bool is_head = req.rfind("HEAD ", 0) == 0;
+        const bool slow = req.find("slow.gguf") != std::string::npos;
+        const bool missing = req.find("missing.gguf") != std::string::npos;
+        const bool drop = req.find("drop.gguf") != std::string::npos;
+        const bool flaky = req.find("flaky.gguf") != std::string::npos;
+        const bool stall = req.find("stall") != std::string::npos;
+        if (missing) {
+            const std::string hdr =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            (void)::send(fd, hdr.data(), hdr.size(), 0);
+            ::close(fd);
+            return;
+        }
+        if (flaky && !is_head && flaky_gets.fetch_add(1) == 0) {
+            const std::string hdr =
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            (void)::send(fd, hdr.data(), hdr.size(), 0);
+            ::close(fd);
+            return;
+        }
+        const std::size_t body_size = slow ? 1048576U : 262144U;
+        std::size_t range_start = 0;
+        const std::string range_marker = "Range: bytes=";
+        const auto range_pos = req.find(range_marker);
+        if (range_pos != std::string::npos) {
+            const std::string tail = req.substr(range_pos + range_marker.size());
+            range_start =
+                static_cast<std::size_t>(std::strtoull(tail.c_str(), nullptr, 10));
+            if (range_start > body_size) range_start = body_size;
+            if (!is_head) last_range_start.store(range_start);
+        }
+        bool truncate_first = false;
+        if (drop && !is_head) {
+            const int hit = drop_gets.fetch_add(1);
+            truncate_first = range_start == 0 && hit == 0;
+        }
+        const bool stall_this = stall && !is_head && range_start == 0;
+        std::string hdr;
+        if (range_start > 0) {
+            hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " +
+                  std::to_string(range_start) + "-" + std::to_string(body_size - 1) + "/" +
+                  std::to_string(body_size) + "\r\nContent-Length: " +
+                  std::to_string(body_size - range_start) +
+                  "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+        } else {
+            hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body_size) +
+                  (drop || stall ? "\r\nAccept-Ranges: bytes" : "") +
+                  "\r\nConnection: close\r\n\r\n";
+        }
+        (void)::send(fd, hdr.data(), hdr.size(), 0);
+        if (!is_head) {
+            const std::string chunk(16384, 'x');
+            const std::size_t limit =
+                truncate_first ? 65536U : (stall_this ? 1024U : body_size);
+            std::size_t pos = (truncate_first || stall_this) ? 0 : range_start;
+            while (pos < limit && !stop.load()) {
+                const std::size_t take = std::min(chunk.size(), limit - pos);
+                const auto n = ::send(fd, chunk.data(), take, 0);
+                if (n <= 0) break;
+                pos += static_cast<std::size_t>(n);
+                if (slow) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
+            if (stall_this) {
+                // Hold the connection until shutdown so curl reliably hits its low-speed
+                // timeout instead of racing a fixed server-side hold duration.
+                while (!stop.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+        }
+        ::close(fd);
     }
 };
 
@@ -516,11 +565,7 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     expect(started.ok && started.code == 202 && !started.task.id.empty(),
            "dl: valid task accepted with task id");
     weft::DownloadTaskSnapshot snap;
-    for (int i = 0; i < 100; ++i) {
-        (void)dl.find(started.task.id, &snap);
-        if (snap.status == "completed" || snap.status == "failed") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    (void)wait_terminal(dl, started.task.id, &snap);
     expect(snap.status == "completed", "dl: task completes and hides temp files");
     expect(fs::is_regular_file(root / "fast.gguf") &&
                fs::file_size(root / "fast.gguf") == 262144U,
@@ -535,20 +580,22 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     const auto slow = dl.start(req);
     expect(slow.ok && slow.code == 202, "dl: slow task accepted");
     bool saw_part = false;
-    for (int i = 0; i < 100; ++i) {
+    (void)wait_until(15000, [&]() {
         (void)dl.find(slow.task.id, &snap);
         if (fs::exists(root / "slow.gguf.part")) {
             saw_part = true;
-            break;
+            return true;
         }
-        if (snap.status == "failed" || snap.status == "completed") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+        return snap.status == "failed" || snap.status == "completed";
+    });
     expect(saw_part, "dl: in-flight download writes a .part file");
     weft::DownloadTaskSnapshot cancelled;
     expect(dl.cancel(slow.task.id, &cancelled), "dl: cancel finds active task");
     expect(cancelled.status == "cancelled", "dl: cancel reports cancelled state");
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    (void)wait_until(10000, [&]() {
+        return !fs::exists(root / "slow.gguf.part") && !fs::exists(root / "slow.gguf") &&
+               !fs::exists(root / "slow.gguf.hdr") && !fs::exists(root / "slow.gguf.log");
+    });
     expect(!fs::exists(root / "slow.gguf.part") && !fs::exists(root / "slow.gguf") &&
                !fs::exists(root / "slow.gguf.hdr") && !fs::exists(root / "slow.gguf.log"),
            "dl: cancel removes .part and temp files");
@@ -563,11 +610,7 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     const auto missing = dl.start(req);
     expect(missing.ok && missing.code == 202, "dl: missing task accepted");
     weft::DownloadTaskSnapshot missing_snap;
-    for (int i = 0; i < 100; ++i) {
-        (void)dl.find(missing.task.id, &missing_snap);
-        if (missing_snap.status == "failed" || missing_snap.status == "completed") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    (void)wait_terminal(dl, missing.task.id, &missing_snap);
     expect(missing_snap.status == "failed", "dl: 404 file task fails");
     expect(missing_snap.error_code == "mirror_not_found",
            "dl: 404 maps to mirror_not_found error_code");
@@ -583,11 +626,7 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     const auto drop = dl.start(req);
     expect(drop.ok && drop.code == 202, "dl: interrupted task accepted");
     weft::DownloadTaskSnapshot drop_snap;
-    for (int i = 0; i < 200; ++i) {
-        (void)dl.find(drop.task.id, &drop_snap);
-        if (drop_snap.status == "completed" || drop_snap.status == "failed") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    (void)wait_terminal(dl, drop.task.id, &drop_snap);
     expect(drop_snap.status == "completed", "dl: interrupted transfer resumes and completes");
     expect(server.drop_gets.load() >= 2, "dl: interrupted transfer retried with Range");
     expect(fs::is_regular_file(root / "drop.gguf") &&
@@ -602,11 +641,7 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     const auto flaky = dl.start(req);
     expect(flaky.ok && flaky.code == 202, "dl: flaky task accepted");
     weft::DownloadTaskSnapshot flaky_snap;
-    for (int i = 0; i < 200; ++i) {
-        (void)dl.find(flaky.task.id, &flaky_snap);
-        if (flaky_snap.status == "completed" || flaky_snap.status == "failed") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    (void)wait_terminal(dl, flaky.task.id, &flaky_snap);
     expect(flaky_snap.status == "completed", "dl: transient 502 is retried and completes");
     expect(server.flaky_gets.load() >= 2, "dl: transient 502 triggered another attempt");
     expect(fs::is_regular_file(root / "flaky.gguf") &&
@@ -627,11 +662,7 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     const auto stalled = dl_stall.start(req);
     expect(stalled.ok && stalled.code == 202, "dl: timeout fixture accepted");
     weft::DownloadTaskSnapshot stalled_snap;
-    for (int i = 0; i < 160; ++i) {
-        (void)dl_stall.find(stalled.task.id, &stalled_snap);
-        if (stalled_snap.status == "failed" || stalled_snap.status == "completed") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    (void)wait_terminal(dl_stall, stalled.task.id, &stalled_snap);
     expect(stalled_snap.status == "failed", "dl: stalled transfer fails after timeout");
     expect(stalled_snap.error_code == "transfer_timeout",
            "dl: mid-transfer timeout maps to transfer_timeout");
@@ -660,11 +691,7 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     expect(resumed.task.downloaded_bytes == 1024U && resumed.task.total_bytes == 262144U,
            "dl: resumed task immediately exposes existing part bytes and total");
     weft::DownloadTaskSnapshot resumed_snap;
-    for (int i = 0; i < 200; ++i) {
-        (void)dl_stall.find(resumed.task.id, &resumed_snap);
-        if (resumed_snap.status == "completed" || resumed_snap.status == "failed") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    (void)wait_terminal(dl_stall, resumed.task.id, &resumed_snap);
     expect(resumed_snap.status == "completed", "dl: retained .part resumes to completion");
     expect(server.last_range_start.load() == 1024U,
            "dl: resumed download sent Range from the retained byte offset");
@@ -680,11 +707,7 @@ void test_remote_downloader_lifecycle(const fs::path& base) {
     const auto stalled2 = dl_stall.start(req);
     expect(stalled2.ok && stalled2.code == 202, "dl: cleanup fixture accepted");
     weft::DownloadTaskSnapshot stalled2_snap;
-    for (int i = 0; i < 160; ++i) {
-        (void)dl_stall.find(stalled2.task.id, &stalled2_snap);
-        if (stalled2_snap.status == "failed" || stalled2_snap.status == "completed") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    (void)wait_terminal(dl_stall, stalled2.task.id, &stalled2_snap);
     expect(stalled2_snap.status == "failed" &&
                fs::is_regular_file(root / "stall_clear.gguf.part"),
            "dl: second timeout keeps its .part for explicit cleanup");
@@ -754,6 +777,11 @@ int main() {
 
     weft::ModelSupervisor supervisor(opts, server.get());
     weft::WeftServeHandler handler(supervisor, server.get());
+    auto wait_engine_idle = [&]() {
+        return wait_until(15000, [&]() {
+            return !supervisor.loading_progress().active && supervisor.runtimes().empty();
+        });
+    };
     std::atomic<bool> running{true};
     std::thread loop([&]() { (void)server->run_loop(&handler); });
 
@@ -819,7 +847,7 @@ int main() {
 
         const auto unload = http_post(port, "/v1/models/unload", "{}");
         expect(has(status_of(unload), "202"), "unload answers 202");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(wait_engine_idle(), "unload drains the runtime");
 
         const auto after = http_post(port, "/v1/chat/completions", chat_body());
         expect(has(status_of(after), "503"), "inference after unload answers 503");
@@ -861,7 +889,7 @@ int main() {
                "over-long prompt reports invalid_request_error");
 
         (void)http_post(port, "/v1/models/unload", "{}");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(wait_engine_idle(), "context override unload completes");
     }
 
     // 3b2. Transparent load receipts: explicit over-native context reports the clamp and
@@ -891,7 +919,7 @@ int main() {
         const auto local = http_get(port, "/v1/models/local");
         expect(has(body_of(local), "\"max_context\":256"), "local models: native max_context");
         (void)http_post(port, "/v1/models/unload", "{}");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(wait_engine_idle(), "receipt unload completes");
 
         const auto ext = http_post(
             port, "/v1/models/load",
@@ -905,7 +933,7 @@ int main() {
         expect(has(body_of(health2), "\"rope_extended\":true"), "health: rope_extended true");
         expect(has(body_of(health2), "\"effective_max_seq_len\":512"), "health: effective 512");
         (void)http_post(port, "/v1/models/unload", "{}");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(wait_engine_idle(), "extended-context unload completes");
 
         for (const char* bad : {
                  R"({"model_dir":"m1","max_concurrency":0})",
@@ -977,20 +1005,15 @@ int main() {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
             ::close(fd);
-            bool released = false;
-            for (int i = 0; i < 100; ++i) {
+            const bool released = wait_until(15000, [&]() {
                 bool slots_zero = true;
                 if (auto rt = supervisor.current()) {
                     std::lock_guard<std::mutex> lk(rt->health().mu);
                     const auto& sched = rt->health().sched;
                     slots_zero = (sched.prefill_slots + sched.decode_slots) == 0U;
                 }
-                if (handler.active_count() == 0 && slots_zero) {
-                    released = true;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
+                return handler.active_count() == 0 && slots_zero;
+            });
             expect(released, "client disconnect reclaims the scheduler slot promptly");
             const auto next = http_post(port, "/v1/chat/completions", chat_body());
             expect(has(status_of(next), "200"), "new request works after a disconnect");
@@ -1002,7 +1025,7 @@ int main() {
         expect(has(body_of(advisor), "\"calibration\":{"), "advisor exposes calibration block");
 
         (void)http_post(port, "/v1/models/unload", "{}");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(wait_engine_idle(), "tokenize model unload completes");
     }
 
     // 4. One round trip per protocol on a freshly loaded model.
@@ -1097,7 +1120,7 @@ int main() {
 
         const auto unload = http_post(port, "/v1/models/unload", "{}");
         expect(has(status_of(unload), "202"), "final unload accepted");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(wait_engine_idle(), "final unload drains the runtime");
     }
 
     // 5. Tool-call splitter output maps onto the OpenAI tool_calls shape.

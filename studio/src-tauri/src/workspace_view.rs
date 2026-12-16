@@ -77,7 +77,7 @@ pub fn session_workspace_details(
             })
             .collect();
     workspace_skills.sort_by(|a, b| a.name.cmp(&b.name));
-    let canonical = root.to_string_lossy().to_string();
+    let canonical = crate::sandbox::normalize_path_for_display(&root);
     let rows = snapshots::for_session(&state.db, &session_id).map_err(|e| e.to_string())?;
     let mut modified: Vec<ModifiedFileView> = Vec::new();
     for row in rows {
@@ -104,11 +104,14 @@ pub fn session_workspace_details(
 }
 
 fn same_root(recorded: &str, canonical: &str) -> bool {
-    if recorded == canonical {
+    if crate::sandbox::path_text_eq(recorded, canonical) {
         return true;
     }
     fs::canonicalize(recorded)
-        .map(|p| p.to_string_lossy().to_string() == canonical)
+        .map(|p| {
+            let real = crate::sandbox::normalize_path_for_display(&p);
+            crate::sandbox::path_text_eq(&real, canonical)
+        })
         .unwrap_or(false)
 }
 
