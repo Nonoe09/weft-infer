@@ -26,10 +26,11 @@ const SERVER_PY: &str = r#"
 import json, os, sys
 
 def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    sys.stdout.buffer.write((json.dumps(obj) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
 
-open(os.environ["PIDFILE"], "w").write(str(os.getpid()))
+with open(os.environ["PIDFILE"], "w", encoding="utf-8", newline="\n") as pid_file:
+    pid_file.write(str(os.getpid()))
 
 for line in sys.stdin:
     line = line.strip()
@@ -60,8 +61,8 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}]}})
         elif name == "bump":
-            with open(args.get("path", os.devnull), "a") as handle:
-                handle.write("bump\n")
+            with open(args.get("path", os.devnull), "ab") as handle:
+                handle.write(b"bump\n")
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": "bumped"}]}})
         else:
@@ -152,7 +153,7 @@ async fn stdio_server_is_discovered_called_and_reaped() {
     assert!(label.contains("[MCP: qa stdio]"), "{label}");
     assert_eq!(approval.1["request"]["trustable"], false);
     assert_eq!(Harness::tools(&events)[0]["decision"], "approved");
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "bump\n");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "bump\n", "LF file content on every host");
 
     // Rejecting must reach the model as a refusal, and must not touch the file.
     let target2 = h.dir.join("rejected.txt");
@@ -366,7 +367,10 @@ async fn plan_mode_catalog_only_contains_read_only_tools() {
     assert!(catalog.errors.is_empty(), "{:?}", catalog.errors);
     assert!(catalog.names.iter().any(|n| n.ends_with("__echo")));
     assert!(!catalog.names.iter().any(|n| n.ends_with("__bump")));
+    let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
     h.mcp.shutdown().await;
+    let exited = wait_until(Duration::from_secs(15), || !process_alive(pid)).await;
+    assert!(exited, "shutdown left the plan-mode MCP child alive (pid {pid})");
     let _ = std::fs::remove_dir_all(&h.dir);
 }
 
@@ -376,7 +380,7 @@ async fn plan_mode_catalog_only_contains_read_only_tools() {
 async fn a_dead_server_fails_fast_with_its_stderr() {
     let h = Harness::chat("mock-7b").await;
     let pidfile = h.dir.join("crasher.pid");
-    let boom = "import sys; sys.stderr.write('boom\\n'); sys.exit(3)".to_string();
+    let boom = "import sys; sys.stderr.buffer.write(b'boom\\n'); sys.stderr.buffer.flush(); sys.exit(3)".to_string();
     let saved = mcp_db::upsert(
         &h.db,
         &server_input("crasher", python_exe(), vec!["-c".into(), boom], &pidfile),

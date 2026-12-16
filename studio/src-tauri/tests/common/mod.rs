@@ -36,6 +36,13 @@ pub async fn net_slot() -> tokio::sync::SemaphorePermit<'static> {
     semaphore.acquire().await.expect("net semaphore")
 }
 
+/// Join a `/` or `\` separated relative path onto a root with native components.
+pub fn join_rel(root: &std::path::Path, rel: &str) -> PathBuf {
+    rel.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
 pub struct ChannelSink(pub UnboundedSender<(String, Value)>);
 
 impl AgentSink for ChannelSink {
@@ -70,7 +77,7 @@ impl Harness {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         for (rel, body) in files {
-            let path = dir.join(rel);
+            let path = join_rel(&dir, rel);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).unwrap();
             }
@@ -319,13 +326,17 @@ impl Harness {
     pub fn media_path(&self, rel: &str) -> PathBuf {
         if rel.starts_with("attachments/") {
             let appdata = self.store.root().parent().unwrap_or(self.store.root());
-            return appdata.join(rel);
+            return join_rel(appdata, rel);
         }
-        self.dir.join(rel)
+        join_rel(&self.dir, rel)
+    }
+
+    pub fn path(&self, rel: &str) -> PathBuf {
+        join_rel(&self.dir, rel)
     }
 
     pub fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.dir.join(rel)).unwrap_or_default()
+        std::fs::read_to_string(self.path(rel)).unwrap_or_default()
     }
 
     pub fn turn_id(events: &[(String, Value)]) -> String {

@@ -80,7 +80,7 @@ jobs:
         working-directory: studio/src-tauri
         env:
           RUSTFLAGS: -D warnings
-        run: cargo test
+        run: cargo test --no-fail-fast
 
   cpp:
     name: C++ Engine & Tests (${{ matrix.name }})

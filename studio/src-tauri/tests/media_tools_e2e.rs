@@ -110,7 +110,7 @@ async fn ask_mode_approves_then_writes_the_artifact() {
     assert!(tool["output"].as_str().unwrap().contains("weft_media/"));
 
     let rel = tool["media"]["rel_path"].as_str().unwrap().to_string();
-    let path = harness.dir.join(&rel);
+    let path = harness.path(&rel);
     assert!(path.exists(), "{}", path.display());
     assert_eq!(std::fs::read(&path).unwrap(), png);
 
@@ -216,7 +216,7 @@ async fn auto_edit_generates_a_video_and_audits_it() {
     assert_eq!(tool["media"]["mime"], "video/mp4");
     let rel = tool["media"]["rel_path"].as_str().unwrap();
     assert!(rel.starts_with("weft_media/"), "{rel}");
-    assert!(harness.dir.join(rel).exists());
+    assert!(harness.path(rel).exists());
 
     let entries = audit::list(&harness.db, &harness.session_id, 20).unwrap();
     let audited = entries

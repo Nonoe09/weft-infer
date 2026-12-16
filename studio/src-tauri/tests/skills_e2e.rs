@@ -146,7 +146,7 @@ async fn load_skill_works_in_pure_chat_plan_and_reports_missing_list() {
 
     let _net2 = net_slot().await;
     let mut plan = Harness::new(PermissionMode::Plan, &[("README.md", "hi")], 8192).await;
-    let skill_dir = plan.dir.join(".weft/skills/plan-skill");
+    let skill_dir = plan.path(".weft/skills/plan-skill");
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(skill_dir.join("SKILL.md"), "---\nname: plan-skill\ndescription: Plan helper\n---\nPLAN_BODY").unwrap();
     plan.engine.push(tool_script("c3", "load_skill", json!({"name": "plan-skill"})));

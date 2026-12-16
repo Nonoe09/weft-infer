@@ -127,7 +127,7 @@ async fn write_file_is_snapshotted_and_revert_deletes_a_new_file() {
     let workspace = Workspace::open(&h.dir).unwrap();
     let report = revert_turn(&h.db, &workspace, &h.session_id, &turn, false).unwrap();
     assert_eq!(report.deleted, vec!["docs/notes.md"]);
-    assert!(!h.dir.join("docs/notes.md").exists());
+    assert!(!h.path("docs/notes.md").exists());
 }
 
 #[tokio::test]
