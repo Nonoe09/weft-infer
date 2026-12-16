@@ -29,7 +29,7 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            os: macos-14
+            os: macos-15
             configure: -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF
           - platform: linux-x86_64
             os: ubuntu-22.04
@@ -82,7 +82,7 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            os: macos-14
+            os: macos-15
             bundles: app,dmg
           - platform: linux-x86_64
             os: ubuntu-22.04

@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-14]
+        os: [ubuntu-22.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +81,7 @@ jobs:
       matrix:
         include:
           - name: macOS arm64 (Metal)
-            os: macos-14
+            os: macos-15
           - name: Linux x86_64 (CPU, -Werror)
             os: ubuntu-22.04
     runs-on: ${{ matrix.os }}
