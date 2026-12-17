@@ -33,8 +33,9 @@ set_property(CACHE UDF_ENABLE_IO_URING PROPERTY STRINGS AUTO ON OFF)
 option(UDF_BUILD_TESTS "Build unit tests" ON)
 
 # Resolve backend switches cleanly without polluting core/
+set(_udf_cuda_arch_auto OFF)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "Default CUDA architectures (Turing/Ampere/Ada)")
+    set(_udf_cuda_arch_auto ON)
 endif()
 
 set(UDF_USE_CUDA OFF)
@@ -50,6 +51,26 @@ elseif(UDF_ENABLE_CUDA STREQUAL "AUTO" AND NOT APPLE)
         find_package(CUDAToolkit QUIET)
         if(CUDAToolkit_FOUND)
             set(UDF_USE_CUDA ON)
+        endif()
+    endif()
+endif()
+
+if(UDF_USE_CUDA AND _udf_cuda_arch_auto)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "11.8")
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.23")
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90-real;90-virtual" CACHE STRING
+                "Default CUDA architectures (Turing/Ampere/Ada/Hopper + PTX)" FORCE)
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90" CACHE STRING
+                "Default CUDA architectures (Turing/Ampere/Ada/Hopper)" FORCE)
+        endif()
+    else()
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.23")
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86-real;86-virtual" CACHE STRING
+                "Default CUDA architectures (Turing/Ampere + PTX)" FORCE)
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86" CACHE STRING
+                "Default CUDA architectures (Turing/Ampere)" FORCE)
         endif()
     endif()
 endif()

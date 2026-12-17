@@ -93,6 +93,14 @@ if(UDF_USE_CUDA)
     target_link_libraries(test_cuda_hybrid PRIVATE udf::core udf::pal udf::backends CUDA::cudart)
     udf_configure_test(test_cuda_hybrid)
     udf_add_test(cuda_hybrid test_cuda_hybrid)
+
+    add_executable(test_cuda_device_pool
+        test_cuda_device_pool.cpp
+    )
+    target_link_libraries(test_cuda_device_pool PRIVATE udf::core udf::pal udf::backends CUDA::cudart CUDA::cublas)
+    target_include_directories(test_cuda_device_pool PRIVATE ${CMAKE_SOURCE_DIR}/backends/src/cuda)
+    udf_configure_test(test_cuda_device_pool)
+    udf_add_test(cuda_device_pool test_cuda_device_pool)
 endif()
 
 add_executable(test_vram_arena
@@ -101,6 +109,13 @@ add_executable(test_vram_arena
 target_link_libraries(test_vram_arena PRIVATE udf::core ${CMAKE_DL_LIBS})
 udf_configure_test(test_vram_arena)
 udf_add_test(vram_arena test_vram_arena)
+
+add_executable(test_multi_gpu_planner
+    test_multi_gpu_planner.cpp
+)
+target_link_libraries(test_multi_gpu_planner PRIVATE udf::core)
+udf_configure_test(test_multi_gpu_planner)
+udf_add_test(multi_gpu_planner test_multi_gpu_planner)
 
 add_executable(test_hetero_dual_track
     test_hetero_dual_track.cpp

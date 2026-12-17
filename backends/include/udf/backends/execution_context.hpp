@@ -239,7 +239,11 @@ struct MetalSessionOptions {
 
 struct CudaSessionOptions {
     std::string profile_path;              // Empty = auto-probe profile.json / build/profile.json
-    std::uint32_t device_index = 0;        // Target CUDA device index
+    std::uint32_t device_index = 0;        // Target CUDA device index (legacy single-GPU default)
+    std::vector<int> device_indices;       // Optional explicit multi-GPU device list (Phase 2+)
+    std::vector<double> tensor_split;      // Optional per-device split proportions
+    bool disable_p2p = false;              // Disable CUDA P2P and force PinnedStaging links
+    bool allow_virtual_multi_stage = false; // Allow same-GPU virtual multi-stage execution (testing)
     std::uint32_t max_seq_len = 2048;      // Pre-allocated Paged KV capacity per sequence
     std::uint32_t max_seqs = 8;            // Pre-allocated sequence slots (supports B in {1,2,4,8})
     bool enable_cuda_graphs = true;        // Capture/replay bucketed CUDA Graphs for B in {1,2,4,8}

@@ -24,6 +24,8 @@ add_library(udf_core STATIC
     src/fidelity.cpp
     src/chat_template.cpp
     src/model_advisor.cpp
+    src/multi_gpu_planner.cpp
+    src/multi_gpu_topology.cpp
     src/roofline.cpp
     src/safetensors.cpp
     src/sampler.cpp
