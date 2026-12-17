@@ -1,4 +1,5 @@
 #include "udf/backends/vision_runtime.hpp"
+#include "cuda_device_pool.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -222,6 +223,7 @@ struct VisionDevLayer {
 
 class CudaVisionRuntime final : public core::IVisionRuntime {
 public:
+    explicit CudaVisionRuntime(int device_id = 0) noexcept : device_id_(device_id) {}
     ~CudaVisionRuntime() override { release(); }
 
     const char* name() const noexcept override { return "cuda"; }
@@ -229,7 +231,8 @@ public:
     core::Status load(const core::VisionModel& model) override {
         release();
         if (!model.is_valid()) return core::Status::InvalidArgument("Invalid vision model");
-        if (cudaSetDevice(0) != cudaSuccess) return core::Status::NotSupported("CUDA unavailable");
+        cuda::ScopedCudaDevice guard(device_id_);
+        if (!guard.ok()) return core::Status::NotSupported("CUDA unavailable");
         if (!cublas_) {
             if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
                 cublas_ = nullptr;
@@ -276,6 +279,7 @@ public:
     }
 
     void release() override {
+        cuda::ScopedCudaDevice guard(device_id_);
         for (void* p : bufs_) {
             if (p) cudaFree(p);
         }
@@ -300,6 +304,8 @@ public:
 
     core::Status encode(const core::VisionModel& model, const core::VisionImageInput& input,
                         std::vector<float>& out_features) override {
+        cuda::ScopedCudaDevice guard(device_id_);
+        if (!guard.ok()) return core::Status::NotSupported("CUDA unavailable");
         const core::VisionConfig& cfg = model.cfg;
         const std::uint32_t H = cfg.hidden_size;
         const std::uint32_t heads = cfg.num_heads;
@@ -514,13 +520,18 @@ private:
     const float* mm2_w_ = nullptr;
     const float* mm2_b_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
+    int device_id_ = 0;
     std::vector<float> tmp_f32_;
 };
 
 } // namespace
 
 std::unique_ptr<core::IVisionRuntime> create_cuda_vision_runtime() {
-    return std::make_unique<CudaVisionRuntime>();
+    return std::make_unique<CudaVisionRuntime>(0);
+}
+
+std::unique_ptr<core::IVisionRuntime> create_cuda_vision_runtime_on_device(int device_id) {
+    return std::make_unique<CudaVisionRuntime>(device_id);
 }
 
 bool is_cuda_vision_available() noexcept {

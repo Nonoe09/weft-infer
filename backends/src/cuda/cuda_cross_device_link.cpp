@@ -60,8 +60,10 @@ void CrossDeviceLink::destroy() noexcept {
         }
     }
     destroy_event_on(src_device_id_, ev_src_ready_);
+    destroy_event_on(dst_device_id_, ev_dst_ready_);
     destroy_event_on(src_device_id_, ev_d2h_or_p2p_done_);
     destroy_event_on(dst_device_id_, ev_h2d_done_);
+    h2d_event_recorded_ = false;
     if (pinned_staging_) {
         if (cudaFreeHost(pinned_staging_) != cudaSuccess) {
             (void)cudaGetLastError();
@@ -96,6 +98,9 @@ core::Result<std::unique_ptr<CrossDeviceLink>> CrossDeviceLink::create(
     link->mode_ = can_p2p ? CrossDeviceTransferMode::P2P : CrossDeviceTransferMode::PinnedStaging;
 
     if (auto st = create_event_on(link->src_device_id_, link->ev_src_ready_); !st.ok()) {
+        return st;
+    }
+    if (auto st = create_event_on(link->dst_device_id_, link->ev_dst_ready_); !st.ok()) {
         return st;
     }
     if (auto st = create_event_on(link->src_device_id_, link->ev_d2h_or_p2p_done_); !st.ok()) {
@@ -166,12 +171,27 @@ core::Status CrossDeviceLink::transfer_async(const void* src_ptr,
             return core::Status::InternalError("cudaStreamWaitEvent(src_dma_stream) failed");
         }
     }
+    {
+        ScopedCudaDevice dst_guard(dst_device_id_);
+        if (!dst_guard.ok()) {
+            return core::Status::InternalError("Failed to bind dst CUDA device for ready event");
+        }
+        if (cudaEventRecord(ev_dst_ready_, dst_compute_stream_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return core::Status::InternalError("cudaEventRecord(dst_compute_stream) failed");
+        }
+    }
 
     if (mode_ == CrossDeviceTransferMode::P2P) {
         {
             ScopedCudaDevice src_guard(src_device_id_);
             if (!src_guard.ok()) {
                 return core::Status::InternalError("Failed to bind src CUDA device for P2P copy");
+            }
+            if (cudaStreamWaitEvent(src_dma_stream_, ev_dst_ready_, 0) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return core::Status::InternalError(
+                    "cudaStreamWaitEvent(src_dma_stream, dst_ready) failed");
             }
             const cudaError_t copy_err = cudaMemcpyPeerAsync(
                 dst_ptr, dst_device_id_, src_ptr, src_device_id_, bytes, src_dma_stream_);
@@ -213,7 +233,7 @@ core::Status CrossDeviceLink::transfer_async(const void* src_ptr,
             if (!src_guard.ok()) {
                 return core::Status::InternalError("Failed to bind src CUDA device for D2H");
             }
-            if (offset > 0U) {
+            if (h2d_event_recorded_) {
                 if (cudaStreamWaitEvent(src_dma_stream_, ev_h2d_done_, 0) != cudaSuccess) {
                     (void)cudaGetLastError();
                     return core::Status::InternalError(
@@ -235,6 +255,13 @@ core::Status CrossDeviceLink::transfer_async(const void* src_ptr,
             if (!dst_guard.ok()) {
                 return core::Status::InternalError("Failed to bind dst CUDA device for H2D");
             }
+            if (offset == 0U) {
+                if (cudaStreamWaitEvent(dst_dma_stream_, ev_dst_ready_, 0) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return core::Status::InternalError(
+                        "cudaStreamWaitEvent(dst_dma_stream, dst_ready) failed");
+                }
+            }
             if (cudaStreamWaitEvent(dst_dma_stream_, ev_d2h_or_p2p_done_, 0) != cudaSuccess) {
                 (void)cudaGetLastError();
                 return core::Status::InternalError("cudaStreamWaitEvent(dst_dma_stream) failed");
@@ -248,6 +275,7 @@ core::Status CrossDeviceLink::transfer_async(const void* src_ptr,
                 (void)cudaGetLastError();
                 return core::Status::InternalError("cudaEventRecord(h2d_done) failed");
             }
+            h2d_event_recorded_ = true;
         }
     }
 

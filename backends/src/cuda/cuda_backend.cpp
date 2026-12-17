@@ -1,5 +1,6 @@
 #include "udf/backends/compute_backend.hpp"
 #include "udf/core/roofline.hpp"
+#include "cuda_device_pool.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -117,10 +118,15 @@ public:
             if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) {
                 continue;
             }
-            cudaSetDevice(i);
+            cuda::ScopedCudaDevice dev_guard(i);
             std::size_t free_b = 0;
             std::size_t total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            if (dev_guard.ok()) {
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    free_b = 0;
+                }
+            }
 
             core::ComputeDeviceInfo info;
             info.device_index = static_cast<std::uint32_t>(i);
@@ -140,9 +146,15 @@ public:
                 info.pcie_bus_id = bus_id;
             }
             if (count > 1) {
-                int can_p2p = 0;
-                cudaDeviceCanAccessPeer(&can_p2p, i, (i == 0) ? 1 : 0);
-                info.supports_p2p = (can_p2p != 0);
+                for (int j = 0; j < count; ++j) {
+                    if (j == i) continue;
+                    int can_p2p = 0;
+                    if (cudaDeviceCanAccessPeer(&can_p2p, i, j) == cudaSuccess && can_p2p != 0) {
+                        info.supports_p2p = true;
+                        break;
+                    }
+                    (void)cudaGetLastError();
+                }
             }
             devices.push_back(std::move(info));
         }
@@ -151,7 +163,8 @@ public:
 
     core::Result<core::GpuComputeBench> benchmark_device(
         std::uint32_t device_index, std::size_t working_set_bytes) override {
-        if (cudaSetDevice(static_cast<int>(device_index)) != cudaSuccess) {
+        cuda::ScopedCudaDevice dev_guard(static_cast<int>(device_index));
+        if (!dev_guard.ok()) {
             return core::Status::NotFound("Invalid CUDA device index");
         }
         cudaStream_t stream = nullptr;
@@ -245,7 +258,8 @@ public:
 
     core::Result<core::PcieTransferBench> benchmark_pcie_transfers(
         std::uint32_t device_index) override {
-        if (cudaSetDevice(static_cast<int>(device_index)) != cudaSuccess) {
+        cuda::ScopedCudaDevice dev_guard(static_cast<int>(device_index));
+        if (!dev_guard.ok()) {
             return core::Status::NotFound("Invalid CUDA device index");
         }
         constexpr std::size_t kXferBytes = 64ULL * 1024ULL * 1024ULL;
@@ -308,7 +322,8 @@ public:
                                                      const ExpertMatrixSpec& spec,
                                                      std::uint32_t batch_size,
                                                      bool include_h2d_weight_stream) override {
-        if (cudaSetDevice(static_cast<int>(device_index)) != cudaSuccess) {
+        cuda::ScopedCudaDevice dev_guard(static_cast<int>(device_index));
+        if (!dev_guard.ok()) {
             return core::Status::NotFound("Invalid CUDA device index");
         }
         const std::uint32_t rows = spec.intermediate_dim;

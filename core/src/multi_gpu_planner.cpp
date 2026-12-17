@@ -500,7 +500,24 @@ Result<MultiGpuLoadPlan> plan_dense_internal(
         return plan;
     }
 
-    // Try maximum gpu_layers from L down to 1 (or 0 if needed).
+    // Try requested gpu_layers if explicitly provided, else scan from L down to 1.
+    if (request.requested_gpu_layers >= 0) {
+        const std::uint32_t g = std::min<std::uint32_t>(
+            static_cast<std::uint32_t>(request.requested_gpu_layers), L);
+        if (try_gpu_prefix(g, plan)) {
+            if (g < L) {
+                diagnostics.push_back(
+                    "Dense+CPU Hybrid offloaded suffix layers [" + std::to_string(g) + ", " +
+                    std::to_string(L) + ") to host CPU");
+            }
+            plan.excluded_devices = std::move(excluded_devices);
+            plan.diagnostics = std::move(diagnostics);
+            return plan;
+        }
+        return Status::InvalidArgument(
+            "DenseCpuHybrid plan infeasible for requested_gpu_layers=" + std::to_string(g));
+    }
+
     for (std::uint32_t g = L; g >= 1U; --g) {
         if (try_gpu_prefix(g, plan)) {
             if (g < L) {
@@ -1009,6 +1026,9 @@ Result<MultiGpuLoadPlan> MultiGpuContextPlanner::plan(
 
     const bool allow_cpu =
         (effective_req_mode == MultiGpuRunMode::DenseCpuHybrid) ||
+        (request.requested_gpu_layers >= 0 &&
+         static_cast<std::uint32_t>(request.requested_gpu_layers) <
+             spec.config.num_hidden_layers) ||
         (effective_req_mode == MultiGpuRunMode::Auto && request.host_avail_ram_bytes > 0ULL);
 
     return plan_dense_internal(

@@ -64,6 +64,9 @@ struct PlanRequest {
 
     std::uint64_t cuda_context_reserve_bytes = 400ULL * 1024ULL * 1024ULL;
     double fragmentation_reserve_ratio = 0.08;
+    /// Optional explicit GPU prefix layer count (-1 = auto). Used when DenseCpuHybrid
+    /// is paired with a caller-specified `--gpu-layers` split.
+    std::int32_t requested_gpu_layers = -1;
 };
 
 /// Per-GPU stage assignment emitted by MultiGpuContextPlanner.

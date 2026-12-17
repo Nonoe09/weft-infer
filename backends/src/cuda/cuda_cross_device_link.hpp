@@ -68,8 +68,10 @@ private:
     cudaStream_t dst_dma_stream_ = nullptr;
 
     cudaEvent_t ev_src_ready_ = nullptr;
+    cudaEvent_t ev_dst_ready_ = nullptr;
     cudaEvent_t ev_d2h_or_p2p_done_ = nullptr;
     cudaEvent_t ev_h2d_done_ = nullptr;
+    bool h2d_event_recorded_ = false;
 
     void* pinned_staging_ = nullptr;
     std::size_t staging_capacity_bytes_ = 0;

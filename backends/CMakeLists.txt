@@ -13,6 +13,7 @@ if(UDF_USE_CUDA)
         src/cuda/cuda_backend.cpp
         src/cuda/cuda_device_pool.cpp
         src/cuda/cuda_cross_device_link.cpp
+        src/cuda/cuda_gpu_stage.cpp
         src/cuda/cuda_probes.cu
         src/cuda/cuda_kernels.cu
         src/cuda/cuda_gguf_kernels.cu

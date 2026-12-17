@@ -229,6 +229,26 @@ struct ArenaTelemetry {
     bool kv_hiradix_active = false;
 };
 
+struct MultiGpuStageTelemetry {
+    int stage_index = 0;
+    int device_id = 0;
+    std::uint32_t layer_start = 0;
+    std::uint32_t layer_end = 0;
+    std::uint64_t allocated_vram_bytes = 0;
+    std::uint32_t hot_expert_slots = 0;
+    std::uint64_t hot_expert_hits = 0;
+    std::uint64_t cold_expert_evals = 0;
+    std::uint64_t hot_migrations = 0;
+};
+
+struct MultiGpuTelemetry {
+    bool active = false;
+    bool virtual_multi_stage = false;
+    bool lm_head_returns_to_stage0 = false;
+    std::string link_mode;
+    std::vector<MultiGpuStageTelemetry> stages;
+};
+
 struct MetalSessionOptions {
     std::string profile_path;              // Empty = auto-probe profile.json / build/profile.json
     std::uint32_t max_seq_len = 2048;      // Pre-allocated Paged KV capacity per sequence
@@ -286,6 +306,7 @@ public:
     [[nodiscard]] virtual std::uint64_t wired_budget_bytes() const noexcept { return 0; }
     [[nodiscard]] virtual std::uint64_t allocated_device_bytes() const noexcept { return 0; }
     [[nodiscard]] virtual ArenaTelemetry arena_telemetry() const noexcept { return {}; }
+    [[nodiscard]] virtual MultiGpuTelemetry multi_gpu_telemetry() const { return {}; }
     [[nodiscard]] virtual std::uint64_t graph_replay_count() const noexcept { return 0; }
     /// Flush every queued backend command so wall-clock timing around a burst of
     /// asynchronous steps (_e.g._ benchmark probes) measures real device time.
