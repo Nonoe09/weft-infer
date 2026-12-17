@@ -328,6 +328,12 @@ void CudaGpuStage::reset_device_resources_only() noexcept {
         (void)cudaFreeHost(h_kv_bounce_pinned);
         h_kv_bounce_pinned = nullptr;
     }
+    if (kv_dma_sync_event) {
+        if (guard.ok()) {
+            (void)cudaEventDestroy(kv_dma_sync_event);
+        }
+        kv_dma_sync_event = nullptr;
+    }
     if (h_meta_scores_pinned) {
         (void)cudaFreeHost(h_meta_scores_pinned);
         h_meta_scores_pinned = nullptr;

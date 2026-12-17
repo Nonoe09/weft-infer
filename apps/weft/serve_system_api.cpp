@@ -110,6 +110,78 @@ void append_loading(std::string& out, const SystemTelemetry& t) {
     out += '}';
 }
 
+void append_gpus_json(std::string& out, const std::vector<udf::core::GpuDeviceInfo>& gpus) {
+    out += '[';
+    for (std::size_t i = 0; i < gpus.size(); ++i) {
+        if (i != 0U) out += ',';
+        const auto& g = gpus[i];
+        std::string peers;
+        for (int pid = 0; pid < 64; ++pid) {
+            if (g.can_access_peer(pid)) {
+                if (!peers.empty()) peers += ',';
+                peers += std::to_string(pid);
+            }
+        }
+        out += '{';
+        append_u64(out, "id", static_cast<std::uint64_t>(std::max(0, g.device_id)));
+        out += ',';
+        append_kv(out, "name", g.name);
+        out += ',';
+        append_kv(out, "sm", "sm_" + std::to_string(g.sm_major) + std::to_string(g.sm_minor));
+        out += ',';
+        append_u64(out, "total_vram_bytes", g.total_vram_bytes);
+        out += ',';
+        append_u64(out, "free_vram_bytes", g.free_vram_bytes);
+        out += ',';
+        append_num(out, "bandwidth_gbps", g.est_bandwidth_gbps, 1);
+        out += ",\"p2p_peers\":[" + peers + "],";
+        append_bool(out, "eligible", g.eligible);
+        out += ',';
+        append_kv(out, "exclude_reason", g.exclude_reason);
+        out += '}';
+    }
+    out += ']';
+}
+
+void append_multi_gpu(std::string& out, const udf::backends::MultiGpuTelemetry& m) {
+    out += "\"multi_gpu\":{";
+    append_bool(out, "active", m.active);
+    out += ',';
+    append_bool(out, "virtual_multi_stage", m.virtual_multi_stage);
+    out += ',';
+    append_bool(out, "lm_head_returns_to_stage0", m.lm_head_returns_to_stage0);
+    out += ',';
+    append_kv(out, "link_mode", m.link_mode.empty() ? "single_gpu" : m.link_mode);
+    out += ',';
+    append_u64(out, "stage_count", m.stages.size());
+    out += ",\"stages\":[";
+    for (std::size_t i = 0; i < m.stages.size(); ++i) {
+        if (i != 0U) out += ',';
+        const auto& s = m.stages[i];
+        out += '{';
+        append_u64(out, "stage_index", static_cast<std::uint64_t>(std::max(0, s.stage_index)));
+        out += ',';
+        append_u64(out, "device_id", static_cast<std::uint64_t>(std::max(0, s.device_id)));
+        out += ',';
+        append_u64(out, "layer_start", s.layer_start);
+        out += ',';
+        append_u64(out, "layer_end", s.layer_end);
+        out += ',';
+        append_num(out, "vram_used_mb",
+                   static_cast<double>(s.allocated_vram_bytes) / (1024.0 * 1024.0), 1);
+        out += ',';
+        append_u64(out, "hot_expert_slots", s.hot_expert_slots);
+        out += ',';
+        append_u64(out, "hot_expert_hits", s.hot_expert_hits);
+        out += ',';
+        append_u64(out, "cold_expert_evals", s.cold_expert_evals);
+        out += ',';
+        append_u64(out, "hot_migrations", s.hot_migrations);
+        out += '}';
+    }
+    out += "]}";
+}
+
 }  // namespace
 
 std::string build_health_json(const SystemTelemetry& t) {
@@ -468,6 +540,52 @@ std::string build_telemetry_json(const SystemTelemetry& t) {
 
     out += ',';
     append_loading(out, t);
+    out += ',';
+    append_u64(out, "gpu_count",
+               t.gpu_count > 0U ? t.gpu_count : static_cast<std::uint64_t>(t.gpus.size()));
+    out += ",\"gpus\":";
+    append_gpus_json(out, t.gpus);
+    out += ',';
+    append_multi_gpu(out, t.multi_gpu);
+    out += '}';
+    return out;
+}
+
+std::string build_hardware_json(const udf::core::AdvisorHardware& hw,
+                                std::uint64_t usable_ram_bytes) {
+    std::string out = "{";
+    append_kv(out, "backend", hw.backend);
+    out += ',';
+    append_kv(out, "device", hw.device_name);
+    out += ',';
+    append_u64(out, "budget_bytes", hw.device_budget_bytes);
+    out += ',';
+    append_num(out, "device_bw_gbps", hw.device_bw_gbps, 1);
+    out += ',';
+    append_num(out, "cpu_bw_gbps", hw.cpu_bw_gbps, 1);
+    out += ',';
+    append_num(out, "pcie_gbps", hw.pcie_gbps, 1);
+    out += ',';
+    append_bool(out, "unified_memory", hw.unified_memory);
+    out += ',';
+    append_bool(out, "nvme_hot_kv", hw.nvme_hot_kv);
+    out += ',';
+    append_bool(out, "calibrated", hw.calibrated);
+    out += ',';
+    append_num(out, "empirical_bw_efficiency", hw.empirical_bw_efficiency, 4);
+    out += ',';
+    append_u64(out, "ram_bytes", hw.ram_bytes);
+    out += ',';
+    append_u64(out, "usable_ram_bytes", usable_ram_bytes);
+    out += ',';
+    append_u64(out, "disk_free_bytes", hw.disk_free_bytes);
+    out += ',';
+    append_u64(out, "disk_cache_budget_bytes", hw.disk_cache_budget_bytes);
+    out += ',';
+    append_u64(out, "gpu_count",
+               hw.gpu_count > 0U ? hw.gpu_count : static_cast<std::uint64_t>(hw.gpus.size()));
+    out += ",\"gpus\":";
+    append_gpus_json(out, hw.gpus);
     out += '}';
     return out;
 }

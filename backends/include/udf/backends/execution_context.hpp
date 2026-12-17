@@ -307,6 +307,7 @@ public:
     [[nodiscard]] virtual std::uint64_t allocated_device_bytes() const noexcept { return 0; }
     [[nodiscard]] virtual ArenaTelemetry arena_telemetry() const noexcept { return {}; }
     [[nodiscard]] virtual MultiGpuTelemetry multi_gpu_telemetry() const { return {}; }
+    [[nodiscard]] virtual std::string multi_gpu_plan_summary() const { return {}; }
     [[nodiscard]] virtual std::uint64_t graph_replay_count() const noexcept { return 0; }
     /// Flush every queued backend command so wall-clock timing around a burst of
     /// asynchronous steps (_e.g._ benchmark probes) measures real device time.

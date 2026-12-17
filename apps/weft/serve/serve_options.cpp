@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 
+#include "udf/core/multi_gpu_topology.hpp"
 #include "weft_commands.hpp"
 
 namespace weft {
@@ -52,6 +53,9 @@ void print_serve_usage(const char* argv0) {
               << "  --backend <mode>      auto | cpu | metal | cuda (default: auto)\n"
               << "  --profile <json>      Optional profile.json (auto-probes & caches if omitted)\n"
               << "  --vram-budget <spec>  Hard GPU/unified memory ceiling (e.g. 6144MiB, 8G)\n"
+              << "  --gpus <auto|0,1|0>   Select CUDA GPUs (auto filters sm < 75 or < 2GiB free)\n"
+              << "  --tensor-split <w...> Comma-separated positive split weights across selected GPUs\n"
+              << "  --disable-p2p         Force PinnedStaging host bounce links instead of GPU P2P\n"
               << "  --gpu-layers <N>      GGUF hybrid offload GPU layers (default: auto)\n"
               << "  --hetero-mode <mode>  auto | cpu_cold | pcie_only\n"
               << "  --kv-cache-dir <path> NVMe/SSD Tier-2 cold KV cache directory\n"
@@ -158,6 +162,37 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
             opts.threads = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             continue;
         }
+        if (arg == "--gpus" && i + 1 < argc) {
+            opts.gpus = argv[++i];
+            auto pol = udf::core::parse_multi_gpu_cli_policy(
+                opts.gpus, opts.tensor_split, opts.disable_p2p);
+            if (!pol.ok() && opts.tensor_split.empty()) {
+                std::cerr << pol.status().message() << "\n";
+                return false;
+            }
+            if (opts.tensor_split.empty()) {
+                // Validate --gpus syntax independently in case --tensor-split appears later.
+                auto gp = udf::core::parse_multi_gpu_cli_policy(opts.gpus, "", opts.disable_p2p);
+                if (!gp.ok()) {
+                    std::cerr << gp.status().message() << "\n";
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (arg == "--tensor-split" && i + 1 < argc) {
+            opts.tensor_split = argv[++i];
+            auto sp = udf::core::parse_multi_gpu_cli_policy("auto", opts.tensor_split, opts.disable_p2p);
+            if (!sp.ok()) {
+                std::cerr << sp.status().message() << "\n";
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--disable-p2p") {
+            opts.disable_p2p = true;
+            continue;
+        }
         if (arg == "--gpu-layers" && i + 1 < argc) {
             opts.gpu_layers = static_cast<std::int32_t>(std::stol(argv[++i]));
             continue;
@@ -196,6 +231,12 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
     }
     if (opts.api_key.empty()) {
         if (const char* env = std::getenv("WEFT_API_KEY"); env && *env) opts.api_key = env;
+    }
+    auto mgpu_check = udf::core::parse_multi_gpu_cli_policy(
+        opts.gpus, opts.tensor_split, opts.disable_p2p);
+    if (!mgpu_check.ok()) {
+        std::cerr << mgpu_check.status().message() << "\n";
+        return false;
     }
     return true;
 }

@@ -23,8 +23,29 @@ udf::core::AdvisorHardware advisor_hardware_for(const ModelSupervisor& superviso
         if (hw.device_name.empty() || hw.device_name == hw.backend) {
             hw.device_name = live.device_name;
         }
+        if (!live.gpu_devices.empty()) {
+            hw.gpus = live.gpu_devices;
+            hw.gpu_count = live.gpu_count;
+            if (live.eligible_gpu_count > 1U) {
+                hw.device_name = live.device_name;
+                hw.device_budget_bytes = live.safe_working_set_bytes;
+                if (live.est_bandwidth_gbps > 0.0) {
+                    hw.device_bw_gbps = live.est_bandwidth_gbps;
+                }
+            }
+        }
         if (hw.device_budget_bytes == 0) hw.device_budget_bytes = live.safe_working_set_bytes;
+        if (hw.device_bw_gbps <= 0.0 && live.est_bandwidth_gbps > 0.0) {
+            hw.device_bw_gbps = live.est_bandwidth_gbps;
+        }
         if (live.backend == "metal") hw.unified_memory = true;
+    }
+    if (hw.ram_bytes == 0) {
+        if (auto probe = udf::pal::create_sys_probe()) {
+            if (auto mem = probe->probe_host_memory(); mem.ok()) {
+                hw.ram_bytes = mem.value().total_ram_bytes;
+            }
+        }
     }
     if (hw.device_bw_gbps <= 0.0) {
         hw.device_bw_gbps =
@@ -158,6 +179,9 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
         t.waiting_background = h.sched.waiting_background;
         t.fidelity = udf::core::fidelity_mode_name(rt->fidelity().mode);
         t.fidelity_reasons = udf::core::fidelity_reason_names(rt->fidelity().reasons);
+        t.multi_gpu = h.multi_gpu;
+        t.gpus = h.gpu_devices;
+        t.gpu_count = static_cast<std::uint32_t>(t.gpus.size());
     }
 
     if (t.disk_free_bytes == 0) {
@@ -208,6 +232,12 @@ SystemTelemetry WeftServeHandler::snapshot_telemetry() const {
                 t.vram_budget_mb =
                     static_cast<double>(live.safe_working_set_bytes) / (1024.0 * 1024.0);
             }
+            t.gpus = live.gpu_devices;
+            t.gpu_count = live.gpu_count;
+        }
+        if (t.gpus.empty() && !hw.gpus.empty()) {
+            t.gpus = hw.gpus;
+            t.gpu_count = hw.gpu_count;
         }
     }
     if (t.model.empty() && lp.active && !lp.target_model.empty()) t.model = lp.target_model;

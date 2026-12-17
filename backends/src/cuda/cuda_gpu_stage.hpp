@@ -352,6 +352,7 @@ struct CudaGpuStage {
     float* d_meta_scores = nullptr;
     float* h_meta_scores_pinned = nullptr;
     std::size_t h_meta_scores_cap_floats = 0;
+    cudaEvent_t kv_dma_sync_event = nullptr;
 
     // GGUF MoE per-stage buffers & hot-slot cache.
     std::uint32_t gguf_moe_hot_slots = 0;

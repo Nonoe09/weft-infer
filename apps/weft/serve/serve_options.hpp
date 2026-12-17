@@ -42,6 +42,10 @@ struct ServeCliOptions {
     udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16;
     std::uint32_t threads = 0;
     std::uint64_t vram_budget_bytes = 0;
+    /// Multi-GPU policy: `--gpus <auto|0,1|0>`, `--tensor-split <w0,w1,...>`, `--disable-p2p`.
+    std::string gpus = "auto";
+    std::string tensor_split;
+    bool disable_p2p = false;
     /// GGUF dense hybrid offload: -1 = auto (full GPU when it fits), 0..L = explicit GPU layers.
     std::int32_t gpu_layers = -1;
     /// GGUF MoE joint-planner result (all attention layers GPU + hot expert slots).

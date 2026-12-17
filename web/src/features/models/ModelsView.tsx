@@ -1,5 +1,6 @@
 import { HardDrive, RefreshCw } from 'lucide-react'
 
+import type { GpuCardInfo } from '../../api/types'
 import { Button } from '../../components/controls'
 import { ErrorBanner, Skeleton } from '../../components/feedback'
 import { useI18n } from '../../i18n'
@@ -12,6 +13,20 @@ import { LocalEngineCard } from './LocalEngineCard'
 import { LocalModels } from './LocalModels'
 import { Recommended } from './Recommended'
 
+function shortGpuName(name: string): string {
+  return name.replace(/^NVIDIA\s+(?:GeForce\s+)?|^Tesla\s+/i, '').trim()
+}
+
+function gpuLinkLabel(gpus: GpuCardInfo[], runtimeMode?: string): string {
+  if (runtimeMode === 'pinned_staging') return 'Pinned'
+  if (runtimeMode === 'p2p') return 'P2P'
+  const active = gpus.filter((g) => g.eligible)
+  const allPeer =
+    active.length > 1 &&
+    active.every((a) => active.every((b) => b.id === a.id || a.p2p_peers.includes(b.id)))
+  return allPeer ? 'P2P' : 'Pinned'
+}
+
 export function ModelsView() {
   const { report, hardwareError, loading, offline } = useStore(catalogStore)
   const telemetry = useStore(telemetryStore)
@@ -20,6 +35,13 @@ export function ModelsView() {
   const deviceName = hardware?.device || telemetry.data?.device.name || t('unknown')
   const backend = hardware?.backend || telemetry.data?.backend || '—'
   const unified = hardware?.unified_memory ? ` · ${t('unified')}` : ''
+  const gpus = hardware?.gpus?.length ? hardware.gpus : telemetry.data?.gpus ?? []
+  const multiGpu = gpus.length > 1
+  const eligibleCount = gpus.filter((g) => g.eligible).length
+  const linkLabel = gpuLinkLabel(gpus, telemetry.data?.multi_gpu?.link_mode)
+  const gpuSummary = multiGpu
+    ? t('{n}× GPU · combined VRAM', { n: eligibleCount || gpus.length })
+    : `${backend}${unified}`
 
   return (
     <div className="loom-page" data-view="models">
@@ -59,10 +81,7 @@ export function ModelsView() {
               <p className="loom-kpi-value font-medium" title={deviceName}>
                 {deviceName}
               </p>
-              <p className="loom-kpi-sub">
-                {backend}
-                {unified}
-              </p>
+              <p className="loom-kpi-sub">{gpuSummary}</p>
             </div>
             <div className="loom-kpi">
               <p className="loom-kpi-label">{t('Usable memory')}</p>
@@ -88,6 +107,24 @@ export function ModelsView() {
           </>
         )}
       </div>
+
+      {multiGpu ? (
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+          <span className="font-medium text-[var(--text-tertiary)]">
+            {t('Link')}: {linkLabel}
+          </span>
+          {gpus.map((g) => (
+            <span
+              key={g.id}
+              className="rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-0.5 tnum"
+              title={g.exclude_reason || g.name}
+            >
+              GPU{g.id} {shortGpuName(g.name)} ·{' '}
+              {g.eligible ? fmtBytes(g.free_vram_bytes) : t('Excluded')}
+            </span>
+          ))}
+        </div>
+      ) : null}
 
       <Recommended />
 

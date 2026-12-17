@@ -25,6 +25,7 @@
 #include "weft_version.hpp"
 #include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_advisor.hpp"
+#include "udf/core/multi_gpu_topology.hpp"
 #include "udf/core/rope.hpp"
 #include "udf/pal/http_server.hpp"
 
@@ -360,6 +361,25 @@ void test_context_first_planner() {
     expect(moe.max_seq_len >= 16384U, "planner: MoE 30B 12G auto context >= 16K");
     expect(moe.hot_expert_slots > 0U, "planner: MoE 30B 12G reserves hot experts");
     expect(moe.pooled_kv_tokens >= 16384ULL, "planner: MoE pooled KV covers floor");
+
+    const auto moe_tiered = weft::plan_gguf_offload(
+        m, ml, 0, 12ULL * GiB, 128ULL * GiB, 120ULL * GiB, true, 512ULL * 1024ULL * 1024ULL,
+        4, 256, -1, KvCacheQuant::Q8_0, 0, 0);
+    expect(moe_tiered.feasible, "planner: MoE 30B 12G + kv_tiered unlocked & feasible");
+    expect(moe_tiered.moe_hybrid, "planner: MoE 30B tiered stays MoE hybrid");
+    expect(moe_tiered.kv_tier0_blocks > 0U, "planner: MoE tiered pins Tier-0 blocks");
+    expect(moe_tiered.host_kv_bytes > 0ULL &&
+               moe_tiered.host_kv_bytes <= (512ULL * 1024ULL * 1024ULL),
+           "planner: MoE tiered allocates Tier-1 RAM KV within watermark headroom");
+
+    // Constrained free host RAM (13 GiB available -> 85% watermark = 11.05 GiB) fits
+    // cold experts cleanly (~9 GiB) and clamps Tier-1 RAM KV well below the 4 GiB request.
+    const auto moe_clamped = weft::plan_gguf_offload(
+        m, ml, 0, 12ULL * GiB, 128ULL * GiB, 13ULL * GiB, true, 4ULL * GiB,
+        4, 256, -1, KvCacheQuant::Q8_0, 0, 0);
+    expect(moe_clamped.feasible, "planner: MoE tight RAM stays feasible instead of OOM");
+    expect(moe_clamped.host_kv_bytes > 0ULL && moe_clamped.host_kv_bytes < (4ULL * GiB),
+           "planner: MoE tight RAM clamps Tier-1 RAM KV below requested 4 GiB");
 }
 
 bool has_adjustment(const std::vector<weft::LoadAdjustment>& list, const char* reason) {
@@ -621,12 +641,186 @@ void test_load_plan_and_rope() {
     }
 }
 
+void test_multi_gpu_cli_and_system_json() {
+    using namespace udf::core;
+
+    {
+        const auto auto_pol = parse_multi_gpu_cli_policy("auto", "", false);
+        expect(auto_pol.ok(), "cli policy: auto accepted");
+        expect(auto_pol.value().mode == MultiGpuSelectionMode::Auto,
+               "cli policy: auto sets Auto mode");
+        expect(auto_pol.value().explicit_device_ids.empty(),
+               "cli policy: auto has empty explicit list");
+
+        const auto exp_pol = parse_multi_gpu_cli_policy("0,1", "0.4,0.6", true);
+        expect(exp_pol.ok(), "cli policy: 0,1 + tensor_split + disable_p2p accepted");
+        expect(exp_pol.value().mode == MultiGpuSelectionMode::Explicit,
+               "cli policy: 0,1 sets Explicit mode");
+        expect(exp_pol.value().explicit_device_ids == std::vector<int>({0, 1}),
+               "cli policy: parsed device ids 0,1");
+        expect(exp_pol.value().tensor_split.size() == 2U, "cli policy: parsed split count");
+        expect(exp_pol.value().disable_p2p, "cli policy: disable_p2p propagated");
+
+        expect(!parse_multi_gpu_cli_policy("", "", false).ok(),
+               "cli policy: empty --gpus rejected");
+        expect(!parse_multi_gpu_cli_policy("-1", "", false).ok(),
+               "cli policy: negative gpu id rejected");
+        expect(!parse_multi_gpu_cli_policy("foo", "", false).ok(),
+               "cli policy: non-numeric gpu id rejected");
+        expect(!parse_multi_gpu_cli_policy("0,0", "", false).ok(),
+               "cli policy: duplicate gpu id rejected");
+        expect(!parse_multi_gpu_cli_policy("0,1", "0.5", false).ok(),
+               "cli policy: mismatched tensor_split count rejected");
+        expect(!parse_multi_gpu_cli_policy("0,1", "0,1", false).ok(),
+               "cli policy: zero weight tensor_split rejected");
+        expect(!parse_multi_gpu_cli_policy("0,1", "1,-1", false).ok(),
+               "cli policy: negative tensor_split rejected");
+        expect(!parse_multi_gpu_cli_policy("0,1", "abc", false).ok(),
+               "cli policy: non-numeric tensor_split rejected");
+    }
+
+    {
+        char arg0[] = "weft";
+        char arg1[] = "--gpus";
+        char arg2[] = "0,1";
+        char arg3[] = "--tensor-split";
+        char arg4[] = "0.45,0.55";
+        char arg5[] = "--disable-p2p";
+        char arg6[] = "--backend";
+        char arg7[] = "cuda";
+        char* argv[] = {arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7};
+        weft::ServeCliOptions opts;
+        expect(weft::parse_serve_cli(8, argv, opts),
+               "serve cli: multi-GPU args parse cleanly");
+        expect(opts.gpus == "0,1", "serve cli: gpus captured");
+        expect(opts.tensor_split == "0.45,0.55", "serve cli: tensor_split captured");
+        expect(opts.disable_p2p, "serve cli: disable_p2p captured");
+
+        weft::PreparedLoad prepared;
+        std::string err;
+        expect(weft::prepare_load_options(opts, prepared, err),
+               "prepare_load_options accepts multi-GPU opts");
+        expect(prepared.gpu_device_indices == std::vector<int>({0, 1}),
+               "prepared carries gpu_device_indices");
+        expect(prepared.gpu_tensor_split.size() == 2U,
+               "prepared carries gpu_tensor_split");
+        expect(prepared.disable_p2p, "prepared carries disable_p2p");
+    }
+    {
+        char arg0[] = "weft";
+        char arg1[] = "--gpus";
+        char arg2[] = "0";
+        char arg3[] = "--tensor-split";
+        char arg4[] = "1,2";
+        char* argv[] = {arg0, arg1, arg2, arg3, arg4};
+        weft::ServeCliOptions opts;
+        expect(!weft::parse_serve_cli(5, argv, opts),
+               "serve cli: mismatched --gpus and --tensor-split fails");
+    }
+
+    {
+        GpuDeviceInfo g0;
+        g0.device_id = 0;
+        g0.name = "NVIDIA GeForce RTX 3080";
+        g0.sm_major = 8;
+        g0.sm_minor = 6;
+        g0.total_vram_bytes = 10ULL << 30;
+        g0.free_vram_bytes = 9500ULL << 20;
+        g0.est_bandwidth_gbps = 760.0;
+        g0.p2p_peer_mask = (1ULL << 1);
+        g0.eligible = true;
+
+        GpuDeviceInfo g1;
+        g1.device_id = 1;
+        g1.name = "NVIDIA GeForce RTX 3060";
+        g1.sm_major = 8;
+        g1.sm_minor = 6;
+        g1.total_vram_bytes = 12ULL << 30;
+        g1.free_vram_bytes = 11500ULL << 20;
+        g1.est_bandwidth_gbps = 360.0;
+        g1.p2p_peer_mask = (1ULL << 0);
+        g1.eligible = true;
+
+        GpuDeviceInfo g2;
+        g2.device_id = 2;
+        g2.name = "NVIDIA GT 1030";
+        g2.sm_major = 6;
+        g2.sm_minor = 1;
+        g2.total_vram_bytes = 2ULL << 30;
+        g2.free_vram_bytes = 1800ULL << 20;
+        g2.est_bandwidth_gbps = 48.0;
+        g2.eligible = false;
+        g2.exclude_reason = "compute_capability_below_75";
+
+        AdvisorHardware hw;
+        hw.backend = "cuda";
+        hw.device_name = "NVIDIA GeForce RTX 3080 + 1 more";
+        hw.device_budget_bytes = (20ULL << 30);
+        hw.device_bw_gbps = 520.0;
+        hw.cpu_bw_gbps = 60.0;
+        hw.pcie_gbps = 24.0;
+        hw.ram_bytes = 448ULL << 30;
+        hw.gpu_count = 3;
+        hw.gpus = {g0, g1, g2};
+
+        const std::string hw_json = weft::build_hardware_json(hw, (400ULL << 30));
+        expect(json_balanced(hw_json), "hardware json multi-gpu: balanced");
+        expect(has(hw_json, "\"device\":\"NVIDIA GeForce RTX 3080 + 1 more\""),
+               "hardware json multi-gpu: backward-compat device");
+        expect(has(hw_json, "\"budget_bytes\":"), "hardware json multi-gpu: backward-compat budget");
+        expect(has(hw_json, "\"gpu_count\":3"), "hardware json multi-gpu: gpu_count=3");
+        expect(has(hw_json, "\"gpus\":["), "hardware json multi-gpu: gpus array");
+        expect(has(hw_json, "\"sm\":\"sm_86\""), "hardware json multi-gpu: sm field");
+        expect(has(hw_json, "\"p2p_peers\":[1]"), "hardware json multi-gpu: p2p_peers array");
+        expect(has(hw_json, "\"eligible\":false"), "hardware json multi-gpu: ineligible card flag");
+        expect(has(hw_json, "\"exclude_reason\":\"compute_capability_below_75\""),
+               "hardware json multi-gpu: exclude_reason");
+
+        weft::SystemTelemetry t = sample_telemetry();
+        t.gpu_count = 2;
+        t.gpus = {g0, g1};
+        t.multi_gpu.active = true;
+        t.multi_gpu.link_mode = "p2p";
+        t.multi_gpu.lm_head_returns_to_stage0 = true;
+        udf::backends::MultiGpuStageTelemetry s0;
+        s0.stage_index = 0;
+        s0.device_id = 0;
+        s0.layer_start = 0;
+        s0.layer_end = 14;
+        s0.hot_expert_slots = 8;
+        s0.hot_expert_hits = 42;
+        udf::backends::MultiGpuStageTelemetry s1;
+        s1.stage_index = 1;
+        s1.device_id = 1;
+        s1.layer_start = 14;
+        s1.layer_end = 28;
+        s1.hot_expert_slots = 6;
+        s1.hot_expert_hits = 18;
+        t.multi_gpu.stages = {s0, s1};
+
+        const std::string tel = weft::build_telemetry_json(t);
+        expect(json_balanced(tel), "telemetry json multi-gpu: balanced");
+        expect(has(tel, "\"gpu_count\":2"), "telemetry json multi-gpu: gpu_count=2");
+        expect(has(tel, "\"multi_gpu\":{\"active\":true"),
+               "telemetry json multi-gpu: active flag");
+        expect(has(tel, "\"link_mode\":\"p2p\""), "telemetry json multi-gpu: link_mode");
+        expect(has(tel, "\"lm_head_returns_to_stage0\":true"),
+               "telemetry json multi-gpu: tied return flag");
+        expect(has(tel, "\"stage_count\":2"), "telemetry json multi-gpu: stage_count");
+    }
+
+    const std::string plain_html = weft::build_ui_html_response("identity", false);
+    expect(has(plain_html, "combined VRAM"),
+           "embedded dashboard contains multi-GPU combined VRAM label");
+}
+
 }  // namespace
 
 int main() {
     test_payloads();
     test_context_first_planner();
     test_load_plan_and_rope();
+    test_multi_gpu_cli_and_system_json();
     test_endpoints();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d serve ui/system api checks failed\n", g_failures);

@@ -398,4 +398,12 @@ std::unique_ptr<IComputeBackend> create_cuda_backend() {
     return std::make_unique<CudaComputeBackend>();
 }
 
+std::vector<core::GpuDeviceInfo> probe_cuda_gpu_topology() {
+    auto res = cuda::CudaDevicePool::probe_all_devices();
+    if (!res.ok()) {
+        return {};
+    }
+    return std::move(res.value());
+}
+
 } // namespace udf::backends

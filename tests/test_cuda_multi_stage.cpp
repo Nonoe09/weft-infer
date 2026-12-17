@@ -11,17 +11,29 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include "cuda_device_pool.hpp"
 #include "gguf_test_support.hpp"
+#include "serve/http_handler.hpp"
+#include "serve/model_supervisor.hpp"
+#include "serve/serve_options.hpp"
 #include "test_temp_dir.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/gguf_quant.hpp"
 #include "udf/core/scheduler.hpp"
+#include "udf/pal/http_server.hpp"
 #include "udf/pal/mapped_file.hpp"
 
 namespace {
@@ -465,13 +477,12 @@ std::vector<std::size_t> measure_free_vram(const std::vector<int>& devs) {
 void assert_no_vram_leak(const std::vector<int>& devs, const std::vector<std::size_t>& before) {
     const auto after = measure_free_vram(devs);
     for (std::size_t i = 0; i < devs.size(); ++i) {
-        const std::size_t diff =
-            (before[i] > after[i]) ? (before[i] - after[i]) : (after[i] - before[i]);
-        if (diff > (32ULL << 20)) {
-            std::cerr << "VRAM diff on gpu" << devs[i] << ": before=" << before[i]
-                      << " after=" << after[i] << " diff=" << diff << "\n";
+        const std::size_t leaked = (before[i] > after[i]) ? (before[i] - after[i]) : 0ULL;
+        if (leaked > (32ULL << 20)) {
+            std::cerr << "VRAM leak on gpu" << devs[i] << ": before=" << before[i]
+                      << " after=" << after[i] << " leaked=" << leaked << "\n";
         }
-        check(diff <= (32ULL << 20), "zero significant VRAM leak after session teardown");
+        check(leaked <= (32ULL << 20), "zero significant VRAM leak after session teardown");
     }
 }
 
@@ -481,6 +492,7 @@ void run_suite_for_mode(const std::string& mode_label,
                         const GgufModelLoader& dense_untied,
                         const GgufModelLoader& dense_tied,
                         const GgufModelLoader& moe_loader,
+                        const std::filesystem::path& kv_tier_root,
                         bool expect_graphs) {
     const std::vector<std::int32_t> prompt = {2, 4, 7, 11, 15, 21, 28, 35};
     constexpr std::uint32_t kDecodeSteps = 6;
@@ -607,6 +619,133 @@ void run_suite_for_mode(const std::string& mode_label,
                   << ",mig=" << multi.telemetry.stages[1].hot_migrations << ")"
                   << " base_ms=" << base.elapsed_ms << " multi_ms=" << multi.elapsed_ms << "\n";
         check(err < 1e-1f, "moe hybrid hot/cold logits diff bounded < 0.1");
+    }
+
+    // 3b. MoE Hybrid + --kv-tiered (HiRadix Tier-0/Tier-1 RAM + per-stage DMA)
+    {
+        auto run_moe_tiered = [&](const CudaSessionOptions& opts,
+                                  const std::vector<std::int32_t>& pa,
+                                  const std::vector<std::int32_t>& pb,
+                                  std::vector<std::int32_t>& out_a,
+                                  std::vector<std::int32_t>& out_b,
+                                  std::vector<std::int32_t>& out_c,
+                                  udf::backends::ArenaTelemetry& out_arena,
+                                  udf::backends::MultiGpuTelemetry& out_mgpu) {
+            auto sess = udf::backends::create_cuda_execution_session(opts);
+            check(sess != nullptr, "create cuda session for MoE tiered KV");
+            check(sess->load_from_gguf(moe_loader.config(), moe_loader, opts.max_seq_len).ok(),
+                  "MoE tiered KV load_from_gguf");
+
+            SchedulerConfig scfg;
+            scfg.max_active_seqs = 2;
+            scfg.engine_max_seqs = opts.max_seqs;
+            scfg.max_waiting_requests = 8;
+            scfg.max_seq_len = opts.max_seq_len;
+            scfg.prefill_chunk_size = 64;
+            scfg.interleave_prefill_tokens = 16;
+            scfg.decode_steps_per_prefill_chunk = 2;
+            scfg.align_decode_buckets = false;
+            scfg.enable_radix_cache = true;
+            scfg.enable_delay_hit = false;
+
+            MvpEngine eng;
+            check(eng.initialize(moe_loader.config(), sess->model_weights(), sess.get(),
+                                 opts.max_seq_len, scfg.engine_max_seqs, opts.max_seq_len,
+                                 opts.kv_quant)
+                      .ok(),
+                  "MoE tiered KV engine init");
+            ContinuousScheduler sched;
+            check(sched.initialize(scfg, &eng).ok(), "MoE tiered KV scheduler init");
+
+            SamplingParams greedy;
+            greedy.temperature = 0.0f;
+            auto run_one = [&](std::uint64_t req_id, const std::vector<std::int32_t>& p,
+                               std::vector<std::int32_t>& toks) {
+                toks.clear();
+                check(sched.enqueue_request(ScheduledRequestSpec{req_id, p, 4U, greedy, {}}).ok(),
+                      "MoE tiered KV enqueue");
+                std::vector<StepEvent> evs(32);
+                for (int iter = 0; iter < 128 && sched.has_pending_work(); ++iter) {
+                    std::uint32_t cnt = 0;
+                    auto st = sched.step_once(evs.data(), static_cast<std::uint32_t>(evs.size()), cnt);
+                    check(st.ok(), "MoE tiered KV step_once ok");
+                    for (std::uint32_t i = 0; i < cnt; ++i) {
+                        if (evs[i].kind == StepEventKind::Token && evs[i].request_id == req_id) {
+                            toks.push_back(evs[i].token_id);
+                        }
+                    }
+                }
+                check(!sched.has_pending_work(), "MoE tiered KV drained request");
+            };
+
+            run_one(11ULL, pa, out_a);
+            run_one(12ULL, pb, out_b);
+            run_one(13ULL, pa, out_c);
+            out_arena = sess->arena_telemetry();
+            out_mgpu = sess->multi_gpu_telemetry();
+        };
+
+        std::vector<std::int32_t> pa(36), pb(36);
+        for (int i = 0; i < 36; ++i) {
+            pa[static_cast<std::size_t>(i)] = 4 + (i % 15);
+            pb[static_cast<std::size_t>(i)] = 20 + (i % 15);
+        }
+
+        CudaSessionOptions bopt = base_template;
+        bopt.gguf_moe_hybrid = true;
+        bopt.hot_expert_slots = 16;
+        bopt.enable_cuda_graphs = false;
+        bopt.max_seqs = 4;
+        bopt.max_seq_len = 128;
+        bopt.kv_quant = udf::core::KvCacheQuant::Q8_0;
+
+        CudaSessionOptions mopt = multi_template;
+        mopt.gguf_moe_hybrid = true;
+        mopt.hot_expert_slots = 16;
+        mopt.enable_cuda_graphs = false;
+        mopt.max_seqs = 4;
+        mopt.max_seq_len = 128;
+        mopt.kv_quant = udf::core::KvCacheQuant::Q8_0;
+        const auto mode_dir = kv_tier_root / mode_label;
+        std::filesystem::create_directories(mode_dir);
+        mopt.kv_tier.kv_cache_dir = mode_dir.string();
+        mopt.kv_tier.sink_blocks = 1U;
+        mopt.kv_tier.recent_window_blocks = 2U;
+        mopt.kv_tier.tier0_kv_blocks_cap = 4U;
+        mopt.kv_tier.ram_kv_budget_bytes = 64ULL << 20;
+        mopt.kv_tier.radix_prefix_cache = true;
+
+        std::vector<std::int32_t> ba, bb, bc, ma, mb, mc;
+        udf::backends::ArenaTelemetry barena{}, marena{};
+        udf::backends::MultiGpuTelemetry bmgpu{}, mmgpu{};
+        run_moe_tiered(bopt, pa, pb, ba, bb, bc, barena, bmgpu);
+        run_moe_tiered(mopt, pa, pb, ma, mb, mc, marena, mmgpu);
+
+        check(mmgpu.active && mmgpu.stages.size() == 2U, "MoE tiered KV: 2 stages active");
+        check(marena.kv_tiering_active && marena.kv_hiradix_active,
+              "MoE tiered KV: HiRadix tiering active across stages");
+        check(marena.kv_tier_swaps_out > 0ULL && marena.kv_tier_swaps_in > 0ULL,
+              "MoE tiered KV: multi-stage swaps_out/in > 0");
+        check(marena.kv_hiradix_ram_hits > 0ULL, "MoE tiered KV: Tier-1 RAM hit on restore");
+        check(ba == ma && bb == mb && bc == mc,
+              "MoE tiered KV: tokens match untiered baseline");
+
+        // Tight host RAM clamp (1 byte = below Tier-1 minimum) disables RAM Tier-1 gracefully without crash.
+        CudaSessionOptions tight = mopt;
+        const auto tight_dir = kv_tier_root / (mode_label + "_tight");
+        std::filesystem::create_directories(tight_dir);
+        tight.kv_tier.kv_cache_dir = tight_dir.string();
+        tight.kv_tier.ram_kv_budget_bytes = 1ULL;
+        std::vector<std::int32_t> ta, tb, tc;
+        udf::backends::ArenaTelemetry tarena{};
+        udf::backends::MultiGpuTelemetry tmgpu{};
+        run_moe_tiered(tight, pa, pb, ta, tb, tc, tarena, tmgpu);
+        check(ba == ta && bb == tb && bc == tc,
+              "MoE tiered KV (tight RAM clamp): tokens match untiered baseline");
+        std::cout << "  [" << mode_label << "] MoE + --kv-tiered: swaps_out="
+                  << marena.kv_tier_swaps_out << " swaps_in=" << marena.kv_tier_swaps_in
+                  << " ram_hits=" << marena.kv_hiradix_ram_hits
+                  << " tight_t1_cap=" << tarena.kv_tier1_capacity_blocks << "\n";
     }
 
     // 4. Continuous Batching: uneven concurrent lengths + shared 16-token Radix prefix + staggered finish
@@ -745,7 +884,8 @@ int main() {
         virt_opt.allow_virtual_multi_stage = true;
 
         run_suite_for_mode("Virtual-2Stage", virt_opt, base_opt, dense_untied.loader,
-                           dense_tied.loader, moe_mapped.loader, false);
+                           dense_tied.loader, moe_mapped.loader,
+                           temp_guard.path() / "kv_virtual", false);
     }
     assert_no_vram_leak({primary_dev}, vram_before_l2);
 
@@ -761,6 +901,8 @@ int main() {
             check(warm != nullptr &&
                       warm->load_from_gguf(dense_untied.loader.config(), dense_untied.loader, 128).ok(),
                   "physical 2-gpu warmup");
+            check(!warm->multi_gpu_plan_summary().empty(),
+                  "multi_gpu_plan_summary non-empty");
         }
         const auto vram_before_l3 = measure_free_vram(two_devs);
 
@@ -776,7 +918,8 @@ int main() {
             p2p_opt.device_indices = two_devs;
             p2p_opt.disable_p2p = false;
             run_suite_for_mode("Phys-2GPU-P2P", p2p_opt, base_opt, dense_untied.loader,
-                               dense_tied.loader, moe_mapped.loader, true);
+                               dense_tied.loader, moe_mapped.loader,
+                               temp_guard.path() / "kv_phys_p2p", true);
         }
 
         std::cout << "[Layer 3b] Physical 2-GPU (gpu" << two_devs[0] << ",gpu" << two_devs[1]
@@ -786,8 +929,148 @@ int main() {
             pin_opt.device_indices = two_devs;
             pin_opt.disable_p2p = true;
             run_suite_for_mode("Phys-2GPU-Pinned", pin_opt, base_opt, dense_untied.loader,
-                               dense_tied.loader, moe_mapped.loader, true);
+                               dense_tied.loader, moe_mapped.loader,
+                               temp_guard.path() / "kv_phys_pinned", true);
         }
+
+#if !defined(_WIN32)
+        std::cout << "[Layer 3c] Loopback weft serve --gpus " << two_devs[0] << "," << two_devs[1]
+                  << " HTTP smoke\n";
+        {
+            auto http_req = [](std::uint16_t port, const std::string& method,
+                               const std::string& target, const std::string& body,
+                               std::string& out) -> bool {
+                out.clear();
+                const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (fd < 0) return false;
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(port);
+                ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+                if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+                    ::close(fd);
+                    return false;
+                }
+                std::string req = method + " " + target +
+                                  " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+                if (!body.empty()) {
+                    req += "Content-Type: application/json\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\n";
+                }
+                req += "\r\n" + body;
+                std::size_t off = 0;
+                while (off < req.size()) {
+                    const ssize_t w = ::send(fd, req.data() + off, req.size() - off, 0);
+                    if (w <= 0) break;
+                    off += static_cast<std::size_t>(w);
+                }
+                char buf[4096];
+                for (;;) {
+                    const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+                    if (r <= 0) break;
+                    out.append(buf, static_cast<std::size_t>(r));
+                }
+                ::close(fd);
+                return !out.empty();
+            };
+
+            const auto serve_dir = temp_guard.path() / "serve_multi_gpu";
+            const auto models_dir = serve_dir / "models";
+            const auto kv_dir = serve_dir / "kv_cache";
+            std::filesystem::create_directories(models_dir);
+            std::filesystem::create_directories(kv_dir);
+            {
+                const auto gbytes = build_dense_gguf(false);
+                std::ofstream ofs(models_dir / "dense.gguf", std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(gbytes.data()),
+                          static_cast<std::streamsize>(gbytes.size()));
+            }
+            const std::string gpus_arg =
+                std::to_string(two_devs[0]) + "," + std::to_string(two_devs[1]);
+            const std::string models_arg = models_dir.string();
+            const std::string kv_arg = kv_dir.string();
+            std::vector<std::string> args = {
+                "weft",
+                "--models-dir", models_arg,
+                "--backend", "cuda",
+                "--gpus", gpus_arg,
+                "--kv-tiered",
+                "--kv-cache-dir", kv_arg,
+                "--max-concurrency", "2",
+                "--max-seq-len", "128",
+                "--prefill-chunk", "32",
+            };
+            std::vector<char*> argv;
+            argv.reserve(args.size());
+            for (auto& a : args) argv.push_back(a.data());
+            weft::ServeCliOptions cli_opts;
+            check(weft::parse_serve_cli(static_cast<int>(argv.size()), argv.data(), cli_opts),
+                  "serve smoke parse_serve_cli");
+
+            auto server = udf::pal::create_http_server();
+            check(server != nullptr && server->bind_and_listen("127.0.0.1", 0).ok(),
+                  "serve smoke bind loopback");
+            const std::uint16_t port = server->bound_port();
+            weft::ModelSupervisor supervisor(cli_opts, server.get());
+            weft::WeftServeHandler handler(supervisor, server.get());
+            std::thread loop([&]() { (void)server->run_loop(&handler); });
+
+            std::string resp;
+            const auto poll_deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            bool healthy = false;
+            while (std::chrono::steady_clock::now() < poll_deadline) {
+                if (http_req(port, "GET", "/health", "", resp) &&
+                    resp.find("200 OK") != std::string::npos) {
+                    healthy = true;
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            check(healthy, "serve smoke GET /health == 200");
+
+            check(http_req(port, "GET", "/v1/system/hardware", "", resp) &&
+                      resp.find("200 OK") != std::string::npos &&
+                      resp.find("\"gpu_count\":") != std::string::npos &&
+                      resp.find("\"gpus\":[") != std::string::npos,
+                  "serve smoke GET /v1/system/hardware == 200 with multi-gpu fields");
+
+            check(http_req(port, "POST", "/v1/models/load",
+                           "{\"model_dir\":\"dense.gguf\"}", resp) &&
+                      resp.find("202") != std::string::npos,
+                  "serve smoke POST /v1/models/load == 202");
+
+            bool ready = false;
+            while (std::chrono::steady_clock::now() < poll_deadline) {
+                if (http_req(port, "GET", "/v1/system/telemetry", "", resp) &&
+                    resp.find("\"phase\":\"ready\"") != std::string::npos) {
+                    ready = true;
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            check(ready, "serve smoke model load reaches ready");
+            check(resp.find("\"multi_gpu\":{\"active\":true") != std::string::npos &&
+                      resp.find("\"stage_count\":2") != std::string::npos,
+                  "serve smoke telemetry reports active 2-stage multi_gpu");
+
+            check(http_req(port, "GET", "/v1/advisor", "", resp) &&
+                      resp.find("200 OK") != std::string::npos &&
+                      resp.find("\"gpus\":[") != std::string::npos,
+                  "serve smoke GET /v1/advisor == 200 with gpus");
+
+            check(http_req(port, "POST", "/v1/chat/completions",
+                           "{\"model\":\"dense.gguf\",\"messages\":[{\"role\":\"user\","
+                           "\"content\":\"hello\"}],\"max_tokens\":4,\"temperature\":0}",
+                           resp) &&
+                      resp.find("200 OK") != std::string::npos &&
+                      resp.find("\"choices\"") != std::string::npos,
+                  "serve smoke POST /v1/chat/completions == 200");
+
+            server->stop();
+            loop.join();
+        }
+#endif
 
         assert_no_vram_leak(two_devs, vram_before_l3);
     } else {

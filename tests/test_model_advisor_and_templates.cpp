@@ -809,6 +809,86 @@ void test_advisor() {
                    coding24.model_id == "qwen2.5-coder-7b",
                "advisor: 24GB coding scene prefers a coder checkpoint");
     }
+    {
+        // Multi-GPU heterogeneous 10G + 12G + 448G RAM: large MoE models become HeteroMoE
+        // rather than falsely reporting NeedsCluster when evaluated on aggregate VRAM.
+        const auto& catalog = advisor_model_catalog();
+        const auto find_spec = [&](const char* id) -> const AdvisorModelSpec& {
+            for (const auto& s : catalog) {
+                if (s.id == id) return s;
+            }
+            return catalog.at(0);
+        };
+        const auto& q30 = find_spec("qwen3-30b-a3b");
+        const auto& q235 = find_spec("qwen3-235b-a22b");
+        expect(q235.id == "qwen3-235b-a22b" && q235.moe,
+               "advisor: qwen3-235b-a22b entry present in catalog");
+
+        AdvisorHardware single10;
+        single10.device_budget_bytes = 9ULL * GiB;
+        single10.ram_bytes = 448ULL * GiB;
+        single10.device_bw_gbps = 760.0;
+        single10.cpu_bw_gbps = 60.0;
+        single10.pcie_gbps = 24.0;
+        single10.backend = "cuda";
+        const auto s235 = advise_model(q235, single10);
+        expect(s235.mode == AdvisorMode::NeedsCluster,
+               "advisor: single 10G cannot fit qwen3-235b-a22b active set");
+
+        GpuDeviceInfo g0;
+        g0.device_id = 0;
+        g0.name = "GPU 10G";
+        g0.sm_major = 8;
+        g0.sm_minor = 6;
+        g0.total_vram_bytes = 10ULL * GiB;
+        g0.free_vram_bytes = 9500ULL * 1024ULL * 1024ULL;
+        g0.est_bandwidth_gbps = 760.0;
+        g0.p2p_peer_mask = (1ULL << 1);
+        g0.eligible = true;
+
+        GpuDeviceInfo g1;
+        g1.device_id = 1;
+        g1.name = "GPU 12G";
+        g1.sm_major = 8;
+        g1.sm_minor = 9;
+        g1.total_vram_bytes = 12ULL * GiB;
+        g1.free_vram_bytes = 11500ULL * 1024ULL * 1024ULL;
+        g1.est_bandwidth_gbps = 360.0;
+        g1.p2p_peer_mask = (1ULL << 0);
+        g1.eligible = true;
+
+        AdvisorHardware mgpu;
+        mgpu.device_budget_bytes = 20ULL * GiB;
+        mgpu.ram_bytes = 448ULL * GiB;
+        mgpu.device_bw_gbps = 540.0;
+        mgpu.cpu_bw_gbps = 60.0;
+        mgpu.pcie_gbps = 24.0;
+        mgpu.backend = "cuda";
+        mgpu.device_name = "GPU 10G + GPU 12G";
+        mgpu.nvme_hot_kv = true;
+        mgpu.gpu_count = 2;
+        mgpu.gpus = {g0, g1};
+
+        const auto m30 = advise_model(q30, mgpu);
+        expect(m30.mode == AdvisorMode::FullResident || m30.mode == AdvisorMode::HeteroMoE,
+               "advisor: 10G+12G+448G runs qwen3-30b-a3b locally");
+        expect(m30.decode_tok_s > 0.0, "advisor: 10G+12G qwen3-30b-a3b tok/s positive");
+
+        const auto m235 = advise_model(q235, mgpu);
+        expect(m235.mode == AdvisorMode::HeteroMoE,
+               "advisor: 10G+12G+448G unlocks qwen3-235b-a22b as HeteroMoE");
+        expect(m235.decode_tok_s > 0.0, "advisor: 10G+12G qwen3-235b-a22b tok/s positive");
+        expect(m235.hot_experts > 0U, "advisor: 10G+12G qwen3-235b-a22b reserves hot experts");
+        expect(m235.gpu_layers == 94U, "advisor: 10G+12G qwen3-235b-a22b places all attn layers on GPU");
+
+        const std::string rep_json = advisor_report_to_json(advise(mgpu), false);
+        expect(rep_json.find("\"gpu_count\":2") != std::string::npos,
+               "advisor json: emits gpu_count=2");
+        expect(rep_json.find("\"gpus\":[") != std::string::npos,
+               "advisor json: emits gpus array");
+        expect(rep_json.find("\"qwen3-235b-a22b\"") != std::string::npos,
+               "advisor json: includes qwen3-235b-a22b");
+    }
 }
 
 }  // namespace

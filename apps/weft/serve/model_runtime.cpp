@@ -34,6 +34,26 @@ namespace weft {
 
 namespace {
 
+void populate_gpu_health(const udf::backends::IExecutionSession* session,
+                         const udf::core::AdvisorHardware& hw,
+                         HealthSnapshot& h) {
+    if (session) {
+        h.multi_gpu = session->multi_gpu_telemetry();
+    }
+    const auto live = udf::backends::probe_live_hardware();
+    if (!live.gpu_devices.empty()) {
+        h.gpu_devices = live.gpu_devices;
+    } else if (!hw.gpus.empty()) {
+        h.gpu_devices = hw.gpus;
+    }
+    if (live.available && live.eligible_gpu_count > 1U) {
+        h.device_name = live.device_name;
+        if (live.est_bandwidth_gbps > 0.0) {
+            h.device_bw_gbps = live.est_bandwidth_gbps;
+        }
+    }
+}
+
 std::string lower_ascii(std::string s) {
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -307,7 +327,10 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             std::max<std::uint32_t>({opts.prefill_chunk, engine_max_seqs, 7U});
         udf::backends::KvTierOptions kv_tier;
         kv_tier.kv_cache_dir = opts.kv_cache_dir;
-        kv_tier.ram_kv_budget_bytes = opts.ram_kv_budget_bytes;
+        kv_tier.ram_kv_budget_bytes =
+            (plan.moe_hybrid && prepared.tiered_active)
+                ? (plan.host_kv_bytes > 0ULL ? plan.host_kv_bytes : 1ULL)
+                : opts.ram_kv_budget_bytes;
         kv_tier.kv_sparse_offload = opts.kv_sparse_offload;
         kv_tier.kv_sparse_topk = opts.kv_sparse_topk;
         kv_tier.radix_prefix_cache = opts.enable_radix_cache && cuda_backend;
@@ -468,6 +491,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
             if (!hw.device_name.empty()) h.device_name = hw.device_name;
             if (hw.device_bw_gbps > 0.0) h.device_bw_gbps = hw.device_bw_gbps;
             if (!hw.backend.empty()) h.device_kind = hw.backend;
+            populate_gpu_health(rt->session_.get(), hw, h);
         }
         {
             const auto arena = rt->session_->arena_telemetry();
@@ -694,6 +718,7 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         if (!hw.device_name.empty()) h.device_name = hw.device_name;
         if (hw.device_bw_gbps > 0.0) h.device_bw_gbps = hw.device_bw_gbps;
         if (!hw.backend.empty()) h.device_kind = hw.backend;
+        populate_gpu_health(rt->session_.get(), hw, h);
     }
     {
         const auto arena = rt->session_->arena_telemetry();

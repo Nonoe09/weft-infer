@@ -267,8 +267,16 @@ void WeftServeHandler::on_http_request(const udf::pal::HttpRequest& req) {
         return;
     }
 
+    if (req.method == "GET" && path == "/v1/system/hardware") {
+        const auto hw = advisor_hardware_for(supervisor_);
+        const std::uint64_t usable_ram = (hw.ram_bytes / 10U) * 8U;
+        send_json(req.conn_id, 200, "OK", build_hardware_json(hw, usable_ram), req.keep_alive);
+        return;
+    }
+
     if (req.method == "GET" &&
-        (path == "/v1/system/recommend" || path == "/v1/models/advisor")) {
+        (path == "/v1/system/recommend" || path == "/v1/models/advisor" ||
+         path == "/v1/advisor")) {
         auto hw = advisor_hardware_for(supervisor_);
         // Optional `?vram_budget_mib=N` lets the dashboard/API preview a tighter budget
         // (e.g. 12288 for a 12 GB workstation) against the same live hardware profile.

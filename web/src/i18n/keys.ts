@@ -712,3 +712,6 @@ export type MessageKey =
   | 'Retry connection'
   | 'Switch connection'
   | 'Choose directory'
+  | '{n}× GPU · combined VRAM'
+  | 'Excluded'
+  | 'Link'

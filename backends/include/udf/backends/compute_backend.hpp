@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "udf/core/multi_gpu_topology.hpp"
 #include "udf/core/profile_schema.hpp"
 #include "udf/core/status.hpp"
 
@@ -72,8 +73,16 @@ struct LiveHardwareInfo {
     std::uint64_t total_bytes = 0;
     std::uint64_t safe_working_set_bytes = 0;
     std::uint64_t free_bytes = 0;
+    std::uint32_t gpu_count = 0;
+    std::uint32_t eligible_gpu_count = 0;
+    double est_bandwidth_gbps = 0.0;
+    bool p2p_enabled = false;
+    std::vector<core::GpuDeviceInfo> gpu_devices;
 };
 
+[[nodiscard]] std::vector<core::GpuDeviceInfo> probe_cuda_gpu_topology();
+[[nodiscard]] core::Result<core::DeviceSelectionResult> resolve_cuda_gpu_selection(
+    const core::MultiGpuPolicy& policy);
 [[nodiscard]] LiveHardwareInfo probe_live_hardware();
 
 } // namespace udf::backends

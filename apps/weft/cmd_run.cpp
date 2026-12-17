@@ -21,6 +21,7 @@
 #include "udf/core/hetero_planner.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/kv_tier_manager.hpp"
+#include "udf/core/multi_gpu_topology.hpp"
 #include "udf/core/sampler.hpp"
 #include "udf/core/tokenizer.hpp"
 #include "udf/core/vram_arena.hpp"
@@ -46,6 +47,9 @@ struct RunCliOptions {
     std::uint32_t max_seq_len = 2048;
     std::uint32_t threads = 0;
     std::uint64_t vram_budget_bytes = 0;
+    std::string gpus = "auto";
+    std::string tensor_split;
+    bool disable_p2p = false;
     udf::core::HeteroModePolicy hetero_mode = udf::core::HeteroModePolicy::Auto;
     std::string kv_cache_dir;
     std::uint64_t ram_kv_budget_bytes = 0;
@@ -82,6 +86,9 @@ void print_run_usage(const char* argv0) {
               << "  --backend <mode>      Execution backend: auto | cpu | metal | cuda (default: auto)\n"
               << "  --no-cuda-graph       Disable bucketed CUDA Graph capture/replay\n"
               << "  --vram-budget <spec>  Hard GPU/unified memory ceiling (e.g. 6144MiB, 8G)\n"
+              << "  --gpus <auto|0,1|0>   Select CUDA GPUs (auto filters sm < 75 or < 2GiB free)\n"
+              << "  --tensor-split <w...> Comma-separated positive split weights across selected GPUs\n"
+              << "  --disable-p2p         Force PinnedStaging host bounce links instead of GPU P2P\n"
               << "  --hetero-mode <mode>  MoE offload: auto | cpu_cold | pcie_only (default: auto)\n"
               << "  --kv-cache-dir <path> Directory for NVMe/SSD Tier-2 cold KV cache swaps\n"
               << "  --ram-kv-budget <spec> Host RAM KV tier ceiling (e.g. 512MiB, 4G; default: auto)\n"
@@ -155,6 +162,28 @@ bool parse_run_cli(int argc, char** argv, RunCliOptions& opts) {
             opts.vram_budget_bytes = parsed.value();
             continue;
         }
+        if (arg == "--gpus" && i + 1 < argc) {
+            opts.gpus = argv[++i];
+            auto gp = udf::core::parse_multi_gpu_cli_policy(opts.gpus, "", opts.disable_p2p);
+            if (!gp.ok()) {
+                std::cerr << gp.status().message() << "\n";
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--tensor-split" && i + 1 < argc) {
+            opts.tensor_split = argv[++i];
+            auto sp = udf::core::parse_multi_gpu_cli_policy("auto", opts.tensor_split, opts.disable_p2p);
+            if (!sp.ok()) {
+                std::cerr << sp.status().message() << "\n";
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--disable-p2p") {
+            opts.disable_p2p = true;
+            continue;
+        }
         if (arg == "--hetero-mode" && i + 1 < argc) {
             auto parsed = udf::core::parse_hetero_mode_string(argv[++i]);
             if (!parsed.ok()) {
@@ -189,6 +218,58 @@ bool parse_run_cli(int argc, char** argv, RunCliOptions& opts) {
         }
         std::cerr << "Unknown or incomplete option: " << arg << "\n";
         return false;
+    }
+    auto mgpu_check = udf::core::parse_multi_gpu_cli_policy(
+        opts.gpus, opts.tensor_split, opts.disable_p2p);
+    if (!mgpu_check.ok()) {
+        std::cerr << mgpu_check.status().message() << "\n";
+        return false;
+    }
+    return true;
+}
+
+bool configure_cuda_run_options(const RunCliOptions& opts,
+                                  const udf::backends::KvTierOptions& kv_tier_opts,
+                                  udf::backends::CudaSessionOptions& copts,
+                                  std::string& out_err) {
+    copts = udf::backends::CudaSessionOptions{};
+    copts.profile_path = opts.profile_path;
+    copts.max_seq_len = opts.max_seq_len;
+    copts.max_seqs = 1;
+    // CUDA Graphs cannot currently be captured across the speculative verification
+    // head; disable them only for speculative runs (plain decode keeps them).
+    copts.enable_cuda_graphs = opts.enable_cuda_graphs && opts.speculative.draft_model.empty();
+    copts.vram_budget_bytes = opts.vram_budget_bytes;
+    copts.hetero_mode = opts.hetero_mode;
+    copts.cpu_threads_override = opts.threads;
+    copts.kv_tier = kv_tier_opts;
+
+    auto pol_res = udf::core::parse_multi_gpu_cli_policy(
+        opts.gpus, opts.tensor_split, opts.disable_p2p);
+    if (!pol_res.ok()) {
+        out_err = pol_res.status().message();
+        return false;
+    }
+    copts.disable_p2p = pol_res.value().disable_p2p;
+    auto sel_res = udf::backends::resolve_cuda_gpu_selection(pol_res.value());
+    if (!sel_res.ok()) {
+        out_err = sel_res.status().message();
+        return false;
+    }
+    const auto& sel = sel_res.value();
+    copts.device_indices.clear();
+    for (const auto& d : sel.eligible_devices) {
+        copts.device_indices.push_back(d.device_id);
+    }
+    if (!copts.device_indices.empty()) {
+        copts.device_index = static_cast<std::uint32_t>(copts.device_indices.front());
+    }
+    copts.tensor_split = sel.normalized_split;
+    for (const auto& d : sel.all_devices) {
+        if (!d.eligible) {
+            std::cerr << "[cuda] skipped gpu" << d.device_id << " (" << d.name
+                      << "): " << d.exclude_reason << "\n";
+        }
     }
     return true;
 }
@@ -665,16 +746,11 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
             return 1;
         }
         udf::backends::CudaSessionOptions copts;
-        copts.profile_path = opts.profile_path;
-        copts.max_seq_len = opts.max_seq_len;
-        copts.max_seqs = 1;
-        // CUDA Graphs cannot currently be captured across the speculative verification
-        // head; disable them only for speculative runs (plain decode keeps them).
-        copts.enable_cuda_graphs = opts.enable_cuda_graphs && opts.speculative.draft_model.empty();
-        copts.vram_budget_bytes = opts.vram_budget_bytes;
-        copts.hetero_mode = opts.hetero_mode;
-        copts.cpu_threads_override = opts.threads;
-        copts.kv_tier = kv_tier_opts;
+        std::string sel_err;
+        if (!configure_cuda_run_options(opts, kv_tier_opts, copts, sel_err)) {
+            std::cerr << "Multi-GPU selection failed: " << sel_err << "\n";
+            return 1;
+        }
         session = udf::backends::create_cuda_execution_session(copts);
         if (auto st = session->load_from_safetensors(loader.config(), loader.weights(), batch_capacity);
             !st.ok()) {
@@ -700,24 +776,22 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
         }
     } else if (opts.backend == "auto" && udf::backends::is_cuda_device_available()) {
         udf::backends::CudaSessionOptions copts;
-        copts.profile_path = opts.profile_path;
-        copts.max_seq_len = opts.max_seq_len;
-        copts.max_seqs = 1;
-        // CUDA Graphs cannot currently be captured across the speculative verification
-        // head; disable them only for speculative runs (plain decode keeps them).
-        copts.enable_cuda_graphs = opts.enable_cuda_graphs && opts.speculative.draft_model.empty();
-        copts.vram_budget_bytes = opts.vram_budget_bytes;
-        copts.hetero_mode = opts.hetero_mode;
-        copts.cpu_threads_override = opts.threads;
-        copts.kv_tier = kv_tier_opts;
-        auto c_sess = udf::backends::create_cuda_execution_session(copts);
-        auto c_st = c_sess ? c_sess->load_from_safetensors(loader.config(), loader.weights(), batch_capacity)
-                           : udf::core::Status::NotSupported("CUDA unavailable");
+        std::string sel_err;
+        std::unique_ptr<udf::backends::IExecutionSession> c_sess;
+        udf::core::Status c_st = udf::core::Status::NotSupported("CUDA unavailable");
+        if (configure_cuda_run_options(opts, kv_tier_opts, copts, sel_err)) {
+            c_sess = udf::backends::create_cuda_execution_session(copts);
+            c_st = c_sess ? c_sess->load_from_safetensors(loader.config(), loader.weights(), batch_capacity)
+                          : udf::core::Status::NotSupported("CUDA unavailable");
+        } else {
+            c_st = udf::core::Status::InvalidArgument(sel_err);
+        }
         if (c_st.ok()) {
             session = std::move(c_sess);
         } else {
-            if (opts.vram_budget_bytes > 0) {
-                std::cerr << "CUDA --vram-budget check failed: " << c_st.message() << "\n";
+            const bool explicit_gpu_select = opts.gpus != "auto" && !opts.gpus.empty();
+            if (opts.vram_budget_bytes > 0 || explicit_gpu_select || !opts.tensor_split.empty()) {
+                std::cerr << "CUDA initialization failed: " << c_st.message() << "\n";
                 return 1;
             }
             std::cerr << "[" << prog_label << "] CUDA fallback to CPU: " << c_st.message() << "\n";
@@ -794,6 +868,10 @@ int cmd_run(int argc, char** argv, const char* prog_label) {
     } else {
         std::cerr << " threads=" << session->active_threads()
                   << " p_only=" << (session->prefer_p_core_only() ? 1 : 0);
+    }
+    const std::string plan_summary = session->multi_gpu_plan_summary();
+    if (!plan_summary.empty()) {
+        std::cerr << "\n" << plan_summary;
     }
     std::cerr << " resident_mb=" << std::fixed << std::setprecision(1)
               << (static_cast<double>(wstats.total_resident_weight_bytes) / (1024.0 * 1024.0))

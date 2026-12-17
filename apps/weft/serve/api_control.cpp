@@ -17,6 +17,7 @@
 #include "serve/load_plan.hpp"
 #include "udf/core/chat_template.hpp"
 #include "udf/core/gguf_model.hpp"
+#include "udf/core/multi_gpu_topology.hpp"
 #include "udf/pal/mapped_file.hpp"
 #include "serve/model_supervisor.hpp"
 #include "serve/sse_codec.hpp"
@@ -605,6 +606,31 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
             }
             overrides.kv_sparse_topk = static_cast<std::uint32_t>(topk.value);
             overridden = true;
+        }
+        const auto gpus_req = extract_string_field(req.body, {"gpus"});
+        if (gpus_req.present) {
+            if (!gpus_req.ok || gpus_req.value.empty()) {
+                return bad_request("gpus must be 'auto' or comma-separated device IDs");
+            }
+            overrides.gpus = gpus_req.value;
+            overridden = true;
+        }
+        const auto split_req = extract_string_field(req.body, {"tensor_split"});
+        if (split_req.present) {
+            if (!split_req.ok) return bad_request("tensor_split must be a comma-separated string");
+            overrides.tensor_split = split_req.value;
+            overridden = true;
+        }
+        const auto dp2p = extract_bool_field(req.body, "disable_p2p");
+        if (dp2p.present) {
+            if (!dp2p.ok) return bad_request("disable_p2p must be true or false");
+            overrides.disable_p2p = dp2p.value;
+            overridden = true;
+        }
+        auto mgpu_check = udf::core::parse_multi_gpu_cli_policy(
+            overrides.gpus, overrides.tensor_split, overrides.disable_p2p);
+        if (!mgpu_check.ok()) {
+            return bad_request(mgpu_check.status().message());
         }
         const auto mmproj_req = extract_string_field(req.body, {"mmproj_path", "mmproj"});
         if (mmproj_req.present && !mmproj_req.ok) {

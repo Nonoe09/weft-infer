@@ -506,11 +506,6 @@ GgufOffloadPlan plan_gguf_offload(
     }
 
     if (cfg.arch == udf::core::ModelArchKind::SparseMoE) {
-        if (kv_tiered) {
-            plan.feasible = false;
-            plan.error = "Hybrid GGUF MoE offload does not support tiered KV";
-            return plan;
-        }
         std::uint64_t total_expert_bytes = 0;
         std::uint64_t nonexpert_layers = 0;
         std::uint64_t max_one_expert = 0;
@@ -545,7 +540,22 @@ GgufOffloadPlan plan_gguf_offload(
             auto kvp = udf::core::PagedKvPoolPlan::build(
                 cfg, kv_max_seq, seqs, 0, sizeof(std::uint16_t), kv_quant);
             if (!kvp.ok()) { if (fail) *fail = 1; return false; }
-            const std::uint64_t kv_bytes = kvp.value().total_kv_bytes;
+            const std::uint32_t total_blocks = kvp.value().num_blocks;
+            const std::uint32_t t0_blocks =
+                kv_tiered ? pick_tier0_blocks(total_blocks, kv_tier0_blocks_cap) : total_blocks;
+            const std::uint64_t kv_block_bytes = 2ULL * kvp.value().k_or_v_block_bytes;
+            const std::uint64_t kv_bytes = [&]() -> std::uint64_t {
+                if (!kv_tiered) return kvp.value().total_kv_bytes;
+                const std::uint64_t needed_blocks =
+                    static_cast<std::uint64_t>(L) * static_cast<std::uint64_t>(t0_blocks);
+                const std::uint64_t page_bytes =
+                    std::max<std::uint64_t>(2ULL * kMiB, align_up_u64(kv_block_bytes, 256ULL));
+                const std::uint64_t blocks_per_page =
+                    std::max<std::uint64_t>(1ULL, page_bytes / kv_block_bytes);
+                const std::uint64_t pages =
+                    (needed_blocks + blocks_per_page - 1ULL) / blocks_per_page;
+                return pages * page_bytes;
+            }();
             const std::uint64_t fixed_gpu = fixed.hybrid_gpu_fixed + moe_fixed_extra;
             const std::uint64_t base = resident_non_expert + kv_bytes + fixed_gpu;
             if (hybrid_vram_budget == 0ULL || base > hybrid_vram_budget) {
@@ -571,6 +581,27 @@ GgufOffloadPlan plan_gguf_offload(
                 if (fail) *fail = 2;
                 return false;
             }
+            const std::uint64_t safe_ram_ceiling =
+                host_ram_available_bytes > 0ULL ? ((host_ram_available_bytes * 85ULL) / 100ULL)
+                                                : host_budget;
+            const std::uint64_t ram_headroom =
+                safe_ram_ceiling > host_total ? (safe_ram_ceiling - host_total) : 0ULL;
+            const std::uint64_t requested_ram_kv =
+                ram_kv_budget_bytes > 0ULL ? ram_kv_budget_bytes : (512ULL * kMiB);
+            const std::uint64_t logical_blk_bytes =
+                std::max<std::uint64_t>(1ULL, kv_logical_block_bytes(cfg, kv_quant));
+            std::uint64_t ram_kv_eff = 0ULL;
+            if (kv_tiered) {
+                const std::uint64_t candidate_ram =
+                    safe_ram_ceiling > 0ULL ? std::min(requested_ram_kv, ram_headroom)
+                                            : requested_ram_kv;
+                if (candidate_ram >= logical_blk_bytes) {
+                    ram_kv_eff = candidate_ram;
+                }
+            }
+            const std::uint64_t ram_blocks =
+                kv_tiered ? (ram_kv_eff / logical_blk_bytes) : 0ULL;
+
             out.feasible = true;
             out.hybrid = true;
             out.moe_hybrid = true;
@@ -583,10 +614,14 @@ GgufOffloadPlan plan_gguf_offload(
                 resident_non_expert + static_cast<std::uint64_t>(hot_slots) * slot_bytes_est;
             out.host_weights_bytes = cold_expert_bytes;
             out.gpu_kv_bytes = kv_bytes;
-            out.host_kv_bytes = 0;
-            out.kv_tier0_blocks = 0;
+            out.host_kv_bytes = ram_kv_eff;
+            out.kv_tier0_blocks = kv_tiered ? t0_blocks : 0U;
             out.pooled_kv_tokens =
-                static_cast<std::uint64_t>(kvp.value().num_blocks) * udf::core::kKvBlockTokens;
+                kv_tiered
+                    ? (static_cast<std::uint64_t>(t0_blocks) + ram_blocks +
+                       static_cast<std::uint64_t>(total_blocks)) *
+                          udf::core::kKvBlockTokens
+                    : static_cast<std::uint64_t>(total_blocks) * udf::core::kKvBlockTokens;
             return true;
         };
         std::vector<std::uint32_t> candidates;

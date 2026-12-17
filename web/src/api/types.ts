@@ -37,6 +37,39 @@ export interface PriorityQueue {
   waiting: number
 }
 
+export interface GpuCardInfo {
+  id: number
+  name: string
+  sm: string
+  total_vram_bytes: number
+  free_vram_bytes: number
+  bandwidth_gbps: number
+  p2p_peers: number[]
+  eligible: boolean
+  exclude_reason: string
+}
+
+export interface MultiGpuStageTelemetry {
+  stage_index: number
+  device_id: number
+  layer_start: number
+  layer_end: number
+  vram_used_mb: number
+  hot_expert_slots: number
+  hot_expert_hits: number
+  cold_expert_evals: number
+  hot_migrations: number
+}
+
+export interface MultiGpuTelemetry {
+  active: boolean
+  virtual_multi_stage: boolean
+  lm_head_returns_to_stage0: boolean
+  link_mode: string
+  stage_count: number
+  stages: MultiGpuStageTelemetry[]
+}
+
 export interface DeviceInfo {
   name: string
   kind: string
@@ -154,6 +187,9 @@ export interface Telemetry {
   perf_history: PerfPoint[]
   loading?: LoadingInfo
   offload?: OffloadInfo
+  gpu_count?: number
+  gpus?: GpuCardInfo[]
+  multi_gpu?: MultiGpuTelemetry
 }
 
 export interface LocalModel {
@@ -238,6 +274,8 @@ export interface AdvisorHardware {
   disk_cache_budget_bytes?: number
   calibrated?: boolean
   empirical_bw_efficiency?: number
+  gpu_count?: number
+  gpus?: GpuCardInfo[]
 }
 
 export interface AdvisorModel {
@@ -344,6 +382,9 @@ export interface Health {
   spec_acceptance_rate: number
   loading?: LoadingInfo
   offload?: OffloadInfo
+  gpu_count?: number
+  gpus?: GpuCardInfo[]
+  multi_gpu?: MultiGpuTelemetry
 }
 
 // ---- GET /v1/system/cluster : build_cluster_json in serve/api_cluster.cpp

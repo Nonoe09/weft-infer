@@ -292,6 +292,85 @@ Result<DeviceSelectionResult> evaluate_device_eligibility(
     return res;
 }
 
+Result<MultiGpuPolicy> parse_multi_gpu_cli_policy(
+    std::string_view gpus_spec,
+    std::string_view tensor_split_spec,
+    bool disable_p2p) {
+    MultiGpuPolicy policy;
+    policy.disable_p2p = disable_p2p || is_p2p_disabled_by_env();
+
+    const std::string g_trim = lower_ascii(trim_ascii(gpus_spec));
+    if (g_trim.empty()) {
+        return Status::InvalidArgument("Empty --gpus specification");
+    }
+    if (g_trim == "auto") {
+        policy.mode = MultiGpuSelectionMode::Auto;
+    } else {
+        policy.mode = MultiGpuSelectionMode::Explicit;
+        std::size_t start = 0;
+        while (start <= g_trim.size()) {
+            const std::size_t comma = g_trim.find(',', start);
+            const std::string tok = trim_ascii(
+                comma == std::string::npos
+                    ? std::string_view(g_trim).substr(start)
+                    : std::string_view(g_trim).substr(start, comma - start));
+            int dev_id = -1;
+            if (!parse_strict_nonneg_int(tok, dev_id)) {
+                return Status::InvalidArgument(
+                    "Invalid --gpus value '" + std::string(gpus_spec) +
+                    "' (expected 'auto' or comma-separated non-negative integers like '0,1')");
+            }
+            if (std::find(policy.explicit_device_ids.begin(),
+                          policy.explicit_device_ids.end(),
+                          dev_id) != policy.explicit_device_ids.end()) {
+                return Status::InvalidArgument(
+                    "Duplicate GPU device ID in --gpus: " + std::to_string(dev_id));
+            }
+            policy.explicit_device_ids.push_back(dev_id);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        if (policy.explicit_device_ids.empty()) {
+            return Status::InvalidArgument("Empty --gpus specification");
+        }
+    }
+
+    const std::string s_trim = trim_ascii(tensor_split_spec);
+    if (!s_trim.empty()) {
+        std::size_t start = 0;
+        while (start <= s_trim.size()) {
+            const std::size_t comma = s_trim.find(',', start);
+            const std::string tok = trim_ascii(
+                comma == std::string::npos
+                    ? std::string_view(s_trim).substr(start)
+                    : std::string_view(s_trim).substr(start, comma - start));
+            if (tok.empty()) {
+                return Status::InvalidArgument(
+                    "Invalid --tensor-split (empty weight in '" + s_trim + "')");
+            }
+            char* endp = nullptr;
+            const double w = std::strtod(tok.c_str(), &endp);
+            if (endp == tok.c_str() || *endp != '\0' || !std::isfinite(w) || w <= 0.0) {
+                return Status::InvalidArgument(
+                    "Invalid --tensor-split entry '" + tok + "' (expected positive finite numbers)");
+            }
+            policy.tensor_split.push_back(w);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        if (policy.mode == MultiGpuSelectionMode::Explicit &&
+            policy.tensor_split.size() != policy.explicit_device_ids.size()) {
+            std::ostringstream oss;
+            oss << "--tensor-split length (" << policy.tensor_split.size()
+                << ") does not match --gpus device count ("
+                << policy.explicit_device_ids.size() << ")";
+            return Status::InvalidArgument(oss.str());
+        }
+    }
+
+    return policy;
+}
+
 Result<DeviceSelectionResult> select_eligible_devices(
     const std::vector<GpuDeviceInfo>& discovered,
     const MultiGpuPolicy& policy) {

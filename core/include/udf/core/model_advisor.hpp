@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "udf/core/multi_gpu_topology.hpp"
 #include "udf/core/profile_schema.hpp"
 
 namespace udf::core {
@@ -72,6 +73,8 @@ struct AdvisorHardware {
     /// Tier-2 NVMe cache disk free space and safe cache budget (10% free, capped 32 GiB).
     std::uint64_t disk_free_bytes = 0;
     std::uint64_t disk_cache_budget_bytes = 0;
+    std::uint32_t gpu_count = 0;
+    std::vector<GpuDeviceInfo> gpus;
 };
 
 struct AdvisorCandidate {

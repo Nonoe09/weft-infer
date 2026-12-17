@@ -710,4 +710,7 @@ export const zh: Record<string, string> = {
   '1rpn': '重试连接',
   'h0tv': '切换连接配置',
   '6g03': '选择目录',
+  'fu7g': '{n}× GPU · 聚合显存',
+  'o6hj': '已排除',
+  'qu89': '链路',
 }

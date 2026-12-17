@@ -20,6 +20,9 @@ struct PreparedLoad {
     std::uint64_t device_budget_bytes = 0;
     std::uint32_t engine_max_seqs = 1;
     bool tiered_active = false;
+    std::vector<int> gpu_device_indices;
+    std::vector<double> gpu_tensor_split;
+    bool disable_p2p = false;
     std::vector<LoadAdjustment> adjustments;
 };
 
@@ -41,6 +44,7 @@ struct ModelLoadPlanResult {
     std::uint32_t hot_expert_slots = 0;
     std::uint64_t gpu_weights_bytes = 0;
     std::uint64_t host_weights_bytes = 0;
+    std::uint64_t host_kv_bytes = 0;
     udf::core::ModelConfig final_cfg;
     ContextWindowPlan context;
     std::string error;

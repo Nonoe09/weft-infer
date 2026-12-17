@@ -13,6 +13,9 @@
 
 #include "serve/context_window.hpp"
 #include "serve/http_wire.hpp"
+#include "udf/backends/execution_context.hpp"
+#include "udf/core/model_advisor.hpp"
+#include "udf/core/multi_gpu_topology.hpp"
 
 namespace weft {
 
@@ -138,6 +141,9 @@ struct SystemTelemetry {
     bool auth_required = false;
     /// single_node | hetero_pp_active | degraded_local (from the cluster snapshot).
     std::string cluster_mode = "single_node";
+    std::uint32_t gpu_count = 0;
+    std::vector<udf::core::GpuDeviceInfo> gpus;
+    udf::backends::MultiGpuTelemetry multi_gpu;
 };
 
 /// Flat compatibility snapshot (the original /health body).
@@ -145,6 +151,10 @@ struct SystemTelemetry {
 
 /// Nested snapshot for the dashboard: device / memory / kv / radix / scheduler / perf.
 [[nodiscard]] std::string build_telemetry_json(const SystemTelemetry& t);
+
+/// Aggregated + per-card hardware descriptor for `GET /v1/system/hardware`.
+[[nodiscard]] std::string build_hardware_json(const udf::core::AdvisorHardware& hw,
+                                              std::uint64_t usable_ram_bytes);
 
 /// The embedded single-file dashboard (gzip-9 compressed bytes and decoded HTML).
 [[nodiscard]] const char* ui_index_html();

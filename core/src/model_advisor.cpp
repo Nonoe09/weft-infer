@@ -244,6 +244,12 @@ const std::vector<AdvisorModelSpec>& advisor_model_catalog() {
         mark_unsupported("mistral-7b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
         mark_unsupported("mixtral-8x7b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
         mark_unsupported("mixtral-8x22b", "unquantized BF16 safetensors; engine requires 4-bit AWQ/GPTQ");
+        add_moe("qwen3-235b-a22b", "qwen3", "Qwen/Qwen3-235B-A22B-GGUF", 94, 4096, 4, 128,
+                40960, 122.0, 12.0, 235.0, 22.0,
+                "GGUF MoE flagship: 22B active, 235B quality (multi-GPU hot experts + host cold RAM)",
+                128);
+        set_caps("qwen3-235b-a22b", {"general", "thinking", "reasoning", "coding"});
+        v.back().quant_family = "q4_k";
         return v;
     }();
     return catalog;
@@ -695,23 +701,49 @@ AdvisorHardware advisor_hardware_from_profile(const HardwareProfile& profile) {
     AdvisorHardware hw;
     hw.ram_bytes = profile.host_memory.total_ram_bytes;
 
-    // Prefer a discrete GPU; fall back to the unified-memory budget.
     if (!profile.gpu_devices.empty()) {
-        const GpuDeviceReport* best = nullptr;
+        std::vector<GpuDeviceInfo> measured_gpus;
+        std::uint64_t budget_sum = 0;
+        double bw_sum = 0.0;
+        BackendKind primary_kind = BackendKind::Cuda;
+        MemoryArchitecture primary_arch = MemoryArchitecture::Discrete;
+        std::string first_name;
+
         for (const auto& d : profile.gpu_devices) {
             if (d.info.probe_status != ProbeStatus::Measured) continue;
-            if (!best || d.compute.effective_vram_bw_gbps > best->compute.effective_vram_bw_gbps) {
-                best = &d;
+            GpuDeviceInfo g;
+            g.device_id = static_cast<int>(d.info.device_index);
+            g.name = d.info.name;
+            g.total_vram_bytes = d.info.total_vram_bytes;
+            const std::uint64_t budget =
+                d.info.safe_working_set_bytes > 0 ? d.info.safe_working_set_bytes
+                                                  : d.info.total_vram_bytes;
+            g.free_vram_bytes = d.info.free_bytes > 0 ? d.info.free_bytes : budget;
+            g.est_bandwidth_gbps = d.compute.effective_vram_bw_gbps;
+            g.eligible = true;
+            if (d.info.backend == BackendKind::Cuda && d.info.supports_p2p) {
+                g.p2p_peer_mask = 0x2ULL; // peer bit marker when profile indicates P2P
             }
+            if (measured_gpus.empty()) {
+                primary_kind = d.info.backend;
+                primary_arch = d.info.memory_architecture;
+                first_name = d.info.name;
+            }
+            budget_sum += budget;
+            bw_sum += d.compute.effective_vram_bw_gbps;
+            measured_gpus.push_back(std::move(g));
         }
-        if (best) {
-            hw.device_name = best->info.name;
-            hw.device_bw_gbps = best->compute.effective_vram_bw_gbps;
-            hw.backend = (best->info.backend == BackendKind::Metal) ? "metal" : "cuda";
-            hw.unified_memory = best->info.memory_architecture == MemoryArchitecture::Unified;
-            std::uint64_t budget = best->info.safe_working_set_bytes;
-            if (budget == 0) budget = best->info.total_vram_bytes;
-            hw.device_budget_bytes = budget;
+
+        if (!measured_gpus.empty()) {
+            hw.backend = (primary_kind == BackendKind::Metal) ? "metal" : "cuda";
+            hw.unified_memory = (primary_arch == MemoryArchitecture::Unified);
+            hw.device_budget_bytes = budget_sum;
+            hw.device_bw_gbps = bw_sum;
+            hw.gpu_count = static_cast<std::uint32_t>(measured_gpus.size());
+            hw.device_name = measured_gpus.size() > 1U
+                                 ? (std::to_string(measured_gpus.size()) + "x " + first_name)
+                                 : first_name;
+            hw.gpus = std::move(measured_gpus);
         }
     }
     if (hw.device_budget_bytes == 0) {
@@ -742,18 +774,33 @@ namespace {
 // the strongest device without needing a full JSON DOM in core.
 double json_number_max(std::string_view text, std::string_view key) {
     const std::string needle = "\"" + std::string(key) + "\"";
-    double best = 0.0;
+    double sum = 0.0;
     std::size_t pos = 0;
     while ((pos = text.find(needle, pos)) != std::string_view::npos) {
         std::size_t cur = text.find(':', pos + needle.size());
         if (cur == std::string_view::npos) break;
         ++cur;
         while (cur < text.size() && (text[cur] == ' ' || text[cur] == '\t')) ++cur;
-        const double v = std::strtod(std::string(text.substr(cur, 40)).c_str(), nullptr);
-        if (v > best) best = v;
+        sum += std::strtod(std::string(text.substr(cur, 40)).c_str(), nullptr);
         pos = cur;
     }
-    return best;
+    return sum;
+}
+
+double json_number_sum_unique_gpu(std::string_view text, std::string_view key, std::size_t* out_count = nullptr) {
+    // Profile JSON emits `gpu_devices` array when present; summing per-device metrics aggregates multi-GPU.
+    const std::size_t gd = text.find("\"gpu_devices\"");
+    const std::string_view scope = (gd != std::string_view::npos) ? text.substr(gd) : text;
+    if (out_count && gd != std::string_view::npos) {
+        std::size_t c = 0;
+        std::size_t p = 0;
+        while ((p = scope.find("\"device_index\"", p)) != std::string_view::npos) {
+            ++c;
+            p += 14;
+        }
+        *out_count = c;
+    }
+    return json_number_max(scope, key);
 }
 
 std::string json_string_first(std::string_view text, std::string_view key) {
@@ -773,15 +820,33 @@ std::string json_string_first(std::string_view text, std::string_view key) {
 
 AdvisorHardware advisor_hardware_from_profile_json(std::string_view json) {
     AdvisorHardware hw;
-    hw.ram_bytes = static_cast<std::uint64_t>(json_number_max(json, "total_ram_bytes"));
-    const double safe_ws = json_number_max(json, "safe_working_set_bytes");
-    const double wired = json_number_max(json, "unified_wired_limit_bytes");
-    const double total_vram = json_number_max(json, "total_vram_bytes");
+    auto json_single_max = [&](std::string_view key) -> double {
+        const std::string needle = "\"" + std::string(key) + "\"";
+        double best = 0.0;
+        std::size_t pos = 0;
+        while ((pos = json.find(needle, pos)) != std::string_view::npos) {
+            std::size_t cur = json.find(':', pos + needle.size());
+            if (cur == std::string_view::npos) break;
+            ++cur;
+            while (cur < json.size() && (json[cur] == ' ' || json[cur] == '\t')) ++cur;
+            const double v = std::strtod(std::string(json.substr(cur, 40)).c_str(), nullptr);
+            if (v > best) best = v;
+            pos = cur;
+        }
+        return best;
+    };
+    hw.ram_bytes = static_cast<std::uint64_t>(json_single_max("total_ram_bytes"));
+    std::size_t gpu_dev_cnt = 0;
+    const double safe_ws = json_number_sum_unique_gpu(json, "safe_working_set_bytes", &gpu_dev_cnt);
+    const double wired = json_single_max("unified_wired_limit_bytes");
+    const double total_vram = json_number_sum_unique_gpu(json, "total_vram_bytes");
     const double budget = safe_ws > 0.0 ? safe_ws : (wired > 0.0 ? wired : total_vram);
     hw.device_budget_bytes = static_cast<std::uint64_t>(budget);
-    hw.device_bw_gbps = json_number_max(json, "effective_vram_bw_gbps");
-    hw.cpu_bw_gbps = json_number_max(json, "all_core_gemv_bw_gbps");
-    hw.pcie_gbps = json_number_max(json, "h2d_pinned_gbps");
+    hw.device_bw_gbps = (gpu_dev_cnt > 1U) ? json_number_sum_unique_gpu(json, "effective_vram_bw_gbps")
+                                           : json_single_max("effective_vram_bw_gbps");
+    hw.cpu_bw_gbps = json_single_max("all_core_gemv_bw_gbps");
+    hw.pcie_gbps = json_single_max("h2d_pinned_gbps");
+    hw.gpu_count = static_cast<std::uint32_t>(gpu_dev_cnt);
 
     auto has_backend = [&](std::string_view value) {
         std::size_t pos = 0;
@@ -807,8 +872,11 @@ AdvisorHardware advisor_hardware_from_profile_json(std::string_view json) {
     }
     hw.device_name = json_string_first(json, "name");
     if (hw.device_name.empty()) hw.device_name = hw.backend;
+    if (hw.gpu_count > 1U && !hw.device_name.empty()) {
+        hw.device_name = std::to_string(hw.gpu_count) + "x " + hw.device_name;
+    }
     hw.nvme_hot_kv = json.find("HotKvAllowed") != std::string_view::npos;
-    hw.disk_free_bytes = static_cast<std::uint64_t>(json_number_max(json, "free_bytes"));
+    hw.disk_free_bytes = static_cast<std::uint64_t>(json_single_max("free_bytes"));
     hw.disk_cache_budget_bytes =
         std::min<std::uint64_t>((hw.disk_free_bytes / 10ULL), 32ULL * kGiB);
     return hw;
@@ -870,7 +938,35 @@ std::string advisor_report_to_json(const AdvisorReport& report, bool pretty) {
                   static_cast<unsigned long long>(report.hardware.disk_free_bytes),
                   static_cast<unsigned long long>(report.hardware.disk_cache_budget_bytes));
     out += buf;
-    out += "},";
+    const std::uint32_t reported_gpu_cnt =
+        report.hardware.gpu_count > 0U
+            ? report.hardware.gpu_count
+            : static_cast<std::uint32_t>(report.hardware.gpus.size());
+    std::snprintf(buf, sizeof(buf), ",\"gpu_count\":%u,\"gpus\":[", reported_gpu_cnt);
+    out += buf;
+    for (std::size_t gi = 0; gi < report.hardware.gpus.size(); ++gi) {
+        const auto& g = report.hardware.gpus[gi];
+        if (gi > 0U) out += ",";
+        std::string peers;
+        for (int pid = 0; pid < 64; ++pid) {
+            if (g.can_access_peer(pid)) {
+                if (!peers.empty()) peers += ",";
+                peers += std::to_string(pid);
+            }
+        }
+        std::snprintf(buf, sizeof(buf),
+                      "{\"id\":%d,\"name\":\"%s\",\"sm\":\"sm_%d%d\","
+                      "\"total_vram_bytes\":%llu,\"free_vram_bytes\":%llu,"
+                      "\"bandwidth_gbps\":%.1f,\"p2p_peers\":[%s],"
+                      "\"eligible\":%s,\"exclude_reason\":\"%s\"}",
+                      g.device_id, escape_json_field(g.name).c_str(), g.sm_major, g.sm_minor,
+                      static_cast<unsigned long long>(g.total_vram_bytes),
+                      static_cast<unsigned long long>(g.free_vram_bytes),
+                      g.est_bandwidth_gbps, peers.c_str(), g.eligible ? "true" : "false",
+                      escape_json_field(g.exclude_reason).c_str());
+        out += buf;
+    }
+    out += "]},";
     out += nl;
     out += pad;
     out += "\"calibration\":{";

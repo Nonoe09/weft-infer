@@ -95,6 +95,13 @@ struct DeviceSelectionResult {
     const std::vector<GpuDeviceInfo>& discovered,
     const MultiGpuPolicy& policy);
 
+/// Parses CLI `--gpus` ("auto" or comma-separated device IDs), optional `--tensor-split`
+/// ("w0,w1,..."), and `--disable-p2p` into a validated MultiGpuPolicy.
+[[nodiscard]] Result<MultiGpuPolicy> parse_multi_gpu_cli_policy(
+    std::string_view gpus_spec,
+    std::string_view tensor_split_spec,
+    bool disable_p2p = false);
+
 /// Filters `discovered` devices according to `policy` and validates `tensor_split`.
 /// Returns a descriptive error status if zero devices are eligible or policy parameters are invalid.
 [[nodiscard]] Result<DeviceSelectionResult> select_eligible_devices(

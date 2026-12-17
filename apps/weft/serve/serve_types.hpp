@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "serve/context_window.hpp"
+#include "udf/backends/execution_context.hpp"
+#include "udf/core/multi_gpu_topology.hpp"
 #include "udf/core/scheduler.hpp"
 #include "udf/core/tokenizer.hpp"
 
@@ -106,6 +108,8 @@ struct HealthSnapshot {
     std::uint64_t kv_disk_read_bytes = 0;
     std::uint64_t kv_swaps_out = 0;
     std::uint64_t kv_swaps_in = 0;
+    udf::backends::MultiGpuTelemetry multi_gpu;
+    std::vector<udf::core::GpuDeviceInfo> gpu_devices;
     udf::core::SchedulerStats sched;
 };
 

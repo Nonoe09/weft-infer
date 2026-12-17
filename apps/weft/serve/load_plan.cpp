@@ -14,6 +14,7 @@
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_advisor.hpp"
+#include "udf/core/multi_gpu_topology.hpp"
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/pal/mapped_file.hpp"
 #include "udf/pal/sys_probe.hpp"
@@ -155,7 +156,53 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
             profile_budget = udf::core::advisor_hardware_from_profile_json(txt).device_budget_bytes;
         }
     }
-    if (opts.backend != "cpu") {
+    auto mgpu_pol_res = udf::core::parse_multi_gpu_cli_policy(
+        opts.gpus, opts.tensor_split, opts.disable_p2p);
+    if (!mgpu_pol_res.ok()) {
+        err = mgpu_pol_res.status().message();
+        return false;
+    }
+    out.disable_p2p = mgpu_pol_res.value().disable_p2p;
+
+    if (out.cuda_backend && udf::backends::is_cuda_device_available()) {
+        auto sel_res = udf::backends::resolve_cuda_gpu_selection(mgpu_pol_res.value());
+        if (!sel_res.ok()) {
+            if (opts.backend == "cuda" || opts.gpus != "auto" || !opts.tensor_split.empty()) {
+                err = sel_res.status().message();
+                return false;
+            }
+        } else {
+            const auto& sel = sel_res.value();
+            std::uint64_t selected_safe = 0;
+            std::uint64_t selected_total = 0;
+            for (const auto& d : sel.eligible_devices) {
+                out.gpu_device_indices.push_back(d.device_id);
+                const std::uint64_t reserve =
+                    std::min<std::uint64_t>(512ULL * kMiB, d.total_vram_bytes / 10ULL);
+                const std::uint64_t safe =
+                    (d.free_vram_bytes > reserve) ? (d.free_vram_bytes - reserve)
+                                                  : (d.free_vram_bytes * 85ULL) / 100ULL;
+                selected_safe += safe;
+                selected_total += d.total_vram_bytes;
+            }
+            out.gpu_tensor_split = sel.normalized_split;
+            if (reclaimed_device_bytes > 0 && selected_safe > 0) {
+                selected_safe += reclaimed_device_bytes;
+                const std::uint64_t reserve =
+                    std::min<std::uint64_t>(512ULL * kMiB * out.gpu_device_indices.size(),
+                                            selected_total / 10ULL);
+                const std::uint64_t cap =
+                    selected_total > reserve ? selected_total - reserve : selected_total;
+                selected_safe = std::min(selected_safe, cap);
+            }
+            if (selected_safe > 0 && (profile_budget == 0 || selected_safe < profile_budget)) {
+                profile_budget = selected_safe;
+            }
+        }
+    } else if (out.cuda_backend) {
+        out.gpu_device_indices = mgpu_pol_res.value().explicit_device_ids;
+        out.gpu_tensor_split = mgpu_pol_res.value().tensor_split;
+    } else if (opts.backend != "cpu") {
         const auto live = udf::backends::probe_live_hardware();
         if (live.available && live.safe_working_set_bytes > 0) {
             std::uint64_t live_safe = live.safe_working_set_bytes;
@@ -278,6 +325,7 @@ ModelLoadPlanResult plan_model_load(const ServeCliOptions& opts, const PreparedL
         result.hot_expert_slots = plan.hot_expert_slots;
         result.gpu_weights_bytes = plan.gpu_weights_bytes;
         result.host_weights_bytes = plan.host_weights_bytes;
+        result.host_kv_bytes = plan.host_kv_bytes;
         result.context.max_seq_len = plan.max_seq_len;
         result.context.model_max_context = plan.model_max_context;
         result.context.native_max_seq_len = plan.native_max_seq_len;

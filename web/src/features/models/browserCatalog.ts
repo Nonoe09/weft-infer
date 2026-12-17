@@ -97,6 +97,7 @@ const META: Record<string, Meta> = {
   'qwen3-14b': { name: 'Qwen3 14B', repo: 'Qwen/Qwen3-14B-GGUF', filename: 'Qwen3-14B-Q4_K_M.gguf', params: 14.8, size: 9.3 },
   'qwen3-32b': { name: 'Qwen3 32B', repo: 'Qwen/Qwen3-32B-GGUF', filename: 'Qwen3-32B-Q4_K_M.gguf', params: 32.8, size: 20.5 },
   'qwen3-30b-a3b': { name: 'Qwen3 30B-A3B', repo: 'Qwen/Qwen3-30B-A3B-GGUF', filename: 'Qwen3-30B-A3B-Q4_K_M.gguf', params: 30.5, size: 18.6 },
+  'qwen3-235b-a22b': { name: 'Qwen3 235B-A22B', repo: 'Qwen/Qwen3-235B-A22B-GGUF', filename: 'Qwen3-235B-A22B-Q4_K_M.gguf', params: 235.0, size: 122.0 },
   'qwen2.5-vl-7b': { name: 'Qwen2.5-VL 7B Instruct', repo: 'ggml-org/Qwen2.5-VL-7B-Instruct-GGUF', filename: 'Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf', params: 7.6, size: 5.6, mmproj: 'mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf' },
   'qwen2.5-coder-7b': { name: 'Qwen2.5 Coder 7B Instruct', repo: 'Qwen/Qwen2.5-Coder-7B-Instruct-GGUF', filename: 'qwen2.5-coder-7b-instruct-q4_k_m.gguf', params: 7.6, size: 4.7 },
   'qwen2.5-coder-14b': { name: 'Qwen2.5 Coder 14B Instruct', repo: 'Qwen/Qwen2.5-Coder-14B-Instruct-GGUF', filename: 'qwen2.5-coder-14b-instruct-q4_k_m.gguf', params: 14.7, size: 9.0 },
