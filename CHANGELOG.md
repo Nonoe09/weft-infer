@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+Single-process heterogeneous multi-GPU memory pooling, cross-device pipelined execution, MoE tiered-KV enablement, and multi-GPU telemetry across CLI, server, and Weft Studio.
+
+### Added
+
+- **Single-process heterogeneous multi-GPU pool** — unified CLI flags (`--gpus <auto|0,1|0>`, `--tensor-split <w...>`, `--disable-p2p` / `WEFT_DISABLE_P2P=1`) across `weft serve` and `weft run` (Safetensors and GGUF). Automatic device selection filters out unsupported display/legacy adapters (`sm < 75` or `< 2 GiB` free VRAM) with human-readable `exclude_reason` diagnostics.
+- **Per-device isolation & zero-blocking `CrossDeviceLink`** — per-GPU capability tables (SM version, native BF16/DP4A flags, estimated bandwidth, dedicated compute/DMA streams, dedicated `cublasHandle_t`, and `OwnedDeviceBuffer` / `ScopedCudaDevice` RAII cleanup) eliminate shared global CUDA device assumptions; `CrossDeviceLink` drives stream-to-stream handoffs via CUDA events (`P2P` via `cudaMemcpyPeerAsync` with a boot-time **4 KB P2P canary self-test** that verifies byte-exact integrity and auto-falls back to pre-allocated `PinnedStaging` on failure, rejecting unsafe cross-GPU `BF16` transfers).
+- **Heterogeneous multi-GPU execution & planner** — balanced MoE Hybrid hot-expert residency (`MultiGpuContextPlanner` avoiding GPU-0 starvation by weighting hot-expert headroom across cards), compact last-row activation return for Tied Embeddings (`lm_head_returns_to_stage0`), globally aligned Logical Block IDs preserving Continuous Batching and Radix prefix sharing across stages, and per-stage CUDA Graph decode subgraphs on pure-GPU dense stages.
+- **MoE `--kv-tiered` enablement & multi-GPU DMA** — lifted the MoE hybrid restriction on `--kv-tiered` (`HiRadix` VRAM ↔ host RAM ↔ NVMe); Tier-1 host RAM KV budget is derived from an 85% host memory safety watermark after reserving cold-expert footprints, with `ScopedCudaDevice`-guarded per-stage DMA transfers in `KvTierManager`.
+- **Multi-GPU Hardware Probe, Advisor & Weft Studio integration** — `/v1/system/hardware` and `/v1/advisor` expose backward-compatible aggregate GPU budgets alongside `gpu_count` and per-GPU `gpus[]` descriptors (`sm`, VRAM, bandwidth, P2P peers, eligibility); `model_advisor` evaluates Dense and sparse MoE models over combined GPU VRAM + host RAM; Weft Studio renders multi-GPU aggregate summaries and per-card badges.
+
+### Changed
+
+- Version bumped to `0.2.0` across CMake, C++ (`weft --version`, `/health`, `/v1/system/telemetry`), Web console (`weft-console`), and Weft Studio (`tauri.conf.json`, `Cargo.toml`, `Cargo.lock`).
+- Updated `README.md` and `README_ZH.md` with multi-GPU CLI options and dual RTX 4090 measured throughput/hit-rate benchmarks.
+
+### Fixed
+
+- Live `cudaMemGetInfo` and hardware probing now serve as the single source of truth for free VRAM; stale `profile.json` entries no longer clamp idle GPUs downward, and `MultiGpuContextPlanner` shares the exact stage budget ceiling with `CudaExecutionSession`.
+- `--vram-budget` now consistently denotes aggregate multi-GPU VRAM budget across both `load_plan.cpp` and `CudaExecutionSession`; tight MoE configurations that cannot fit attention skeletons and KV return `StatusCode::ResourceExhausted` cleanly instead of misrouting `cold_expert_bytes > 0` into the Dense `CudaGgufHybridWorker` path.
+- `weft run` GGUF execution forwards `--gpus`, `--tensor-split`, `--disable-p2p`, and `--vram-budget` consistently with Safetensors; `/v1/system/telemetry` refreshes `multi_gpu.stages[*]` expert hit, cold eval, and migration counters live on every inference step.
+
 ## [0.1.1] - 2026-12-16
 
 Out-of-the-box desktop polish and Windows packaging; core inference operators are unchanged.
@@ -63,3 +86,4 @@ First public release of `weft-infer` and **Weft Studio**, licensed under Apache-
 
 [0.1.0]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.1.0
 [0.1.1]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.1.1
+[0.2.0]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.2.0

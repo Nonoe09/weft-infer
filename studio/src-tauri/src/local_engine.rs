@@ -253,9 +253,9 @@ mod tests {
 
     #[tokio::test]
     async fn probe_health_requires_a_weft_json_payload() {
-        let healthy = serve_once(r#"{"status":"ok","version":"0.1.1"}"#, "200 OK").await;
+        let healthy = serve_once(r#"{"status":"ok","version":"0.2.0"}"#, "200 OK").await;
         let info = probe_health(healthy).await.expect("weft health");
-        assert_eq!((info.version.as_str(), info.status.as_str()), ("0.1.1", "ok"));
+        assert_eq!((info.version.as_str(), info.status.as_str()), ("0.2.0", "ok"));
         let html = serve_once("<html>not weft</html>", "200 OK").await;
         assert!(probe_health(html).await.is_none());
         let closed = crate::sidecar::free_port(19290);

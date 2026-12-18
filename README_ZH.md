@@ -5,7 +5,7 @@
 **面向本地与远端 LLM 工作站、轻量且零重依赖的 C++20 推理引擎与桌面工作台。**
 `weft-infer` 把消费级硬件——24 GB 独立显卡、Apple Silicon 统一内存、主机内存与 NVMe SSD——变成可用于编码 Agent 和 OpenAI 兼容客户端的实用推理底座。它以单个 `weft` 二进制交付，内置原生三协议 HTTP/SSE 服务、嵌入式单文件 Web UI，以及基于 Tauri v2 的 **Weft Studio** 桌面端（服务配置、工作区与受审计的编码 Agent）。
 
-采用 [Apache-2.0](LICENSE) 协议开源。当前版本 `0.1.1`。
+采用 [Apache-2.0](LICENSE) 协议开源。当前版本 `0.2.0`。
 
 ---
 
@@ -90,6 +90,16 @@
 
 > 说明：以上测量使用本仓库的 Qwen3-8B 与 Qwen3-30B-A3B GGUF 模型，在注明处启用 `--kv-type q8_0`；分层 KV 对比使用同一贪心提示词，分别跑全显存、显存/RAM 与显存/NVMe 路径。
 
+### 双 RTX 4090 (24 GB × 2) 多卡实测基准
+
+以下结果来自跨 NUMA 节点的双 **NVIDIA GeForce RTX 4090 (24 GB)** 实机测得（通过 `CrossDeviceLink` 启动期 4 KB 哨兵校验并运行于 **`PinnedStaging`** PCIe 跨节点链路）：
+
+| 模型 / 场景 | 配置 | 实测结果 |
+|---|---|---|
+| `Qwen3-8B-Q4_K_M` | `--gpus 0,1`（18+18 层，`PinnedStaging`）对比 `--gpus 0` | 双卡 **`126.11 tok/s`** 对比单卡 **`126.53 tok/s`**（仅 **0.3%** 跨卡通信开销） |
+| `Qwen3-30B-A3B-Q4_K_M` | `--gpus 0,1` 全显存双卡驻留 | **`55.10 tok/s`**（6,144 个专家双卡驻留并发推理） |
+| `Qwen3-30B-A3B-Q4_K_M` | `--gpus 0,1 --tensor-split 10,12 --vram-budget 14G --kv-tiered` | 热专家命中率 **`73.63%`**、**`25.16 tok/s`**，非对称切分 + HiRadix Tier-1 RAM KV |
+
 ---
 
 ## 快速上手
@@ -110,7 +120,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
       -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/weft --version          # weft 0.1.1
+./build/weft --version          # weft 0.2.0
 ```
 
 macOS 主机没有 CMake 时，可使用等价编译参数的脚本：
@@ -160,7 +170,7 @@ chmod 600 ./weft.key
 
 ```bash
 curl -s http://localhost:8080/health | jq '{status, version, model, max_seq_len, kv_quant}'
-# {"status":"ok","version":"0.1.1", ...}
+# {"status":"ok","version":"0.2.0", ...}
 ```
 
 常用参数：
@@ -179,7 +189,10 @@ curl -s http://localhost:8080/health | jq '{status, version, model, max_seq_len,
 | `--max-concurrency <n>` | 并发序列槽位，范围 1–16。 |
 | `--max-seq-len <n>` | 请求的上下文窗口；省略时根据可用内存自动规划。 |
 | `--allow-extended-context --rope-scaling yarn` | 通过标准 YaRN 将上下文扩展到模型原生 RoPE 上限之外。 |
-| `--vram-budget <size>` | 显存/统一内存硬上限（例如 `12G` 或 `8192MiB`）。 |
+| `--vram-budget <size>` | 显存/统一内存硬上限（多卡时为所选 GPU 的聚合总预算，例如 `14G` 或 `8192MiB`）。 |
+| `--gpus <auto\|0,1\|0>` | 选择 CUDA GPU（`auto` 自动剔除 `< sm_75` 或可用显存 `< 2 GiB` 的亮机卡；支持逗号分隔显式卡号）。 |
+| `--tensor-split <w...>` | 与 `--gpus` 对应的正数切分权重（例如 `10,12`）。 |
+| `--disable-p2p` | 强制走 `PinnedStaging` 主机内存转发链路（等价于 `WEFT_DISABLE_P2P=1`）。 |
 | `--backend auto\|cpu\|metal\|cuda` | 指定或自动选择执行后端。 |
 
 若 `--host` 绑定到非回环地址却未配置 API Key，`weft serve` 会打印警告，此时所有 `/v1/*` 接口对能访问该端口的任何人开放——共享网络下务必设置 `--api-key-file`（或 `WEFT_API_KEY`）。
@@ -243,14 +256,14 @@ Model:     GET /v1/models 返回的 id（例如 Qwen3-8B-Q4_K_M.gguf）
 
 安装发行版本：
 
-- **macOS（Apple Silicon）：** 打开 `Weft-Studio_0.1.1_aarch64.dmg`，将 **Weft Studio.app** 拖入 `/Applications`；若首次启动被 Gatekeeper 拦截，执行以下命令清除隔离属性：
+- **macOS（Apple Silicon）：** 打开 `Weft-Studio_0.2.0_aarch64.dmg`，将 **Weft Studio.app** 拖入 `/Applications`；若首次启动被 Gatekeeper 拦截，执行以下命令清除隔离属性：
 
 ```bash
 xattr -cr "/Applications/Weft Studio.app"
 ```
 
-- **Linux x86_64：** 安装 `Weft-Studio_0.1.1_amd64.deb`，或运行 `Weft-Studio_0.1.1_amd64.AppImage`。
-- **Windows x86_64：** 安装 `Weft-Studio_0.1.1_x64.msi` 或 `Weft-Studio_0.1.1_x64-setup.exe`，然后连接远程 Linux/CUDA 主机或本机 WSL2。
+- **Linux x86_64：** 安装 `Weft-Studio_0.2.0_amd64.deb`，或运行 `Weft-Studio_0.2.0_amd64.AppImage`。
+- **Windows x86_64：** 安装 `Weft-Studio_0.2.0_x64.msi` 或 `Weft-Studio_0.2.0_x64-setup.exe`，然后连接远程 Linux/CUDA 主机或本机 WSL2。
 
 安全默认值：
 
@@ -298,10 +311,11 @@ docs/           架构 RFC、设计说明与发行说明
 ## Roadmap
 
 - **v0.1.1** — macOS/Linux 内置引擎 Sidecar、统一离线模型库体验、Windows 版 Weft Studio 打包与跨平台 CI。
-- **v0.2.0** — 新一代混合线性注意力与 Split-GGUF 架构支持。
+- **v0.2.0** — 单进程通用异构多卡显存池（`--gpus`、`--tensor-split`、含 4 KB 哨兵校验的 `CrossDeviceLink`）、多卡 MoE Hybrid + `--kv-tiered` 解禁与 Advisor/Studio 多卡联动。
+- **Next** — 新一代混合线性注意力与 Split-GGUF 架构支持。
 
 ---
 
 ## 开源协议
 
-[Apache License 2.0](LICENSE)。历史变更见 [CHANGELOG.md](CHANGELOG.md)，`v0.1.1` 发行说明见 [docs/RELEASE_NOTES_v0.1.1.md](docs/RELEASE_NOTES_v0.1.1.md)（`v0.1.0` 见 [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)）。
+[Apache License 2.0](LICENSE)。完整变更历史见 [CHANGELOG.md](CHANGELOG.md)，过往版本发行说明见 [docs/RELEASE_NOTES_v0.1.1.md](docs/RELEASE_NOTES_v0.1.1.md)（`v0.1.0` 见 [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)）。

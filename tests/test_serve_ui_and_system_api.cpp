@@ -226,7 +226,7 @@ void test_payloads() {
     const std::string health = weft::build_health_json(sample_telemetry());
     expect(json_balanced(health), "health json: balanced");
     expect(has(health, "\"status\":\"ok\""), "health json: status ok");
-    expect(has(health, "\"version\":\"0.1.1\""), "health json: version 0.1.1");
+    expect(has(health, "\"version\":\"0.2.0\""), "health json: version 0.2.0");
     expect(has(health, "\"thinking\":true"), "health json: thinking capability");
     expect(has(health, "\"thinking_default\":true"), "health json: thinking default");
     expect(has(health, "\"radix_tokens_reused\":512"), "health json: radix reuse");
@@ -243,7 +243,7 @@ void test_payloads() {
         expect(has(tel, key), "telemetry json: section present");
     }
     expect(has(tel, "\"template\":\"chatml\""), "telemetry json: template name");
-    expect(has(tel, "\"version\":\"0.1.1\""), "telemetry json: version 0.1.1");
+    expect(has(tel, "\"version\":\"0.2.0\""), "telemetry json: version 0.2.0");
     expect(has(tel, "\"thinking\":true"), "telemetry json: thinking flag");
     expect(has(tel, "\"thinking_default\":true"), "telemetry json: thinking default");
     expect(has(tel, "\"eta_bw\":0.6333"), "telemetry json: bandwidth efficiency");
@@ -511,7 +511,7 @@ void test_load_plan_and_rope() {
     // Option validation & conflict handling.
     // CLI --api-key-file trims the first non-empty line and rejects missing files.
     {
-        expect(std::string(weft::kWefVersion) == "0.1.1", "cli: engine version is 0.1.1");
+        expect(std::string(weft::kWefVersion) == "0.2.0", "cli: engine version is 0.2.0");
         const auto key_path = std::filesystem::temp_directory_path() / "weft-test-api-key.txt";
         {
             std::ofstream out(key_path, std::ios::trunc);

@@ -5,7 +5,7 @@
 **A lightweight C++20 inference engine and desktop workbench for local and remote LLM workstations.**
 `weft-infer` turns consumer hardware — a 24 GB discrete GPU, Apple Silicon unified memory, host RAM and an NVMe SSD — into a practical serving stack for coding agents and OpenAI-compatible clients. It ships as a single `weft` binary with a native three-protocol HTTP/SSE server, an embedded single-file Web UI, and **Weft Studio**, a Tauri v2 desktop shell for profiles, workspaces and an audited coding agent.
 
-Licensed under [Apache-2.0](LICENSE). Version `0.1.1`.
+Licensed under [Apache-2.0](LICENSE). Version `0.2.0`.
 
 ---
 
@@ -90,6 +90,16 @@ All figures below are measured results from this repository's build on an **NVID
 
 > Notes: measurements used the repository's Qwen3-8B and Qwen3-30B-A3B GGUF files with `--kv-type q8_0` where stated. The tiered-KV comparison uses the same greedy prompt across full-VRAM, VRAM/RAM and VRAM/NVMe paths.
 
+### Dual RTX 4090 (24 GB × 2) multi-GPU results
+
+Measured on dual **NVIDIA GeForce RTX 4090 (24 GB)** cards bridged across NUMA nodes over PCIe **`PinnedStaging`** fallback (verified with `CrossDeviceLink` 4 KB P2P canary):
+
+| Model / workload | Configuration | Measured result |
+|---|---|---|
+| `Qwen3-8B-Q4_K_M` | `--gpus 0,1` (18+18 layers, `PinnedStaging`) vs `--gpus 0` | **126.11 tok/s** dual-GPU vs **126.53 tok/s** single-GPU (**0.3%** cross-GPU overhead) |
+| `Qwen3-30B-A3B-Q4_K_M` | `--gpus 0,1` full-VRAM dual-GPU | **55.10 tok/s** with all 6,144 experts resident across 2 cards |
+| `Qwen3-30B-A3B-Q4_K_M` | `--gpus 0,1 --tensor-split 10,12 --vram-budget 14G --kv-tiered` | **73.63%** hot-expert hit rate, **25.16 tok/s**, asymmetric split + HiRadix Tier-1 RAM KV |
+
 ---
 
 ## Quick start
@@ -110,7 +120,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
       -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/weft --version          # weft 0.1.1
+./build/weft --version          # weft 0.2.0
 ```
 
 Without CMake on a macOS host, the source-only build script mirrors the same flags:
@@ -160,7 +170,7 @@ Open `http://localhost:8080/` for the built-in dashboard, or verify the server:
 
 ```bash
 curl -s http://localhost:8080/health | jq '{status, version, model, max_seq_len, kv_quant}'
-# {"status":"ok","version":"0.1.1", ...}
+# {"status":"ok","version":"0.2.0", ...}
 ```
 
 Common options:
@@ -179,7 +189,10 @@ Common options:
 | `--max-concurrency <n>` | Concurrent sequence slots, 1–16. |
 | `--max-seq-len <n>` | Requested context window; omitted means plan from available memory. |
 | `--allow-extended-context --rope-scaling yarn` | Enable YaRN context extension beyond the model's native RoPE limit. |
-| `--vram-budget <size>` | Hard GPU/unified-memory ceiling (for example `12G` or `8192MiB`). |
+| `--vram-budget <size>` | Hard GPU/unified-memory ceiling (aggregate across selected GPUs on multi-GPU, e.g. `14G` or `8192MiB`). |
+| `--gpus <auto\|0,1\|0>` | Select CUDA GPUs (`auto` excludes `< sm_75` or `< 2 GiB` free VRAM; comma list overrides explicitly). |
+| `--tensor-split <w...>` | Positive per-GPU split weights matching `--gpus` (e.g. `10,12`). |
+| `--disable-p2p` | Force `PinnedStaging` host-bounce activation links instead of direct CUDA P2P (equivalent to `WEFT_DISABLE_P2P=1`). |
 | `--backend auto\|cpu\|metal\|cuda` | Force or select an execution backend. |
 
 If `--host` is bound to a non-loopback address and no API key is configured, `weft serve` prints a warning and every `/v1/*` endpoint is reachable by anyone who can reach the port — always set `--api-key-file` (or `WEFT_API_KEY`) on shared networks.
@@ -243,14 +256,14 @@ Tool schemas are canonicalized identically across OpenAI, Anthropic and Response
 
 Install a release build:
 
-- **macOS (Apple Silicon):** open `Weft-Studio_0.1.1_aarch64.dmg`, copy **Weft Studio.app** into `/Applications`, then clear Gatekeeper's quarantine attribute if macOS blocks the first launch:
+- **macOS (Apple Silicon):** open `Weft-Studio_0.2.0_aarch64.dmg`, copy **Weft Studio.app** into `/Applications`, then clear Gatekeeper's quarantine attribute if macOS blocks the first launch:
 
 ```bash
 xattr -cr "/Applications/Weft Studio.app"
 ```
 
-- **Linux x86_64:** install `Weft-Studio_0.1.1_amd64.deb` or run `Weft-Studio_0.1.1_amd64.AppImage`.
-- **Windows x86_64:** install `Weft-Studio_0.1.1_x64.msi` or `Weft-Studio_0.1.1_x64-setup.exe`, then connect to a remote Linux/CUDA host or local WSL2.
+- **Linux x86_64:** install `Weft-Studio_0.2.0_amd64.deb` or run `Weft-Studio_0.2.0_amd64.AppImage`.
+- **Windows x86_64:** install `Weft-Studio_0.2.0_x64.msi` or `Weft-Studio_0.2.0_x64-setup.exe`, then connect to a remote Linux/CUDA host or local WSL2.
 
 Security defaults:
 
@@ -298,10 +311,11 @@ docs/           Architecture RFCs, design notes and release notes
 ## Roadmap
 
 - **v0.1.1** — built-in macOS/Linux engine sidecar, unified offline model-library UX, Windows Weft Studio packaging, and cross-platform CI.
-- **v0.2.0** — next-generation hybrid linear attention support and Split-GGUF model architecture.
+- **v0.2.0** — single-process heterogeneous multi-GPU memory pool (`--gpus`, `--tensor-split`, `CrossDeviceLink` P2P/PinnedStaging with 4 KB canary), balanced MoE Hybrid + `--kv-tiered`, and multi-GPU Advisor/Studio integration.
+- **Next** — next-generation hybrid linear attention support and Split-GGUF model architecture.
 
 ---
 
 ## License
 
-[Apache License 2.0](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history and [docs/RELEASE_NOTES_v0.1.1.md](docs/RELEASE_NOTES_v0.1.1.md) for the v0.1.1 release notes (v0.1.0 notes are in [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)).
+[Apache License 2.0](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history (`v0.2.0` and earlier) and [docs/RELEASE_NOTES_v0.1.1.md](docs/RELEASE_NOTES_v0.1.1.md) / [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md) for prior release notes.
