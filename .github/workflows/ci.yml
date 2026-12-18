@@ -118,5 +118,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Check CLI version
         run: |
-          ./build/weft --version
-          test "$(./build/weft --version)" = "weft 0.1.1"
+          EXPECTED_VERSION=$(sed -n 's/.*kWefVersion\[\] = "\([^"]*\)".*/\1/p' apps/weft/weft_version.hpp)
+          test -n "$EXPECTED_VERSION"
+          ACTUAL_VERSION=$(./build/weft --version)
+          echo "$ACTUAL_VERSION"
+          test "$ACTUAL_VERSION" = "weft $EXPECTED_VERSION"

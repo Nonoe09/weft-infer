@@ -416,6 +416,7 @@ void mode_b_multiquery(const ModelConfig& cfg, const SafetensorsWeightLoader& lo
     opts.kv_tier.kv_cache_dir = (dir / "mode_b").string();
     opts.kv_tier.ram_kv_budget_bytes = 1;
     opts.kv_tier.require_direct_io = false;
+    opts.kv_tier.disk_policy_override = 0; // Test Tier-2 paging regardless of CI /tmp media
     opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Int8;
     opts.kv_tier.kv_sparse_topk = 6;
     opts.kv_tier.sink_blocks = 1; opts.kv_tier.recent_window_blocks = 2;

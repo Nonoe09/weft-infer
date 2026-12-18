@@ -709,6 +709,7 @@ void run_suite_for_mode(const std::string& mode_label,
         const auto mode_dir = kv_tier_root / mode_label;
         std::filesystem::create_directories(mode_dir);
         mopt.kv_tier.kv_cache_dir = mode_dir.string();
+        mopt.kv_tier.disk_policy_override = 0;
         mopt.kv_tier.sink_blocks = 1U;
         mopt.kv_tier.recent_window_blocks = 2U;
         mopt.kv_tier.tier0_kv_blocks_cap = 4U;

@@ -613,6 +613,7 @@ void test_mode_a_lossless_roundtrip(const std::filesystem::path& tmp_dir) {
                     opts.kv_tier.kv_cache_dir = dir;
                     opts.kv_tier.ram_kv_budget_bytes = 1; // <1 block -> force Tier-2 Disk spill directly
                     opts.kv_tier.require_direct_io = false;
+                    opts.kv_tier.disk_policy_override = 0; // Test Tier-2 paging regardless of CI /tmp media
                     opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Off;
                 }
                 return udf::backends::create_cpu_execution_session(opts);
@@ -630,6 +631,7 @@ void test_mode_a_lossless_roundtrip(const std::filesystem::path& tmp_dir) {
                         opts.kv_tier.kv_cache_dir = dir;
                         opts.kv_tier.ram_kv_budget_bytes = 1;
                         opts.kv_tier.require_direct_io = false;
+                        opts.kv_tier.disk_policy_override = 0;
                         opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Off;
                     }
                     return udf::backends::create_cuda_execution_session(opts);
@@ -649,6 +651,7 @@ void test_mode_a_lossless_roundtrip(const std::filesystem::path& tmp_dir) {
                         opts.kv_tier.kv_cache_dir = dir;
                         opts.kv_tier.ram_kv_budget_bytes = 1;
                         opts.kv_tier.require_direct_io = false;
+                        opts.kv_tier.disk_policy_override = 0;
                         opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Off;
                     }
                     return udf::backends::create_metal_execution_session(opts);
@@ -690,7 +693,7 @@ void test_arena_expert_kv_closed_loop_zero_alloc(const std::filesystem::path& tm
         const std::filesystem::path dir = tmp_dir / "kv_closed_loop_core";
         assert(test_support::reset_empty_dir(dir));
         udf::backends::PalKvDiskAdapter disk;
-        assert(disk.open_for_directory(dir.string(), false).ok());
+        assert(disk.open_for_directory(dir.string(), false, 0 /*HotKvAllowed*/).ok());
 
         KvTierManager tier;
         KvTierConfig tcfg;
@@ -801,6 +804,7 @@ void test_arena_expert_kv_closed_loop_zero_alloc(const std::filesystem::path& tm
         opts.kv_tier.kv_cache_dir = dir.string();
         opts.kv_tier.ram_kv_budget_bytes = 1;
         opts.kv_tier.require_direct_io = false;
+        opts.kv_tier.disk_policy_override = 0;
         opts.kv_tier.sink_blocks = 1;
         opts.kv_tier.recent_window_blocks = 1;
 
@@ -880,7 +884,7 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
         const std::filesystem::path dir = tmp_dir / "kv_mode_b_algo";
         assert(test_support::reset_empty_dir(dir));
         udf::backends::PalKvDiskAdapter disk;
-        assert(disk.open_for_directory(dir.string(), false).ok());
+        assert(disk.open_for_directory(dir.string(), false, 0 /*HotKvAllowed*/).ok());
 
         KvTierManager mgr;
         KvTierConfig cfg;
@@ -1149,6 +1153,7 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
             opts.kv_tier.kv_cache_dir = dir;
             opts.kv_tier.ram_kv_budget_bytes = 1;
             opts.kv_tier.require_direct_io = false;
+            opts.kv_tier.disk_policy_override = 0;
             opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Int8;
             opts.kv_tier.kv_sparse_topk = 6;
             opts.kv_tier.sink_blocks = 1;
@@ -1164,6 +1169,7 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
                 opts.kv_tier.kv_cache_dir = dir;
                 opts.kv_tier.ram_kv_budget_bytes = 1;
                 opts.kv_tier.require_direct_io = false;
+                opts.kv_tier.disk_policy_override = 0;
                 opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Int8;
                 opts.kv_tier.kv_sparse_topk = 6;
                 opts.kv_tier.sink_blocks = 1;
@@ -1182,6 +1188,7 @@ void test_mode_b_sparse_prefetch_and_sink_protection(const std::filesystem::path
                 opts.kv_tier.kv_cache_dir = dir;
                 opts.kv_tier.ram_kv_budget_bytes = 1;
                 opts.kv_tier.require_direct_io = false;
+                opts.kv_tier.disk_policy_override = 0;
                 opts.kv_tier.kv_sparse_offload = KvSparseOffloadMode::Int8;
                 opts.kv_tier.kv_sparse_topk = 6;
                 opts.kv_tier.sink_blocks = 1;
@@ -1320,7 +1327,7 @@ void test_q8_hiradix_global_roundtrip(const std::filesystem::path& tmp_dir) {
     const std::filesystem::path dir = tmp_dir / "q8_hiradix_global";
     assert(test_support::reset_empty_dir(dir));
     udf::backends::PalKvDiskAdapter disk;
-    assert(disk.open_for_directory(dir.string(), false).ok());
+    assert(disk.open_for_directory(dir.string(), false, 0 /*HotKvAllowed*/).ok());
 
     KvTierConfig cfg;
     cfg.num_layers = 2;
@@ -1394,7 +1401,7 @@ void test_q8_hiradix_batch_roundtrip(const std::filesystem::path& tmp_dir) {
     const std::filesystem::path dir = tmp_dir / "q8_hiradix_batch";
     assert(test_support::reset_empty_dir(dir));
     udf::backends::PalKvDiskAdapter disk;
-    assert(disk.open_for_directory(dir.string(), false).ok());
+    assert(disk.open_for_directory(dir.string(), false, 0 /*HotKvAllowed*/).ok());
 
     KvTierConfig cfg;
     cfg.num_layers = 2;

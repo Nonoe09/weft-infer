@@ -498,6 +498,7 @@ int main() {
                 o.kv_tier.kv_cache_dir = dir;
                 o.kv_tier.ram_kv_budget_bytes = 1;
                 o.kv_tier.require_direct_io = false;
+                o.kv_tier.disk_policy_override = 0;
                 o.kv_tier.radix_prefix_cache = true;
                 o.kv_tier.sink_blocks = 0;
                 o.kv_tier.recent_window_blocks = 0;
