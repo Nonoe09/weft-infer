@@ -84,17 +84,17 @@ jobs:
         include:
           - platform: macos-arm64
             os: macos-15
-            bundles: app,dmg
+            bundles_args: --bundles app --bundles dmg
             triple: aarch64-apple-darwin
             sidecar: true
           - platform: linux-x86_64
             os: ubuntu-22.04
-            bundles: appimage,deb
+            bundles_args: --bundles appimage --bundles deb
             triple: x86_64-unknown-linux-gnu
             sidecar: true
           - platform: windows-x86_64
             os: windows-latest
-            bundles: msi,nsis
+            bundles_args: --bundles msi --bundles nsis
             triple: x86_64-pc-windows-msvc
             sidecar: false
     runs-on: ${{ matrix.os }}
@@ -143,25 +143,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TARBALL=$(find engine-dist -maxdepth 1 -name 'weft-*.tar.gz' | head -n1)
+          TARBALL=$(find "engine-dist" -maxdepth 1 -name 'weft-*.tar.gz' -print -quit)
           test -n "$TARBALL"
-          mkdir -p engine-unpack
-          tar -xzf "$TARBALL" -C engine-unpack
-          BIN=$(find engine-unpack -type f -name weft | head -n1)
+          mkdir -p "engine-unpack"
+          tar -xzf "$TARBALL" -C "engine-unpack"
+          BIN=$(find "engine-unpack" -type f -name 'weft' -print -quit)
           test -n "$BIN"
-          python3 scripts/stage_sidecar.py --binary "$BIN" --triple ${{ matrix.triple }}
-          ls -lh studio/src-tauri/binaries
+          python3 scripts/stage_sidecar.py --binary "$BIN" --triple "${{ matrix.triple }}"
+          ls -lh "studio/src-tauri/binaries"
       - name: Build Weft Studio bundles
         working-directory: studio/src-tauri
         env:
           CI: 'true'
-        run: tauri build --bundles ${{ matrix.bundles }} --ci
+        run: tauri build ${{ matrix.bundles_args }} --ci
       - name: Verify and stage release assets
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
-          mkdir -p dist
+          mkdir -p "dist"
           BIN="studio/src-tauri/target/release/weft-studio"
           if [ "$RUNNER_OS" = "Windows" ]; then BIN="${BIN}.exe"; fi
           test -f "$BIN"
@@ -174,30 +174,31 @@ jobs:
             test "$PLIST_VER" = "$VERSION"
             SIDECAR="$APP/Contents/MacOS/weft"
             test -x "$SIDECAR"
-            test "$($SIDECAR --version)" = "weft ${VERSION}"
-            DMG=$(find studio/src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n1)
+            test "$("$SIDECAR" --version)" = "weft ${VERSION}"
+            DMG=$(find "studio/src-tauri/target/release/bundle/dmg" -maxdepth 1 -type f -name '*.dmg' -print -quit)
             test -n "$DMG"
             cp "$DMG" "dist/Weft-Studio_${VERSION}_aarch64.dmg"
             ditto -c -k --sequesterRsrc --keepParent \
               "$APP" \
               "dist/Weft-Studio_${VERSION}_aarch64.app.zip"
           elif [ "$RUNNER_OS" = "Linux" ]; then
-            APPIMAGE=$(find studio/src-tauri/target/release/bundle -type f -name '*.AppImage' | head -n1)
-            DEB=$(find studio/src-tauri/target/release/bundle -type f -name '*.deb' | head -n1)
+            APPIMAGE=$(find "studio/src-tauri/target/release/bundle" -type f -name '*.AppImage' -print -quit)
+            DEB=$(find "studio/src-tauri/target/release/bundle" -type f -name '*.deb' -print -quit)
             test -n "$APPIMAGE" && test -n "$DEB"
             DEB_VER=$(dpkg-deb -f "$DEB" Version)
             test "$DEB_VER" = "$VERSION"
-            dpkg-deb -c "$DEB" | grep -qE '/weft$'
+            DEB_CONTENTS=$(dpkg-deb -c "$DEB")
+            grep -qE '/weft$' <<<"$DEB_CONTENTS"
             cp "$APPIMAGE" "dist/Weft-Studio_${VERSION}_amd64.AppImage"
             cp "$DEB" "dist/Weft-Studio_${VERSION}_amd64.deb"
           else
-            MSI=$(find studio/src-tauri/target/release/bundle/msi -maxdepth 1 -type f -name '*.msi' | head -n1)
-            EXE=$(find studio/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*.exe' | head -n1)
+            MSI=$(find "studio/src-tauri/target/release/bundle/msi" -maxdepth 1 -type f -name '*.msi' -print -quit)
+            EXE=$(find "studio/src-tauri/target/release/bundle/nsis" -maxdepth 1 -type f -name '*.exe' -print -quit)
             test -n "$MSI" && test -n "$EXE"
             cp "$MSI" "dist/Weft-Studio_${VERSION}_x64.msi"
             cp "$EXE" "dist/Weft-Studio_${VERSION}_x64-setup.exe"
           fi
-          ls -lh dist
+          ls -lh "dist"
       - name: Upload Studio artifacts
         uses: actions/upload-artifact@v4
         with:
