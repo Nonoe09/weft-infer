@@ -128,7 +128,9 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         if (st.ok()) {
             log_multi_gpu_plan_if_present(session);
         } else {
-            if (opts.backend == "cuda" || opts.vram_budget_bytes > 0 || opts.gpus != "auto") {
+            if (opts.backend == "cuda" || opts.vram_budget_bytes > 0 || opts.gpus != "auto" ||
+                !opts.tensor_split.empty() || opts.disable_p2p ||
+                st.code() == udf::core::StatusCode::ResourceExhausted) {
                 err = "CUDA init failed: " + st.message();
                 return nullptr;
             }
@@ -218,7 +220,9 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         if (st.ok()) {
             log_multi_gpu_plan_if_present(session);
         } else {
-            if (opts.backend == "cuda" || opts.vram_budget_bytes > 0 || opts.gpus != "auto") {
+            if (opts.backend == "cuda" || opts.vram_budget_bytes > 0 || opts.gpus != "auto" ||
+                !opts.tensor_split.empty() || opts.disable_p2p ||
+                st.code() == udf::core::StatusCode::ResourceExhausted) {
                 err = "CUDA GGUF init failed: " + st.message();
                 return nullptr;
             }

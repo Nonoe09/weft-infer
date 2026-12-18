@@ -454,6 +454,58 @@ void test_host_ram_tight_and_p2p_disable_and_single_gpu_and_replan() {
     assert_common_plan_invariants(single_plan.value(), 32);
 }
 
+void test_stage_budgets_and_moe_resource_exhausted() {
+    // 1. Aggregate --vram-budget distributes across stages by tensor_split (or live free VRAM)
+    const std::vector<udf::core::GpuDeviceInfo> two_24g = {
+        make_gpu(0, "RTX 4090 A", 8, 9, 24, 24, 1008.0, (1ULL << 1)),
+        make_gpu(1, "RTX 4090 B", 8, 9, 24, 24, 1008.0, (1ULL << 0)),
+    };
+    const std::uint64_t budget_14g = 14ULL * kGiB;
+    const auto b_split =
+        udf::core::compute_multi_gpu_stage_budgets(two_24g, budget_14g, {10.0, 12.0});
+    assert(b_split.size() == 2U);
+    assert(b_split[0] + b_split[1] == budget_14g);
+    const double ratio = static_cast<double>(b_split[0]) / static_cast<double>(b_split[1]);
+    assert(std::abs(ratio - (10.0 / 12.0)) < 1e-6);
+
+    const std::vector<udf::core::GpuDeviceInfo> asym_10_12 = {
+        make_gpu(0, "GPU 10G", 8, 6, 10, 10, 760.0, (1ULL << 1)),
+        make_gpu(1, "GPU 12G", 8, 6, 12, 12, 360.0, (1ULL << 0)),
+    };
+    const auto b_prop =
+        udf::core::compute_multi_gpu_stage_budgets(asym_10_12, budget_14g, {});
+    assert(b_prop.size() == 2U);
+    assert(b_prop[0] + b_prop[1] == budget_14g);
+    assert(b_prop[1] > b_prop[0]);
+
+    const auto b_single =
+        udf::core::compute_multi_gpu_stage_budgets({two_24g[0]}, budget_14g, {});
+    assert(b_single.size() == 1U && b_single[0] == budget_14g);
+
+    // Virtual dual-stage splits one physical GPU cleanly
+    const auto b_virt =
+        udf::core::compute_multi_gpu_stage_budgets({two_24g[0], two_24g[0]}, budget_14g, {});
+    assert(b_virt.size() == 2U && b_virt[0] == b_virt[1] && b_virt[0] == 7ULL * kGiB);
+
+    // 2. SparseMoE with insufficient VRAM for skeleton+KV returns StatusCode::ResourceExhausted
+    const auto moe_big = make_moe_spec(48, 2048, 32, 4, 128, 8, 768, 80ULL, 360ULL, false);
+    const std::vector<udf::core::GpuDeviceInfo> tiny_gpus = {
+        make_gpu(0, "Tiny A", 8, 9, 24, 3, 1008.0, (1ULL << 1)),
+        make_gpu(1, "Tiny B", 8, 9, 24, 3, 1008.0, (1ULL << 0)),
+    };
+    udf::core::MultiGpuPolicy pol;
+    pol.mode = udf::core::MultiGpuSelectionMode::Explicit;
+    pol.explicit_device_ids = {0, 1};
+    udf::core::PlanRequest req;
+    req.mode = udf::core::MultiGpuRunMode::MoeHybrid;
+    req.target_context_tokens = 8192;
+    req.host_avail_ram_bytes = 256ULL * kGiB;
+    auto res = udf::core::MultiGpuContextPlanner::plan(moe_big, tiny_gpus, pol, req);
+    assert(!res.ok());
+    assert(res.status().code() == udf::core::StatusCode::ResourceExhausted);
+    assert(res.status().message().find("MoE") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -462,6 +514,7 @@ int main() {
     test_10g_12g_moe_30b_and_235b_plus_448g();
     test_heterogeneous_2gpu_and_3gpu_and_tensor_split();
     test_host_ram_tight_and_p2p_disable_and_single_gpu_and_replan();
+    test_stage_budgets_and_moe_resource_exhausted();
     std::cout << "test_multi_gpu_planner PASSED\n";
     return 0;
 }

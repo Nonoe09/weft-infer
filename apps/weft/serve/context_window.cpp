@@ -643,6 +643,7 @@ GgufOffloadPlan plan_gguf_offload(
         const std::uint32_t target_ctx =
             requested_max_seq_len >= 64U ? std::min(requested_max_seq_len, model_max) : 0U;
         int target_fail = 0;
+        std::uint64_t last_base_bytes = 0ULL;
         for (std::uint32_t ctx : candidates) {
             int fail = 0;
             if (try_moe(ctx, plan, &fail)) {
@@ -661,10 +662,24 @@ GgufOffloadPlan plan_gguf_offload(
                 return plan;
             }
             if (target_ctx != 0U && ctx == target_ctx) target_fail = fail;
+            const std::uint32_t min_ctx_probe =
+                std::max<std::uint32_t>(ctx, std::max<std::uint32_t>(8U, max_batch_tokens) + 64U);
+            auto kv_probe = udf::core::PagedKvPoolPlan::build(
+                cfg, min_ctx_probe, seqs, 0, sizeof(std::uint16_t), kv_quant);
+            if (kv_probe.ok()) {
+                last_base_bytes =
+                    resident_non_expert + kv_probe.value().total_kv_bytes + fixed.hybrid_gpu_fixed +
+                    moe_fixed_extra;
+            }
         }
         plan.feasible = false;
+        const std::uint64_t min_vram_req_mib =
+            (last_base_bytes > 0ULL ? (last_base_bytes + vram_reserve) : resident_non_expert) / kMiB;
+        const std::uint64_t given_vram_mib = device_budget_bytes / kMiB;
         plan.error =
-            "VRAM + Host RAM cannot hold this GGUF MoE checkpoint (attention skeleton, KV and cold experts exceed the joint budget)";
+            "ResourceExhausted: GGUF SparseMoE minimum attention skeleton + KV requires ~" +
+            std::to_string(min_vram_req_mib) + " MiB VRAM (given VRAM budget=" +
+            std::to_string(given_vram_mib) + " MiB)";
         return plan;
     }
 

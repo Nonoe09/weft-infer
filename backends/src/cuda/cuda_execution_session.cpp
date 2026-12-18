@@ -144,58 +144,6 @@ std::string read_profile_text(const std::string& explicit_path) {
     return {};
 }
 
-std::uint64_t extract_cuda_working_set_from_profile(const std::string& json_text,
-                                                    std::uint32_t device_index) {
-    if (json_text.empty()) {
-        return 0;
-    }
-    // Find GPU section for "backend": "cuda" and matching "device_index".
-    std::size_t search_pos = 0;
-    while (search_pos < json_text.size()) {
-        const std::size_t b_pos = json_text.find("\"backend\"", search_pos);
-        if (b_pos == std::string::npos) {
-            break;
-        }
-        const std::size_t cuda_pos = json_text.find("\"cuda\"", b_pos);
-        if (cuda_pos == std::string::npos || cuda_pos - b_pos > 24) {
-            search_pos = b_pos + 9;
-            continue;
-        }
-        // Look backward for device_index within ~200 chars, forward for safe_working_set_bytes.
-        const std::size_t win_start = (b_pos > 160) ? (b_pos - 160) : 0;
-        const std::size_t win_end = std::min(json_text.size(), b_pos + 600);
-        const std::string_view win(json_text.data() + win_start, win_end - win_start);
-
-        auto parse_u64 = [&](const char* key) -> std::uint64_t {
-            const std::size_t kp = win.find(key);
-            if (kp == std::string_view::npos) {
-                return 0;
-            }
-            std::size_t cur = win.find(':', kp);
-            if (cur == std::string_view::npos) {
-                return 0;
-            }
-            ++cur;
-            while (cur < win.size() &&
-                   (win[cur] == ' ' || win[cur] == '\t' || win[cur] == '\n')) {
-                ++cur;
-            }
-            return static_cast<std::uint64_t>(
-                std::strtoull(std::string(win.substr(cur, 32)).c_str(), nullptr, 10));
-        };
-
-        const std::uint64_t idx = parse_u64("\"device_index\"");
-        if (idx == device_index) {
-            const std::uint64_t ws = parse_u64("\"safe_working_set_bytes\"");
-            if (ws > 0) {
-                return ws;
-            }
-        }
-        search_pos = cuda_pos + 6;
-    }
-    return 0;
-}
-
 std::uint32_t extract_cuda_crossover_from_profile(const std::string& json_text) {
     if (json_text.empty()) {
         return 4U;
@@ -252,34 +200,6 @@ public:
         const std::string prof_txt = read_profile_text(opts_.profile_path);
         crossover_batch_size_ = extract_cuda_crossover_from_profile(prof_txt);
 
-        auto compute_stage_budget = [&](int dev_id, std::size_t free_b, std::size_t total_b,
-                                        std::uint32_t share_count) -> std::uint64_t {
-            std::uint64_t budget =
-                extract_cuda_working_set_from_profile(prof_txt, static_cast<std::uint32_t>(dev_id));
-            if (budget == 0) {
-                auto backend = create_cuda_backend();
-                if (backend) {
-                    auto devs = backend->discover_devices();
-                    if (devs.ok() && static_cast<std::size_t>(dev_id) < devs.value().size()) {
-                        budget = devs.value()[static_cast<std::size_t>(dev_id)].safe_working_set_bytes;
-                    }
-                }
-            }
-            const std::uint64_t reserve =
-                std::min<std::uint64_t>(512ULL * 1024ULL * 1024ULL, total_b / 10ULL);
-            const std::uint64_t live_safe =
-                (free_b > reserve) ? (free_b - reserve) : (free_b * 85ULL) / 100ULL;
-            if (budget == 0 || live_safe < budget) {
-                budget = live_safe;
-            }
-            if (opts_.vram_budget_bytes > 0 && budget > 0) {
-                budget = std::min(budget, opts_.vram_budget_bytes);
-            } else if (opts_.vram_budget_bytes > 0) {
-                budget = opts_.vram_budget_bytes;
-            }
-            return share_count > 1U ? (budget / share_count) : budget;
-        };
-
         if (!multi_requested) {
             const int target_dev = !opts_.device_indices.empty()
                                        ? opts_.device_indices[0]
@@ -322,16 +242,15 @@ public:
                 init_error_ = st.message();
                 return;
             }
-            stg->vram_budget_bytes = compute_stage_budget(target_dev, free_b, total_b, 1U);
             std::size_t free_after = free_b;
             std::size_t total_after = total_b;
             if (cudaMemGetInfo(&free_after, &total_after) == cudaSuccess) {
-                const std::uint64_t after_budget =
-                    compute_stage_budget(target_dev, free_after, total_after, 1U);
-                if (stg->vram_budget_bytes == 0 || after_budget < stg->vram_budget_bytes) {
-                    stg->vram_budget_bytes = after_budget;
-                }
+                info.free_vram_bytes = static_cast<std::uint64_t>(free_after);
+                info.total_vram_bytes = static_cast<std::uint64_t>(total_after);
             }
+            const auto budgets = core::compute_multi_gpu_stage_budgets(
+                {info}, opts_.vram_budget_bytes, opts_.tensor_split);
+            stg->vram_budget_bytes = budgets.empty() ? 0ULL : budgets[0];
             stg->tc_ok = stg->ctx.info.caps.has_native_bf16 && (std::getenv("WEFT_TC_VERIFY") != nullptr);
             if (stg->tc_ok) {
                 (void)stg->ensure_tc_partial(static_cast<std::size_t>(8U) * 8U * 40960U);
@@ -381,24 +300,8 @@ public:
         planner_policy_.disable_p2p = phys_policy.disable_p2p;
         planner_policy_.allow_virtual_multi_stage = virtual_multi_stage_;
 
-        planner_devices_.clear();
-        for (std::size_t ci = 0; ci < device_pool_->device_count(); ++ci) {
-            core::GpuDeviceInfo dev_info = device_pool_->at(ci).info;
-            const std::uint32_t share_count = static_cast<std::uint32_t>(
-                std::count(stage_dev_ids.begin(), stage_dev_ids.end(), dev_info.device_id));
-            const std::uint64_t per_stage_budget = compute_stage_budget(
-                dev_info.device_id, static_cast<std::size_t>(dev_info.free_vram_bytes),
-                static_cast<std::size_t>(dev_info.total_vram_bytes), share_count);
-            if (share_count > 1U) {
-                dev_info.free_vram_bytes /= share_count;
-            }
-            if (opts_.vram_budget_bytes > 0) {
-                const std::uint64_t cap = per_stage_budget + (64ULL << 20);
-                dev_info.free_vram_bytes = std::min(dev_info.free_vram_bytes, cap);
-            }
-            planner_devices_.push_back(std::move(dev_info));
-        }
-
+        std::vector<core::GpuDeviceInfo> init_stage_infos;
+        init_stage_infos.reserve(stage_dev_ids.size());
         stages_.reserve(stage_dev_ids.size());
         for (std::size_t si = 0; si < stage_dev_ids.size(); ++si) {
             const int dev_id = stage_dev_ids[si];
@@ -408,8 +311,7 @@ public:
                 reset_allocations();
                 return;
             }
-            const std::uint32_t share_count = static_cast<std::uint32_t>(
-                std::count(stage_dev_ids.begin(), stage_dev_ids.end(), dev_id));
+            init_stage_infos.push_back(pctx->info);
             auto stg = std::make_unique<CudaGpuStage>();
             stg->stage_idx = static_cast<int>(si);
             if (auto st = stg->init_device_context(pctx->info, pctx->active_p2p_peer_mask); !st.ok()) {
@@ -417,9 +319,6 @@ public:
                 reset_allocations();
                 return;
             }
-            stg->vram_budget_bytes = compute_stage_budget(
-                dev_id, static_cast<std::size_t>(pctx->info.free_vram_bytes),
-                static_cast<std::size_t>(pctx->info.total_vram_bytes), share_count);
             stg->tc_ok = stg->ctx.info.caps.has_native_bf16 && (std::getenv("WEFT_TC_VERIFY") != nullptr);
             if (stg->tc_ok) {
                 cuda::ScopedCudaDevice dev_guard(stg->device_id);
@@ -428,6 +327,7 @@ public:
             stages_.push_back(std::move(stg));
         }
         multi_stage_requested_ = true;
+        refresh_planner_devices_from_stages();
         device_ready_ = true;
     }
 
@@ -1556,35 +1456,33 @@ public:
 
     void refresh_planner_devices_from_stages() {
         if (!multi_stage_requested_ || stages_.empty()) return;
-        std::vector<int> seen_phys;
-        planner_devices_.clear();
+        std::vector<core::GpuDeviceInfo> stage_infos;
+        stage_infos.reserve(stages_.size());
         for (const auto& s : stages_) {
-            const int dev_id = s->device_id;
-            if (std::find(seen_phys.begin(), seen_phys.end(), dev_id) != seen_phys.end()) {
-                continue;
-            }
-            seen_phys.push_back(dev_id);
             core::GpuDeviceInfo info = s->ctx.info;
-            cuda::ScopedCudaDevice dev_guard(dev_id);
+            cuda::ScopedCudaDevice dev_guard(s->device_id);
             std::size_t free_b = 0;
             std::size_t total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                 info.free_vram_bytes = static_cast<std::uint64_t>(free_b);
                 info.total_vram_bytes = static_cast<std::uint64_t>(total_b);
             }
-            const std::uint32_t share_count = static_cast<std::uint32_t>(
-                std::count_if(stages_.begin(), stages_.end(),
-                              [dev_id](const auto& p) { return p->device_id == dev_id; }));
-            if (share_count > 1U) {
-                info.free_vram_bytes /= share_count;
+            stage_infos.push_back(std::move(info));
+        }
+        const auto stage_budgets = core::compute_multi_gpu_stage_budgets(
+            stage_infos, opts_.vram_budget_bytes, opts_.tensor_split);
+        planner_devices_.clear();
+        std::vector<int> seen_phys;
+        for (std::size_t si = 0; si < stages_.size(); ++si) {
+            stages_[si]->vram_budget_bytes = stage_budgets[si];
+            const int dev_id = stages_[si]->device_id;
+            if (std::find(seen_phys.begin(), seen_phys.end(), dev_id) != seen_phys.end()) {
+                continue;
             }
-            if (opts_.vram_budget_bytes > 0) {
-                const std::uint64_t per_cap =
-                    (opts_.vram_budget_bytes / std::max<std::uint32_t>(1U, share_count)) +
-                    (64ULL << 20);
-                info.free_vram_bytes = std::min(info.free_vram_bytes, per_cap);
-            }
-            planner_devices_.push_back(std::move(info));
+            seen_phys.push_back(dev_id);
+            core::GpuDeviceInfo pinfo = stage_infos[si];
+            pinfo.free_vram_bytes = stage_budgets[si];
+            planner_devices_.push_back(std::move(pinfo));
         }
     }
 
@@ -1826,8 +1724,7 @@ public:
                 s.has_lm_head = sp.has_lm_head;
                 s.hot_expert_budget_bytes = sp.hot_expert_budget_bytes;
                 s.hot_expert_slots = sp.hot_expert_slots;
-                const std::uint64_t planned_limit =
-                    std::min<std::uint64_t>(sp.usable_vram_bytes + (64ULL << 20), sp.free_vram_bytes);
+                const std::uint64_t planned_limit = sp.free_vram_bytes;
                 if (s.vram_budget_bytes == 0 || planned_limit < s.vram_budget_bytes) {
                     s.vram_budget_bytes = planned_limit;
                 }
@@ -2119,10 +2016,76 @@ public:
         gguf_moe_ = cfg.arch == core::ModelArchKind::SparseMoE && cfg.num_experts > 0U;
 
         if (!multi_stage_requested_) {
+            {
+                cuda::ScopedCudaDevice dev_guard(stages_[0]->device_id);
+                std::size_t free_b = 0;
+                std::size_t total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    core::GpuDeviceInfo info = stages_[0]->ctx.info;
+                    info.free_vram_bytes = static_cast<std::uint64_t>(free_b);
+                    info.total_vram_bytes = static_cast<std::uint64_t>(total_b);
+                    const auto b = core::compute_multi_gpu_stage_budgets(
+                        {info}, opts_.vram_budget_bytes, opts_.tensor_split);
+                    if (!b.empty()) {
+                        stages_[0]->vram_budget_bytes = b[0];
+                    }
+                }
+            }
             hybrid_gpu_layers_ = cfg.num_hidden_layers;
             hybrid_active_ = false;
             gguf_moe_hybrid_ = gguf_moe_ && opts_.gguf_moe_hybrid;
-            if (opts_.gpu_layers >= 0 && !gguf_moe_hybrid_) {
+            if (gguf_moe_) {
+                const auto spec = build_gguf_layout_spec(cfg, loader, max_batch_tokens);
+                std::uint64_t expert_bytes = 0ULL;
+                std::uint64_t non_expert_bytes =
+                    spec.token_embd_bytes + spec.final_norm_bytes +
+                    (spec.tied_embeddings ? 0ULL : spec.lm_head_bytes);
+                for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+                    expert_bytes += spec.layer_expert_bytes[l];
+                    non_expert_bytes += spec.layer_total_bytes[l] - spec.layer_expert_bytes[l];
+                }
+                if (expert_bytes > 0ULL) {
+                    const std::uint32_t max_seqs = std::max<std::uint32_t>(1U, opts_.max_seqs);
+                    const std::uint32_t kv_max_seq = std::max<std::uint32_t>(
+                        opts_.max_seq_len, std::max<std::uint32_t>(8U, max_batch_tokens) + 64U);
+                    auto kvp = core::PagedKvPoolPlan::build(
+                        cfg, kv_max_seq, max_seqs, 0, sizeof(std::uint16_t), opts_.kv_quant);
+                    std::uint64_t kv_bytes = 0ULL;
+                    if (kvp.ok()) {
+                        const std::uint32_t blocks =
+                            opts_.kv_tier.tier0_kv_blocks_cap > 0U
+                                ? std::min(kvp.value().num_blocks,
+                                           opts_.kv_tier.tier0_kv_blocks_cap)
+                                : kvp.value().num_blocks;
+                        const std::uint64_t blk_bytes = 2ULL * kvp.value().k_or_v_block_bytes;
+                        kv_bytes = static_cast<std::uint64_t>(cfg.num_hidden_layers) *
+                                   static_cast<std::uint64_t>(blocks) * blk_bytes;
+                    }
+                    const std::uint64_t min_skel_kv =
+                        non_expert_bytes + kv_bytes + spec.max_layer_scratchpad_bytes;
+                    const std::uint64_t budget = stages_[0]->vram_budget_bytes;
+                    if (budget == 0ULL || min_skel_kv > budget) {
+                        active_gguf_loader_ = nullptr;
+                        return core::Status::ResourceExhausted(
+                            "GGUF SparseMoE minimum attention skeleton + KV requires " +
+                            std::to_string(min_skel_kv / (1024ULL * 1024ULL)) +
+                            " MiB VRAM (non-expert=" +
+                            std::to_string(non_expert_bytes / (1024ULL * 1024ULL)) +
+                            " MiB, kv=" + std::to_string(kv_bytes / (1024ULL * 1024ULL)) +
+                            " MiB), exceeding GPU budget (" +
+                            std::to_string(budget / (1024ULL * 1024ULL)) + " MiB)");
+                    }
+                    if (!gguf_moe_hybrid_ && min_skel_kv + expert_bytes > budget) {
+                        gguf_moe_hybrid_ = true;
+                        if (opts_.hot_expert_slots == 0U && spec.expert_slot_bytes > 0ULL) {
+                            const std::uint64_t rem = budget - min_skel_kv;
+                            stages_[0]->hot_expert_slots = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                static_cast<std::uint64_t>(cfg.num_hidden_layers) * cfg.num_experts,
+                                rem / spec.expert_slot_bytes));
+                        }
+                    }
+                }
+            } else if (opts_.gpu_layers >= 0) {
                 hybrid_gpu_layers_ = std::min<std::uint32_t>(
                     static_cast<std::uint32_t>(opts_.gpu_layers), cfg.num_hidden_layers);
                 hybrid_active_ = hybrid_gpu_layers_ < cfg.num_hidden_layers;
@@ -2165,7 +2128,9 @@ public:
         for (int attempt = 0; attempt < 2; ++attempt) {
             int failed_stage = -1;
             apply_multi_gpu_plan_to_stages(plan);
-            hybrid_active_ = plan.cpu_stage.active;
+            hybrid_active_ =
+                !gguf_moe_ && plan.cpu_stage.active &&
+                (plan.cpu_stage.layer_end > plan.cpu_stage.layer_start);
             hybrid_gpu_layers_ = hybrid_active_ ? plan.cpu_stage.layer_start : cfg.num_hidden_layers;
             hybrid_gpu_head_ = hybrid_active_ && !plan.cpu_stage.has_lm_head;
             if (gguf_moe_) {
@@ -7313,8 +7278,10 @@ private:
             if (!gguf_moe_hybrid_) continue;
 
             if (stages_.size() == 1U) {
+                const std::uint32_t target_hot =
+                    opts_.hot_expert_slots > 0U ? opts_.hot_expert_slots : s.hot_expert_slots;
                 s.gguf_moe_hot_slots =
-                    std::min<std::uint32_t>(opts_.hot_expert_slots, s.gguf_moe_total_experts);
+                    std::min<std::uint32_t>(target_hot, s.gguf_moe_total_experts);
             } else if (opts_.hot_expert_slots > 0U) {
                 const std::uint32_t scaled =
                     std::max<std::uint32_t>(1U, (opts_.hot_expert_slots * nl + L - 1U) / L);

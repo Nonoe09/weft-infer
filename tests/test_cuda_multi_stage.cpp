@@ -1072,6 +1072,60 @@ int main() {
         }
 #endif
 
+        // Layer 3d: Stale tiny profile.json must not clamp live multi-GPU VRAM; tight MoE budget
+        // returns ResourceExhausted; aggregate --vram-budget splits according to tensor_split.
+        {
+            const auto stale_prof = temp_guard.path() / "stale_tiny_profile.json";
+            {
+                std::ofstream ofs(stale_prof);
+                ofs << "{\"gpus\":[{\"backend\":\"cuda\",\"device_index\":" << two_devs[0]
+                    << ",\"safe_working_set_bytes\":268435456},"
+                    << "{\"backend\":\"cuda\",\"device_index\":" << two_devs[1]
+                    << ",\"safe_working_set_bytes\":268435456}]}";
+            }
+            CudaSessionOptions stale_opt = base_opt;
+            stale_opt.device_indices = two_devs;
+            stale_opt.profile_path = stale_prof.string();
+            auto stale_sess = udf::backends::create_cuda_execution_session(stale_opt);
+            check(stale_sess != nullptr &&
+                      stale_sess->load_from_gguf(dense_untied.loader.config(),
+                                                 dense_untied.loader, 64)
+                          .ok(),
+                  "stale 256MiB profile.json does not clamp live 2-GPU VRAM");
+            check(stale_sess->wired_budget_bytes() > (1024ULL << 20),
+                  "live 2-GPU wired_budget_bytes ignores stale 256MiB cap");
+
+            CudaSessionOptions split_opt = base_opt;
+            split_opt.device_indices = two_devs;
+            split_opt.vram_budget_bytes = (4ULL << 30);
+            split_opt.tensor_split = {10.0, 12.0};
+            auto split_sess = udf::backends::create_cuda_execution_session(split_opt);
+            check(split_sess != nullptr &&
+                      split_sess->load_from_gguf(dense_untied.loader.config(),
+                                                 dense_untied.loader, 64)
+                          .ok(),
+                  "aggregate vram_budget splits cleanly across 2 GPUs");
+            check(split_sess->wired_budget_bytes() <= (4ULL << 30) + (4ULL << 20),
+                  "total wired_budget_bytes across 2 GPUs honors aggregate 4G ceiling");
+
+            CudaSessionOptions tight_moe = base_opt;
+            tight_moe.device_indices = two_devs;
+            tight_moe.vram_budget_bytes = (64ULL << 20);
+            auto tight_sess = udf::backends::create_cuda_execution_session(tight_moe);
+            check(tight_sess != nullptr, "tight moe session created");
+            auto tight_st =
+                tight_sess->load_from_gguf(moe_mapped.loader.config(), moe_mapped.loader, 64);
+            if (tight_st.ok() || tight_st.code() != udf::core::StatusCode::ResourceExhausted) {
+                std::cerr << "tight_moe unexpected status ok=" << tight_st.ok()
+                          << " code=" << static_cast<int>(tight_st.code())
+                          << " msg=" << tight_st.message() << "\n";
+            }
+            check(!tight_st.ok() && tight_st.code() == udf::core::StatusCode::ResourceExhausted,
+                  "tight MoE multi-GPU budget returns StatusCode::ResourceExhausted");
+            check(tight_st.message().find("mlp.gate_proj") == std::string::npos,
+                  "tight MoE failure never falls back to Dense mlp.gate_proj");
+        }
+
         assert_no_vram_leak(two_devs, vram_before_l3);
     } else {
         std::cout << "[Layer 3] SKIPPED (< 2 eligible physical CUDA GPUs visible)\n";

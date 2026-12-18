@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <vector>
 
 namespace udf::backends::cuda {
 
@@ -105,6 +108,78 @@ core::Result<std::unique_ptr<CrossDeviceLink>> CrossDeviceLink::create(
     }
     if (auto st = create_event_on(link->src_device_id_, link->ev_d2h_or_p2p_done_); !st.ok()) {
         return st;
+    }
+
+    // Boot-time 4 KB P2P canary self-test: verify hardware peer copy actually preserves bytes
+    // end-to-end across streams/events; on any driver/PCIe anomaly, warn and fall back to PinnedStaging.
+    if (link->mode_ == CrossDeviceTransferMode::P2P) {
+        constexpr std::size_t kCanaryBytes = 4096U;
+        std::vector<std::uint8_t> src_host(kCanaryBytes);
+        std::vector<std::uint8_t> dst_host(kCanaryBytes, 0U);
+        for (std::size_t i = 0; i < kCanaryBytes; ++i) {
+            src_host[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xFFU);
+        }
+
+        bool canary_ok = false;
+        std::string canary_err;
+        {
+            auto s1 = OwnedDeviceBuffer::allocate(link->src_device_id_, kCanaryBytes);
+            auto s2 = OwnedDeviceBuffer::allocate(link->dst_device_id_, kCanaryBytes);
+            if (!s1.ok()) {
+                canary_err = s1.status().message();
+            } else if (!s2.ok()) {
+                canary_err = s2.status().message();
+            } else {
+                OwnedDeviceBuffer d_src = std::move(s1.value());
+                OwnedDeviceBuffer d_dst = std::move(s2.value());
+                bool h2d_ok = false;
+                {
+                    ScopedCudaDevice sg(link->src_device_id_);
+                    if (sg.ok() && cudaMemcpyAsync(d_src.data(), src_host.data(), kCanaryBytes,
+                                                   cudaMemcpyHostToDevice,
+                                                   link->src_compute_stream_) == cudaSuccess) {
+                        h2d_ok = true;
+                    } else {
+                        canary_err = cudaGetErrorString(cudaGetLastError());
+                    }
+                }
+                if (h2d_ok) {
+                    if (auto xst = link->transfer_async(d_src.data(), d_dst.data(), kCanaryBytes,
+                                                        CrossDeviceActivationDtype::Fp32);
+                        !xst.ok()) {
+                        canary_err = xst.message();
+                    } else {
+                        ScopedCudaDevice dg(link->dst_device_id_);
+                        if (dg.ok() &&
+                            cudaMemcpyAsync(dst_host.data(), d_dst.data(), kCanaryBytes,
+                                            cudaMemcpyDeviceToHost,
+                                            link->dst_compute_stream_) == cudaSuccess &&
+                            cudaStreamSynchronize(link->dst_compute_stream_) == cudaSuccess) {
+                            if (std::memcmp(src_host.data(), dst_host.data(), kCanaryBytes) == 0) {
+                                canary_ok = true;
+                            } else {
+                                canary_err = "readback byte mismatch";
+                            }
+                        } else {
+                            canary_err = cudaGetErrorString(cudaGetLastError());
+                        }
+                    }
+                }
+                {
+                    ScopedCudaDevice sg(link->src_device_id_);
+                    if (sg.ok()) {
+                        (void)cudaStreamSynchronize(link->src_compute_stream_);
+                        (void)cudaStreamSynchronize(link->src_dma_stream_);
+                    }
+                }
+            }
+        }
+        if (!canary_ok) {
+            std::cerr << "[cuda] WARNING: P2P canary self-test failed between gpu"
+                      << link->src_device_id_ << " and gpu" << link->dst_device_id_
+                      << " (" << canary_err << "); falling back to PinnedStaging\n";
+            link->mode_ = CrossDeviceTransferMode::PinnedStaging;
+        }
     }
 
     if (link->mode_ == CrossDeviceTransferMode::PinnedStaging) {

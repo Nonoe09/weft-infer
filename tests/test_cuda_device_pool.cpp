@@ -210,10 +210,30 @@ int main() {
                               CrossDeviceActivationDtype::Fp32,
                               CrossDeviceTransferMode::PinnedStaging);
         if (c0.has_active_p2p_to(c1.info.device_id)) {
+            std::size_t f0_before = 0, t0 = 0, f1_before = 0, t1 = 0;
+            {
+                ScopedCudaDevice g0(c0.info.device_id);
+                assert(cudaMemGetInfo(&f0_before, &t0) == cudaSuccess);
+            }
+            {
+                ScopedCudaDevice g1(c1.info.device_id);
+                assert(cudaMemGetInfo(&f1_before, &t1) == cudaSuccess);
+            }
             verify_async_transfer(c0, c1, false,
                                   2ULL * 1024ULL * 1024ULL, 1ULL * 1024ULL * 1024ULL,
                                   CrossDeviceActivationDtype::Fp16,
                                   CrossDeviceTransferMode::P2P);
+            std::size_t f0_after = 0, f1_after = 0;
+            {
+                ScopedCudaDevice g0(c0.info.device_id);
+                assert(cudaMemGetInfo(&f0_after, &t0) == cudaSuccess);
+            }
+            {
+                ScopedCudaDevice g1(c1.info.device_id);
+                assert(cudaMemGetInfo(&f1_after, &t1) == cudaSuccess);
+            }
+            assert(f0_after + 2ULL * 1024ULL * 1024ULL >= f0_before);
+            assert(f1_after + 2ULL * 1024ULL * 1024ULL >= f1_before);
         }
     }
 

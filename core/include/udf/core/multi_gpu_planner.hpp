@@ -175,4 +175,14 @@ public:
         std::uint64_t actual_free_vram_bytes);
 };
 
+/// Computes per-stage VRAM ceilings (bytes) from live free/total VRAM and an optional
+/// aggregate `--vram-budget` + `--tensor-split`. Never clamps live free VRAM downward using
+/// stale profile history. For a single stage this is min(live_safe, aggregate_budget); for
+/// multiple stages `aggregate_budget` is distributed across stages using `tensor_split` (or
+/// live shareable free VRAM weights) and capped per stage at `live_safe`.
+[[nodiscard]] std::vector<std::uint64_t> compute_multi_gpu_stage_budgets(
+    const std::vector<GpuDeviceInfo>& stage_devices,
+    std::uint64_t aggregate_vram_budget_bytes,
+    const std::vector<double>& tensor_split);
+
 } // namespace udf::core

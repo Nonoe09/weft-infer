@@ -22,6 +22,7 @@
 #include "serve/serve_options.hpp"
 #include "serve_system_api.hpp"
 #include "speculative_support.hpp"
+#include "test_temp_dir.hpp"
 #include "weft_version.hpp"
 #include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_advisor.hpp"
@@ -789,6 +790,8 @@ void test_multi_gpu_cli_and_system_json() {
         s0.layer_end = 14;
         s0.hot_expert_slots = 8;
         s0.hot_expert_hits = 42;
+        s0.cold_expert_evals = 7;
+        s0.hot_migrations = 3;
         udf::backends::MultiGpuStageTelemetry s1;
         s1.stage_index = 1;
         s1.device_id = 1;
@@ -796,6 +799,8 @@ void test_multi_gpu_cli_and_system_json() {
         s1.layer_end = 28;
         s1.hot_expert_slots = 6;
         s1.hot_expert_hits = 18;
+        s1.cold_expert_evals = 5;
+        s1.hot_migrations = 2;
         t.multi_gpu.stages = {s0, s1};
 
         const std::string tel = weft::build_telemetry_json(t);
@@ -807,6 +812,55 @@ void test_multi_gpu_cli_and_system_json() {
         expect(has(tel, "\"lm_head_returns_to_stage0\":true"),
                "telemetry json multi-gpu: tied return flag");
         expect(has(tel, "\"stage_count\":2"), "telemetry json multi-gpu: stage_count");
+        expect(has(tel, "\"hot_expert_hits\":42"), "telemetry json multi-gpu: stage 0 hits");
+        expect(has(tel, "\"cold_expert_evals\":7"), "telemetry json multi-gpu: stage 0 cold evals");
+        expect(has(tel, "\"hot_migrations\":3"), "telemetry json multi-gpu: stage 0 migrations");
+    }
+
+    // Stale profile.json must never clamp a larger live GPU budget downward; and tight MoE
+    // budget returns ResourceExhausted diagnostic rather than falling back to Dense.
+    {
+        test_support::ScopedTempDir tmp("weft_serve_stale_profile");
+        expect(tmp.ok(), "ScopedTempDir creates temp directory");
+        const auto stale_prof = tmp.path() / "stale_profile.json";
+        {
+            std::ofstream ofs(stale_prof);
+            ofs << "{\"backend\":\"cuda\",\"device_index\":0,\"safe_working_set_bytes\":2885681152}";
+        }
+        weft::ServeCliOptions stale_opts;
+        stale_opts.profile_path = stale_prof.string();
+        weft::PreparedLoad stale_prep;
+        std::string stale_err;
+        expect(weft::prepare_load_options(stale_opts, stale_prep, stale_err),
+               "prepare_load_options handles stale profile.json cleanly");
+
+        udf::core::ModelConfig moe_cfg;
+        moe_cfg.arch = udf::core::ModelArchKind::SparseMoE;
+        moe_cfg.num_hidden_layers = 8;
+        moe_cfg.hidden_size = 1024;
+        moe_cfg.num_attention_heads = 16;
+        moe_cfg.num_key_value_heads = 4;
+        moe_cfg.head_dim = 64;
+        moe_cfg.intermediate_size = 2048;
+        moe_cfg.moe_intermediate_size = 512;
+        moe_cfg.num_experts = 16;
+        moe_cfg.num_experts_per_tok = 4;
+        moe_cfg.max_position_embeddings = 2048;
+        weft::GgufWeightLayout moe_layout;
+        moe_layout.embed_bytes = 256ULL << 20;
+        moe_layout.final_norm_bytes = 4096ULL;
+        moe_layout.lm_head_bytes = 256ULL << 20;
+        moe_layout.layer_bytes.assign(8, 256ULL << 20);
+        moe_layout.layer_expert_bytes.assign(8, 128ULL << 20);
+        moe_layout.total_bytes = moe_layout.embed_bytes + moe_layout.lm_head_bytes +
+                                 (8ULL * (256ULL << 20));
+        const auto too_small = weft::plan_gguf_offload(
+            moe_cfg, moe_layout, 2048, 256ULL << 20, 64ULL << 30, 60ULL << 30, false, 0ULL,
+            1U, 64U, -1, udf::core::KvCacheQuant::Fp16, 0U, 0U, 2048);
+        expect(!too_small.feasible && !too_small.moe_hybrid,
+               "tight MoE budget fails cleanly without dense fallback");
+        expect(has(too_small.error, "ResourceExhausted"),
+               "tight MoE budget reports ResourceExhausted requirement");
     }
 
     const std::string plain_html = weft::build_ui_html_response("identity", false);

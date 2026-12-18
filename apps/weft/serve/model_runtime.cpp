@@ -864,6 +864,7 @@ void LoadedModelRuntime::start_engine(udf::pal::IHttpServer* server) {
                 health_.offload_hot_hit_rate = off.hot_hit_rate;
                 health_.offload_hot_migrations = off.hot_migrations;
                 health_.offload_ram_expert_mb = off.ram_expert_mb;
+                health_.multi_gpu = session_->multi_gpu_telemetry();
                 health_.sched = scheduler_->stats();
             }
         }

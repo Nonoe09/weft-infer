@@ -130,9 +130,10 @@ Result<std::vector<UsableDevice>> build_usable_devices(
                                       skipped.exclude_reason);
             out_excluded.push_back(std::move(skipped));
             if (has_split) {
-                return Status::InvalidArgument(
+                return Status::ResourceExhausted(
                     "GPU " + std::to_string(dev.device_id) +
-                    " specified in tensor_split has <= 0 usable VRAM after runtime reserve");
+                    " specified in tensor_split has <= 0 usable VRAM after runtime reserve (" +
+                    fmt_mib(reserve) + " required, " + fmt_mib(dev.free_vram_bytes) + " free)");
             }
             continue;
         }
@@ -148,7 +149,7 @@ Result<std::vector<UsableDevice>> build_usable_devices(
     }
 
     if (usable.empty()) {
-        return Status::InvalidArgument(
+        return Status::ResourceExhausted(
             "All candidate GPUs have <= 0 usable VRAM after runtime reserve");
     }
     return usable;
@@ -601,11 +602,15 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
 
     std::vector<std::uint64_t> cap(N, 0ULL);
     std::uint64_t total_cap = 0ULL;
+    std::uint64_t total_anchors = 0ULL;
     for (std::size_t i = 0; i < N; ++i) {
+        total_anchors += anchor[i];
         if (usable[i].usable_vram <= anchor[i]) {
-            return Status::InvalidArgument(
-                "MoE Hybrid: GPU " + std::to_string(usable[i].info.device_id) +
-                " cannot hold anchor weights after runtime reserve");
+            std::ostringstream oss;
+            oss << "MoE Hybrid: GPU " << usable[i].info.device_id
+                << " usable VRAM (" << fmt_mib(usable[i].usable_vram)
+                << ") cannot hold required anchor weights (" << fmt_mib(anchor[i]) << ")";
+            return Status::ResourceExhausted(oss.str());
         }
         cap[i] = usable[i].usable_vram - anchor[i];
         total_cap += cap[i];
@@ -613,10 +618,14 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
 
     const std::uint64_t total_skel_kv = skel_kv_prefix[L];
     if (total_cap < total_skel_kv) {
+        std::uint64_t total_usable = 0ULL;
+        for (const auto& u : usable) total_usable += u.usable_vram;
         std::ostringstream oss;
-        oss << "MoE skeleton + KV (" << fmt_mib(total_skel_kv)
-            << ") exceeds combined multi-GPU usable VRAM (" << fmt_mib(total_cap) << ")";
-        return Status::InvalidArgument(oss.str());
+        oss << "MoE minimum skeleton + KV requires " << fmt_mib(total_anchors + total_skel_kv)
+            << " (anchors=" << fmt_mib(total_anchors)
+            << ", non-expert+KV=" << fmt_mib(total_skel_kv)
+            << "), exceeding combined usable multi-GPU VRAM (" << fmt_mib(total_usable) << ")";
+        return Status::ResourceExhausted(oss.str());
     }
 
     const std::uint64_t total_hot_pool = total_cap - total_skel_kv;
@@ -1119,8 +1128,133 @@ Result<MultiGpuLoadPlan> MultiGpuContextPlanner::replan_after_allocation_failure
         }
     }
 
-    return Status::InvalidArgument(
+    return Status::ResourceExhausted(
         oom_note + ": all fallback strategies (hot-slot shrink, context shrink, CPU offload) exhausted");
+}
+
+std::vector<std::uint64_t> compute_multi_gpu_stage_budgets(
+    const std::vector<GpuDeviceInfo>& stage_devices,
+    std::uint64_t aggregate_vram_budget_bytes,
+    const std::vector<double>& tensor_split) {
+    const std::size_t n = stage_devices.size();
+    if (n == 0U) {
+        return {};
+    }
+
+    std::vector<std::uint64_t> live_free(n, 0ULL);
+    std::vector<std::uint64_t> live_safe(n, 0ULL);
+    for (std::size_t i = 0; i < n; ++i) {
+        std::uint32_t share_count = 0U;
+        for (const auto& d : stage_devices) {
+            if (d.device_id == stage_devices[i].device_id) {
+                ++share_count;
+            }
+        }
+        share_count = std::max<std::uint32_t>(1U, share_count);
+        const std::uint64_t phys_free = stage_devices[i].free_vram_bytes;
+        const std::uint64_t phys_total = stage_devices[i].total_vram_bytes;
+        const std::uint64_t phys_reserve =
+            std::min<std::uint64_t>(512ULL * kMiB, phys_total / 10ULL);
+        const std::uint64_t phys_safe =
+            (phys_free > phys_reserve) ? (phys_free - phys_reserve) : (phys_free * 85ULL) / 100ULL;
+        live_free[i] = phys_free / share_count;
+        live_safe[i] = phys_safe / share_count;
+    }
+
+    if (aggregate_vram_budget_bytes == 0ULL) {
+        return live_safe;
+    }
+
+    if (n == 1U) {
+        const std::uint64_t b = (live_safe[0] > 0ULL)
+                                    ? std::min(live_safe[0], aggregate_vram_budget_bytes)
+                                    : aggregate_vram_budget_bytes;
+        return {b};
+    }
+
+    bool valid_split = (tensor_split.size() == n);
+    double weight_sum = 0.0;
+    std::vector<double> weights(n, 0.0);
+    if (valid_split) {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(tensor_split[i]) || tensor_split[i] <= 0.0) {
+                valid_split = false;
+                break;
+            }
+            weights[i] = tensor_split[i];
+            weight_sum += weights[i];
+        }
+    }
+    if (!valid_split || weight_sum <= 0.0) {
+        weight_sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            weights[i] = static_cast<double>(live_safe[i] > 0ULL ? live_safe[i] : live_free[i]);
+            weight_sum += weights[i];
+        }
+    }
+    if (weight_sum <= 0.0) {
+        for (std::size_t i = 0; i < n; ++i) {
+            weights[i] = 1.0;
+        }
+        weight_sum = static_cast<double>(n);
+    }
+
+    std::uint64_t total_live_safe = 0ULL;
+    for (std::uint64_t s : live_safe) total_live_safe += s;
+    const std::uint64_t target_total =
+        (total_live_safe > 0ULL) ? std::min(aggregate_vram_budget_bytes, total_live_safe)
+                                 : aggregate_vram_budget_bytes;
+
+    std::vector<std::uint64_t> out(n, 0ULL);
+    std::vector<bool> capped(n, false);
+    std::uint64_t remaining = target_total;
+    for (std::size_t round = 0; round < n && remaining > 0ULL; ++round) {
+        double active_w = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!capped[i]) active_w += weights[i];
+        }
+        if (active_w <= 0.0) break;
+
+        std::uint64_t assigned_round = 0ULL;
+        bool any_capped = false;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (capped[i]) continue;
+            const std::uint64_t share = static_cast<std::uint64_t>(std::floor(
+                static_cast<double>(remaining) * (weights[i] / active_w)));
+            const std::uint64_t headroom =
+                (live_safe[i] > 0ULL)
+                    ? (live_safe[i] > out[i] ? (live_safe[i] - out[i]) : 0ULL)
+                    : share;
+            if (live_safe[i] > 0ULL && share >= headroom) {
+                out[i] += headroom;
+                assigned_round += headroom;
+                capped[i] = true;
+                any_capped = true;
+            } else {
+                out[i] += share;
+                assigned_round += share;
+            }
+        }
+        remaining = remaining > assigned_round ? (remaining - assigned_round) : 0ULL;
+        if (!any_capped || valid_split) {
+            break;
+        }
+    }
+
+    if (remaining > 0ULL) {
+        for (std::size_t i = 0; i < n && remaining > 0ULL; ++i) {
+            if (live_safe[i] == 0ULL) {
+                out[i] += remaining;
+                remaining = 0ULL;
+                break;
+            }
+            const std::uint64_t headroom = live_safe[i] > out[i] ? (live_safe[i] - out[i]) : 0ULL;
+            const std::uint64_t add = std::min(remaining, headroom);
+            out[i] += add;
+            remaining -= add;
+        }
+    }
+    return out;
 }
 
 } // namespace udf::core

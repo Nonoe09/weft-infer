@@ -541,22 +541,39 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
         session = std::move(s);
         return true;
     };
+    udf::backends::KvTierOptions kv_tier_opts;
+    kv_tier_opts.kv_cache_dir = adjusted.kv_cache_dir;
+    kv_tier_opts.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
+    kv_tier_opts.kv_sparse_offload = adjusted.kv_sparse_offload;
+    kv_tier_opts.kv_sparse_topk = adjusted.kv_sparse_topk;
+    if (adjusted.kv_tier0_blocks_set) kv_tier_opts.tier0_kv_blocks_cap = adjusted.kv_tier0_blocks;
+
+    bool explicit_cuda_failure = false;
     auto try_cuda = [&]() -> bool {
         if (!udf::backends::is_cuda_device_available()) return false;
         udf::backends::CudaSessionOptions o;
-        o.profile_path = adjusted.profile_path;
-        o.max_seq_len = adjusted.max_seq_len;
-        o.max_seqs = 1;
-        o.vram_budget_bytes = adjusted.vram_budget_bytes;
-        o.kv_tier.kv_cache_dir = adjusted.kv_cache_dir;
-        o.kv_tier.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
-        o.kv_tier.kv_sparse_offload = adjusted.kv_sparse_offload;
-        o.kv_tier.kv_sparse_topk = adjusted.kv_sparse_topk;
+        std::string sel_err;
+        if (!configure_cuda_run_options(adjusted, kv_tier_opts, o, sel_err)) {
+            std::cerr << "Multi-GPU selection failed: " << sel_err << "\n";
+            explicit_cuda_failure = true;
+            return false;
+        }
         auto s = udf::backends::create_cuda_execution_session(o);
         if (!s) return false;
         if (auto st = s->load_from_gguf(cfg, loader, batch_capacity); !st.ok()) {
             std::cerr << "CUDA GGUF load failed: " << st.message() << "\n";
+            if (adjusted.backend == "cuda" || adjusted.vram_budget_bytes > 0 ||
+                (adjusted.gpus != "auto" && !adjusted.gpus.empty()) ||
+                !adjusted.tensor_split.empty() || adjusted.disable_p2p ||
+                st.code() == udf::core::StatusCode::ResourceExhausted) {
+                explicit_cuda_failure = true;
+            }
             return false;
+        }
+        const std::string plan_summary = s->multi_gpu_plan_summary();
+        if (!plan_summary.empty()) {
+            std::cerr << plan_summary;
+            if (plan_summary.back() != '\n') std::cerr << "\n";
         }
         session = std::move(s);
         return true;
@@ -565,7 +582,12 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
     if (adjusted.backend == "cpu") ready = try_cpu();
     else if (adjusted.backend == "metal") ready = try_metal();
     else if (adjusted.backend == "cuda") ready = try_cuda();
-    else ready = try_cuda() || try_metal() || try_cpu();
+    else {
+        ready = try_cuda();
+        if (!ready && !explicit_cuda_failure) {
+            ready = try_metal() || try_cpu();
+        }
+    }
     if (!ready || !session) {
         std::cerr << "Failed to create a GGUF execution session for backend "
                   << adjusted.backend << "\n";

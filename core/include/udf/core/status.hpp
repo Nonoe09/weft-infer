@@ -12,6 +12,7 @@ enum class StatusCode {
     InvalidArgument,
     NotFound,
     NotSupported,
+    ResourceExhausted,
     IoError,
     Timeout,
     InternalError,
@@ -33,6 +34,9 @@ public:
     }
     [[nodiscard]] static Status NotSupported(std::string msg) {
         return {StatusCode::NotSupported, std::move(msg)};
+    }
+    [[nodiscard]] static Status ResourceExhausted(std::string msg) {
+        return {StatusCode::ResourceExhausted, std::move(msg)};
     }
     [[nodiscard]] static Status IoError(std::string msg) {
         return {StatusCode::IoError, std::move(msg)};

@@ -14,6 +14,7 @@
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/kv_tier_manager.hpp"
 #include "udf/core/model_advisor.hpp"
+#include "udf/core/multi_gpu_planner.hpp"
 #include "udf/core/multi_gpu_topology.hpp"
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/pal/mapped_file.hpp"
@@ -147,13 +148,12 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
     if (opts.profile_path.empty()) {
         opts.profile_path = resolve_or_auto_profile("", false);
     }
-    std::uint64_t profile_budget = 0;
-    if (opts.vram_budget_bytes > 0) {
-        profile_budget = opts.vram_budget_bytes;
-    } else if (!opts.profile_path.empty()) {
+    std::uint64_t stale_profile_budget = 0;
+    if (!opts.profile_path.empty()) {
         std::string txt;
         if (read_text_file(opts.profile_path, txt)) {
-            profile_budget = udf::core::advisor_hardware_from_profile_json(txt).device_budget_bytes;
+            stale_profile_budget =
+                udf::core::advisor_hardware_from_profile_json(txt).device_budget_bytes;
         }
     }
     auto mgpu_pol_res = udf::core::parse_multi_gpu_cli_policy(
@@ -164,6 +164,7 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
     }
     out.disable_p2p = mgpu_pol_res.value().disable_p2p;
 
+    std::uint64_t live_ceiling = 0;
     if (out.cuda_backend && udf::backends::is_cuda_device_available()) {
         auto sel_res = udf::backends::resolve_cuda_gpu_selection(mgpu_pol_res.value());
         if (!sel_res.ok()) {
@@ -177,13 +178,12 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
             std::uint64_t selected_total = 0;
             for (const auto& d : sel.eligible_devices) {
                 out.gpu_device_indices.push_back(d.device_id);
-                const std::uint64_t reserve =
-                    std::min<std::uint64_t>(512ULL * kMiB, d.total_vram_bytes / 10ULL);
-                const std::uint64_t safe =
-                    (d.free_vram_bytes > reserve) ? (d.free_vram_bytes - reserve)
-                                                  : (d.free_vram_bytes * 85ULL) / 100ULL;
-                selected_safe += safe;
                 selected_total += d.total_vram_bytes;
+            }
+            const auto stage_budgets = udf::core::compute_multi_gpu_stage_budgets(
+                sel.eligible_devices, 0ULL, sel.normalized_split);
+            for (const auto sb : stage_budgets) {
+                selected_safe += sb;
             }
             out.gpu_tensor_split = sel.normalized_split;
             if (reclaimed_device_bytes > 0 && selected_safe > 0) {
@@ -195,9 +195,7 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
                     selected_total > reserve ? selected_total - reserve : selected_total;
                 selected_safe = std::min(selected_safe, cap);
             }
-            if (selected_safe > 0 && (profile_budget == 0 || selected_safe < profile_budget)) {
-                profile_budget = selected_safe;
-            }
+            live_ceiling = selected_safe;
         }
     } else if (out.cuda_backend) {
         out.gpu_device_indices = mgpu_pol_res.value().explicit_device_ids;
@@ -217,8 +215,17 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
                     live_safe = std::min(live_safe, cap);
                 }
             }
-            if (profile_budget == 0 || live_safe < profile_budget) profile_budget = live_safe;
+            live_ceiling = live_safe;
         }
+    }
+    // Live hardware probing is the single source of truth for free VRAM; stale profile.json
+    // must never clamp an idle GPU downward. Only fall back to profile_budget if live probe fails.
+    std::uint64_t profile_budget =
+        live_ceiling > 0 ? live_ceiling : stale_profile_budget;
+    if (opts.vram_budget_bytes > 0) {
+        profile_budget =
+            (live_ceiling > 0) ? std::min(opts.vram_budget_bytes, live_ceiling)
+                               : opts.vram_budget_bytes;
     }
     out.device_budget_bytes = profile_budget;
     if (opts.vram_budget_bytes > 0 && profile_budget > 0 &&
