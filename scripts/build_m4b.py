@@ -167,6 +167,7 @@ TESTS = [
     "test_split_gguf",
     "test_kv_k8v4",
     "test_kv_q4_0",
+    "test_sub4_quant",
     "test_thinking_budget",
 ]
 

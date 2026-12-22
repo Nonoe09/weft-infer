@@ -72,6 +72,111 @@ inline float dot_q8_0_row(const BlockQ8_0* blocks, const float* x, std::uint32_t
     return sum;
 }
 
+inline void unpack_q3_k_scales(const std::uint8_t* raw, std::int8_t out[16]) noexcept {
+    std::uint32_t aux[4] = {};
+    std::memcpy(aux, raw, 12);
+    const std::uint32_t tmp = aux[2];
+    const std::uint32_t kmask1 = 0x03030303U;
+    const std::uint32_t kmask2 = 0x0f0f0f0fU;
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    std::memcpy(out, aux, 16);
+}
+
+inline float dot_q2_k_row(const BlockQ2_K* blocks, const float* x, std::uint32_t nsuper) noexcept {
+    float sum = 0.0f;
+    for (std::uint32_t s = 0; s < nsuper; ++s) {
+        const BlockQ2_K& blk = blocks[s];
+        const float d = gguf_fp16_to_f32(blk.d);
+        const float min_val = gguf_fp16_to_f32(blk.dmin);
+        const float* xs = x + static_cast<std::size_t>(s) * kGgufQ2_KBlockElems;
+        const std::uint8_t* q = blk.qs;
+        int is = 0;
+        for (std::uint32_t n = 0; n < kGgufQ2_KBlockElems; n += 128) {
+            int shift = 0;
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                std::uint8_t sc = blk.scales[is++];
+                float dl = d * static_cast<float>(sc & 0x0FU);
+                float ml = min_val * static_cast<float>(sc >> 4);
+                for (std::uint32_t l = 0; l < 16; ++l) {
+                    const float w = dl * static_cast<float>((q[l] >> shift) & 3U) - ml;
+                    sum += w * xs[n + j * 32U + l];
+                }
+                sc = blk.scales[is++];
+                dl = d * static_cast<float>(sc & 0x0FU);
+                ml = min_val * static_cast<float>(sc >> 4);
+                for (std::uint32_t l = 0; l < 16; ++l) {
+                    const float w = dl * static_cast<float>((q[l + 16U] >> shift) & 3U) - ml;
+                    sum += w * xs[n + j * 32U + 16U + l];
+                }
+                shift += 2;
+            }
+            q += 32;
+        }
+    }
+    return sum;
+}
+
+inline float dot_q3_k_row(const BlockQ3_K* blocks, const float* x, std::uint32_t nsuper) noexcept {
+    float sum = 0.0f;
+    for (std::uint32_t s = 0; s < nsuper; ++s) {
+        const BlockQ3_K& blk = blocks[s];
+        const float d_all = gguf_fp16_to_f32(blk.d);
+        std::int8_t scales[16];
+        unpack_q3_k_scales(blk.scales, scales);
+        const float* xs = x + static_cast<std::size_t>(s) * kGgufQ3_KBlockElems;
+        const std::uint8_t* q = blk.qs;
+        const std::uint8_t* hm = blk.hmask;
+        std::uint8_t m = 1U;
+        int is = 0;
+        for (std::uint32_t n = 0; n < kGgufQ3_KBlockElems; n += 128) {
+            int shift = 0;
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                float dl = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                for (std::uint32_t l = 0; l < 16; ++l) {
+                    const int qv = static_cast<int>((q[l] >> shift) & 3U) -
+                                   ((hm[l] & m) ? 0 : 4);
+                    sum += (dl * static_cast<float>(qv)) * xs[n + j * 32U + l];
+                }
+                dl = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                for (std::uint32_t l = 0; l < 16; ++l) {
+                    const int qv = static_cast<int>((q[l + 16U] >> shift) & 3U) -
+                                   ((hm[l + 16U] & m) ? 0 : 4);
+                    sum += (dl * static_cast<float>(qv)) * xs[n + j * 32U + 16U + l];
+                }
+                shift += 2;
+                m = static_cast<std::uint8_t>(m << 1);
+            }
+            q += 32;
+        }
+    }
+    return sum;
+}
+
+inline float dot_iq4_xs_row(const BlockIQ4_XS* blocks, const float* x, std::uint32_t nsuper) noexcept {
+    float sum = 0.0f;
+    for (std::uint32_t s = 0; s < nsuper; ++s) {
+        const BlockIQ4_XS& blk = blocks[s];
+        const float d = gguf_fp16_to_f32(blk.d);
+        const float* xs = x + static_cast<std::size_t>(s) * kGgufIQ4_XSBlockElems;
+        for (std::uint32_t ib = 0; ib < 8; ++ib) {
+            const int ls = static_cast<int>(((blk.scales_l[ib / 2] >> (4U * (ib % 2))) & 0x0FU) |
+                                            (((blk.scales_h >> (2U * ib)) & 3U) << 4U));
+            const float dl = d * static_cast<float>(ls - 32);
+            const std::uint8_t* q = blk.qs + ib * 16U;
+            float acc = 0.0f;
+            for (std::uint32_t j = 0; j < 16; ++j) {
+                acc += static_cast<float>(kGgufIq4NlValues[q[j] & 0x0FU]) * xs[ib * 32U + j];
+                acc += static_cast<float>(kGgufIq4NlValues[q[j] >> 4U]) * xs[ib * 32U + j + 16U];
+            }
+            sum += dl * acc;
+        }
+    }
+    return sum;
+}
+
 inline float dot_q4_k_row(const BlockQ4_K* blocks, const float* x, std::uint32_t nsuper) noexcept {
     float sum = 0.0f;
     for (std::uint32_t s = 0; s < nsuper; ++s) {
@@ -331,6 +436,103 @@ bool dequantize_row_q8_0(const void* blocks, float* out, std::size_t elems) noex
     return true;
 }
 
+bool dequantize_row_q2_k(const void* blocks, float* out, std::size_t elems) noexcept {
+    if (!blocks || !out || elems % kGgufQ2_KBlockElems != 0) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockQ2_K*>(blocks);
+    for (std::size_t s = 0; s < elems / kGgufQ2_KBlockElems; ++s) {
+        const BlockQ2_K& blk = src[s];
+        const float d = gguf_fp16_to_f32(blk.d);
+        const float min_val = gguf_fp16_to_f32(blk.dmin);
+        float* y = out + s * kGgufQ2_KBlockElems;
+        const std::uint8_t* q = blk.qs;
+        int is = 0;
+        for (std::size_t n = 0; n < kGgufQ2_KBlockElems; n += 128) {
+            int shift = 0;
+            for (std::size_t j = 0; j < 4; ++j) {
+                std::uint8_t sc = blk.scales[is++];
+                float dl = d * static_cast<float>(sc & 0x0FU);
+                float ml = min_val * static_cast<float>(sc >> 4);
+                for (std::size_t l = 0; l < 16; ++l) {
+                    *y++ = dl * static_cast<float>((q[l] >> shift) & 3U) - ml;
+                }
+                sc = blk.scales[is++];
+                dl = d * static_cast<float>(sc & 0x0FU);
+                ml = min_val * static_cast<float>(sc >> 4);
+                for (std::size_t l = 0; l < 16; ++l) {
+                    *y++ = dl * static_cast<float>((q[l + 16U] >> shift) & 3U) - ml;
+                }
+                shift += 2;
+            }
+            q += 32;
+        }
+    }
+    return true;
+}
+
+bool dequantize_row_q3_k(const void* blocks, float* out, std::size_t elems) noexcept {
+    if (!blocks || !out || elems % kGgufQ3_KBlockElems != 0) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockQ3_K*>(blocks);
+    for (std::size_t s = 0; s < elems / kGgufQ3_KBlockElems; ++s) {
+        const BlockQ3_K& blk = src[s];
+        const float d_all = gguf_fp16_to_f32(blk.d);
+        std::int8_t scales[16];
+        unpack_q3_k_scales(blk.scales, scales);
+        float* y = out + s * kGgufQ3_KBlockElems;
+        const std::uint8_t* q = blk.qs;
+        const std::uint8_t* hm = blk.hmask;
+        std::uint8_t m = 1U;
+        int is = 0;
+        for (std::size_t n = 0; n < kGgufQ3_KBlockElems; n += 128) {
+            int shift = 0;
+            for (std::size_t j = 0; j < 4; ++j) {
+                float dl = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                for (std::size_t l = 0; l < 16; ++l) {
+                    const int qv = static_cast<int>((q[l] >> shift) & 3U) -
+                                   ((hm[l] & m) ? 0 : 4);
+                    *y++ = dl * static_cast<float>(qv);
+                }
+                dl = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                for (std::size_t l = 0; l < 16; ++l) {
+                    const int qv = static_cast<int>((q[l + 16U] >> shift) & 3U) -
+                                   ((hm[l + 16U] & m) ? 0 : 4);
+                    *y++ = dl * static_cast<float>(qv);
+                }
+                shift += 2;
+                m = static_cast<std::uint8_t>(m << 1);
+            }
+            q += 32;
+        }
+    }
+    return true;
+}
+
+bool dequantize_row_iq4_xs(const void* blocks, float* out, std::size_t elems) noexcept {
+    if (!blocks || !out || elems % kGgufIQ4_XSBlockElems != 0) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockIQ4_XS*>(blocks);
+    for (std::size_t s = 0; s < elems / kGgufIQ4_XSBlockElems; ++s) {
+        const BlockIQ4_XS& blk = src[s];
+        const float d = gguf_fp16_to_f32(blk.d);
+        float* y = out + s * kGgufIQ4_XSBlockElems;
+        for (std::size_t ib = 0; ib < 8; ++ib) {
+            const int ls = static_cast<int>(((blk.scales_l[ib / 2] >> (4U * (ib % 2))) & 0x0FU) |
+                                            (((blk.scales_h >> (2U * ib)) & 3U) << 4U));
+            const float dl = d * static_cast<float>(ls - 32);
+            const std::uint8_t* q = blk.qs + ib * 16U;
+            for (std::size_t j = 0; j < 16; ++j) {
+                y[ib * 32U + j] = dl * static_cast<float>(kGgufIq4NlValues[q[j] & 0x0FU]);
+                y[ib * 32U + j + 16U] = dl * static_cast<float>(kGgufIq4NlValues[q[j] >> 4U]);
+            }
+        }
+    }
+    return true;
+}
+
 bool dequantize_row_q4_k(const void* blocks, float* out, std::size_t elems) noexcept {
     if (!blocks || !out || elems % kGgufQ4_KBlockElems != 0) {
         return false;
@@ -461,9 +663,12 @@ bool dequantize_row(GgmlType type, const void* blocks, float* out, std::size_t e
         case GgmlType::Q4_0: return dequantize_row_q4_0(blocks, out, elems);
         case GgmlType::Q5_0: return dequantize_row_q5_0(blocks, out, elems);
         case GgmlType::Q8_0: return dequantize_row_q8_0(blocks, out, elems);
+        case GgmlType::Q2_K: return dequantize_row_q2_k(blocks, out, elems);
+        case GgmlType::Q3_K: return dequantize_row_q3_k(blocks, out, elems);
         case GgmlType::Q4_K: return dequantize_row_q4_k(blocks, out, elems);
         case GgmlType::Q5_K: return dequantize_row_q5_k(blocks, out, elems);
         case GgmlType::Q6_K: return dequantize_row_q6_k(blocks, out, elems);
+        case GgmlType::IQ4_XS: return dequantize_row_iq4_xs(blocks, out, elems);
         case GgmlType::F32:
         case GgmlType::F16:
         case GgmlType::BF16: return dequantize_row_dense(type, blocks, out, elems);
@@ -520,6 +725,63 @@ bool gemv_q8_0(const void* blocks, const float* x, float* y, std::uint32_t rows,
     const std::uint32_t nblocks = cols / kGgufQ8_0BlockElems;
     for (std::uint32_t r = row_begin; r < row_end; ++r) {
         float v = dot_q8_0_row(src + static_cast<std::size_t>(r) * nblocks, x, nblocks);
+        if (bias) {
+            v += bias[r];
+        }
+        y[r] = v;
+    }
+    return true;
+}
+
+bool gemv_q2_k(const void* blocks, const float* x, float* y, std::uint32_t rows,
+               std::uint32_t cols, std::uint32_t row_begin, std::uint32_t row_end,
+               const float* bias) noexcept {
+    if (cols % kGgufQ2_KBlockElems != 0 ||
+        !valid_gemv_args(blocks, x, y, rows, row_begin, row_end, kGgufQ2_KBlockElems)) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockQ2_K*>(blocks);
+    const std::uint32_t nsuper = cols / kGgufQ2_KBlockElems;
+    for (std::uint32_t r = row_begin; r < row_end; ++r) {
+        float v = dot_q2_k_row(src + static_cast<std::size_t>(r) * nsuper, x, nsuper);
+        if (bias) {
+            v += bias[r];
+        }
+        y[r] = v;
+    }
+    return true;
+}
+
+bool gemv_q3_k(const void* blocks, const float* x, float* y, std::uint32_t rows,
+               std::uint32_t cols, std::uint32_t row_begin, std::uint32_t row_end,
+               const float* bias) noexcept {
+    if (cols % kGgufQ3_KBlockElems != 0 ||
+        !valid_gemv_args(blocks, x, y, rows, row_begin, row_end, kGgufQ3_KBlockElems)) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockQ3_K*>(blocks);
+    const std::uint32_t nsuper = cols / kGgufQ3_KBlockElems;
+    for (std::uint32_t r = row_begin; r < row_end; ++r) {
+        float v = dot_q3_k_row(src + static_cast<std::size_t>(r) * nsuper, x, nsuper);
+        if (bias) {
+            v += bias[r];
+        }
+        y[r] = v;
+    }
+    return true;
+}
+
+bool gemv_iq4_xs(const void* blocks, const float* x, float* y, std::uint32_t rows,
+                 std::uint32_t cols, std::uint32_t row_begin, std::uint32_t row_end,
+                 const float* bias) noexcept {
+    if (cols % kGgufIQ4_XSBlockElems != 0 ||
+        !valid_gemv_args(blocks, x, y, rows, row_begin, row_end, kGgufIQ4_XSBlockElems)) {
+        return false;
+    }
+    const auto* src = static_cast<const BlockIQ4_XS*>(blocks);
+    const std::uint32_t nsuper = cols / kGgufIQ4_XSBlockElems;
+    for (std::uint32_t r = row_begin; r < row_end; ++r) {
+        float v = dot_iq4_xs_row(src + static_cast<std::size_t>(r) * nsuper, x, nsuper);
         if (bias) {
             v += bias[r];
         }
@@ -592,9 +854,12 @@ bool gguf_gemv(GgmlType type, const void* blocks, const float* x, float* y,
         case GgmlType::Q4_0: return gemv_q4_0(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q5_0: return gemv_q5_0(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q8_0: return gemv_q8_0(blocks, x, y, rows, cols, row_begin, row_end, bias);
+        case GgmlType::Q2_K: return gemv_q2_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
+        case GgmlType::Q3_K: return gemv_q3_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q4_K: return gemv_q4_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q5_K: return gemv_q5_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::Q6_K: return gemv_q6_k(blocks, x, y, rows, cols, row_begin, row_end, bias);
+        case GgmlType::IQ4_XS: return gemv_iq4_xs(blocks, x, y, rows, cols, row_begin, row_end, bias);
         case GgmlType::F32:
         case GgmlType::F16:
         case GgmlType::BF16: {

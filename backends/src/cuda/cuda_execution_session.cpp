@@ -5375,9 +5375,12 @@ private:
             case core::GgmlType::Q4_0:
             case core::GgmlType::Q5_0:
             case core::GgmlType::Q8_0:
+            case core::GgmlType::Q2_K:
+            case core::GgmlType::Q3_K:
             case core::GgmlType::Q4_K:
             case core::GgmlType::Q5_K:
             case core::GgmlType::Q6_K:
+            case core::GgmlType::IQ4_XS:
                 return true;
             default:
                 return false;

@@ -265,7 +265,7 @@ std::vector<std::uint8_t> make_min_model(bool with_output, bool with_experts) {
 }
 
 void test_unsupported_type_is_precise() {
-    // Community GGUFs sometimes mix in formats we do not decode (e.g. Q2_K, id 10).
+    // Community GGUFs sometimes mix in formats we do not decode (e.g. Q8_K, id 15).
     // The loader must name the tensor and the ggml type so the Models panel can point
     // at the exact weight instead of a generic "load failed".
     gguf_test::Builder b(3);
@@ -275,18 +275,18 @@ void test_unsupported_type_is_precise() {
     b.kv_u32("qwen2.attention.head_count", 4);
     b.kv_u32("qwen2.attention.head_count_kv", 2);
     b.kv_u32("qwen2.feed_forward_length", 256);
-    b.tensor("token_embd.weight", static_cast<std::uint32_t>(GgmlType::Q2_K), {256, 2},
-             std::vector<std::uint8_t>(84 * 2, 0));
+    b.tensor("token_embd.weight", static_cast<std::uint32_t>(GgmlType::Q8_K), {256, 2},
+             std::vector<std::uint8_t>(292 * 2, 0));
     const auto bytes = b.build();
     udf::core::GgufReader reader;
     const auto st = reader.open(bytes.data(), bytes.size());
-    expect(!st.ok(), "Q2_K tensor is rejected");
+    expect(!st.ok(), "Q8_K tensor is rejected");
     const std::string msg = st.message();
     expect(msg.find("token_embd.weight") != std::string::npos,
            "unsupported type error names the tensor");
-    expect(msg.find("Q2_K") != std::string::npos,
+    expect(msg.find("Q8_K") != std::string::npos,
            "unsupported type error names the ggml type");
-    expect(msg.find("10") != std::string::npos,
+    expect(msg.find("15") != std::string::npos,
            "unsupported type error carries the ggml type id");
 }
 

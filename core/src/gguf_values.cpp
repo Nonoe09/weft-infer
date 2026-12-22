@@ -18,6 +18,7 @@ const char* ggml_type_name(GgmlType type) noexcept {
         case GgmlType::Q5_K: return "Q5_K";
         case GgmlType::Q6_K: return "Q6_K";
         case GgmlType::Q8_K: return "Q8_K";
+        case GgmlType::IQ4_XS: return "IQ4_XS";
         case GgmlType::BF16: return "BF16";
     }
     return "UNKNOWN";
@@ -39,7 +40,8 @@ std::uint32_t ggml_type_block_elems(GgmlType type) noexcept {
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
         case GgmlType::Q6_K:
-        case GgmlType::Q8_K: return 256;
+        case GgmlType::Q8_K:
+        case GgmlType::IQ4_XS: return 256;
     }
     return 0;
 }
@@ -61,6 +63,7 @@ std::uint32_t ggml_type_block_bytes(GgmlType type) noexcept {
         case GgmlType::Q5_K: return 176;
         case GgmlType::Q6_K: return 210;
         case GgmlType::Q8_K: return 292;
+        case GgmlType::IQ4_XS: return 136;
     }
     return 0;
 }
@@ -72,9 +75,12 @@ bool ggml_type_supported(GgmlType type) noexcept {
         case GgmlType::Q4_0:
         case GgmlType::Q5_0:
         case GgmlType::Q8_0:
+        case GgmlType::Q2_K:
+        case GgmlType::Q3_K:
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
         case GgmlType::Q6_K:
+        case GgmlType::IQ4_XS:
         case GgmlType::BF16: return true;
         default: return false;
     }

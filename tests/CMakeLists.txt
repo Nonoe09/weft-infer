@@ -284,6 +284,13 @@ target_link_libraries(test_kv_q4_0 PRIVATE udf::core udf::pal udf::backends ${CM
 udf_configure_test(test_kv_q4_0)
 udf_add_test(kv_q4_0 test_kv_q4_0)
 
+add_executable(test_sub4_quant
+    test_sub4_quant.cpp
+)
+target_link_libraries(test_sub4_quant PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_sub4_quant)
+udf_add_test(sub4_quant test_sub4_quant)
+
 # v0.2.1 Phase 2: Universal thinking budget API parsing and auto-close transition.
 add_executable(test_thinking_budget
     test_thinking_budget.cpp

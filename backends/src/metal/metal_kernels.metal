@@ -1619,7 +1619,8 @@ kernel void udf_dequantize_int8_per_token(device const uchar* wire [[buffer(0)]]
 
 // -----------------------------------------------------------------------------
 // 9. GGUF block-quantised fused linear / lm_head / embedding
-//    Q4_0=2, Q8_0=8, Q4_K=12, Q6_K=14, F32=0, F16=1, BF16=30.
+//    Q4_0=2, Q5_0=6, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14,
+//    IQ4_XS=23, F32=0, F16=1, BF16=30.
 // -----------------------------------------------------------------------------
 struct GgufLinearParams {
     uint in_features;
@@ -1674,6 +1675,32 @@ inline void gguf_q4k_scale_min(int j, device const uchar* q, thread uchar& d, th
     }
 }
 
+constant int kGgufIq4NlValues[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+inline int gguf_iq4nl_value(uint idx) {
+    return kGgufIq4NlValues[idx & 15u];
+}
+
+inline void gguf_q3k_unpack_scales(device const uchar* raw, thread char out[16]) {
+    uint a0 = uint(raw[0]) | (uint(raw[1]) << 8u) | (uint(raw[2]) << 16u) | (uint(raw[3]) << 24u);
+    uint a1 = uint(raw[4]) | (uint(raw[5]) << 8u) | (uint(raw[6]) << 16u) | (uint(raw[7]) << 24u);
+    uint tmp = uint(raw[8]) | (uint(raw[9]) << 8u) | (uint(raw[10]) << 16u) | (uint(raw[11]) << 24u);
+    const uint kmask1 = 0x03030303u;
+    const uint kmask2 = 0x0f0f0f0fu;
+    uint o2 = ((a0 >> 4u) & kmask2) | (((tmp >> 4u) & kmask1) << 4u);
+    uint o3 = ((a1 >> 4u) & kmask2) | (((tmp >> 6u) & kmask1) << 4u);
+    uint o0 = (a0 & kmask2) | (((tmp >> 0u) & kmask1) << 4u);
+    uint o1 = (a1 & kmask2) | (((tmp >> 2u) & kmask1) << 4u);
+    for (uint i = 0u; i < 4u; ++i) {
+        out[i]       = as_type<char>(uchar((o0 >> (i * 8u)) & 0xFFu));
+        out[i + 4u]  = as_type<char>(uchar((o1 >> (i * 8u)) & 0xFFu));
+        out[i + 8u]  = as_type<char>(uchar((o2 >> (i * 8u)) & 0xFFu));
+        out[i + 12u] = as_type<char>(uchar((o3 >> (i * 8u)) & 0xFFu));
+    }
+}
+
 inline float gguf_block_dot(uint type, device const uchar* b, device const half* x) {
     if (type == 0u) { // F32
         return gguf_f32_bits(b) * float(x[0]);
@@ -1717,6 +1744,83 @@ inline float gguf_block_dot(uint type, device const uchar* b, device const half*
             acc += float(as_type<char>(qs[j])) * float(x[j]);
         }
         return d * acc;
+    }
+    if (type == 10u) { // Q2_K
+        device const uchar* scales = b;
+        device const uchar* q = b + 16;
+        const float d = gguf_half_bits(b + 80);
+        const float dmin = gguf_half_bits(b + 82);
+        float acc = 0.0f;
+        uint is = 0u;
+        for (uint n = 0u; n < 256u; n += 128u) {
+            uint shift = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                uchar sc = scales[is++];
+                float dl = d * float(sc & 0x0Fu);
+                float ml = dmin * float(sc >> 4u);
+                for (uint l = 0u; l < 16u; ++l) {
+                    acc += (dl * float((q[l] >> shift) & 3u) - ml) * float(x[n + j * 32u + l]);
+                }
+                sc = scales[is++];
+                dl = d * float(sc & 0x0Fu);
+                ml = dmin * float(sc >> 4u);
+                for (uint l = 0u; l < 16u; ++l) {
+                    acc += (dl * float((q[l + 16u] >> shift) & 3u) - ml) * float(x[n + j * 32u + 16u + l]);
+                }
+                shift += 2u;
+            }
+            q += 32;
+        }
+        return acc;
+    }
+    if (type == 11u) { // Q3_K
+        device const uchar* hm = b;
+        device const uchar* q = b + 32;
+        char scales[16];
+        gguf_q3k_unpack_scales(b + 96, scales);
+        const float d_all = gguf_half_bits(b + 108);
+        float acc = 0.0f;
+        uint m = 1u;
+        uint is = 0u;
+        for (uint n = 0u; n < 256u; n += 128u) {
+            uint shift = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                float dl = d_all * float(int(scales[is++]) - 32);
+                for (uint l = 0u; l < 16u; ++l) {
+                    const int qv = int((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+                    acc += (dl * float(qv)) * float(x[n + j * 32u + l]);
+                }
+                dl = d_all * float(int(scales[is++]) - 32);
+                for (uint l = 0u; l < 16u; ++l) {
+                    const int qv = int((q[l + 16u] >> shift) & 3u) - ((hm[l + 16u] & m) ? 0 : 4);
+                    acc += (dl * float(qv)) * float(x[n + j * 32u + 16u + l]);
+                }
+                shift += 2u;
+                m <<= 1u;
+            }
+            q += 32;
+        }
+        return acc;
+    }
+    if (type == 23u) { // IQ4_XS
+        const float d = gguf_half_bits(b);
+        const uint scales_h = uint(b[2]) | (uint(b[3]) << 8u);
+        device const uchar* scales_l = b + 4;
+        device const uchar* qs = b + 8;
+        float acc = 0.0f;
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            const int ls = int(((scales_l[ib >> 1u] >> (4u * (ib & 1u))) & 0x0Fu) |
+                               (((scales_h >> (2u * ib)) & 3u) << 4u));
+            const float dl = d * float(ls - 32);
+            device const uchar* q = qs + ib * 16u;
+            float sub = 0.0f;
+            for (uint j = 0u; j < 16u; ++j) {
+                sub += float(gguf_iq4nl_value(q[j] & 0x0Fu)) * float(x[ib * 32u + j]);
+                sub += float(gguf_iq4nl_value(q[j] >> 4u)) * float(x[ib * 32u + j + 16u]);
+            }
+            acc += dl * sub;
+        }
+        return acc;
     }
     if (type == 12u) { // Q4_K
         const float d = gguf_half_bits(b);
@@ -1858,6 +1962,48 @@ inline float gguf_elem(uint type, device const uchar* b, uint idx) {
     if (type == 8u) {
         const float d = gguf_half_bits(b);
         return d * float(as_type<char>(b[2u + idx]));
+    }
+    if (type == 10u) { // Q2_K
+        device const uchar* scales = b;
+        device const uchar* qs = b + 16;
+        const float d = gguf_half_bits(b + 80);
+        const float dmin = gguf_half_bits(b + 82);
+        const uint half_idx = idx / 128u;
+        const uint within = idx & 127u;
+        const uint j = within / 32u;
+        const uint l = within & 31u;
+        const uint is = half_idx * 8u + j * 2u + (l >= 16u ? 1u : 0u);
+        const uchar sc = scales[is];
+        const uint qv = (qs[half_idx * 32u + l] >> (j * 2u)) & 3u;
+        return d * float(sc & 0x0Fu) * float(qv) - dmin * float(sc >> 4u);
+    }
+    if (type == 11u) { // Q3_K
+        device const uchar* hm = b;
+        device const uchar* qs = b + 32;
+        char scales[16];
+        gguf_q3k_unpack_scales(b + 96, scales);
+        const float d_all = gguf_half_bits(b + 108);
+        const uint half_idx = idx / 128u;
+        const uint within = idx & 127u;
+        const uint j = within / 32u;
+        const uint l = within & 31u;
+        const uint is = half_idx * 8u + j * 2u + (l >= 16u ? 1u : 0u);
+        const uint m = 1u << (half_idx * 4u + j);
+        const int qv = int((qs[half_idx * 32u + l] >> (j * 2u)) & 3u) - ((hm[l] & m) ? 0 : 4);
+        return d_all * float(int(scales[is]) - 32) * float(qv);
+    }
+    if (type == 23u) { // IQ4_XS
+        const float d = gguf_half_bits(b);
+        const uint scales_h = uint(b[2]) | (uint(b[3]) << 8u);
+        device const uchar* scales_l = b + 4;
+        device const uchar* qs = b + 8;
+        const uint ib = idx / 32u;
+        const uint within = idx & 31u;
+        const int ls = int(((scales_l[ib >> 1u] >> (4u * (ib & 1u))) & 0x0Fu) |
+                           (((scales_h >> (2u * ib)) & 3u) << 4u));
+        const uchar byte = qs[ib * 16u + (within & 15u)];
+        const uint q = (within < 16u) ? (byte & 0x0Fu) : (byte >> 4u);
+        return d * float(ls - 32) * float(gguf_iq4nl_value(q));
     }
     if (type == 12u) {
         const float d = gguf_half_bits(b);

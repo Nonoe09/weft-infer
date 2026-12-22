@@ -84,6 +84,107 @@ __device__ float gguf_block_dot(unsigned int type, const unsigned char* b,
         }
         return d * acc;
     }
+    if (type == 10u) { // Q2_K
+        const unsigned char* scales = b;
+        const unsigned char* q = b + 16;
+        const float d = gguf_half_at(b + 80);
+        const float dmin = gguf_half_at(b + 82);
+        float acc = 0.0f;
+        unsigned int is = 0u;
+        for (unsigned int n = 0u; n < 256u; n += 128u) {
+            unsigned int shift = 0u;
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                unsigned char sc = scales[is++];
+                float dl = d * static_cast<float>(sc & 0x0Fu);
+                float ml = dmin * static_cast<float>(sc >> 4u);
+                for (unsigned int l = 0u; l < 16u; ++l) {
+                    acc += (dl * static_cast<float>((q[l] >> shift) & 3u) - ml) *
+                           __half2float(x[n + j * 32u + l]);
+                }
+                sc = scales[is++];
+                dl = d * static_cast<float>(sc & 0x0Fu);
+                ml = dmin * static_cast<float>(sc >> 4u);
+                for (unsigned int l = 0u; l < 16u; ++l) {
+                    acc += (dl * static_cast<float>((q[l + 16u] >> shift) & 3u) - ml) *
+                           __half2float(x[n + j * 32u + 16u + l]);
+                }
+                shift += 2u;
+            }
+            q += 32;
+        }
+        return acc;
+    }
+    if (type == 11u) { // Q3_K
+        const unsigned char* hm = b;
+        const unsigned char* q = b + 32;
+        const unsigned char* sr = b + 96;
+        unsigned int a0 = static_cast<unsigned int>(sr[0]) | (static_cast<unsigned int>(sr[1]) << 8u) |
+                          (static_cast<unsigned int>(sr[2]) << 16u) | (static_cast<unsigned int>(sr[3]) << 24u);
+        unsigned int a1 = static_cast<unsigned int>(sr[4]) | (static_cast<unsigned int>(sr[5]) << 8u) |
+                          (static_cast<unsigned int>(sr[6]) << 16u) | (static_cast<unsigned int>(sr[7]) << 24u);
+        unsigned int tmp = static_cast<unsigned int>(sr[8]) | (static_cast<unsigned int>(sr[9]) << 8u) |
+                           (static_cast<unsigned int>(sr[10]) << 16u) | (static_cast<unsigned int>(sr[11]) << 24u);
+        const unsigned int kmask1 = 0x03030303u;
+        const unsigned int kmask2 = 0x0f0f0f0fu;
+        unsigned int o2 = ((a0 >> 4u) & kmask2) | (((tmp >> 4u) & kmask1) << 4u);
+        unsigned int o3 = ((a1 >> 4u) & kmask2) | (((tmp >> 6u) & kmask1) << 4u);
+        unsigned int o0 = (a0 & kmask2) | (((tmp >> 0u) & kmask1) << 4u);
+        unsigned int o1 = (a1 & kmask2) | (((tmp >> 2u) & kmask1) << 4u);
+        signed char scales[16];
+        for (unsigned int i = 0u; i < 4u; ++i) {
+            scales[i]      = static_cast<signed char>((o0 >> (i * 8u)) & 0xFFu);
+            scales[i + 4u] = static_cast<signed char>((o1 >> (i * 8u)) & 0xFFu);
+            scales[i + 8u] = static_cast<signed char>((o2 >> (i * 8u)) & 0xFFu);
+            scales[i + 12u]= static_cast<signed char>((o3 >> (i * 8u)) & 0xFFu);
+        }
+        const float d_all = gguf_half_at(b + 108);
+        float acc = 0.0f;
+        unsigned int m = 1u;
+        unsigned int is = 0u;
+        for (unsigned int n = 0u; n < 256u; n += 128u) {
+            unsigned int shift = 0u;
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                float dl = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                for (unsigned int l = 0u; l < 16u; ++l) {
+                    const int qv = static_cast<int>((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+                    acc += (dl * static_cast<float>(qv)) * __half2float(x[n + j * 32u + l]);
+                }
+                dl = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                for (unsigned int l = 0u; l < 16u; ++l) {
+                    const int qv = static_cast<int>((q[l + 16u] >> shift) & 3u) - ((hm[l + 16u] & m) ? 0 : 4);
+                    acc += (dl * static_cast<float>(qv)) * __half2float(x[n + j * 32u + 16u + l]);
+                }
+                shift += 2u;
+                m <<= 1u;
+            }
+            q += 32;
+        }
+        return acc;
+    }
+    if (type == 23u) { // IQ4_XS
+        static constexpr int kIq4Nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        const float d = gguf_half_at(b);
+        const unsigned int scales_h = static_cast<unsigned int>(b[2]) |
+                                      (static_cast<unsigned int>(b[3]) << 8u);
+        const unsigned char* scales_l = b + 4;
+        const unsigned char* qs = b + 8;
+        float acc = 0.0f;
+        for (unsigned int ib = 0u; ib < 8u; ++ib) {
+            const int ls = static_cast<int>(((scales_l[ib >> 1u] >> (4u * (ib & 1u))) & 0x0Fu) |
+                                            (((scales_h >> (2u * ib)) & 3u) << 4u));
+            const float dl = d * static_cast<float>(ls - 32);
+            const unsigned char* q = qs + ib * 16u;
+            float sub = 0.0f;
+            for (unsigned int j = 0u; j < 16u; ++j) {
+                sub += static_cast<float>(kIq4Nl[q[j] & 0x0Fu]) * __half2float(x[ib * 32u + j]);
+                sub += static_cast<float>(kIq4Nl[q[j] >> 4u]) * __half2float(x[ib * 32u + j + 16u]);
+            }
+            acc += dl * sub;
+        }
+        return acc;
+    }
     if (type == 12u) {
         const float d = gguf_half_at(b);
         const float dmin = gguf_half_at(b + 2);
@@ -397,6 +498,72 @@ __device__ float gguf_elem(unsigned int type, const unsigned char* b, unsigned i
         const float d = gguf_half_at(b);
         return d * static_cast<float>(static_cast<signed char>(b[2u + idx]));
     }
+    if (type == 10u) { // Q2_K
+        const unsigned char* scales = b;
+        const unsigned char* qs = b + 16;
+        const float d = gguf_half_at(b + 80);
+        const float dmin = gguf_half_at(b + 82);
+        const unsigned int half_idx = idx / 128u;
+        const unsigned int within = idx & 127u;
+        const unsigned int j = within / 32u;
+        const unsigned int l = within & 31u;
+        const unsigned int is = half_idx * 8u + j * 2u + (l >= 16u ? 1u : 0u);
+        const unsigned char sc = scales[is];
+        const unsigned int qv = (qs[half_idx * 32u + l] >> (j * 2u)) & 3u;
+        return d * static_cast<float>(sc & 0x0Fu) * static_cast<float>(qv) -
+               dmin * static_cast<float>(sc >> 4u);
+    }
+    if (type == 11u) { // Q3_K
+        const unsigned char* hm = b;
+        const unsigned char* qs = b + 32;
+        const unsigned char* sr = b + 96;
+        unsigned int a0 = static_cast<unsigned int>(sr[0]) | (static_cast<unsigned int>(sr[1]) << 8u) |
+                          (static_cast<unsigned int>(sr[2]) << 16u) | (static_cast<unsigned int>(sr[3]) << 24u);
+        unsigned int a1 = static_cast<unsigned int>(sr[4]) | (static_cast<unsigned int>(sr[5]) << 8u) |
+                          (static_cast<unsigned int>(sr[6]) << 16u) | (static_cast<unsigned int>(sr[7]) << 24u);
+        unsigned int tmp = static_cast<unsigned int>(sr[8]) | (static_cast<unsigned int>(sr[9]) << 8u) |
+                           (static_cast<unsigned int>(sr[10]) << 16u) | (static_cast<unsigned int>(sr[11]) << 24u);
+        const unsigned int kmask1 = 0x03030303u;
+        const unsigned int kmask2 = 0x0f0f0f0fu;
+        unsigned int o2 = ((a0 >> 4u) & kmask2) | (((tmp >> 4u) & kmask1) << 4u);
+        unsigned int o3 = ((a1 >> 4u) & kmask2) | (((tmp >> 6u) & kmask1) << 4u);
+        unsigned int o0 = (a0 & kmask2) | (((tmp >> 0u) & kmask1) << 4u);
+        unsigned int o1 = (a1 & kmask2) | (((tmp >> 2u) & kmask1) << 4u);
+        signed char scales[16];
+        for (unsigned int i = 0u; i < 4u; ++i) {
+            scales[i]      = static_cast<signed char>((o0 >> (i * 8u)) & 0xFFu);
+            scales[i + 4u] = static_cast<signed char>((o1 >> (i * 8u)) & 0xFFu);
+            scales[i + 8u] = static_cast<signed char>((o2 >> (i * 8u)) & 0xFFu);
+            scales[i + 12u]= static_cast<signed char>((o3 >> (i * 8u)) & 0xFFu);
+        }
+        const float d_all = gguf_half_at(b + 108);
+        const unsigned int half_idx = idx / 128u;
+        const unsigned int within = idx & 127u;
+        const unsigned int j = within / 32u;
+        const unsigned int l = within & 31u;
+        const unsigned int is = half_idx * 8u + j * 2u + (l >= 16u ? 1u : 0u);
+        const unsigned int m = 1u << (half_idx * 4u + j);
+        const int qv = static_cast<int>((qs[half_idx * 32u + l] >> (j * 2u)) & 3u) -
+                       ((hm[l] & m) ? 0 : 4);
+        return d_all * static_cast<float>(static_cast<int>(scales[is]) - 32) * static_cast<float>(qv);
+    }
+    if (type == 23u) { // IQ4_XS
+        static constexpr int kIq4Nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        const float d = gguf_half_at(b);
+        const unsigned int scales_h = static_cast<unsigned int>(b[2]) |
+                                      (static_cast<unsigned int>(b[3]) << 8u);
+        const unsigned char* scales_l = b + 4;
+        const unsigned char* qs = b + 8;
+        const unsigned int ib = idx / 32u;
+        const unsigned int within = idx & 31u;
+        const int ls = static_cast<int>(((scales_l[ib >> 1u] >> (4u * (ib & 1u))) & 0x0Fu) |
+                                        (((scales_h >> (2u * ib)) & 3u) << 4u));
+        const unsigned char byte = qs[ib * 16u + (within & 15u)];
+        const unsigned int q = (within < 16u) ? (byte & 0x0Fu) : (byte >> 4u);
+        return d * static_cast<float>(ls - 32) * static_cast<float>(kIq4Nl[q]);
+    }
     if (type == 12u) {
         const float d = gguf_half_at(b);
         const float dmin = gguf_half_at(b + 2);
@@ -532,6 +699,14 @@ __global__ void dequant_kquant_f16_kernel(const unsigned char* __restrict__ w,
         static_cast<unsigned long long>(cb) * p.block_bytes;
     __half* o = out + static_cast<unsigned long long>(row) * p.in_features +
                 static_cast<unsigned long long>(cb) * p.block_elems;
+    if (p.type == 10u || p.type == 11u || p.type == 23u) {
+#pragma unroll
+        for (unsigned int k = 0u; k < 8u; ++k) {
+            const unsigned int idx = lane + k * 32u;
+            o[idx] = __float2half(gguf_elem(p.type, b, idx));
+        }
+        return;
+    }
     if (p.type == 12u) {
         const float d = gguf_half_at(b);
         const float dmin = gguf_half_at(b + 2);
@@ -1433,7 +1608,8 @@ void launch_dequant_gguf_f16(const void* w, void* out_f16, const CudaGgufLinearP
                              cudaStream_t stream) {
     const auto* src = static_cast<const unsigned char*>(w);
     auto* dst = static_cast<__half*>(out_f16);
-    if (p.type == 12u || p.type == 13u || p.type == 14u) {
+    if (p.type == 10u || p.type == 11u || p.type == 12u || p.type == 13u || p.type == 14u ||
+        p.type == 23u) {
         const unsigned long long bpr = p.in_features / p.block_elems;
         const unsigned long long total_blocks =
             static_cast<unsigned long long>(p.out_features) * bpr;
