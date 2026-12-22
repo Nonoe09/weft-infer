@@ -17,6 +17,7 @@
 #include "udf/backends/compute_backend.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/core/forward_graph.hpp"
+#include "gguf_split_support.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/hetero_planner.hpp"
 #include "udf/core/hf_model_loader.hpp"
@@ -54,6 +55,8 @@ struct RunCliOptions {
     std::string kv_cache_dir;
     std::uint64_t ram_kv_budget_bytes = 0;
     udf::core::KvSparseOffloadMode kv_sparse_offload = udf::core::KvSparseOffloadMode::Off;
+    std::string kv_type = "auto";
+    udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16;
     std::uint32_t kv_sparse_topk = 64;
     std::uint32_t kv_tier0_blocks = 0;
     bool kv_tier0_blocks_set = false; // explicit cap forces Mode A/B tiering
@@ -91,6 +94,7 @@ void print_run_usage(const char* argv0) {
               << "  --disable-p2p         Force PinnedStaging host bounce links instead of GPU P2P\n"
               << "  --hetero-mode <mode>  MoE offload: auto | cpu_cold | pcie_only (default: auto)\n"
               << "  --kv-cache-dir <path> Directory for NVMe/SSD Tier-2 cold KV cache swaps\n"
+              << "  --kv-type <type>      KV precision: auto | fp16 | q8_0 | k8v4 (default: auto)\n"
               << "  --ram-kv-budget <spec> Host RAM KV tier ceiling (e.g. 512MiB, 4G; default: auto)\n"
               << "  --kv-sparse-offload <m> Long-context Mode B cold KV offload: off | int8 (default: off)\n"
               << "  --kv-sparse-topk <K>  Mode B cold Top-K block budget (default: 64)\n"
@@ -194,6 +198,24 @@ bool parse_run_cli(int argc, char** argv, RunCliOptions& opts) {
             continue;
         }
         if (arg == "--kv-cache-dir" && i + 1 < argc) { opts.kv_cache_dir = argv[++i]; continue; }
+        if (arg == "--kv-type" && i + 1 < argc) {
+            const std::string val = argv[++i];
+            if (val != "auto" && val != "fp16" && val != "q8_0" && val != "q8" &&
+                val != "k8v4" && val != "q8q4") {
+                std::cerr << "Invalid --kv-type (expected auto|fp16|q8_0|k8v4): " << val << "\n";
+                return false;
+            }
+            opts.kv_type = val;
+            if (val != "auto") {
+                auto parsed = udf::core::parse_kv_cache_quant_string(val);
+                if (!parsed.ok()) {
+                    std::cerr << parsed.status().message() << "\n";
+                    return false;
+                }
+                opts.kv_quant = parsed.value();
+            }
+            continue;
+        }
         if (arg == "--ram-kv-budget" && i + 1 < argc) {
             auto parsed = udf::core::parse_vram_budget_string(argv[++i]);
             if (!parsed.ok()) {
@@ -442,13 +464,13 @@ int run_interactive_repl(udf::core::MvpEngine& engine, const udf::core::BpeToken
 } // namespace
 
 int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
-    auto region = udf::pal::open_mapped_file_ro(opts.model_dir);
-    if (!region.ok()) {
-        std::cerr << "Failed to mmap GGUF: " << region.status().message() << "\n";
+    MappedGgufSet gguf_set;
+    if (auto st = map_gguf_set_ro(opts.model_dir, gguf_set); !st.ok()) {
+        std::cerr << "Failed to mmap GGUF: " << st.message() << "\n";
         return 1;
     }
     udf::core::GgufModelLoader loader;
-    if (auto st = loader.open(region.value()->data(), region.value()->size()); !st.ok()) {
+    if (auto st = open_gguf_model_from_set(gguf_set, loader); !st.ok()) {
         std::cerr << "Failed to parse GGUF: " << st.message() << "\n";
         return 1;
     }
@@ -508,6 +530,7 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
         o.threads_override = adjusted.threads;
         o.max_seq_len = adjusted.max_seq_len;
         o.max_seqs = 1;
+        o.kv_quant = adjusted.kv_quant;
         o.kv_tier.kv_cache_dir = adjusted.kv_cache_dir;
         o.kv_tier.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
         o.kv_tier.kv_sparse_offload = adjusted.kv_sparse_offload;
@@ -528,6 +551,7 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
         o.max_seq_len = adjusted.max_seq_len;
         o.max_seqs = 1;
         o.vram_budget_bytes = adjusted.vram_budget_bytes;
+        o.kv_quant = adjusted.kv_quant;
         o.kv_tier.kv_cache_dir = adjusted.kv_cache_dir;
         o.kv_tier.ram_kv_budget_bytes = adjusted.ram_kv_budget_bytes;
         o.kv_tier.kv_sparse_offload = adjusted.kv_sparse_offload;
@@ -558,6 +582,7 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
             explicit_cuda_failure = true;
             return false;
         }
+        o.kv_quant = adjusted.kv_quant;
         auto s = udf::backends::create_cuda_execution_session(o);
         if (!s) return false;
         if (auto st = s->load_from_gguf(cfg, loader, batch_capacity); !st.ok()) {

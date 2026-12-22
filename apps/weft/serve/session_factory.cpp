@@ -99,6 +99,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         copts.threads_override = opts.threads;
         copts.max_seq_len = opts.max_seq_len;
         copts.max_seqs = engine_max_seqs;
+        copts.kv_quant = opts.kv_quant;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cpu_execution_session(copts);
         if (session) session->set_progress_callback(progress);
@@ -146,6 +147,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_session(
         mopts.max_seq_len = opts.max_seq_len;
         mopts.max_seqs = engine_max_seqs;
         mopts.vram_budget_bytes = opts.vram_budget_bytes;
+        mopts.kv_quant = opts.kv_quant;
         mopts.kv_tier = kv_tier;
         session = udf::backends::create_metal_execution_session(mopts);
         if (session) session->set_progress_callback(progress);
@@ -191,6 +193,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         copts.threads_override = opts.threads;
         copts.max_seq_len = opts.max_seq_len;
         copts.max_seqs = engine_max_seqs;
+        copts.kv_quant = opts.kv_quant;
         copts.kv_tier = kv_tier;
         session = udf::backends::create_cpu_execution_session(copts);
         if (session) session->set_progress_callback(progress);
@@ -238,6 +241,7 @@ std::unique_ptr<udf::backends::IExecutionSession> create_gguf_session(
         mopts.max_seq_len = opts.max_seq_len;
         mopts.max_seqs = engine_max_seqs;
         mopts.vram_budget_bytes = opts.vram_budget_bytes;
+        mopts.kv_quant = opts.kv_quant;
         mopts.kv_tier = kv_tier;
         session = udf::backends::create_metal_execution_session(mopts);
         if (session) session->set_progress_callback(progress);

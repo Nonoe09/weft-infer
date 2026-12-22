@@ -63,17 +63,45 @@ Status GgufModelLoader::open(const std::uint8_t* data, std::size_t size) {
     load_embed_ = true;
     load_lm_head_ = true;
     total_layers_ = 0;
+    skipped_aux_tensors_ = 0;
 
     if (auto st = reader_.open(data, size); !st.ok()) {
         return st;
     }
+    return init_from_reader();
+}
+
+Status GgufModelLoader::open_sharded(const std::vector<GgufShardView>& shards,
+                                     const std::vector<std::string>& shard_labels) {
+    tensors_.clear();
+    normalized_.clear();
+    name_to_idx_.clear();
+    stage_begin_ = 0;
+    sliced_ = false;
+    load_embed_ = true;
+    load_lm_head_ = true;
+    total_layers_ = 0;
+    skipped_aux_tensors_ = 0;
+
+    if (auto st = reader_.open_sharded(shards, shard_labels); !st.ok()) {
+        return st;
+    }
+    return init_from_reader();
+}
+
+Status GgufModelLoader::init_from_reader() {
     if (!reader_.meta_string("general.architecture", architecture_) || architecture_.empty()) {
         return Status::InvalidArgument("GGUF is missing general.architecture");
     }
 
-    tensors_ = reader_.tensors();
-    normalized_.reserve(tensors_.size());
-    for (const auto& raw : tensors_) {
+    const auto& raw_tensors = reader_.tensors();
+    tensors_.reserve(raw_tensors.size());
+    normalized_.reserve(raw_tensors.size());
+    for (const auto& raw : raw_tensors) {
+        if (is_gguf_non_lm_auxiliary_tensor(raw.name)) {
+            ++skipped_aux_tensors_;
+            continue;
+        }
         std::string name;
         if (auto st = normalize_gguf_tensor_name(raw.name, name); !st.ok()) {
             return st;
@@ -82,6 +110,7 @@ Status GgufModelLoader::open(const std::uint8_t* data, std::size_t size) {
             return Status::InvalidArgument("GGUF has duplicate canonical tensor name '" + name +
                                            "'");
         }
+        tensors_.push_back(raw);
         normalized_.push_back(std::move(name));
     }
 

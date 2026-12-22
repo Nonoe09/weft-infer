@@ -25,13 +25,21 @@ public:
     GgufModelLoader() = default;
 
     /// Parses the GGUF, normalises every tensor name and derives `ModelConfig`.
+    /// Known non-LM auxiliary tensors (`v.*`, `mm.*`, `vision.*`) are skipped safely.
     /// Unknown tensor names, unsupported architectures and unsupported tokenizer
     /// families are rejected explicitly.
     [[nodiscard]] Status open(const std::uint8_t* data, std::size_t size);
 
+    /// Opens one or more GGUF shards in order (`00001-of-0000N` .. `0000N-of-0000N`).
+    [[nodiscard]] Status open_sharded(const std::vector<GgufShardView>& shards,
+                                      const std::vector<std::string>& shard_labels = {});
+
     [[nodiscard]] const GgufReader& reader() const noexcept { return reader_; }
     [[nodiscard]] const ModelConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] std::uint32_t total_layers() const noexcept { return total_layers_; }
+    [[nodiscard]] std::size_t skipped_auxiliary_tensor_count() const noexcept {
+        return skipped_aux_tensors_;
+    }
     [[nodiscard]] ChatTemplateKind chat_template_kind() const noexcept { return chat_kind_; }
     [[nodiscard]] const std::string& architecture() const noexcept { return architecture_; }
 
@@ -56,6 +64,7 @@ public:
                                                          GgufTensorInfo* out = nullptr) const;
 
 private:
+    [[nodiscard]] Status init_from_reader();
     [[nodiscard]] const GgufTensorInfo* find_raw(const std::string& normalized_name) const noexcept;
     [[nodiscard]] std::string remap_layer_name(std::string_view name) const;
     [[nodiscard]] const GgufTensorInfo* find_expert_slice(const std::string& name) const;
@@ -65,6 +74,7 @@ private:
     std::string architecture_;
     ChatTemplateKind chat_kind_ = ChatTemplateKind::Raw;
     std::uint32_t total_layers_ = 0;
+    std::size_t skipped_aux_tensors_ = 0;
     std::vector<GgufTensorInfo> tensors_;
     std::vector<std::string> normalized_;
     std::unordered_map<std::string, std::size_t> name_to_idx_;

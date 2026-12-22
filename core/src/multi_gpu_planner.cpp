@@ -834,9 +834,9 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
         const std::uint64_t ram_rem = host_safe - cold_expert_bytes;
         const std::uint64_t one_logical_kv_block =
             static_cast<std::uint64_t>(L) *
-            (2ULL * kv_block_half_bytes(kKvBlockTokens, spec.config.num_key_value_heads,
-                                        spec.config.head_dim, sizeof(std::uint16_t),
-                                        request.kv_quant));
+            kv_block_pair_bytes(kKvBlockTokens, spec.config.num_key_value_heads,
+                                spec.config.head_dim, sizeof(std::uint16_t),
+                                request.kv_quant);
         if (ram_rem < one_logical_kv_block) {
             plan.host_kv_tier_budget_bytes = 0ULL;
             diagnostics.push_back(
@@ -1010,11 +1010,11 @@ Result<MultiGpuLoadPlan> MultiGpuContextPlanner::plan(
     const std::uint32_t blocks_per_seq =
         (request.target_context_tokens + kKvBlockTokens - 1U) / kKvBlockTokens;
     const std::uint32_t logical_kv_blocks = blocks_per_seq * request.max_seqs;
-    const std::uint64_t half_blk_bytes = static_cast<std::uint64_t>(kv_block_half_bytes(
+    const std::uint64_t pair_blk_bytes = static_cast<std::uint64_t>(kv_block_pair_bytes(
         kKvBlockTokens, spec.config.num_key_value_heads, spec.config.head_dim,
         sizeof(std::uint16_t), request.kv_quant));
     const std::uint64_t per_layer_kv_bytes =
-        2ULL * half_blk_bytes * static_cast<std::uint64_t>(logical_kv_blocks);
+        pair_blk_bytes * static_cast<std::uint64_t>(logical_kv_blocks);
 
     MultiGpuRunMode effective_req_mode = request.mode;
     if (effective_req_mode == MultiGpuRunMode::Auto) {

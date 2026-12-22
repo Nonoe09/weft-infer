@@ -132,7 +132,7 @@ LoadedModelRuntime::~LoadedModelRuntime() {
         session_.reset();
     }
     draft_.reset();
-    gguf_region_.reset();
+    gguf_set_.clear();
     tokenizer_.reset();
 }
 
@@ -271,15 +271,13 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
 
     if (std::filesystem::is_regular_file(dir) && dir.extension() == ".gguf") {
         report("reading_weights", 5);
-        auto region = udf::pal::open_mapped_file_ro(rt->model_dir_);
-        if (!region.ok()) {
-            err = "Failed to mmap GGUF: " + region.status().message();
+        if (auto st = map_gguf_set_ro(rt->model_dir_, rt->gguf_set_); !st.ok()) {
+            err = "Failed to mmap GGUF: " + st.message();
             return nullptr;
         }
-        rt->gguf_region_ = std::move(region.value());
-        rt->gguf_region_->advise_sequential(0, rt->gguf_region_->size());
+        rt->gguf_set_.advise_sequential();
         udf::core::GgufModelLoader loader;
-        if (auto st = loader.open(rt->gguf_region_->data(), rt->gguf_region_->size()); !st.ok()) {
+        if (auto st = open_gguf_model_from_set(rt->gguf_set_, loader); !st.ok()) {
             err = "Failed to parse GGUF: " + st.message();
             return nullptr;
         }

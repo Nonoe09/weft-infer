@@ -151,7 +151,26 @@ const GgufTensorInfo* GgufReader::find_tensor(std::string_view name) const noexc
     return nullptr;
 }
 
+std::uint64_t GgufReader::total_file_bytes() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& sh : shards_) {
+        total += static_cast<std::uint64_t>(sh.size);
+    }
+    return total;
+}
+
 const std::uint8_t* GgufReader::tensor_data(const GgufTensorInfo& info) const noexcept {
+    if (info.shard_index < shards_.size()) {
+        const auto& sh = shards_[info.shard_index];
+        if (!sh.data) {
+            return nullptr;
+        }
+        const std::uint64_t off = sh.data_start + info.data_offset;
+        if (off > sh.size || info.byte_size > sh.size - off) {
+            return nullptr;
+        }
+        return sh.data + off;
+    }
     if (!data_) {
         return nullptr;
     }

@@ -28,6 +28,7 @@
 #include "pp/pp_tail_server.hpp"
 #include "udf/core/activation_codec.hpp"
 #include "udf/core/chat_template.hpp"
+#include "gguf_split_support.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/tokenizer.hpp"
 #include "udf/core/vram_arena.hpp"
@@ -221,13 +222,13 @@ bool encode_prompt(const PpOptions& o, std::string& prompt_text,
     udf::core::BpeTokenizer tokenizer;
     udf::core::ChatTemplateKind chat_kind = udf::core::ChatTemplateKind::Raw;
     if (std::filesystem::path(o.model_dir).extension() == ".gguf") {
-        auto region = udf::pal::open_mapped_file_ro(o.model_dir);
-        if (!region.ok()) {
-            err = "Failed to mmap GGUF: " + region.status().message();
+        MappedGgufSet gguf_set;
+        if (auto st = map_gguf_set_ro(o.model_dir, gguf_set); !st.ok()) {
+            err = "Failed to mmap GGUF: " + st.message();
             return false;
         }
         udf::core::GgufModelLoader loader;
-        if (auto st = loader.open(region.value()->data(), region.value()->size()); !st.ok()) {
+        if (auto st = open_gguf_model_from_set(gguf_set, loader); !st.ok()) {
             err = "Failed to parse GGUF: " + st.message();
             return false;
         }

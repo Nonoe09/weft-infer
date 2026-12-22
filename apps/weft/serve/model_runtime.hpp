@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "gguf_split_support.hpp"
 #include "serve/context_window.hpp"
 #include "serve/serve_options.hpp"
 #include "serve/serve_types.hpp"
@@ -124,7 +125,7 @@ private:
     udf::core::FidelityState fidelity_;
 
     std::unique_ptr<udf::core::BpeTokenizer> tokenizer_;
-    std::unique_ptr<udf::core::IByteRegion> gguf_region_;
+    MappedGgufSet gguf_set_;
     std::unique_ptr<udf::backends::IExecutionSession> session_;
     std::unique_ptr<udf::core::MvpEngine> engine_;
     std::unique_ptr<udf::core::ContinuousScheduler> scheduler_;

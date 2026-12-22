@@ -200,20 +200,30 @@ Status KvTierManager::initialize(const KvTierConfig& cfg, IKvDiskStore* disk_sto
     cfg_ = cfg;
     disk_store_ = disk_store;
 
-    if (cfg_.kv_quant == KvCacheQuant::Q8_0 &&
+    if (kv_cache_uses_q8_k(cfg_.kv_quant) &&
         cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
-        return Status::NotSupported("Q8_0 KV tiering cannot be combined with Mode B INT8 sparsity");
+        return Status::NotSupported("Quantized KV tiering cannot be combined with Mode B INT8 sparsity");
+    }
+    if (cfg_.kv_quant == KvCacheQuant::K8V4 && (cfg_.head_dim % kKvQ4BlockElems) != 0U) {
+        return Status::InvalidArgument(
+            "K8V4 KV cache requires head_dim to be a multiple of 32 (got " +
+            std::to_string(cfg_.head_dim) + ")");
     }
     const std::uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
-    if (cfg_.kv_quant == KvCacheQuant::Q8_0) {
-        kv_half_block_bytes_ = kv_block_half_bytes(
-            cfg_.block_size, cfg_.num_kv_heads, cfg_.head_dim, sizeof(std::uint16_t),
-            KvCacheQuant::Q8_0);
-    } else {
-        kv_half_block_bytes_ =
+    if (cfg_.kv_quant == KvCacheQuant::Fp16) {
+        kv_k_block_bytes_ =
             static_cast<std::size_t>(cfg_.block_size) * kv_dim * cfg_.elem_bytes;
+        kv_v_block_bytes_ = kv_k_block_bytes_;
+    } else {
+        kv_k_block_bytes_ = kv_block_k_bytes(
+            cfg_.block_size, cfg_.num_kv_heads, cfg_.head_dim, sizeof(std::uint16_t),
+            cfg_.kv_quant);
+        kv_v_block_bytes_ = kv_block_v_bytes(
+            cfg_.block_size, cfg_.num_kv_heads, cfg_.head_dim, sizeof(std::uint16_t),
+            cfg_.kv_quant);
     }
-    kv_pair_block_bytes_ = 2ULL * kv_half_block_bytes_;
+    kv_half_block_bytes_ = kv_k_block_bytes_;
+    kv_pair_block_bytes_ = kv_k_block_bytes_ + kv_v_block_bytes_;
 
     const std::uint32_t vecs = cfg_.block_size * cfg_.num_kv_heads;
     quant_half_bytes_ =
@@ -647,8 +657,8 @@ Status KvTierManager::offload_block_global(std::uint32_t uid,
     if (ram_slot >= 0) {
         for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
             std::uint8_t* dst = ram_slot_layer_ptr(ram_slot, l);
-            std::memcpy(dst, layer_raw_k[l], kv_half_block_bytes_);
-            std::memcpy(dst + kv_half_block_bytes_, layer_raw_v[l], kv_half_block_bytes_);
+            std::memcpy(dst, layer_raw_k[l], kv_k_block_bytes_);
+            std::memcpy(dst + kv_k_block_bytes_, layer_raw_v[l], kv_v_block_bytes_);
         }
         r.tier = KvResidencyTier::Tier1_Ram;
         r.tier1_ram_slot = ram_slot;
@@ -676,8 +686,8 @@ Status KvTierManager::offload_block_global(std::uint32_t uid,
     for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
         std::uint8_t* dst =
             aligned_write_stage_base_ + static_cast<std::size_t>(l) * disk_slot_bytes_;
-        std::memcpy(dst, layer_raw_k[l], kv_half_block_bytes_);
-        std::memcpy(dst + kv_half_block_bytes_, layer_raw_v[l], kv_half_block_bytes_);
+        std::memcpy(dst, layer_raw_k[l], kv_k_block_bytes_);
+        std::memcpy(dst + kv_k_block_bytes_, layer_raw_v[l], kv_v_block_bytes_);
         io_reqs_tmp_.push_back(KvDiskIoReq{
             static_cast<std::uint64_t>(l),
             KvDiskOp::Write,
@@ -717,8 +727,8 @@ Status KvTierManager::restore_block_global(std::uint32_t uid,
         const std::int32_t ram_slot = r.tier1_ram_slot;
         for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
             const std::uint8_t* src = ram_slot_layer_ptr(ram_slot, l);
-            std::memcpy(layer_k[l], src, kv_half_block_bytes_);
-            std::memcpy(layer_v[l], src + kv_half_block_bytes_, kv_half_block_bytes_);
+            std::memcpy(layer_k[l], src, kv_k_block_bytes_);
+            std::memcpy(layer_v[l], src + kv_k_block_bytes_, kv_v_block_bytes_);
         }
         ++stats_.hiradix_ram_promotions;
         ++stats_.swaps_in;
@@ -753,8 +763,8 @@ Status KvTierManager::restore_block_global(std::uint32_t uid,
         for (std::uint32_t l = 0; l < cfg_.num_layers; ++l) {
             const std::uint8_t* src =
                 aligned_write_stage_base_ + static_cast<std::size_t>(l) * disk_slot_bytes_;
-            std::memcpy(layer_k[l], src, kv_half_block_bytes_);
-            std::memcpy(layer_v[l], src + kv_half_block_bytes_, kv_half_block_bytes_);
+            std::memcpy(layer_k[l], src, kv_k_block_bytes_);
+            std::memcpy(layer_v[l], src + kv_k_block_bytes_, kv_v_block_bytes_);
         }
         ++stats_.hiradix_disk_promotions;
         ++stats_.swaps_in;
@@ -1243,8 +1253,8 @@ Status KvTierManager::offload_block_from_tier0(std::uint32_t seq_slot,
             compress_block_int8_and_update_meta(seq_slot, lb, l, layer_raw_k[l], layer_raw_v[l],
                                                 dst);
         } else {
-            std::memcpy(dst, layer_raw_k[l], kv_half_block_bytes_);
-            std::memcpy(dst + kv_half_block_bytes_, layer_raw_v[l], kv_half_block_bytes_);
+            std::memcpy(dst, layer_raw_k[l], kv_k_block_bytes_);
+            std::memcpy(dst + kv_k_block_bytes_, layer_raw_v[l], kv_v_block_bytes_);
         }
         io_reqs_tmp_.push_back(KvDiskIoReq{
             static_cast<std::uint64_t>(l),
@@ -1385,8 +1395,8 @@ Status KvTierManager::wait_and_materialize_layer_restore(std::uint32_t seq_slot,
         if (cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
             decompress_block_int8(src, dst_k_per_blk[i], dst_v_per_blk[i]);
         } else {
-            std::memcpy(dst_k_per_blk[i], src, kv_half_block_bytes_);
-            std::memcpy(dst_v_per_blk[i], src + kv_half_block_bytes_, kv_half_block_bytes_);
+            std::memcpy(dst_k_per_blk[i], src, kv_k_block_bytes_);
+            std::memcpy(dst_v_per_blk[i], src + kv_k_block_bytes_, kv_v_block_bytes_);
         }
         ++stats_.swaps_in;
     }
@@ -1796,8 +1806,8 @@ void KvTierManager::decompress_payload(const std::uint8_t* src,
     if (cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
         decompress_block_int8(src, out_k, out_v);
     } else {
-        std::memcpy(out_k, src, kv_half_block_bytes_);
-        std::memcpy(out_v, src + kv_half_block_bytes_, kv_half_block_bytes_);
+        std::memcpy(out_k, src, kv_k_block_bytes_);
+        std::memcpy(out_v, src + kv_k_block_bytes_, kv_v_block_bytes_);
     }
 }
 
@@ -1963,8 +1973,8 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
             if (cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
                 decompress_block_int8(src, dst_k_per_topk[k], dst_v_per_topk[k]);
             } else {
-                std::memcpy(dst_k_per_topk[k], src, kv_half_block_bytes_);
-                std::memcpy(dst_v_per_topk[k], src + kv_half_block_bytes_, kv_half_block_bytes_);
+                std::memcpy(dst_k_per_topk[k], src, kv_k_block_bytes_);
+                std::memcpy(dst_v_per_topk[k], src + kv_k_block_bytes_, kv_v_block_bytes_);
             }
             ++stats_.prefetch_hits;
             ++stats_.swaps_in;
@@ -1985,8 +1995,8 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
             if (cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
                 decompress_block_int8(src, dst_k_per_topk[k], dst_v_per_topk[k]);
             } else {
-                std::memcpy(dst_k_per_topk[k], src, kv_half_block_bytes_);
-                std::memcpy(dst_v_per_topk[k], src + kv_half_block_bytes_, kv_half_block_bytes_);
+                std::memcpy(dst_k_per_topk[k], src, kv_k_block_bytes_);
+                std::memcpy(dst_v_per_topk[k], src + kv_k_block_bytes_, kv_v_block_bytes_);
             }
             ++stats_.prefetch_hits;
             ++stats_.swaps_in;
@@ -2045,8 +2055,8 @@ Status KvTierManager::resolve_mode_b_layer(std::uint32_t seq_slot,
             if (cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
                 decompress_block_int8(src, dst_k_per_topk[k], dst_v_per_topk[k]);
             } else {
-                std::memcpy(dst_k_per_topk[k], src, kv_half_block_bytes_);
-                std::memcpy(dst_v_per_topk[k], src + kv_half_block_bytes_, kv_half_block_bytes_);
+                std::memcpy(dst_k_per_topk[k], src, kv_k_block_bytes_);
+                std::memcpy(dst_v_per_topk[k], src + kv_k_block_bytes_, kv_v_block_bytes_);
             }
             ++stats_.swaps_in;
         }

@@ -10,6 +10,7 @@
 #include "serve/json_util.hpp"
 #include "udf/backends/compute_backend.hpp"
 #include "udf/core/chat_template.hpp"
+#include "gguf_split_support.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/hf_model_loader.hpp"
 #include "udf/core/kv_tier_manager.hpp"
@@ -251,6 +252,8 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
             return false;
         }
         out.kv_quant = udf::core::KvCacheQuant::Q8_0;
+    } else if (opts.kv_type == "k8v4" || opts.kv_type == "q8q4") {
+        out.kv_quant = udf::core::KvCacheQuant::K8V4;
     } else {
         const bool auto_q8 =
             out.cuda_backend &&
@@ -261,8 +264,10 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
     opts.kv_quant = out.kv_quant;
 
     if (opts.kv_sparse_offload != udf::core::KvSparseOffloadMode::Off) {
-        if (out.kv_quant == udf::core::KvCacheQuant::Q8_0) {
-            err = "kv_sparse_offload=int8 requires kv_type=fp16 (Q8_0 KV is incompatible)";
+        if (out.kv_quant != udf::core::KvCacheQuant::Fp16) {
+            err = "kv_sparse_offload=int8 requires kv_type=fp16 (" +
+                  std::string(udf::core::kv_cache_quant_name(out.kv_quant)) +
+                  " KV is incompatible; Q8_0/K8V4 not supported with sparse offload)";
             return false;
         }
         if (opts.kv_tiered) {
@@ -388,13 +393,13 @@ LoadReceipt preview_load_receipt(const ServeCliOptions& opts_in, const std::stri
     ModelLoadSpec spec;
     std::error_code ec;
     if (std::filesystem::is_regular_file(path, ec) && path.extension() == ".gguf") {
-        auto region = udf::pal::open_mapped_file_ro(model_dir);
-        if (!region.ok()) {
-            out.error = "Failed to mmap GGUF: " + region.status().message();
+        MappedGgufSet gguf_set;
+        if (auto st = map_gguf_set_ro(model_dir, gguf_set, /*log_redirect=*/false); !st.ok()) {
+            out.error = "Failed to mmap GGUF: " + st.message();
             return out;
         }
         udf::core::GgufModelLoader loader;
-        if (auto st = loader.open(region.value()->data(), region.value()->size()); !st.ok()) {
+        if (auto st = open_gguf_model_from_set(gguf_set, loader, /*log_skipped=*/false); !st.ok()) {
             out.error = "Failed to parse GGUF: " + st.message();
             return out;
         }

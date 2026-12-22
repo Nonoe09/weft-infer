@@ -87,11 +87,11 @@ std::uint64_t kv_bytes_per_token(const udf::core::ModelConfig& cfg,
     const std::uint64_t layers = std::max<std::uint32_t>(1U, cfg.num_hidden_layers);
     const std::uint64_t kv_heads = std::max<std::uint32_t>(1U, cfg.num_key_value_heads);
     const std::uint64_t head_dim = std::max<std::uint32_t>(1U, cfg.head_dim);
-    if (kv_quant == udf::core::KvCacheQuant::Q8_0) {
-        const std::uint64_t half_block = udf::core::kv_block_half_bytes(
+    if (kv_quant != udf::core::KvCacheQuant::Fp16) {
+        const std::uint64_t pair_block = udf::core::kv_block_pair_bytes(
             udf::core::kKvBlockTokens, static_cast<std::uint32_t>(kv_heads),
             static_cast<std::uint32_t>(head_dim), sizeof(std::uint16_t), kv_quant);
-        return 2ULL * layers * half_block / udf::core::kKvBlockTokens;
+        return layers * pair_block / udf::core::kKvBlockTokens;
     }
     // K and V, FP16.
     return 2ULL * layers * kv_heads * head_dim * sizeof(std::uint16_t);
@@ -543,7 +543,7 @@ GgufOffloadPlan plan_gguf_offload(
             const std::uint32_t total_blocks = kvp.value().num_blocks;
             const std::uint32_t t0_blocks =
                 kv_tiered ? pick_tier0_blocks(total_blocks, kv_tier0_blocks_cap) : total_blocks;
-            const std::uint64_t kv_block_bytes = 2ULL * kvp.value().k_or_v_block_bytes;
+            const std::uint64_t kv_block_bytes = kvp.value().kv_pair_block_bytes();
             const std::uint64_t kv_bytes = [&]() -> std::uint64_t {
                 if (!kv_tiered) return kvp.value().total_kv_bytes;
                 const std::uint64_t needed_blocks =
@@ -704,7 +704,7 @@ GgufOffloadPlan plan_gguf_offload(
             cfg, kv_max_seq, seqs, 0, sizeof(std::uint16_t), kv_quant);
         if (!kvp.ok()) { if (fail) *fail = 1; return false; }
         const auto& kv = kvp.value();
-        const std::uint64_t kv_block_bytes = 2ULL * kv.k_or_v_block_bytes;
+        const std::uint64_t kv_block_bytes = kv.kv_pair_block_bytes();
         const std::uint64_t fp16_block_bytes = kv_logical_block_bytes(
             cfg, udf::core::KvCacheQuant::Fp16);
         const std::uint32_t total_blocks = kv.num_blocks;

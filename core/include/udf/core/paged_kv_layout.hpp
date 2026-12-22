@@ -13,22 +13,55 @@ namespace udf::core {
 /// Fixed token count per paged KV physical block (16 tokens = 16-64 KiB on typical GQA).
 inline constexpr std::uint32_t kKvBlockTokens = 16;
 inline constexpr std::size_t kKvQ8ScaleAlignBytes = 256;
+inline constexpr std::uint32_t kKvQ4BlockElems = 32;
+inline constexpr std::size_t kKvQ4BlockBytes = 18; // 2 B fp16 scale + 16 B packed 4-bit (zero-point -8)
 
-/// KV cache storage precision. Q8_0 stores symmetric int8 vectors with one FP16
-/// scale per (kv_head, token) in a 256-byte-aligned block layout.
+/// KV cache storage precision.
+/// - Fp16: dense FP16 (or FP32 on CPU debug) K and V.
+/// - Q8_0: symmetric int8 vectors with one FP16 scale per (kv_head, token) in a 256 B-aligned block.
+/// - K8V4: asymmetric K=Q8_0 (34 B / 32 elems equiv) + V=Block-32 Q4_0 (18 B / 32 elems).
+/// Enum value 3 is reserved for Phase 2 rotated Q4_0.
 enum class KvCacheQuant : std::uint8_t {
     Fp16 = 0,
     Q8_0 = 1,
+    K8V4 = 2,
 };
 
 [[nodiscard]] const char* kv_cache_quant_name(KvCacheQuant quant) noexcept;
 [[nodiscard]] Result<KvCacheQuant> parse_kv_cache_quant_string(const std::string& raw);
+[[nodiscard]] inline bool kv_cache_uses_q8_k(KvCacheQuant quant) noexcept {
+    return quant == KvCacheQuant::Q8_0 || quant == KvCacheQuant::K8V4;
+}
+[[nodiscard]] inline bool kv_cache_uses_q4_v(KvCacheQuant quant) noexcept {
+    return quant == KvCacheQuant::K8V4;
+}
 
-/// Scale region bytes at the start of one K/V half-block for Q8_0 (padded to 256 B).
+/// Scale region bytes at the start of one Q8_0 K/V half-block (padded to 256 B).
 [[nodiscard]] std::size_t kv_q8_scale_region_bytes(std::uint32_t block_size,
                                                    std::uint32_t num_kv_heads) noexcept;
 
-/// Exact byte size of one K half or one V half for one Block=16 KV block.
+/// Exact byte size of one K half-block for one Block=16 KV block.
+[[nodiscard]] std::size_t kv_block_k_bytes(std::uint32_t block_size,
+                                             std::uint32_t num_kv_heads,
+                                             std::uint32_t head_dim,
+                                             std::size_t elem_bytes,
+                                             KvCacheQuant quant) noexcept;
+
+/// Exact byte size of one V half-block for one Block=16 KV block.
+[[nodiscard]] std::size_t kv_block_v_bytes(std::uint32_t block_size,
+                                             std::uint32_t num_kv_heads,
+                                             std::uint32_t head_dim,
+                                             std::size_t elem_bytes,
+                                             KvCacheQuant quant) noexcept;
+
+/// Exact paired byte size (K + V) for one Block=16 KV block.
+[[nodiscard]] std::size_t kv_block_pair_bytes(std::uint32_t block_size,
+                                                std::uint32_t num_kv_heads,
+                                                std::uint32_t head_dim,
+                                                std::size_t elem_bytes,
+                                                KvCacheQuant quant) noexcept;
+
+/// Exact byte size of one K half for one Block=16 KV block (symmetric alias for `kv_block_k_bytes`).
 [[nodiscard]] std::size_t kv_block_half_bytes(std::uint32_t block_size,
                                               std::uint32_t num_kv_heads,
                                               std::uint32_t head_dim,
@@ -46,10 +79,21 @@ struct PagedKvPoolPlan {
     std::uint32_t max_blocks_per_seq = 0;
     std::size_t elem_bytes = sizeof(float);
     KvCacheQuant kv_quant = KvCacheQuant::Fp16;
+    KvCacheQuant k_dtype = KvCacheQuant::Fp16;
+    KvCacheQuant v_dtype = KvCacheQuant::Fp16;
 
+    std::size_t k_block_bytes = 0;
+    std::size_t v_block_bytes = 0;
+    std::size_t k_layer_bytes = 0;
+    std::size_t v_layer_bytes = 0;
+    /// Legacy aliases (equal to `k_block_bytes` / `k_layer_bytes`).
     std::size_t k_or_v_block_bytes = 0;
     std::size_t k_or_v_layer_bytes = 0;
     std::size_t total_kv_bytes = 0;
+
+    [[nodiscard]] std::size_t kv_pair_block_bytes() const noexcept {
+        return k_block_bytes + v_block_bytes;
+    }
 
     [[nodiscard]] static Result<PagedKvPoolPlan> build(
         const ModelConfig& cfg,

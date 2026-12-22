@@ -93,12 +93,37 @@ struct GgufTensorInfo {
     std::array<std::uint64_t, 4> dims{};
     std::uint32_t n_dims = 0;
     GgmlType type = GgmlType::F16;
-    /// Offset relative to the aligned tensor-data section.
+    /// Index into `GgufReader::shards()` (0 for single-file GGUF).
+    std::uint32_t shard_index = 0;
+    /// Offset relative to the owning shard's aligned tensor-data section.
     std::uint64_t data_offset = 0;
     std::uint64_t element_count = 0;
     std::uint64_t byte_size = 0;
 
     [[nodiscard]] bool quantized() const noexcept { return ggml_type_is_quantized(type); }
+};
+
+/// Non-owning view over one mapped GGUF file/shard.
+struct GgufShardView {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+};
+
+/// Parsed header facts for one mapped GGUF shard.
+struct GgufMappedShard {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    std::uint32_t version = 0;
+    std::uint64_t alignment = 32;
+    std::uint64_t data_start = 0;
+};
+
+/// Parsed standard llama.cpp split filename (`<prefix>-00001-of-0000N<suffix>`).
+struct GgufSplitFilename {
+    std::string prefix;
+    std::uint32_t index_1based = 0;
+    std::uint32_t count = 0;
+    std::string suffix;
 };
 
 class GgufReader {
@@ -109,19 +134,28 @@ public:
     /// range. On failure the reader is left empty.
     [[nodiscard]] Status open(const std::uint8_t* data, std::size_t size);
 
+    /// Opens one or more GGUF shards in order (`00001-of-0000N` .. `0000N-of-0000N`).
+    /// For `shards.size() == 1` this behaves identically to `open()`.
+    /// For `shards.size() > 1`, validates `split.no`, `split.count`, `split.tensors.count`,
+    /// per-shard bounds and cross-shard duplicate tensor names.
+    [[nodiscard]] Status open_sharded(const std::vector<GgufShardView>& shards,
+                                      const std::vector<std::string>& shard_labels = {});
+
     [[nodiscard]] std::uint32_t version() const noexcept { return version_; }
     [[nodiscard]] std::uint64_t alignment() const noexcept { return alignment_; }
-    /// Absolute file offset where the tensor-data section starts.
+    /// Absolute file offset where the primary (shard 0) tensor-data section starts.
     [[nodiscard]] std::uint64_t data_start() const noexcept { return data_start_; }
     [[nodiscard]] const std::vector<GgufKv>& metadata() const noexcept { return metadata_; }
     [[nodiscard]] const std::vector<GgufTensorInfo>& tensors() const noexcept { return tensors_; }
+    [[nodiscard]] const std::vector<GgufMappedShard>& shards() const noexcept { return shards_; }
+    [[nodiscard]] std::uint64_t total_file_bytes() const noexcept;
     [[nodiscard]] const std::uint8_t* data() const noexcept { return data_; }
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
 
     [[nodiscard]] const GgufValue* find_meta(std::string_view key) const noexcept;
     [[nodiscard]] const GgufTensorInfo* find_tensor(std::string_view name) const noexcept;
 
-    /// Validated pointer into the mapped region for `info`.
+    /// Validated pointer into the owning shard's mapped region for `info`.
     [[nodiscard]] const std::uint8_t* tensor_data(const GgufTensorInfo& info) const noexcept;
     [[nodiscard]] Result<std::string_view> tensor_bytes(const GgufTensorInfo& info) const;
 
@@ -138,17 +172,34 @@ private:
     std::uint32_t version_ = 0;
     std::uint64_t alignment_ = 32;
     std::uint64_t data_start_ = 0;
+    std::vector<GgufMappedShard> shards_;
     std::vector<GgufKv> metadata_;
     std::vector<GgufTensorInfo> tensors_;
 };
+
+/// Returns true for known non-LM auxiliary tensor prefixes (`v.*`, `mm.*`, `vision.*`).
+/// Pure-text GGUF loading skips these safely without masking genuine LM errors.
+[[nodiscard]] bool is_gguf_non_lm_auxiliary_tensor(std::string_view raw) noexcept;
+
+/// Parses a standard split GGUF filename (`*-00001-of-0000N.gguf`).
+[[nodiscard]] bool parse_gguf_split_filename(std::string_view filename,
+                                             GgufSplitFilename& out) noexcept;
+
+/// Formats shard filename for a 1-based shard index (`1..info.count`).
+[[nodiscard]] std::string format_gguf_split_filename(const GgufSplitFilename& info,
+                                                     std::uint32_t index_1based);
 
 /// Maps one llama.cpp GGUF tensor name to the engine's canonical vocabulary.
 /// Unknown names return `Status::NotSupported` — callers must not guess.
 [[nodiscard]] Status normalize_gguf_tensor_name(std::string_view raw, std::string& out);
 
-/// GGUF file offset of a tensor's first byte (validated at open).
+/// GGUF shard-local file offset of a tensor's first byte (validated at open).
 [[nodiscard]] inline std::uint64_t gguf_tensor_file_offset(const GgufReader& reader,
                                                            const GgufTensorInfo& info) noexcept {
+    const auto& sh = reader.shards();
+    if (info.shard_index < sh.size()) {
+        return sh[info.shard_index].data_start + info.data_offset;
+    }
     return reader.data_start() + info.data_offset;
 }
 

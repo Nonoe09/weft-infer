@@ -289,20 +289,30 @@ bool meta_alignment(const std::vector<GgufKv>& metadata, std::uint64_t& out, Sta
     return false; // absent: caller keeps the 32-byte default
 }
 
-} // namespace
-
-void GgufReader::clear() noexcept {
-    data_ = nullptr;
-    size_ = 0;
-    version_ = 0;
-    alignment_ = kDefaultAlignment;
-    data_start_ = 0;
-    metadata_.clear();
-    tensors_.clear();
+const GgufValue* find_kv_in(const std::vector<GgufKv>& metadata, std::string_view key) noexcept {
+    for (const auto& kv : metadata) {
+        if (kv.key == key) {
+            return &kv.value;
+        }
+    }
+    return nullptr;
 }
 
-Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
-    clear();
+bool meta_u64_in(const std::vector<GgufKv>& metadata, std::string_view key, std::uint64_t& out) {
+    const auto* v = find_kv_in(metadata, key);
+    if (!v || !v->is_numeric()) {
+        return false;
+    }
+    out = v->as_u64();
+    return true;
+}
+
+Status parse_single_shard(const std::uint8_t* data,
+                          std::size_t size,
+                          std::uint32_t shard_index,
+                          GgufMappedShard& out_shard,
+                          std::vector<GgufKv>& out_metadata,
+                          std::vector<GgufTensorInfo>& out_tensors) {
     if (!data || size == 0) {
         return Status::InvalidArgument("GGUF region is empty");
     }
@@ -325,7 +335,8 @@ Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
         return Status::InvalidArgument("GGUF header counts exceed the file size");
     }
 
-    metadata_.reserve(static_cast<std::size_t>(kv_count));
+    out_metadata.clear();
+    out_metadata.reserve(static_cast<std::size_t>(kv_count));
     std::unordered_set<std::string> kv_keys;
     for (std::uint64_t k = 0; k < kv_count; ++k) {
         GgufKv kv;
@@ -344,18 +355,20 @@ Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
         if (!kv_keys.insert(kv.key).second) {
             return Status::InvalidArgument("Duplicate GGUF metadata key '" + kv.key + "'");
         }
-        metadata_.push_back(std::move(kv));
+        out_metadata.push_back(std::move(kv));
     }
 
+    std::uint64_t alignment = kDefaultAlignment;
     std::uint64_t configured_alignment = 0;
     Status align_err;
-    if (meta_alignment(metadata_, configured_alignment, align_err)) {
-        alignment_ = configured_alignment;
+    if (meta_alignment(out_metadata, configured_alignment, align_err)) {
+        alignment = configured_alignment;
     } else if (!align_err.ok()) {
         return align_err;
     }
 
-    tensors_.reserve(static_cast<std::size_t>(tensor_count));
+    out_tensors.clear();
+    out_tensors.reserve(static_cast<std::size_t>(tensor_count));
     std::unordered_set<std::string> tensor_names;
     for (std::uint64_t t = 0; t < tensor_count; ++t) {
         GgufTensorInfo info;
@@ -369,6 +382,7 @@ Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
                                            "' has an invalid rank " + std::to_string(n_dims));
         }
         info.n_dims = n_dims;
+        info.shard_index = shard_index;
         std::uint64_t elements = 1;
         for (std::uint32_t d = 0; d < n_dims; ++d) {
             std::uint64_t dim = 0;
@@ -394,8 +408,6 @@ Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
         }
         info.type = static_cast<GgmlType>(type_raw);
         if (!ggml_type_supported(info.type)) {
-            // Name both the tensor and the ggml type id so the Models panel can point
-            // at exactly which weight needs re-converting instead of a generic failure.
             return Status::NotSupported(
                 "GGUF tensor '" + info.name + "' uses " + ggml_type_name(info.type) +
                 " (ggml type " + std::to_string(type_raw) + "), which this build does not " +
@@ -427,34 +439,166 @@ Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
         if (!tensor_names.insert(info.name).second) {
             return Status::InvalidArgument("Duplicate GGUF tensor name '" + info.name + "'");
         }
-        tensors_.push_back(std::move(info));
+        out_tensors.push_back(std::move(info));
     }
 
     if (!cur.ok()) {
         return cur.status();
     }
-    data_start_ = align_up(cur.pos(), alignment_);
-    if (data_start_ > size) {
-        return Status::InvalidArgument("GGUF tensor-data offset " + std::to_string(data_start_) +
+    const std::uint64_t data_start = align_up(cur.pos(), alignment);
+    if (data_start > size) {
+        return Status::InvalidArgument("GGUF tensor-data offset " + std::to_string(data_start) +
                                        " exceeds the file size " + std::to_string(size));
     }
-    for (const auto& info : tensors_) {
-        if (info.data_offset % alignment_ != 0) {
+    for (const auto& info : out_tensors) {
+        if (info.data_offset % alignment != 0) {
             return Status::InvalidArgument("GGUF tensor '" + info.name + "' offset " +
                                            std::to_string(info.data_offset) +
-                                           " is not aligned to " + std::to_string(alignment_));
+                                           " is not aligned to " + std::to_string(alignment));
         }
         std::uint64_t end = 0;
         if (!checked_add(info.data_offset, info.byte_size, end) ||
-            end > size - data_start_) {
+            end > size - data_start) {
             return Status::InvalidArgument("GGUF tensor '" + info.name +
                                            "' byte range exceeds the mapped file");
         }
     }
 
-    data_ = data;
-    size_ = size;
-    version_ = version;
+    out_shard.data = data;
+    out_shard.size = size;
+    out_shard.version = version;
+    out_shard.alignment = alignment;
+    out_shard.data_start = data_start;
+    return Status::Ok();
+}
+
+} // namespace
+
+void GgufReader::clear() noexcept {
+    data_ = nullptr;
+    size_ = 0;
+    version_ = 0;
+    alignment_ = kDefaultAlignment;
+    data_start_ = 0;
+    shards_.clear();
+    metadata_.clear();
+    tensors_.clear();
+}
+
+Status GgufReader::open(const std::uint8_t* data, std::size_t size) {
+    clear();
+    GgufMappedShard shard;
+    std::vector<GgufKv> metadata;
+    std::vector<GgufTensorInfo> tensors;
+    if (auto st = parse_single_shard(data, size, 0, shard, metadata, tensors); !st.ok()) {
+        return st;
+    }
+    data_ = shard.data;
+    size_ = shard.size;
+    version_ = shard.version;
+    alignment_ = shard.alignment;
+    data_start_ = shard.data_start;
+    shards_.push_back(shard);
+    metadata_ = std::move(metadata);
+    tensors_ = std::move(tensors);
+    return Status::Ok();
+}
+
+Status GgufReader::open_sharded(const std::vector<GgufShardView>& shards,
+                                const std::vector<std::string>& shard_labels) {
+    clear();
+    if (shards.empty()) {
+        return Status::InvalidArgument("GGUF shard list is empty");
+    }
+    if (shards.size() == 1) {
+        return open(shards[0].data, shards[0].size);
+    }
+
+    auto label_for = [&](std::size_t i) -> std::string {
+        if (i < shard_labels.size() && !shard_labels[i].empty()) {
+            return shard_labels[i];
+        }
+        return "shard #" + std::to_string(i + 1);
+    };
+
+    const std::uint64_t expected_count = static_cast<std::uint64_t>(shards.size());
+    std::uint64_t expected_total_tensors = 0;
+    bool has_expected_total_tensors = false;
+
+    std::vector<GgufMappedShard> parsed_shards;
+    parsed_shards.reserve(shards.size());
+    std::vector<GgufKv> primary_metadata;
+    std::vector<GgufTensorInfo> all_tensors;
+    std::unordered_set<std::string> seen_names;
+
+    for (std::size_t i = 0; i < shards.size(); ++i) {
+        GgufMappedShard sh;
+        std::vector<GgufKv> meta;
+        std::vector<GgufTensorInfo> tensors;
+        if (auto st = parse_single_shard(shards[i].data, shards[i].size,
+                                         static_cast<std::uint32_t>(i), sh, meta, tensors);
+            !st.ok()) {
+            return prefix_status("GGUF shard " + label_for(i) + ": ", st);
+        }
+
+        std::uint64_t split_no = 0;
+        std::uint64_t split_count = 0;
+        const bool has_split_no = meta_u64_in(meta, "split.no", split_no);
+        const bool has_split_count = meta_u64_in(meta, "split.count", split_count);
+        if (!has_split_count) {
+            return Status::InvalidArgument("GGUF shard " + label_for(i) +
+                                           " is missing split.count metadata");
+        }
+        if (split_count != expected_count) {
+            return Status::InvalidArgument(
+                "GGUF shard " + label_for(i) + " reports split.count=" +
+                std::to_string(split_count) + " but " + std::to_string(expected_count) +
+                " shard(s) were provided");
+        }
+        if (!has_split_no) {
+            return Status::InvalidArgument("GGUF shard " + label_for(i) +
+                                           " is missing split.no metadata");
+        }
+        if (split_no != static_cast<std::uint64_t>(i)) {
+            return Status::InvalidArgument(
+                "GGUF shard " + label_for(i) + " reports split.no=" +
+                std::to_string(split_no) + " (expected " + std::to_string(i) + ")");
+        }
+
+        if (i == 0) {
+            has_expected_total_tensors =
+                meta_u64_in(meta, "split.tensors.count", expected_total_tensors);
+            primary_metadata = std::move(meta);
+        }
+
+        for (auto& info : tensors) {
+            if (!seen_names.insert(info.name).second) {
+                return Status::InvalidArgument("Duplicate GGUF tensor name '" + info.name +
+                                               "' across shards (conflict in " + label_for(i) +
+                                               ")");
+            }
+            all_tensors.push_back(std::move(info));
+        }
+        parsed_shards.push_back(sh);
+    }
+
+    if (has_expected_total_tensors &&
+        static_cast<std::uint64_t>(all_tensors.size()) != expected_total_tensors) {
+        return Status::InvalidArgument(
+            "GGUF split tensor count mismatch: loaded " +
+            std::to_string(all_tensors.size()) + " tensors across " +
+            std::to_string(shards.size()) + " shards, expected split.tensors.count=" +
+            std::to_string(expected_total_tensors));
+    }
+
+    data_ = parsed_shards[0].data;
+    size_ = parsed_shards[0].size;
+    version_ = parsed_shards[0].version;
+    alignment_ = parsed_shards[0].alignment;
+    data_start_ = parsed_shards[0].data_start;
+    shards_ = std::move(parsed_shards);
+    metadata_ = std::move(primary_metadata);
+    tensors_ = std::move(all_tensors);
     return Status::Ok();
 }
 

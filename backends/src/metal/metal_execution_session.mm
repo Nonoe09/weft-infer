@@ -502,8 +502,10 @@ public:
                 make_pso(@"udf_linear_w4a16_decode_mb", pso_linear_w4a16_mb_) &&
                 make_pso(@"udf_linear_w4a16_prefill", pso_linear_w4a16_prefill_) &&
                 make_pso(@"udf_qk_norm_rope_append_kv_f16", pso_qk_norm_rope_append_kv_) &&
+                make_pso(@"udf_qk_norm_rope_append_kv_k8v4_f16", pso_qk_norm_rope_k8v4_) &&
                 make_pso(@"udf_qk_norm_rope_append_kv_mrope_f16", pso_qk_norm_rope_mrope_) &&
                 make_pso(@"udf_paged_attention_f16", pso_paged_attention_) &&
+                make_pso(@"udf_paged_attention_k8v4_f16", pso_paged_attention_k8v4_) &&
                 make_pso(@"udf_swiglu_f16", pso_swiglu_) &&
                 make_pso(@"udf_add_residual_f16", pso_add_residual_) &&
                 make_pso(@"udf_gather_rows_f16", pso_gather_rows_) &&
@@ -607,8 +609,12 @@ public:
         }
         scratch_plan_ = sp_res.value();
 
+        if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
+            return core::Status::NotSupported("Q8_0 KV cache requires the CUDA backend");
+        }
         auto kv_res =
-            core::PagedKvPoolPlan::build(cfg, max_seq_len, max_seqs, 0, sizeof(std::uint16_t));
+            core::PagedKvPoolPlan::build(cfg, max_seq_len, max_seqs, 0, sizeof(std::uint16_t),
+                                         opts_.kv_quant);
         if (!kv_res.ok()) {
             return kv_res.status();
         }
@@ -714,7 +720,7 @@ public:
             budget_in.hardware_safe_limit_bytes = wired_budget_bytes_;
             budget_in.user_vram_budget_bytes = opts_.vram_budget_bytes;
             budget_in.resident_static_bytes = allocated_bytes_;
-            budget_in.kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
+            budget_in.kv_block_bytes = kv_plan_.kv_pair_block_bytes();
             budget_in.expert_slot_bytes = 0; // Unified memory shares L1/L2, no discrete offload
 
             if (enable_kv_tier) {
@@ -749,7 +755,8 @@ public:
                 if (auto st = tiered_kv_.initialize(
                         opts_.kv_tier, cfg.num_hidden_layers, cfg.num_key_value_heads,
                         cfg.num_attention_heads, cfg.head_dim, kv_plan_.block_size, max_seqs,
-                        kv_plan_.max_blocks_per_seq, sizeof(std::uint16_t), req_cap);
+                        kv_plan_.max_blocks_per_seq, sizeof(std::uint16_t), req_cap,
+                        opts_.kv_quant);
                     !st.ok()) {
                     return st;
                 }
@@ -2068,8 +2075,10 @@ public:
 
         const auto qn_ref = q_norm_w.ptr ? lookup_device_slice(q_norm_w) : MetalBufferRef{};
         const auto kn_ref = k_norm_w.ptr ? lookup_device_slice(k_norm_w) : MetalBufferRef{};
+        const bool is_k8v4 = (kv_plan_.kv_quant == core::KvCacheQuant::K8V4);
         const std::uint32_t v_half_elems =
-            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
+            is_k8v4 ? static_cast<std::uint32_t>(kv_plan_.k_block_bytes)
+                    : static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
         QkNormRopeParams p{
             num_tokens,
             num_q_heads,
@@ -2106,7 +2115,9 @@ public:
             meta_layout_.arena_kv_off256_off +
             static_cast<NSUInteger>(cur_layer_idx_) * arena_kv_slots_per_layer_ *
                 sizeof(std::uint32_t);
-        [active_enc_ setComputePipelineState:pso_qk_norm_rope_append_kv_];
+        [active_enc_ setComputePipelineState:(kv_plan_.kv_quant == core::KvCacheQuant::K8V4
+                                                   ? pso_qk_norm_rope_k8v4_
+                                                   : pso_qk_norm_rope_append_kv_)];
         [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:0];
         [active_enc_ setBuffer:scratch_buf_ offset:k_off atIndex:1];
         [active_enc_ setBuffer:scratch_buf_ offset:v_off atIndex:2];
@@ -2339,7 +2350,9 @@ public:
         }
 
         const std::uint32_t v_half_elems =
-            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
+            (kv_plan_.kv_quant == core::KvCacheQuant::K8V4)
+                ? static_cast<std::uint32_t>(kv_plan_.k_block_bytes)
+                : static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
         PagedAttnParams p{
             num_tokens,
             num_q_heads,
@@ -2366,7 +2379,9 @@ public:
             meta_layout_.arena_kv_off256_off +
             static_cast<NSUInteger>(cur_layer_idx_) * arena_kv_slots_per_layer_ *
                 sizeof(std::uint32_t);
-        [active_enc_ setComputePipelineState:pso_paged_attention_];
+        [active_enc_ setComputePipelineState:(kv_plan_.kv_quant == core::KvCacheQuant::K8V4
+                                                   ? pso_paged_attention_k8v4_
+                                                   : pso_paged_attention_)];
         [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:0];
         [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:1];
         [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:2];
@@ -4085,8 +4100,10 @@ private:
     id<MTLComputePipelineState> pso_linear_w4a16_mb_ = nil;
     id<MTLComputePipelineState> pso_linear_w4a16_prefill_ = nil;
     id<MTLComputePipelineState> pso_qk_norm_rope_append_kv_ = nil;
+    id<MTLComputePipelineState> pso_qk_norm_rope_k8v4_ = nil;
     id<MTLComputePipelineState> pso_qk_norm_rope_mrope_ = nil;
     id<MTLComputePipelineState> pso_paged_attention_ = nil;
+    id<MTLComputePipelineState> pso_paged_attention_k8v4_ = nil;
     id<MTLComputePipelineState> pso_swiglu_ = nil;
     id<MTLComputePipelineState> pso_add_residual_ = nil;
     id<MTLComputePipelineState> pso_gather_rows_ = nil;

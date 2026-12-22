@@ -60,10 +60,10 @@ struct TieredKvRuntime {
     std::vector<std::uint32_t> selected_lbs_tmp;
     std::vector<std::uint32_t> dirty_stage_slots_tmp;
     std::vector<float> mode_b_lb_scores_tmp;
-    std::vector<std::uint8_t> offload_kv_raw_buf;  // [num_layers * 2 * k_or_v_block_bytes]
+    std::vector<std::uint8_t> offload_kv_raw_buf;  // [num_layers * (k_block_bytes + v_block_bytes)]
     std::vector<void*> k_ptrs_tmp;
     std::vector<void*> v_ptrs_tmp;
-    std::vector<std::uint8_t> stage_kv_raw_buf;    // [stage_cap_per_bank * 2 * k_or_v_block_bytes]
+    std::vector<std::uint8_t> stage_kv_raw_buf;    // [stage_slots_total * (k_block_bytes + v_block_bytes)]
     std::vector<void*> stage_k_ptrs_tmp;
     std::vector<void*> stage_v_ptrs_tmp;
     std::vector<float> q_f32_tmp;
@@ -165,21 +165,23 @@ struct TieredKvRuntime {
         dirty_stage_slots_tmp.resize(stage_slots_total, 0U);
         mode_b_lb_scores_tmp.assign(max_blocks_per_seq, 0.0f);
 
-        const std::size_t half_b = mgr.raw_k_or_v_block_bytes();
-        offload_kv_raw_buf.assign(static_cast<std::size_t>(num_layers) * 2ULL * half_b, 0U);
+        const std::size_t k_b = mgr.raw_k_block_bytes();
+        const std::size_t v_b = mgr.raw_v_block_bytes();
+        const std::size_t pair_b = k_b + v_b;
+        offload_kv_raw_buf.assign(static_cast<std::size_t>(num_layers) * pair_b, 0U);
         k_ptrs_tmp.resize(num_layers);
         v_ptrs_tmp.resize(num_layers);
         for (std::uint32_t l = 0; l < num_layers; ++l) {
-            k_ptrs_tmp[l] = offload_kv_raw_buf.data() + l * 2ULL * half_b;
-            v_ptrs_tmp[l] = offload_kv_raw_buf.data() + (l * 2ULL + 1ULL) * half_b;
+            k_ptrs_tmp[l] = offload_kv_raw_buf.data() + l * pair_b;
+            v_ptrs_tmp[l] = offload_kv_raw_buf.data() + l * pair_b + k_b;
         }
 
-        stage_kv_raw_buf.assign(static_cast<std::size_t>(stage_slots_total) * 2ULL * half_b, 0U);
+        stage_kv_raw_buf.assign(static_cast<std::size_t>(stage_slots_total) * pair_b, 0U);
         stage_k_ptrs_tmp.resize(stage_slots_total);
         stage_v_ptrs_tmp.resize(stage_slots_total);
         for (std::uint32_t s = 0; s < stage_slots_total; ++s) {
-            stage_k_ptrs_tmp[s] = stage_kv_raw_buf.data() + s * 2ULL * half_b;
-            stage_v_ptrs_tmp[s] = stage_kv_raw_buf.data() + (s * 2ULL + 1ULL) * half_b;
+            stage_k_ptrs_tmp[s] = stage_kv_raw_buf.data() + s * pair_b;
+            stage_v_ptrs_tmp[s] = stage_kv_raw_buf.data() + s * pair_b + k_b;
         }
 
         q_f32_tmp.assign(static_cast<std::size_t>(8U) * num_q_heads * head_dim, 0.0f);

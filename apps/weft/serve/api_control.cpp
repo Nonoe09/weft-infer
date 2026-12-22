@@ -11,8 +11,10 @@
 #include <mutex>
 #include <sstream>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
+#include "gguf_split_support.hpp"
 #include "serve/json_util.hpp"
 #include "serve/load_plan.hpp"
 #include "udf/core/chat_template.hpp"
@@ -296,65 +298,88 @@ std::string find_mmproj_name(const std::filesystem::path& dir) {
 
 std::string gguf_entry_json(const std::filesystem::path& path, const std::string& name,
                             const std::string& loaded) {
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(path, ec);
+    const GgufShardPlan plan = resolve_gguf_shard_paths(path.string());
+    const std::uint64_t size = gguf_shard_plan_total_bytes(plan);
     std::string model_type = "gguf";
     std::string chat_template = "raw";
     std::string quant = "GGUF";
+    std::string error_msg;
     std::uint64_t hidden = 0, layers = 0, heads = 0, kv_heads = 0, vocab = 0, max_context = 0;
     bool ok = false;
     bool thinking = false;
-    auto region = udf::pal::open_mapped_file_ro(path.string());
-    if (region.ok()) {
-        udf::core::GgufModelLoader loader;
-        if (loader.open(region.value()->data(), region.value()->size()).ok()) {
-            const auto& cfg = loader.config();
-            model_type = cfg.model_name;
-            chat_template = udf::core::chat_template_name(loader.chat_template_kind());
-            hidden = cfg.hidden_size;
-            layers = cfg.num_hidden_layers;
-            heads = cfg.num_attention_heads;
-            kv_heads = cfg.num_key_value_heads;
-            vocab = cfg.vocab_size;
-            max_context = cfg.max_position_embeddings;
-            thinking = udf::core::detect_thinking_model(cfg.model_name, name, "", false);
-            bool q4k = false, q6k = false, q5_0 = false, q4_0 = false, q8_0 = false;
-            for (const auto& t : loader.reader().tensors()) {
-                if (t.name.find("weight") == std::string::npos) continue;
-                if (t.type == udf::core::GgmlType::Q4_K) q4k = true;
-                else if (t.type == udf::core::GgmlType::Q6_K) q6k = true;
-                else if (t.type == udf::core::GgmlType::Q5_0) q5_0 = true;
-                else if (t.type == udf::core::GgmlType::Q4_0) q4_0 = true;
-                else if (t.type == udf::core::GgmlType::Q8_0) q8_0 = true;
+    if (!plan.missing_paths.empty()) {
+        error_msg = "Missing shard(s): ";
+        for (std::size_t i = 0; i < plan.missing_paths.size(); ++i) {
+            if (i > 0) error_msg += ", ";
+            error_msg += plan.missing_paths[i];
+        }
+    } else {
+        MappedGgufSet gguf_set;
+        if (auto st = map_gguf_set_ro(plan.primary_path, gguf_set, /*log_redirect=*/false);
+            st.ok()) {
+            udf::core::GgufModelLoader loader;
+            if (auto lst = open_gguf_model_from_set(gguf_set, loader, /*log_skipped=*/false);
+                lst.ok()) {
+                const auto& cfg = loader.config();
+                model_type = cfg.model_name;
+                chat_template = udf::core::chat_template_name(loader.chat_template_kind());
+                hidden = cfg.hidden_size;
+                layers = cfg.num_hidden_layers;
+                heads = cfg.num_attention_heads;
+                kv_heads = cfg.num_key_value_heads;
+                vocab = cfg.vocab_size;
+                max_context = cfg.max_position_embeddings;
+                thinking = udf::core::detect_thinking_model(cfg.model_name, name, "", false);
+                bool q4k = false, q6k = false, q5_0 = false, q4_0 = false, q8_0 = false;
+                for (const auto& t : loader.reader().tensors()) {
+                    if (t.name.find("weight") == std::string::npos) continue;
+                    if (t.type == udf::core::GgmlType::Q4_K) q4k = true;
+                    else if (t.type == udf::core::GgmlType::Q6_K) q6k = true;
+                    else if (t.type == udf::core::GgmlType::Q5_0) q5_0 = true;
+                    else if (t.type == udf::core::GgmlType::Q4_0) q4_0 = true;
+                    else if (t.type == udf::core::GgmlType::Q8_0) q8_0 = true;
+                }
+                if (q4k && q6k) quant = "Q4_K_M";
+                else if (q4k) quant = "Q4_K";
+                else if (q6k) quant = "Q6_K";
+                else if (q5_0) quant = "Q5_0";
+                else if (q4_0) quant = "Q4_0";
+                else if (q8_0) quant = "Q8_0";
+                ok = true;
+            } else {
+                error_msg = lst.message();
             }
-            if (q4k && q6k) quant = "Q4_K_M";
-            else if (q4k) quant = "Q4_K";
-            else if (q6k) quant = "Q6_K";
-            else if (q5_0) quant = "Q5_0";
-            else if (q4_0) quant = "Q4_0";
-            else if (q8_0) quant = "Q8_0";
-            ok = true;
+        } else {
+            error_msg = st.message();
         }
     }
     const std::string mmproj = find_mmproj_name(path.parent_path());
     const bool has_mmproj = !mmproj.empty();
-    return "{\"id\":\"" + json_escape(name) + "\",\"path\":\"" +
-           json_escape(path.string()) + "\",\"loaded\":" +
-           (name == loaded ? "true" : "false") + ",\"model_type\":\"" +
-           json_escape(model_type) + "\",\"chat_template\":\"" +
-           json_escape(chat_template) + "\",\"quant\":\"" + json_escape(quant) +
-           "\",\"size_bytes\":" + std::to_string(ec ? 0ULL : size) +
-           ",\"hidden_size\":" + std::to_string(hidden) +
-           ",\"num_layers\":" + std::to_string(layers) +
-           ",\"num_attention_heads\":" + std::to_string(heads) +
-           ",\"num_key_value_heads\":" + std::to_string(kv_heads) +
-           ",\"vocab_size\":" + std::to_string(vocab) +
-           ",\"max_context\":" + std::to_string(max_context) +
-           ",\"thinking\":" + (thinking ? "true" : "false") +
-           ",\"vision\":" + (has_mmproj ? "true" : "false") +
-           ",\"has_mmproj\":" + (has_mmproj ? "true" : "false") +
-           ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
-           ",\"config_ok\":" + (ok ? "true" : "false") + "}";
+    std::string out = "{\"id\":\"" + json_escape(name) + "\",\"path\":\"" +
+                      json_escape(plan.primary_path) + "\",\"loaded\":" +
+                      (name == loaded ? "true" : "false") + ",\"model_type\":\"" +
+                      json_escape(model_type) + "\",\"chat_template\":\"" +
+                      json_escape(chat_template) + "\",\"quant\":\"" + json_escape(quant) +
+                      "\",\"size_bytes\":" + std::to_string(size) +
+                      ",\"hidden_size\":" + std::to_string(hidden) +
+                      ",\"num_layers\":" + std::to_string(layers) +
+                      ",\"num_attention_heads\":" + std::to_string(heads) +
+                      ",\"num_key_value_heads\":" + std::to_string(kv_heads) +
+                      ",\"vocab_size\":" + std::to_string(vocab) +
+                      ",\"max_context\":" + std::to_string(max_context) +
+                      ",\"thinking\":" + (thinking ? "true" : "false") +
+                      ",\"vision\":" + (has_mmproj ? "true" : "false") +
+                      ",\"has_mmproj\":" + (has_mmproj ? "true" : "false") +
+                      ",\"mmproj\":\"" + json_escape(mmproj) + "\"" +
+                      ",\"config_ok\":" + (ok ? "true" : "false");
+    if (plan.is_split) {
+        out += ",\"shard_count\":" + std::to_string(plan.expected_count);
+    }
+    if (!error_msg.empty()) {
+        out += ",\"error\":\"" + json_escape(error_msg) + "\"";
+    }
+    out += "}";
+    return out;
 }
 
 /// Real metadata for one checkpoint, read from the directory itself (never invented).
@@ -406,6 +431,24 @@ std::vector<LocalModelRef> scan_local_model_refs(const ModelSupervisor& sup) {
     if (root.empty()) return out;
     std::error_code ec;
     std::vector<std::pair<std::string, std::filesystem::path>> entries;
+    std::unordered_set<std::string> seen_split_groups;
+    auto push_gguf_entry = [&](const std::string& display_prefix,
+                               const std::filesystem::path& file_path) {
+        if (is_non_base_gguf_file(file_path)) return;
+        const std::string fname = file_path.filename().string();
+        udf::core::GgufSplitFilename sf;
+        if (udf::core::parse_gguf_split_filename(fname, sf)) {
+            const std::string group_key =
+                file_path.parent_path().string() + "\n" + sf.prefix + "\n" +
+                std::to_string(sf.count) + "\n" + sf.suffix;
+            if (!seen_split_groups.insert(group_key).second) return;
+            const std::string shard1_name = udf::core::format_gguf_split_filename(sf, 1U);
+            const std::filesystem::path shard1_path = file_path.parent_path() / shard1_name;
+            entries.push_back({display_prefix + shard1_name, shard1_path});
+            return;
+        }
+        entries.push_back({display_prefix + fname, file_path});
+    };
     for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
         if (ec) break;
         if (entry.is_directory()) {
@@ -417,17 +460,13 @@ std::vector<LocalModelRef> scan_local_model_refs(const ModelSupervisor& sup) {
                     if (sub_ec) break;
                     if (!sub.is_regular_file()) continue;
                     if (sub.path().extension() != ".gguf") continue;
-                    if (is_non_base_gguf_file(sub.path())) continue;
-                    entries.push_back({entry.path().filename().string() + "/" +
-                                           sub.path().filename().string(),
-                                       sub.path()});
+                    push_gguf_entry(entry.path().filename().string() + "/", sub.path());
                 }
             }
             continue;
         }
         if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
-            if (is_non_base_gguf_file(entry.path())) continue;
-            entries.push_back({entry.path().filename().string(), entry.path()});
+            push_gguf_entry("", entry.path());
         }
     }
     std::sort(entries.begin(), entries.end(),
@@ -668,8 +707,9 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
         if (kv_type_req.present) {
             if (!kv_type_req.ok ||
                 (kv_type_req.value != "auto" && kv_type_req.value != "fp16" &&
-                 kv_type_req.value != "q8_0" && kv_type_req.value != "q8")) {
-                return bad_request("Invalid kv_type (expected auto|fp16|q8_0)");
+                 kv_type_req.value != "q8_0" && kv_type_req.value != "q8" &&
+                 kv_type_req.value != "k8v4" && kv_type_req.value != "q8q4")) {
+                return bad_request("Invalid kv_type (expected auto|fp16|q8_0|k8v4)");
             }
             overrides.kv_type = kv_type_req.value;
             overridden = true;

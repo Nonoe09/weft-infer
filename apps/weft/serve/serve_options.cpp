@@ -49,7 +49,7 @@ void print_serve_usage(const char* argv0) {
               << "  --rope-scaling <mode> RoPE extension: auto | yarn | linear | off (default: yarn)\n"
               << "  --thinking <mode>     Default thinking mode: auto | on | off (default: auto)\n"
               << "  --prefill-chunk <N>   Interleaved chunk size (default: 512)\n"
-              << "  --kv-type <type>     KV precision: auto | fp16 | q8_0 (default: auto)\n"
+              << "  --kv-type <type>     KV precision: auto | fp16 | q8_0 | k8v4 (default: auto)\n"
               << "  --backend <mode>      auto | cpu | metal | cuda (default: auto)\n"
               << "  --profile <json>      Optional profile.json (auto-probes & caches if omitted)\n"
               << "  --vram-budget <spec>  Hard GPU/unified memory ceiling (e.g. 6144MiB, 8G)\n"
@@ -144,8 +144,9 @@ bool parse_serve_cli(int argc, char** argv, ServeCliOptions& opts) {
         }
         if (arg == "--kv-type" && i + 1 < argc) {
             const std::string val = argv[++i];
-            if (val != "auto" && val != "fp16" && val != "q8_0" && val != "q8") {
-                std::cerr << "Invalid --kv-type (expected auto|fp16|q8_0): " << val << "\n";
+            if (val != "auto" && val != "fp16" && val != "q8_0" && val != "q8" &&
+                val != "k8v4" && val != "q8q4") {
+                std::cerr << "Invalid --kv-type (expected auto|fp16|q8_0|k8v4): " << val << "\n";
                 return false;
             }
             opts.kv_type = val;

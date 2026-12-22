@@ -160,6 +160,8 @@ public:
     [[nodiscard]] const KvTierConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] KvTierTelemetry telemetry() const noexcept { return stats_; }
 
+    [[nodiscard]] std::size_t raw_k_block_bytes() const noexcept { return kv_k_block_bytes_; }
+    [[nodiscard]] std::size_t raw_v_block_bytes() const noexcept { return kv_v_block_bytes_; }
     [[nodiscard]] std::size_t raw_k_or_v_block_bytes() const noexcept { return kv_half_block_bytes_; }
     [[nodiscard]] std::size_t raw_kv_block_bytes() const noexcept { return kv_pair_block_bytes_; }
     [[nodiscard]] std::size_t disk_slot_bytes() const noexcept { return disk_slot_bytes_; }
@@ -425,6 +427,8 @@ private:
     KvTierConfig cfg_{};
     IKvDiskStore* disk_store_ = nullptr;
 
+    std::size_t kv_k_block_bytes_ = 0;
+    std::size_t kv_v_block_bytes_ = 0;
     std::size_t kv_half_block_bytes_ = 0;
     std::size_t kv_pair_block_bytes_ = 0;
     std::size_t disk_slot_bytes_ = 0; // align_up(payload, 4096)

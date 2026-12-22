@@ -72,14 +72,12 @@ bool open_model(const PpOptions& o, ModelInfo& mi, std::string& err) {
     mi = ModelInfo(opener);
     if (std::filesystem::path(o.model_dir).extension() == ".gguf") {
         mi.is_gguf = true;
-        auto region = udf::pal::open_mapped_file_ro(o.model_dir);
-        if (!region.ok()) {
-            err = "Failed to mmap GGUF: " + region.status().message();
+        if (auto st = map_gguf_set_ro(o.model_dir, mi.gguf_set); !st.ok()) {
+            err = "Failed to mmap GGUF: " + st.message();
             std::cerr << err << "\n";
             return false;
         }
-        mi.gguf_region = std::unique_ptr<udf::core::IByteRegion>(std::move(region.value()));
-        if (auto st = mi.gguf.open(mi.gguf_region->data(), mi.gguf_region->size()); !st.ok()) {
+        if (auto st = open_gguf_model_from_set(mi.gguf_set, mi.gguf); !st.ok()) {
             err = "Failed to open GGUF: " + st.message();
             std::cerr << err << "\n";
             return false;

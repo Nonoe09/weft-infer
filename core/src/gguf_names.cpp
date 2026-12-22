@@ -101,6 +101,75 @@ Status map_layer_suffix(std::uint32_t layer, std::string_view suffix, std::strin
 
 } // namespace
 
+bool is_gguf_non_lm_auxiliary_tensor(std::string_view raw) noexcept {
+    return starts_with(raw, "v.") || starts_with(raw, "mm.") || starts_with(raw, "vision.");
+}
+
+bool parse_gguf_split_filename(std::string_view filename, GgufSplitFilename& out) noexcept {
+    // Expected suffix pattern: -XXXXX-of-YYYYY.gguf (19 chars before end if suffix is ".gguf")
+    constexpr std::string_view kGgufExt = ".gguf";
+    if (filename.size() < 19U + kGgufExt.size()) {
+        return false;
+    }
+    if (filename.substr(filename.size() - kGgufExt.size()) != kGgufExt) {
+        return false;
+    }
+    const std::size_t stem_end = filename.size() - kGgufExt.size();
+    // "-00001-of-00003" is 15 chars: '-' (1) + 5 digits + "-of-" (4) + 5 digits
+    constexpr std::size_t kTagLen = 15;
+    if (stem_end <= kTagLen) {
+        return false;
+    }
+    const std::size_t tag_start = stem_end - kTagLen;
+    const std::string_view tag = filename.substr(tag_start, kTagLen);
+    if (tag[0] != '-' || tag.substr(6, 4) != "-of-") {
+        return false;
+    }
+    auto parse_5 = [](std::string_view s, std::uint32_t& val) noexcept -> bool {
+        if (s.size() != 5) return false;
+        std::uint32_t v = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+            v = v * 10U + static_cast<std::uint32_t>(c - '0');
+        }
+        val = v;
+        return true;
+    };
+    std::uint32_t idx = 0;
+    std::uint32_t cnt = 0;
+    if (!parse_5(tag.substr(1, 5), idx) || !parse_5(tag.substr(10, 5), cnt)) {
+        return false;
+    }
+    if (cnt < 2 || idx == 0 || idx > cnt) {
+        return false;
+    }
+    out.prefix = std::string(filename.substr(0, tag_start));
+    out.index_1based = idx;
+    out.count = cnt;
+    out.suffix = std::string(kGgufExt);
+    return true;
+}
+
+std::string format_gguf_split_filename(const GgufSplitFilename& info,
+                                       std::uint32_t index_1based) {
+    char buf[32];
+    auto fmt5 = [](char* dst, std::uint32_t v) {
+        for (int i = 4; i >= 0; --i) {
+            dst[i] = static_cast<char>('0' + (v % 10U));
+            v /= 10U;
+        }
+    };
+    buf[0] = '-';
+    fmt5(buf + 1, index_1based);
+    buf[6] = '-';
+    buf[7] = 'o';
+    buf[8] = 'f';
+    buf[9] = '-';
+    fmt5(buf + 10, info.count);
+    buf[15] = '\0';
+    return info.prefix + buf + info.suffix;
+}
+
 Status normalize_gguf_tensor_name(std::string_view raw, std::string& out) {
     out.clear();
     if (raw == "token_embd.weight") {

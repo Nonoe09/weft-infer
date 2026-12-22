@@ -5,6 +5,7 @@
 #include "udf/backends/speculative_distribution.hpp"
 #include "udf/core/activation_codec.hpp"
 #include "udf/core/gguf_quant.hpp"
+#include "udf/core/kv_k8v4.hpp"
 #include <array>
 #include "udf/pal/sys_probe.hpp"
 
@@ -451,7 +452,9 @@ public:
     bool prefer_p_core_only() const noexcept override { return prefer_p_core_only_; }
 
     std::size_t activation_elem_bytes() const noexcept override { return sizeof(float); }
-    bool manages_own_kv_pool() const noexcept override { return tiered_kv_.active; }
+    bool manages_own_kv_pool() const noexcept override {
+        return tiered_kv_.active || opts_.kv_quant == core::KvCacheQuant::K8V4;
+    }
 
     ArenaTelemetry arena_telemetry() const noexcept override {
         ArenaTelemetry t;
@@ -477,6 +480,7 @@ public:
             return core::Status::InvalidArgument("Invalid swap_out_kv_blocks range");
         }
         const std::size_t row = static_cast<std::size_t>(seq_slot) * tiered_kv_.cfg.max_blocks_per_seq;
+        const bool is_k8v4 = (opts_.kv_quant == core::KvCacheQuant::K8V4);
         const std::size_t half_floats = tiered_kv_.mgr.raw_k_or_v_block_bytes() / sizeof(float);
         for (std::uint32_t lb = start_block; lb < end_block; ++lb) {
             const std::int32_t phys = tiered_kv_.logical_to_phys[row + lb];
@@ -484,12 +488,22 @@ public:
                 continue;
             }
             for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
-                const std::size_t off =
-                    (static_cast<std::size_t>(l) * tiered_kv_.total_phys_slots +
-                     static_cast<std::size_t>(phys)) *
-                    half_floats;
-                tiered_kv_.k_ptrs_tmp[l] = cpu_kv_k_pool_.data() + off;
-                tiered_kv_.v_ptrs_tmp[l] = cpu_kv_v_pool_.data() + off;
+                if (is_k8v4) {
+                    const std::size_t slot_idx =
+                        static_cast<std::size_t>(l) * tiered_kv_.total_phys_slots +
+                        static_cast<std::size_t>(phys);
+                    tiered_kv_.k_ptrs_tmp[l] =
+                        cpu_kv_k_bytes_pool_.data() + slot_idx * cpu_kv_k_block_bytes_;
+                    tiered_kv_.v_ptrs_tmp[l] =
+                        cpu_kv_v_bytes_pool_.data() + slot_idx * cpu_kv_v_block_bytes_;
+                } else {
+                    const std::size_t off =
+                        (static_cast<std::size_t>(l) * tiered_kv_.total_phys_slots +
+                         static_cast<std::size_t>(phys)) *
+                        half_floats;
+                    tiered_kv_.k_ptrs_tmp[l] = cpu_kv_k_pool_.data() + off;
+                    tiered_kv_.v_ptrs_tmp[l] = cpu_kv_v_pool_.data() + off;
+                }
             }
             if (auto st = tiered_kv_.mgr.offload_block_from_tier0(
                     seq_slot, lb, tiered_kv_.k_ptrs_tmp.data(), tiered_kv_.v_ptrs_tmp.data(),
@@ -817,14 +831,40 @@ public:
                 ? opts_.kv_tier.tier0_kv_blocks_cap
                 : (max_seqs * max_blocks_per_seq);
 
+        if (opts_.kv_quant == core::KvCacheQuant::K8V4 &&
+            (cfg.head_dim % core::kKvQ4BlockElems) != 0U) {
+            return core::Status::InvalidArgument(
+                "K8V4 KV cache requires head_dim to be a multiple of 32");
+        }
         if (auto st = tiered_kv_.initialize(
                 opts_.kv_tier, cfg.num_hidden_layers, cfg.num_key_value_heads,
                 cfg.num_attention_heads, cfg.head_dim, core::kKvBlockTokens, max_seqs,
-                max_blocks_per_seq, sizeof(float), t0_cap);
+                max_blocks_per_seq, sizeof(float), t0_cap, opts_.kv_quant);
             !st.ok()) {
             return st;
         }
-        if (tiered_kv_.active) {
+        cpu_kv_k_bytes_pool_.clear();
+        cpu_kv_v_bytes_pool_.clear();
+        cpu_kv_k_block_bytes_ = 0;
+        cpu_kv_v_block_bytes_ = 0;
+        cpu_kv_pool_slots_per_layer_ = 0;
+        if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+            const std::uint32_t slots =
+                tiered_kv_.active ? tiered_kv_.total_phys_slots
+                                  : (max_seqs * max_blocks_per_seq + 8U);
+            cpu_kv_pool_slots_per_layer_ = slots;
+            cpu_kv_k_block_bytes_ = core::kv_block_k_bytes(
+                core::kKvBlockTokens, cfg.num_key_value_heads, cfg.head_dim,
+                sizeof(std::uint16_t), core::KvCacheQuant::K8V4);
+            cpu_kv_v_block_bytes_ = core::kv_block_v_bytes(
+                core::kKvBlockTokens, cfg.num_key_value_heads, cfg.head_dim,
+                sizeof(std::uint16_t), core::KvCacheQuant::K8V4);
+            const std::size_t total_slots =
+                static_cast<std::size_t>(cfg.num_hidden_layers) * slots;
+            cpu_kv_k_bytes_pool_.assign(total_slots * cpu_kv_k_block_bytes_, 0U);
+            cpu_kv_v_bytes_pool_.assign(total_slots * cpu_kv_v_block_bytes_, 0U);
+            cpu_k8v4_v_tmp_.assign(cfg.head_dim, 0.0f);
+        } else if (tiered_kv_.active) {
             const std::size_t blk_floats =
                 static_cast<std::size_t>(core::kKvBlockTokens) * cfg.num_key_value_heads *
                 cfg.head_dim;
@@ -1153,14 +1193,40 @@ public:
             (opts_.kv_tier.tier0_kv_blocks_cap > 0U)
                 ? opts_.kv_tier.tier0_kv_blocks_cap
                 : (max_seqs * max_blocks_per_seq);
+        if (opts_.kv_quant == core::KvCacheQuant::K8V4 &&
+            (cfg.head_dim % core::kKvQ4BlockElems) != 0U) {
+            return core::Status::InvalidArgument(
+                "K8V4 KV cache requires head_dim to be a multiple of 32");
+        }
         if (auto st = tiered_kv_.initialize(
                 opts_.kv_tier, cfg.num_hidden_layers, cfg.num_key_value_heads,
                 cfg.num_attention_heads, cfg.head_dim, core::kKvBlockTokens, max_seqs,
-                max_blocks_per_seq, sizeof(float), t0_cap);
+                max_blocks_per_seq, sizeof(float), t0_cap, opts_.kv_quant);
             !st.ok()) {
             return st;
         }
-        if (tiered_kv_.active) {
+        cpu_kv_k_bytes_pool_.clear();
+        cpu_kv_v_bytes_pool_.clear();
+        cpu_kv_k_block_bytes_ = 0;
+        cpu_kv_v_block_bytes_ = 0;
+        cpu_kv_pool_slots_per_layer_ = 0;
+        if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+            const std::uint32_t slots =
+                tiered_kv_.active ? tiered_kv_.total_phys_slots
+                                  : (max_seqs * max_blocks_per_seq + 8U);
+            cpu_kv_pool_slots_per_layer_ = slots;
+            cpu_kv_k_block_bytes_ = core::kv_block_k_bytes(
+                core::kKvBlockTokens, cfg.num_key_value_heads, cfg.head_dim,
+                sizeof(std::uint16_t), core::KvCacheQuant::K8V4);
+            cpu_kv_v_block_bytes_ = core::kv_block_v_bytes(
+                core::kKvBlockTokens, cfg.num_key_value_heads, cfg.head_dim,
+                sizeof(std::uint16_t), core::KvCacheQuant::K8V4);
+            const std::size_t total_slots =
+                static_cast<std::size_t>(cfg.num_hidden_layers) * slots;
+            cpu_kv_k_bytes_pool_.assign(total_slots * cpu_kv_k_block_bytes_, 0U);
+            cpu_kv_v_bytes_pool_.assign(total_slots * cpu_kv_v_block_bytes_, 0U);
+            cpu_k8v4_v_tmp_.assign(cfg.head_dim, 0.0f);
+        } else if (tiered_kv_.active) {
             const std::size_t blk_floats =
                 static_cast<std::size_t>(core::kKvBlockTokens) * cfg.num_key_value_heads *
                 cfg.head_dim;
@@ -1193,6 +1259,8 @@ public:
             ++tiered_kv_.step_id;
             cur_layer_idx_ = 0;
             kv_ensured_this_step_ = false;
+        } else if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+            cur_layer_idx_ = 0;
         }
         if (gguf_embed_ && embed_table.ptr == gguf_embed_.get()) {
             auto* dst = static_cast<float*>(out_hidden);
@@ -1582,14 +1650,25 @@ public:
                                 "Tier-0 CPU KV pool full with no unpinned eviction victim");
                         }
                         const std::int32_t vphys = tiered_kv_.logical_to_phys[row + victim_lb];
+                        const bool is_k8v4 = (opts_.kv_quant == core::KvCacheQuant::K8V4);
                         const std::size_t half_floats = cpu_kv_half_block_floats_;
                         for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
-                            const std::size_t off =
-                                (static_cast<std::size_t>(l) * tiered_kv_.total_phys_slots +
-                                 static_cast<std::size_t>(vphys)) *
-                                half_floats;
-                            tiered_kv_.k_ptrs_tmp[l] = cpu_kv_k_pool_.data() + off;
-                            tiered_kv_.v_ptrs_tmp[l] = cpu_kv_v_pool_.data() + off;
+                            if (is_k8v4) {
+                                const std::size_t slot_idx =
+                                    static_cast<std::size_t>(l) * tiered_kv_.total_phys_slots +
+                                    static_cast<std::size_t>(vphys);
+                                tiered_kv_.k_ptrs_tmp[l] =
+                                    cpu_kv_k_bytes_pool_.data() + slot_idx * cpu_kv_k_block_bytes_;
+                                tiered_kv_.v_ptrs_tmp[l] =
+                                    cpu_kv_v_bytes_pool_.data() + slot_idx * cpu_kv_v_block_bytes_;
+                            } else {
+                                const std::size_t off =
+                                    (static_cast<std::size_t>(l) * tiered_kv_.total_phys_slots +
+                                     static_cast<std::size_t>(vphys)) *
+                                    half_floats;
+                                tiered_kv_.k_ptrs_tmp[l] = cpu_kv_k_pool_.data() + off;
+                                tiered_kv_.v_ptrs_tmp[l] = cpu_kv_v_pool_.data() + off;
+                            }
                         }
                         if (auto st = tiered_kv_.mgr.offload_block_from_tier0(
                                 seq_slot, static_cast<std::uint32_t>(victim_lb),
@@ -1621,7 +1700,7 @@ public:
             tiered_kv_.active ? tiered_kv_.append_block_table.data() : block_table;
         const std::uint32_t active_bt_stride =
             tiered_kv_.active ? tiered_kv_.cfg.max_blocks_per_seq : max_blocks_per_seq;
-        if (tiered_kv_.active) {
+        if (tiered_kv_.active && opts_.kv_quant != core::KvCacheQuant::K8V4) {
             const std::size_t layer_off =
                 static_cast<std::size_t>(cur_layer_idx_) * tiered_kv_.total_phys_slots *
                 cpu_kv_half_block_floats_;
@@ -1681,11 +1760,25 @@ public:
                 float* k_head = k_tok + static_cast<std::size_t>(kh) * head_dim;
                 apply_head_norm(k_head, k_nw);
                 apply_rope_cached(k_head, cos_ptr, sin_ptr, pos);
-                std::memcpy(kc + kv_dst_base + static_cast<std::size_t>(kh) * head_dim, k_head,
-                            head_dim * sizeof(float));
-                std::memcpy(vc + kv_dst_base + static_cast<std::size_t>(kh) * head_dim,
-                            v_tok + static_cast<std::size_t>(kh) * head_dim,
-                            head_dim * sizeof(float));
+                if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+                    const std::size_t slot_idx =
+                        static_cast<std::size_t>(cur_layer_idx_) * cpu_kv_pool_slots_per_layer_ +
+                        static_cast<std::size_t>(phys_blk);
+                    std::uint8_t* k_blk =
+                        cpu_kv_k_bytes_pool_.data() + slot_idx * cpu_kv_k_block_bytes_;
+                    std::uint8_t* v_blk =
+                        cpu_kv_v_bytes_pool_.data() + slot_idx * cpu_kv_v_block_bytes_;
+                    core::kv_q8_write_head(k_blk, block_size, num_kv_heads, head_dim,
+                                           slot_in_blk, kh, k_head);
+                    core::kv_q4_write_head(v_blk, num_kv_heads, head_dim, slot_in_blk, kh,
+                                           v_tok + static_cast<std::size_t>(kh) * head_dim);
+                } else {
+                    std::memcpy(kc + kv_dst_base + static_cast<std::size_t>(kh) * head_dim, k_head,
+                                head_dim * sizeof(float));
+                    std::memcpy(vc + kv_dst_base + static_cast<std::size_t>(kh) * head_dim,
+                                v_tok + static_cast<std::size_t>(kh) * head_dim,
+                                head_dim * sizeof(float));
+                }
             }
         }
         return core::Status::Ok();
@@ -1827,8 +1920,21 @@ public:
                     for (std::size_t i = 0; i < tiered_kv_.restore_lbs_tmp.size(); ++i) {
                         const std::size_t phys_s =
                             static_cast<std::size_t>(tiered_kv_.stage_phys_slots[bank_base + i]);
-                        tiered_kv_.stage_k_ptrs_tmp[i] = kc_mut + phys_s * cpu_kv_half_block_floats_;
-                        tiered_kv_.stage_v_ptrs_tmp[i] = vc_mut + phys_s * cpu_kv_half_block_floats_;
+                        if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+                            const std::size_t slot_idx =
+                                static_cast<std::size_t>(cur_layer_idx_) *
+                                    cpu_kv_pool_slots_per_layer_ +
+                                phys_s;
+                            tiered_kv_.stage_k_ptrs_tmp[i] =
+                                cpu_kv_k_bytes_pool_.data() + slot_idx * cpu_kv_k_block_bytes_;
+                            tiered_kv_.stage_v_ptrs_tmp[i] =
+                                cpu_kv_v_bytes_pool_.data() + slot_idx * cpu_kv_v_block_bytes_;
+                        } else {
+                            tiered_kv_.stage_k_ptrs_tmp[i] =
+                                kc_mut + phys_s * cpu_kv_half_block_floats_;
+                            tiered_kv_.stage_v_ptrs_tmp[i] =
+                                vc_mut + phys_s * cpu_kv_half_block_floats_;
+                        }
                     }
                     if (auto st = tiered_kv_.mgr.wait_and_materialize_layer_restore(
                             seq_slot, cur_layer_idx_, tiered_kv_.restore_lbs_tmp.data(),
@@ -1894,27 +2000,48 @@ public:
 
                 for (std::uint32_t sb = 0; sb < p_in_blk_end; ++sb) {
                     const std::size_t slot_off = blk_base + static_cast<std::size_t>(sb) * kv_dim;
-                    const float* k_head = kc + slot_off;
-                    const float* v_head = vc + slot_off;
-
                     float dot = 0.0f;
+                    const float* v_head = nullptr;
+                    if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+                        const std::size_t slot_idx =
+                            static_cast<std::size_t>(cur_layer_idx_) * cpu_kv_pool_slots_per_layer_ +
+                            static_cast<std::size_t>(phys_blk);
+                        const std::uint8_t* k_blk =
+                            cpu_kv_k_bytes_pool_.data() + slot_idx * cpu_kv_k_block_bytes_;
+                        const std::uint8_t* v_blk =
+                            cpu_kv_v_bytes_pool_.data() + slot_idx * cpu_kv_v_block_bytes_;
+                        dot = core::kv_q8_dot_head(k_blk, block_size, num_kv_heads, head_dim, sb,
+                                                   kvh, q_head);
+                        float v_tmp_stack[512];
+                        std::vector<float> v_tmp_heap;
+                        float* v_dst = v_tmp_stack;
+                        if (head_dim > 512U) {
+                            v_tmp_heap.resize(head_dim);
+                            v_dst = v_tmp_heap.data();
+                        }
+                        core::kv_q4_dequant_head(v_blk, num_kv_heads, head_dim, sb, kvh, v_dst);
+                        v_head = v_dst;
+                    } else {
+                        const float* k_head = kc + slot_off;
+                        v_head = vc + slot_off;
 #if defined(__aarch64__) || defined(_M_ARM64)
-                    float32x4_t d0 = vdupq_n_f32(0.0f);
-                    float32x4_t d1 = vdupq_n_f32(0.0f);
-                    std::uint32_t d = 0;
-                    for (; d + 8 <= head_dim; d += 8) {
-                        d0 = vfmaq_f32(d0, vld1q_f32(q_head + d), vld1q_f32(k_head + d));
-                        d1 = vfmaq_f32(d1, vld1q_f32(q_head + d + 4), vld1q_f32(k_head + d + 4));
-                    }
-                    dot = vaddvq_f32(vaddq_f32(d0, d1));
-                    for (; d < head_dim; ++d) {
-                        dot += q_head[d] * k_head[d];
-                    }
+                        float32x4_t d0 = vdupq_n_f32(0.0f);
+                        float32x4_t d1 = vdupq_n_f32(0.0f);
+                        std::uint32_t d = 0;
+                        for (; d + 8 <= head_dim; d += 8) {
+                            d0 = vfmaq_f32(d0, vld1q_f32(q_head + d), vld1q_f32(k_head + d));
+                            d1 = vfmaq_f32(d1, vld1q_f32(q_head + d + 4), vld1q_f32(k_head + d + 4));
+                        }
+                        dot = vaddvq_f32(vaddq_f32(d0, d1));
+                        for (; d < head_dim; ++d) {
+                            dot += q_head[d] * k_head[d];
+                        }
 #else
-                    for (std::uint32_t d = 0; d < head_dim; ++d) {
-                        dot += q_head[d] * k_head[d];
-                    }
+                        for (std::uint32_t d = 0; d < head_dim; ++d) {
+                            dot += q_head[d] * k_head[d];
+                        }
 #endif
+                    }
                     const float score = dot * inv_sqrt_d;
                     if (score > m_i) {
                         const float alpha = std::exp(m_i - score);
@@ -1985,7 +2112,7 @@ public:
                 },
                 1);
         }
-        if (tiered_kv_.active) {
+        if (tiered_kv_.active || opts_.kv_quant == core::KvCacheQuant::K8V4) {
             ++cur_layer_idx_;
         }
         return core::Status::Ok();
@@ -2451,6 +2578,12 @@ private:
     TieredKvRuntime tiered_kv_;
     std::vector<float> cpu_kv_k_pool_;
     std::vector<float> cpu_kv_v_pool_;
+    std::vector<std::uint8_t> cpu_kv_k_bytes_pool_;
+    std::vector<std::uint8_t> cpu_kv_v_bytes_pool_;
+    std::size_t cpu_kv_k_block_bytes_ = 0;
+    std::size_t cpu_kv_v_block_bytes_ = 0;
+    std::uint32_t cpu_kv_pool_slots_per_layer_ = 0;
+    std::vector<float> cpu_k8v4_v_tmp_;
     std::size_t cpu_kv_half_block_floats_ = 0;
     std::uint32_t cur_layer_idx_ = 0;
     bool kv_ensured_this_step_ = false;

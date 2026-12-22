@@ -177,6 +177,7 @@ struct CpuSessionOptions {
     std::int32_t p_core_only_override = -1; // -1 = auto, 0 = false, 1 = true
     std::uint32_t max_seq_len = 2048;
     std::uint32_t max_seqs = 1;
+    core::KvCacheQuant kv_quant = core::KvCacheQuant::Fp16;
     KvTierOptions kv_tier;
 };
 
@@ -254,6 +255,7 @@ struct MetalSessionOptions {
     std::uint32_t max_seq_len = 2048;      // Pre-allocated Paged KV capacity per sequence
     std::uint32_t max_seqs = 2;            // Pre-allocated concurrent sequence slots
     std::uint64_t vram_budget_bytes = 0;   // 0 = auto from profile.json; >0 clamps working set
+    core::KvCacheQuant kv_quant = core::KvCacheQuant::Fp16;
     KvTierOptions kv_tier;
 };
 

@@ -258,4 +258,21 @@ add_executable(test_vision_vl
 )
 target_link_libraries(test_vision_vl PRIVATE weft_cli udf::core udf::pal udf::backends)
 udf_configure_test(test_vision_vl)
+
+# v0.2.1 Phase 1: Split-GGUF multi-shard loading and non-LM auxiliary tensor skip.
+add_executable(test_split_gguf
+    test_split_gguf.cpp
+)
+target_link_libraries(test_split_gguf PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+target_include_directories(test_split_gguf PRIVATE "${CMAKE_SOURCE_DIR}/apps/weft")
+udf_configure_test(test_split_gguf)
+udf_add_test(split_gguf test_split_gguf)
+
+# v0.2.1 Phase 1: Asymmetric K8V4 KV layout, codec, planner, backends and tiering.
+add_executable(test_kv_k8v4
+    test_kv_k8v4.cpp
+)
+target_link_libraries(test_kv_k8v4 PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_kv_k8v4)
+udf_add_test(kv_k8v4 test_kv_k8v4)
 udf_add_test(vision_vl test_vision_vl)

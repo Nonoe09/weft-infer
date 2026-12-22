@@ -958,7 +958,7 @@ public:
         }
 
         const std::uint32_t stage_layers = s.layer_count();
-        const std::uint64_t kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
+        const std::uint64_t kv_block_bytes = kv_plan_.kv_pair_block_bytes();
         CudaHeteroSwapLayout swap_layout{};
         if (stages_.size() == 1U && cfg_.arch == core::ModelArchKind::SparseMoE &&
             cfg_.num_experts > 0 && active_gguf_loader_ == nullptr) {
@@ -1046,10 +1046,10 @@ public:
             return core::Status::NotSupported(
                 "Mode B INT8 KV sparsity cannot be combined with HiRadix tiering");
         }
-        if (opts_.kv_quant == core::KvCacheQuant::Q8_0 &&
+        if (core::kv_cache_uses_q8_k(opts_.kv_quant) &&
             opts_.kv_tier.kv_sparse_offload != core::KvSparseOffloadMode::Off) {
             return core::Status::NotSupported(
-                "Q8_0 KV tiering cannot be combined with Mode B INT8 sparsity");
+                "Quantized KV tiering cannot be combined with Mode B INT8 sparsity");
         }
 
         core::HeteroPlannerInput hpi;
@@ -1302,7 +1302,7 @@ public:
                 *stages_[0], cfg, max_seqs, max_batch_tokens, /*allow_kv_tier=*/true);
         }
 
-        const std::uint64_t kv_block_bytes = 2ULL * kv_plan_.k_or_v_block_bytes;
+        const std::uint64_t kv_block_bytes = kv_plan_.kv_pair_block_bytes();
         const bool explicit_kv_tier =
             !opts_.kv_tier.kv_cache_dir.empty() || opts_.kv_tier.ram_kv_budget_bytes > 0 ||
             opts_.kv_tier.kv_sparse_offload != core::KvSparseOffloadMode::Off ||
@@ -2057,7 +2057,7 @@ public:
                                 ? std::min(kvp.value().num_blocks,
                                            opts_.kv_tier.tier0_kv_blocks_cap)
                                 : kvp.value().num_blocks;
-                        const std::uint64_t blk_bytes = 2ULL * kvp.value().k_or_v_block_bytes;
+                        const std::uint64_t blk_bytes = kvp.value().kv_pair_block_bytes();
                         kv_bytes = static_cast<std::uint64_t>(cfg.num_hidden_layers) *
                                    static_cast<std::uint64_t>(blocks) * blk_bytes;
                     }
@@ -3441,6 +3441,24 @@ public:
         const auto* layer_kv_off256 =
             reinterpret_cast<const std::uint32_t*>(s.d_meta + s.meta_layout.arena_kv_off256_off) +
             local_layer * s.arena_kv_slots_per_layer;
+        if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+            cuda_kernels::launch_qk_norm_rope_and_append_kv_k8v4(
+                s.d_scratch + q_off, s.d_scratch + k_off, s.d_scratch + v_off,
+                static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+                s.d_arena,
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.token_seq_slots_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.block_table_off),
+                num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps,
+                s.ctx.compute_stream,
+                layer_kv_off256, static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
+                static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
+                static_cast<std::uint32_t>(
+                    core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
+                upload_rope_inv_freq(s, rope_inv_freq, head_dim));
+            return core::Status::Ok();
+        }
         if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
             cuda_kernels::launch_qk_norm_rope_and_append_kv_q8(
                 s.d_scratch + q_off, s.d_scratch + k_off, s.d_scratch + v_off,
@@ -3647,6 +3665,28 @@ public:
         const auto* layer_kv_off256 =
             reinterpret_cast<const std::uint32_t*>(s.d_meta + s.meta_layout.arena_kv_off256_off) +
             local_layer * s.arena_kv_slots_per_layer;
+        if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+            cuda_kernels::launch_qk_norm_rope_and_append_kv_k8v4(
+                s.d_scratch + q_off, s.d_scratch + k_off, s.d_scratch + v_off,
+                static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+                s.d_arena,
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.token_seq_slots_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.block_table_off),
+                num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps,
+                s.ctx.compute_stream,
+                layer_kv_off256, static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
+                static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
+                static_cast<std::uint32_t>(
+                    core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
+                upload_rope_inv_freq(s, rope_inv_freq, head_dim),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_t_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_h_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_w_off),
+                mrope_s0, mrope_s1);
+            return core::Status::Ok();
+        }
         if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
             cuda_kernels::launch_qk_norm_rope_and_append_kv_q8(
                 s.d_scratch + q_off, s.d_scratch + k_off, s.d_scratch + v_off,
@@ -3775,8 +3815,8 @@ public:
             const std::uint32_t true_seq_len = std::min<std::uint32_t>(
                 static_cast<std::uint32_t>(seq_lens[seq_slot]), pos_last + 1U);
             const std::uint32_t total_blks = (true_seq_len + block_size - 1U) / block_size;
-            const std::size_t half_b = kv_plan_.k_or_v_block_bytes;
-            const std::size_t pair_b = 2ULL * half_b;
+            const std::size_t half_b = kv_plan_.k_block_bytes;
+            const std::size_t pair_b = kv_plan_.kv_pair_block_bytes();
             const std::uint32_t bank = cur_layer_idx_ & 1U;
             const std::size_t bank_base =
                 static_cast<std::size_t>(bank) * tiered_kv_.stage_cap_per_bank;
@@ -3984,6 +4024,21 @@ public:
             for (std::uint32_t tt = 1U; tt < num_tokens; ++tt) {
                 if (token_seq_slots[tt] != slot0) { single_seq_batch = false; break; }
             }
+        }
+        if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+            cuda_kernels::launch_paged_attention_k8v4(
+                s.d_scratch + q_off, s.d_arena, d_attn_bt, d_attn_seq_lens,
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.token_seq_slots_off),
+                s.d_scratch + out_off, num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
+                attn_bt_stride, inv_sqrt_d, s.ctx.compute_stream, layer_kv_off256,
+                static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
+                static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
+                static_cast<std::uint32_t>(
+                    core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
+                s.d_attn_partial, 0U, single_seq_batch);
+            ++cur_layer_idx_;
+            return core::Status::Ok();
         }
         if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
             const std::uint32_t q8_split_count =
@@ -6276,8 +6331,7 @@ private:
         constexpr std::size_t kBatch = core::KvTierManager::kGlobalOffloadBatchBlocks;
         const std::uint32_t want =
             std::min<std::uint32_t>(max_victims, static_cast<std::uint32_t>(kBatch));
-        const std::size_t half_b = kv_plan_.k_or_v_block_bytes;
-        const std::size_t pair_b = 2ULL * half_b;
+        const std::size_t pair_b = kv_plan_.kv_pair_block_bytes();
         std::uint32_t victim_slots[kBatch];
         std::uint32_t victim_phys[kBatch];
         std::uint64_t victim_steps[kBatch];
@@ -6381,8 +6435,7 @@ private:
 
     core::Status hiradix_restore_pending(std::uint64_t step) {
         if (stages_.empty()) return core::Status::Ok();
-        const std::size_t half_b = kv_plan_.k_or_v_block_bytes;
-        const std::size_t pair_b = 2ULL * half_b;
+        const std::size_t pair_b = kv_plan_.kv_pair_block_bytes();
         constexpr std::size_t kBatch = core::KvTierManager::kGlobalRestoreBatchBlocks;
         const std::size_t total = hiradix_pending_phys_.size();
         auto rollback_from = [this](std::size_t first) {
@@ -6639,8 +6692,8 @@ private:
         if (stages_.empty()) {
             return core::Status::InternalError("No stage available for KV tier offload");
         }
-        const std::size_t half_b = kv_plan_.k_or_v_block_bytes;
-        const std::size_t pair_b = 2ULL * half_b;
+        const std::size_t half_b = kv_plan_.k_block_bytes;
+        const std::size_t pair_b = kv_plan_.kv_pair_block_bytes();
         for (auto& sp : stages_) {
             auto& stg = *sp;
             const std::uint32_t nl = stg.layer_count();

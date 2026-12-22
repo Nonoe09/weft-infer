@@ -164,6 +164,8 @@ TESTS = [
     "test_gguf_core_and_cpu",
     "test_gguf_gpu_and_serve",
     "test_vision_vl",
+    "test_split_gguf",
+    "test_kv_k8v4",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).
