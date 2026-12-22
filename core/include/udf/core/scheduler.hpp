@@ -34,6 +34,11 @@ struct SchedulerConfig {
     bool enable_thinking_kv = false;
     std::int32_t think_open_token_id = -1;
     std::int32_t think_close_token_id = -1;
+    /// Default thinking-token budget when a request does not specify one (0 = unlimited).
+    std::uint32_t default_max_thinking_tokens = 0;
+    /// Preferred close tag sequence injected when thinking budget is reached (e.g. "\n</think>\n").
+    /// Falls back to `{think_close_token_id}` when empty and `think_close_token_id >= 0`.
+    std::vector<std::int32_t> think_close_token_ids{};
     bool enable_shadow_prefill = false;
     std::uint32_t shadow_max_visible_tokens = 512;
     std::uint32_t shadow_reserve_blocks = 32;
@@ -95,6 +100,12 @@ struct ScheduledRequestSpec {
     std::vector<std::int32_t> mrope_h{};
     std::vector<std::int32_t> mrope_w{};
     std::int32_t mrope_delta = 0;
+    /// Per-request thinking budget (0 = unlimited when `max_thinking_tokens_set == true`,
+    /// otherwise inherits `SchedulerConfig::default_max_thinking_tokens`).
+    std::uint32_t max_thinking_tokens = 0;
+    bool max_thinking_tokens_set = false;
+    /// True when the rendered prompt ends inside an open `<think>` block.
+    bool starts_in_thinking = false;
 };
 
 enum class StepEventKind {
@@ -112,6 +123,7 @@ struct StepEvent {
     std::uint32_t prefix_cached_tokens = 0;
     std::uint32_t generated_tokens = 0;
     bool stopped_by_eos = false;
+    bool thinking_clamped = false;
     Status error_status;
 };
 
@@ -206,6 +218,11 @@ private:
         std::uint8_t think_state = 0; // 0=pre/none, 1=inside think, 2=after close
         bool think_started = false;
         bool think_closed = false;
+        bool thinking_clamped = false;
+        std::uint32_t max_thinking_tokens = 0;
+        std::uint32_t thinking_tokens_generated = 0;
+        std::vector<std::int32_t> forced_token_queue;
+        std::size_t forced_token_head = 0;
         std::uint32_t think_start_pos = 0;
         std::uint32_t promotion_block_cap = 0xFFFFFFFFU;
         std::uint32_t withheld_counted = 0;
@@ -248,6 +265,9 @@ private:
         std::vector<std::int32_t> mrope_h;
         std::vector<std::int32_t> mrope_w;
         std::int32_t mrope_delta = 0;
+        std::uint32_t max_thinking_tokens = 0;
+        bool max_thinking_tokens_set = false;
+        bool starts_in_thinking = false;
         std::vector<DeterministicDraftRule> deterministic_drafts;
     };
 

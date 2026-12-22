@@ -178,4 +178,90 @@ inline void kv_q4_dequant_head(const std::uint8_t* v_block_base,
     }
 }
 
+/// Deterministic Rademacher sign d[i] in {-1.0f, +1.0f} shared bit-for-bit across
+/// CPU, Apple Metal, and NVIDIA CUDA using a fixed SplitMix64 seed.
+[[nodiscard]] inline float kv_rademacher_sign(std::uint32_t i) noexcept {
+    std::uint64_t z = (static_cast<std::uint64_t>(i) + 1ULL) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31U);
+    return (z & 1ULL) ? -1.0f : 1.0f;
+}
+
+/// In-place normalized Fast Walsh-Hadamard Transform for a contiguous vector of length `n`
+/// (`n` power of 2, scaled by 1/sqrt(n)).
+inline void kv_fwht_pow2_inplace(float* x, std::uint32_t n) noexcept {
+    for (std::uint32_t len = 1U; len < n; len <<= 1U) {
+        const std::uint32_t step = len << 1U;
+        for (std::uint32_t i = 0U; i < n; i += step) {
+            for (std::uint32_t j = 0U; j < len; ++j) {
+                const float u = x[i + j];
+                const float v = x[i + j + len];
+                x[i + j] = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(n));
+    for (std::uint32_t i = 0U; i < n; ++i) {
+        x[i] *= scale;
+    }
+}
+
+/// Normalized FWHT: full-dimension when `head_dim` is power of 2, else 32-dim block FWHT.
+inline void kv_fwht_inplace(float* x, std::uint32_t head_dim) noexcept {
+    if (head_dim > 0U && (head_dim & (head_dim - 1U)) == 0U) {
+        kv_fwht_pow2_inplace(x, head_dim);
+    } else {
+        for (std::uint32_t off = 0U; off + kKvQ4BlockElems <= head_dim; off += kKvQ4BlockElems) {
+            kv_fwht_pow2_inplace(x + off, kKvQ4BlockElems);
+        }
+    }
+}
+
+/// Orthogonal rotation R = H * D (multiply by D, then normalized FWHT H).
+inline void kv_apply_hadamard_r(float* x, std::uint32_t head_dim) noexcept {
+    for (std::uint32_t i = 0U; i < head_dim; ++i) {
+        x[i] *= kv_rademacher_sign(i);
+    }
+    kv_fwht_inplace(x, head_dim);
+}
+
+/// Inverse orthogonal rotation R^T = D * H (normalized FWHT H, then multiply by D).
+inline void kv_apply_hadamard_rt(float* x, std::uint32_t head_dim) noexcept {
+    kv_fwht_inplace(x, head_dim);
+    for (std::uint32_t i = 0U; i < head_dim; ++i) {
+        x[i] *= kv_rademacher_sign(i);
+    }
+}
+
+/// Dot product `q_rot · k_q4` directly in rotated space (no inverse FWHT inside loop).
+[[nodiscard]] inline float kv_q4_dot_head(const std::uint8_t* block_base,
+                                          std::uint32_t num_kv_heads,
+                                          std::uint32_t head_dim,
+                                          std::uint32_t slot_in_blk,
+                                          std::uint32_t kv_head,
+                                          const float* q_rot_f32) noexcept {
+    const std::size_t blocks_per_head = static_cast<std::size_t>(head_dim) / kKvQ4BlockElems;
+    const std::size_t vec_idx = static_cast<std::size_t>(slot_in_blk) * num_kv_heads + kv_head;
+    const std::uint8_t* src = block_base + vec_idx * blocks_per_head * kKvQ4BlockBytes;
+    float acc = 0.0f;
+    for (std::size_t b = 0; b < blocks_per_head; ++b) {
+        const std::uint8_t* blk = src + b * kKvQ4BlockBytes;
+        std::uint16_t scale_h = 0;
+        std::memcpy(&scale_h, blk, sizeof(scale_h));
+        const float d = kv_fp16_to_f32(scale_h);
+        const std::uint8_t* qs = blk + sizeof(scale_h);
+        const float* q = q_rot_f32 + b * kKvQ4BlockElems;
+        float bsum = 0.0f;
+        for (std::uint32_t j = 0; j < 16U; ++j) {
+            const int q0 = static_cast<int>(qs[j] & 0x0FU) - 8;
+            const int q1 = static_cast<int>((qs[j] >> 4U) & 0x0FU) - 8;
+            bsum += q[j] * static_cast<float>(q0) + q[j + 16U] * static_cast<float>(q1);
+        }
+        acc += d * bsum;
+    }
+    return acc;
+}
+
 } // namespace udf::core

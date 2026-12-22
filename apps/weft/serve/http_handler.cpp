@@ -525,6 +525,10 @@ void WeftServeHandler::submit(const udf::pal::HttpRequest& req,
     payload.spec.mrope_w = std::move(mrope_w);
     payload.spec.mrope_delta = mrope_delta;
     payload.spec.max_new_tokens = parsed.max_tokens;
+    if (parsed.max_thinking_tokens.has_value()) {
+        payload.spec.max_thinking_tokens = parsed.max_thinking_tokens.value();
+        payload.spec.max_thinking_tokens_set = true;
+    }
     payload.spec.sampling.temperature = parsed.temperature;
     payload.spec.sampling.top_k = parsed.top_k;
     payload.spec.sampling.top_p = parsed.top_p;

@@ -20,11 +20,12 @@ inline constexpr std::size_t kKvQ4BlockBytes = 18; // 2 B fp16 scale + 16 B pack
 /// - Fp16: dense FP16 (or FP32 on CPU debug) K and V.
 /// - Q8_0: symmetric int8 vectors with one FP16 scale per (kv_head, token) in a 256 B-aligned block.
 /// - K8V4: asymmetric K=Q8_0 (34 B / 32 elems equiv) + V=Block-32 Q4_0 (18 B / 32 elems).
-/// Enum value 3 is reserved for Phase 2 rotated Q4_0.
+/// - Q4_0: Hadamard orthogonal-rotated R=H*D K and V packed as Block-32 Q4_0 (18 B / 32 elems).
 enum class KvCacheQuant : std::uint8_t {
     Fp16 = 0,
     Q8_0 = 1,
     K8V4 = 2,
+    Q4_0 = 3,
 };
 
 [[nodiscard]] const char* kv_cache_quant_name(KvCacheQuant quant) noexcept;
@@ -32,8 +33,14 @@ enum class KvCacheQuant : std::uint8_t {
 [[nodiscard]] inline bool kv_cache_uses_q8_k(KvCacheQuant quant) noexcept {
     return quant == KvCacheQuant::Q8_0 || quant == KvCacheQuant::K8V4;
 }
+[[nodiscard]] inline bool kv_cache_uses_q4_k(KvCacheQuant quant) noexcept {
+    return quant == KvCacheQuant::Q4_0;
+}
 [[nodiscard]] inline bool kv_cache_uses_q4_v(KvCacheQuant quant) noexcept {
-    return quant == KvCacheQuant::K8V4;
+    return quant == KvCacheQuant::K8V4 || quant == KvCacheQuant::Q4_0;
+}
+[[nodiscard]] inline bool kv_cache_is_q4_rotated(KvCacheQuant quant) noexcept {
+    return quant == KvCacheQuant::Q4_0;
 }
 
 /// Scale region bytes at the start of one Q8_0 K/V half-block (padded to 256 B).

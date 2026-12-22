@@ -691,62 +691,70 @@ void run_suite_for_mode(const std::string& mode_label,
             pb[static_cast<std::size_t>(i)] = 20 + (i % 15);
         }
 
-        CudaSessionOptions bopt = base_template;
-        bopt.gguf_moe_hybrid = true;
-        bopt.hot_expert_slots = 16;
-        bopt.enable_cuda_graphs = false;
-        bopt.max_seqs = 4;
-        bopt.max_seq_len = 128;
-        bopt.kv_quant = udf::core::KvCacheQuant::Q8_0;
+        const udf::core::KvCacheQuant quants[] = {
+            udf::core::KvCacheQuant::Q8_0,
+            udf::core::KvCacheQuant::K8V4,
+            udf::core::KvCacheQuant::Q4_0,
+        };
+        for (const auto kv_q : quants) {
+            const std::string qname = udf::core::kv_cache_quant_name(kv_q);
+            CudaSessionOptions bopt = base_template;
+            bopt.gguf_moe_hybrid = true;
+            bopt.hot_expert_slots = 16;
+            bopt.enable_cuda_graphs = false;
+            bopt.max_seqs = 4;
+            bopt.max_seq_len = 128;
+            bopt.kv_quant = kv_q;
 
-        CudaSessionOptions mopt = multi_template;
-        mopt.gguf_moe_hybrid = true;
-        mopt.hot_expert_slots = 16;
-        mopt.enable_cuda_graphs = false;
-        mopt.max_seqs = 4;
-        mopt.max_seq_len = 128;
-        mopt.kv_quant = udf::core::KvCacheQuant::Q8_0;
-        const auto mode_dir = kv_tier_root / mode_label;
-        std::filesystem::create_directories(mode_dir);
-        mopt.kv_tier.kv_cache_dir = mode_dir.string();
-        mopt.kv_tier.disk_policy_override = 0;
-        mopt.kv_tier.sink_blocks = 1U;
-        mopt.kv_tier.recent_window_blocks = 2U;
-        mopt.kv_tier.tier0_kv_blocks_cap = 4U;
-        mopt.kv_tier.ram_kv_budget_bytes = 64ULL << 20;
-        mopt.kv_tier.radix_prefix_cache = true;
+            CudaSessionOptions mopt = multi_template;
+            mopt.gguf_moe_hybrid = true;
+            mopt.hot_expert_slots = 16;
+            mopt.enable_cuda_graphs = false;
+            mopt.max_seqs = 4;
+            mopt.max_seq_len = 128;
+            mopt.kv_quant = kv_q;
+            const auto mode_dir = kv_tier_root / (mode_label + "_" + qname);
+            std::filesystem::create_directories(mode_dir);
+            mopt.kv_tier.kv_cache_dir = mode_dir.string();
+            mopt.kv_tier.disk_policy_override = 0;
+            mopt.kv_tier.sink_blocks = 1U;
+            mopt.kv_tier.recent_window_blocks = 2U;
+            mopt.kv_tier.tier0_kv_blocks_cap = 4U;
+            mopt.kv_tier.ram_kv_budget_bytes = 64ULL << 20;
+            mopt.kv_tier.radix_prefix_cache = true;
 
-        std::vector<std::int32_t> ba, bb, bc, ma, mb, mc;
-        udf::backends::ArenaTelemetry barena{}, marena{};
-        udf::backends::MultiGpuTelemetry bmgpu{}, mmgpu{};
-        run_moe_tiered(bopt, pa, pb, ba, bb, bc, barena, bmgpu);
-        run_moe_tiered(mopt, pa, pb, ma, mb, mc, marena, mmgpu);
+            std::vector<std::int32_t> ba, bb, bc, ma, mb, mc;
+            udf::backends::ArenaTelemetry barena{}, marena{};
+            udf::backends::MultiGpuTelemetry bmgpu{}, mmgpu{};
+            run_moe_tiered(bopt, pa, pb, ba, bb, bc, barena, bmgpu);
+            run_moe_tiered(mopt, pa, pb, ma, mb, mc, marena, mmgpu);
 
-        check(mmgpu.active && mmgpu.stages.size() == 2U, "MoE tiered KV: 2 stages active");
-        check(marena.kv_tiering_active && marena.kv_hiradix_active,
-              "MoE tiered KV: HiRadix tiering active across stages");
-        check(marena.kv_tier_swaps_out > 0ULL && marena.kv_tier_swaps_in > 0ULL,
-              "MoE tiered KV: multi-stage swaps_out/in > 0");
-        check(marena.kv_hiradix_ram_hits > 0ULL, "MoE tiered KV: Tier-1 RAM hit on restore");
-        check(ba == ma && bb == mb && bc == mc,
-              "MoE tiered KV: tokens match untiered baseline");
+            check(mmgpu.active && mmgpu.stages.size() == 2U, "MoE tiered KV: 2 stages active");
+            check(marena.kv_tiering_active && marena.kv_hiradix_active,
+                  "MoE tiered KV: HiRadix tiering active across stages");
+            check(marena.kv_tier_swaps_out > 0ULL && marena.kv_tier_swaps_in > 0ULL,
+                  "MoE tiered KV: multi-stage swaps_out/in > 0");
+            check(marena.kv_hiradix_ram_hits > 0ULL, "MoE tiered KV: Tier-1 RAM hit on restore");
+            check(ba == ma && bb == mb && bc == mc,
+                  "MoE tiered KV: tokens match untiered baseline");
 
-        // Tight host RAM clamp (1 byte = below Tier-1 minimum) disables RAM Tier-1 gracefully without crash.
-        CudaSessionOptions tight = mopt;
-        const auto tight_dir = kv_tier_root / (mode_label + "_tight");
-        std::filesystem::create_directories(tight_dir);
-        tight.kv_tier.kv_cache_dir = tight_dir.string();
-        tight.kv_tier.ram_kv_budget_bytes = 1ULL;
-        std::vector<std::int32_t> ta, tb, tc;
-        udf::backends::ArenaTelemetry tarena{};
-        udf::backends::MultiGpuTelemetry tmgpu{};
-        run_moe_tiered(tight, pa, pb, ta, tb, tc, tarena, tmgpu);
-        check(ba == ta && bb == tb && bc == tc,
-              "MoE tiered KV (tight RAM clamp): tokens match untiered baseline");
-        std::cout << "  [" << mode_label << "] MoE + --kv-tiered: swaps_out="
-                  << marena.kv_tier_swaps_out << " swaps_in=" << marena.kv_tier_swaps_in
-                  << " ram_hits=" << marena.kv_hiradix_ram_hits
-                  << " tight_t1_cap=" << tarena.kv_tier1_capacity_blocks << "\n";
+            // Tight host RAM clamp (1 byte = below Tier-1 minimum) disables RAM Tier-1 gracefully without crash.
+            CudaSessionOptions tight = mopt;
+            const auto tight_dir = kv_tier_root / (mode_label + "_" + qname + "_tight");
+            std::filesystem::create_directories(tight_dir);
+            tight.kv_tier.kv_cache_dir = tight_dir.string();
+            tight.kv_tier.ram_kv_budget_bytes = 1ULL;
+            std::vector<std::int32_t> ta, tb, tc;
+            udf::backends::ArenaTelemetry tarena{};
+            udf::backends::MultiGpuTelemetry tmgpu{};
+            run_moe_tiered(tight, pa, pb, ta, tb, tc, tarena, tmgpu);
+            check(ba == ta && bb == tb && bc == tc,
+                  "MoE tiered KV (tight RAM clamp): tokens match untiered baseline");
+            std::cout << "  [" << mode_label << "][" << qname << "] MoE + --kv-tiered: swaps_out="
+                      << marena.kv_tier_swaps_out << " swaps_in=" << marena.kv_tier_swaps_in
+                      << " ram_hits=" << marena.kv_hiradix_ram_hits
+                      << " tight_t1_cap=" << tarena.kv_tier1_capacity_blocks << "\n";
+        }
     }
 
     // 4. Continuous Batching: uneven concurrent lengths + shared 16-token Radix prefix + staggered finish

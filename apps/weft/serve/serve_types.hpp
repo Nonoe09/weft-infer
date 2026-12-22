@@ -44,6 +44,7 @@ struct ServeOutboundEv {
     std::uint32_t prefix_cached_tokens = 0;
     std::uint32_t generated_tokens = 0;
     bool stopped_by_eos = false;
+    bool thinking_clamped = false;
     char error_msg[96]{};
 };
 

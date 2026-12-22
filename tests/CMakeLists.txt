@@ -275,4 +275,20 @@ add_executable(test_kv_k8v4
 target_link_libraries(test_kv_k8v4 PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_kv_k8v4)
 udf_add_test(kv_k8v4 test_kv_k8v4)
+
+# v0.2.1 Phase 2: Hadamard-rotated Q4_0 KV layout, orthogonality, outlier suppression and tiering.
+add_executable(test_kv_q4_0
+    test_kv_q4_0.cpp
+)
+target_link_libraries(test_kv_q4_0 PRIVATE udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_kv_q4_0)
+udf_add_test(kv_q4_0 test_kv_q4_0)
+
+# v0.2.1 Phase 2: Universal thinking budget API parsing and auto-close transition.
+add_executable(test_thinking_budget
+    test_thinking_budget.cpp
+)
+target_link_libraries(test_thinking_budget PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_thinking_budget)
+udf_add_test(thinking_budget test_thinking_budget)
 udf_add_test(vision_vl test_vision_vl)

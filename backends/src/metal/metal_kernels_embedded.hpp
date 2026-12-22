@@ -1,6 +1,6 @@
 #pragma once
 // Auto-generated from backends/src/metal/metal_kernels.metal by scripts/embed_metal_kernels.py
-// SHA-256: dea5d7636c027ab772f7ba7e9b402d29798c95c45aab5c9b9a196250f0e77e1b
+// SHA-256: cb5df19bde2760fab3044f47af447dfa097e843d5110b96702761b80a49babe2
 
 #include <string>
 
@@ -2642,9 +2642,358 @@ kernel void udf_paged_attention_k8v4_f16(device const half* q_buf [[buffer(0)]],
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// Hadamard-Rotated Q4_0 Paged KV Cache Kernels (R = H * D, 18 B / 32 elems)
+// -----------------------------------------------------------------------------
+inline float udf_q4_rademacher_sign(uint i) {
+    ulong z = (ulong(i) + 1ul) * 0x9E3779B97F4A7C15ul;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    z ^= (z >> 31);
+    return (z & 1ul) ? -1.0f : 1.0f;
+}
+
+inline void udf_q4_fwht_pow2_tg(threadgroup float* x, uint n, uint tid, uint stride) {
+    for (uint len = 1u; len < n; len <<= 1) {
+        const uint half_total = n >> 1;
+        for (uint idx = tid; idx < half_total; idx += stride) {
+            const uint block = idx / len;
+            const uint off = idx & (len - 1u);
+            const uint i0 = block * (len << 1) + off;
+            const uint i1 = i0 + len;
+            const float u = x[i0];
+            const float v = x[i1];
+            x[i0] = u + v;
+            x[i1] = u - v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float scale = rsqrt(float(n));
+    for (uint i = tid; i < n; i += stride) {
+        x[i] *= scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void udf_q4_fwht_tg(threadgroup float* x, uint head_dim, uint tid, uint stride) {
+    if (head_dim > 0u && (head_dim & (head_dim - 1u)) == 0u) {
+        udf_q4_fwht_pow2_tg(x, head_dim, tid, stride);
+    } else {
+        for (uint off = 0u; off + 32u <= head_dim; off += 32u) {
+            udf_q4_fwht_pow2_tg(x + off, 32u, tid, stride);
+        }
+    }
+}
+
+inline void udf_q4_apply_r_tg(threadgroup float* x, uint head_dim, uint tid, uint stride) {
+    for (uint i = tid; i < head_dim; i += stride) {
+        x[i] *= udf_q4_rademacher_sign(i);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    udf_q4_fwht_tg(x, head_dim, tid, stride);
+}
+
+inline void udf_q4_apply_rt_tg(threadgroup float* x, uint head_dim, uint tid, uint stride) {
+    udf_q4_fwht_tg(x, head_dim, tid, stride);
+    for (uint i = tid; i < head_dim; i += stride) {
+        x[i] *= udf_q4_rademacher_sign(i);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void udf_qk_norm_rope_append_kv_q4_f16(device half* q_buf [[buffer(0)]],
+                                              device half* k_buf [[buffer(1)]],
+                                              device const half* v_buf [[buffer(2)]],
+                                              device const float* q_norm_w [[buffer(3)]],
+                                              device const float* k_norm_w [[buffer(4)]],
+                                              device uchar* kv_cache_k [[buffer(5)]],
+                                              device uchar* kv_cache_v [[buffer(6)]],
+                                              device const int* positions [[buffer(7)]],
+                                              device const int* token_seq_slots [[buffer(8)]],
+                                              device const int* block_table [[buffer(9)]],
+                                              constant QkNormRopeParams& p [[buffer(10)]],
+                                              device const uint* arena_kv_off256 [[buffer(11)]],
+                                              device const float* rope_inv_freq [[buffer(12)]],
+                                              uint2 tgid [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]],
+                                              uint lane [[thread_index_in_simdgroup]],
+                                              uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    const uint total_heads = p.num_q_heads + p.num_kv_heads;
+    const uint h = tgid.x;
+    const uint t = tgid.y;
+    if (h >= total_heads || t >= p.num_tokens) {
+        return;
+    }
+
+    const bool is_q = (h < p.num_q_heads);
+    const uint head_idx = is_q ? h : (h - p.num_q_heads);
+    const uint q_dim = p.num_q_heads * p.head_dim;
+    const uint kv_dim = p.num_kv_heads * p.head_dim;
+    const uint half_dim = p.head_dim >> 1;
+
+    device half* head = is_q
+                            ? (q_buf + ulong(t) * q_dim + ulong(head_idx) * p.head_dim)
+                            : (k_buf + ulong(t) * kv_dim + ulong(head_idx) * p.head_dim);
+    device const float* norm_w = is_q ? q_norm_w : k_norm_w;
+    const bool use_norm = is_q ? (p.has_q_norm != 0u) : (p.has_k_norm != 0u);
+
+    threadgroup float sg_sums[4];
+    float inv_rms = 1.0f;
+    if (use_norm) {
+        float ss = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += 128u) {
+            const float x = float(head[d]);
+            ss += x * x;
+        }
+        const float sg_ss = simd_sum(ss);
+        if (lane == 0u) {
+            sg_sums[sg_id] = sg_ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u) {
+            const float v = (lane < 4u) ? sg_sums[lane] : 0.0f;
+            const float tot = simd_sum(v);
+            if (lane == 0u) {
+                sg_sums[0] = rsqrt(tot / float(p.head_dim) + p.rms_eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_rms = sg_sums[0];
+    }
+
+    const int pos = positions[t];
+    threadgroup float rot_buf[256];
+    for (uint d = tid; d < half_dim; d += 128u) {
+        float x0 = float(head[d]);
+        float x1 = float(head[d + half_dim]);
+        if (use_norm) {
+            x0 = x0 * inv_rms * norm_w[d];
+            x1 = x1 * inv_rms * norm_w[d + half_dim];
+        }
+        const float freq = p.has_inv_freq != 0u
+                               ? rope_inv_freq[d]
+                               : 1.0f / pow(p.rope_theta, float(2u * d) / float(p.head_dim));
+        const float angle = float(pos) * freq;
+        const float c = cos(angle);
+        const float s = sin(angle);
+        const float r0 = x0 * c - x1 * s;
+        const float r1 = x1 * c + x0 * s;
+        head[d] = half(r0);
+        head[d + half_dim] = half(r1);
+        if (!is_q) {
+            rot_buf[d] = r0;
+            rot_buf[d + half_dim] = r1;
+        }
+    }
+    if (is_q) {
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint seq_slot = uint(token_seq_slots[t]);
+    const uint logical_blk = uint(pos) / p.block_size;
+    const uint slot_in_blk = uint(pos) % p.block_size;
+    const int phys_blk = block_table[ulong(seq_slot) * p.max_blocks_per_seq + logical_blk];
+    const ulong blk_byte_base = ulong(arena_kv_off256[phys_blk]) << 8;
+    const ulong k_blk_off = blk_byte_base;
+    const ulong v_blk_off = blk_byte_base + ulong(p.arena_v_half_elems);
+    const uint vec_idx = slot_in_blk * p.num_kv_heads + head_idx;
+    const uint blocks_per_head = p.head_dim >> 5;
+
+    // 1. Rotate K_rope and pack into Block-32 Q4_0.
+    udf_q4_apply_r_tg(rot_buf, p.head_dim, tid, 128u);
+    device uchar* k_dst = kv_cache_k + k_blk_off + ulong(vec_idx) * blocks_per_head * 18u;
+    for (uint b = tid; b < blocks_per_head; b += 128u) {
+        threadgroup const float* x = rot_buf + b * 32u;
+        float kmax = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) kmax = max(kmax, fabs(x[i]));
+        const float sc = (kmax > 0.0f) ? (kmax / 7.0f) : 0.0f;
+        const ushort sc_h = udf_k8v4_f32_to_fp16_bits(sc);
+        const float d_eff = udf_k8v4_fp16_bits_to_f32(sc_h);
+        const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+        device uchar* blk = k_dst + b * 18u;
+        blk[0] = uchar(sc_h & 0xFFu);
+        blk[1] = uchar((sc_h >> 8) & 0xFFu);
+        for (uint j = 0u; j < 16u; ++j) {
+            const int q0 = clamp(int(rint(x[j] * inv_d)) + 8, 0, 15);
+            const int q1 = clamp(int(rint(x[j + 16u] * inv_d)) + 8, 0, 15);
+            blk[2u + j] = uchar(q0 | (q1 << 4));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+)UDF_METAL_SRC";
+inline constexpr const char* kMetalKernelsSourcePart5 = R"UDF_METAL_SRC(    // 2. Load V, rotate, and pack into Block-32 Q4_0.
+    device const half* v_src = v_buf + ulong(t) * kv_dim + ulong(head_idx) * p.head_dim;
+    for (uint d = tid; d < p.head_dim; d += 128u) {
+        rot_buf[d] = float(v_src[d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    udf_q4_apply_r_tg(rot_buf, p.head_dim, tid, 128u);
+    device uchar* v_dst = kv_cache_v + v_blk_off + ulong(vec_idx) * blocks_per_head * 18u;
+    for (uint b = tid; b < blocks_per_head; b += 128u) {
+        threadgroup const float* x = rot_buf + b * 32u;
+        float vmax = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) vmax = max(vmax, fabs(x[i]));
+        const float sc = (vmax > 0.0f) ? (vmax / 7.0f) : 0.0f;
+        const ushort sc_h = udf_k8v4_f32_to_fp16_bits(sc);
+        const float d_eff = udf_k8v4_fp16_bits_to_f32(sc_h);
+        const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+        device uchar* blk = v_dst + b * 18u;
+        blk[0] = uchar(sc_h & 0xFFu);
+        blk[1] = uchar((sc_h >> 8) & 0xFFu);
+        for (uint j = 0u; j < 16u; ++j) {
+            const int q0 = clamp(int(rint(x[j] * inv_d)) + 8, 0, 15);
+            const int q1 = clamp(int(rint(x[j + 16u] * inv_d)) + 8, 0, 15);
+            blk[2u + j] = uchar(q0 | (q1 << 4));
+        }
+    }
+}
+
+kernel void udf_paged_attention_q4_f16(device const half* q_buf [[buffer(0)]],
+                                       device const uchar* kv_cache_k [[buffer(1)]],
+                                       device const uchar* kv_cache_v [[buffer(2)]],
+                                       device const int* block_table [[buffer(3)]],
+                                       device const int* seq_lens [[buffer(4)]],
+                                       device const int* positions [[buffer(5)]],
+                                       device const int* token_seq_slots [[buffer(6)]],
+                                       device half* attn_out [[buffer(7)]],
+                                       constant PagedAttnParams& p [[buffer(8)]],
+                                       device const uint* arena_kv_off256 [[buffer(9)]],
+                                       device const int* true_seq_lens [[buffer(10)]],
+                                       uint2 tgid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    const uint qh = tgid.x;
+    const uint t = tgid.y;
+    if (qh >= p.num_q_heads || t >= p.num_tokens) {
+        return;
+    }
+
+    const uint q_dim = p.num_q_heads * p.head_dim;
+    const uint gqa_group = p.num_q_heads / p.num_kv_heads;
+    const uint kvh = qh / gqa_group;
+    const uint blocks_per_head = p.head_dim >> 5;
+
+    const uint seq_slot = uint(token_seq_slots[t]);
+    const uint q_pos = uint(positions[t]);
+    const uint compact_len = uint(seq_lens[seq_slot]);
+    const uint true_len = uint(true_seq_lens[seq_slot]);
+    const uint future_suffix = true_len - min(true_len, q_pos + 1u);
+    const uint max_kv = p.pad0 ? compact_len - min(compact_len, future_suffix)
+                               : min(compact_len, q_pos + 1u);
+    device const int* seq_blocks = block_table + ulong(seq_slot) * p.max_blocks_per_seq;
+    device const half* q_head = q_buf + ulong(t) * q_dim + ulong(qh) * p.head_dim;
+    device half* o_head = attn_out + ulong(t) * q_dim + ulong(qh) * p.head_dim;
+
+    // Rotate Q once per head into Hadamard space (256 threads = 8 simdgroups).
+    threadgroup float q_sh[256];
+    for (uint d = tid; d < p.head_dim; d += 256u) {
+        q_sh[d] = float(q_head[d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    udf_q4_apply_r_tg(q_sh, p.head_dim, tid, 256u);
+
+    float q_reg[8];
+    float o_reg[8];
+    uint n_elems = 0u;
+    for (uint d = lane; d < p.head_dim && n_elems < 8u; d += 32u) {
+        q_reg[n_elems] = q_sh[d];
+        o_reg[n_elems] = 0.0f;
+        ++n_elems;
+    }
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    for (uint pos = sg_id; pos < max_kv; pos += 8u) {
+        const int phys_blk = seq_blocks[pos / p.block_size];
+        const uint sb = pos % p.block_size;
+        const uint vec_idx = sb * p.num_kv_heads + kvh;
+        const ulong blk_byte_base = ulong(arena_kv_off256[phys_blk]) << 8;
+        const ulong k_blk_off = blk_byte_base;
+        const ulong v_blk_off = blk_byte_base + ulong(p.arena_v_half_elems);
+
+        device const uchar* k_head =
+            kv_cache_k + k_blk_off + ulong(vec_idx) * blocks_per_head * 18u;
+        float partial_dot = 0.0f;
+        for (uint j = 0u; j < n_elems; ++j) {
+            const uint d = lane + j * 32u;
+            const uint b = d >> 5;
+            const uint r = d & 31u;
+            device const uchar* blk = k_head + b * 18u;
+            const ushort k_scale_h = ushort(blk[0]) | (ushort(blk[1]) << 8);
+            const float k_scale = udf_k8v4_fp16_bits_to_f32(k_scale_h);
+            const uchar byte_val = blk[2u + (r & 15u)];
+            const int nib = (r < 16u) ? int(byte_val & 0x0Fu) : int((byte_val >> 4) & 0x0Fu);
+            partial_dot += q_reg[j] * (k_scale * float(nib - 8));
+        }
+        const float dot_val = simd_sum(partial_dot);
+        const float score = dot_val * p.inv_sqrt_d;
+        const float m_new = max(m_i, score);
+        const float alpha = (score > m_i) ? exp(m_i - m_new) : 1.0f;
+        const float p_ij = (score > m_i) ? 1.0f : exp(score - m_new);
+
+        device const uchar* v_head =
+            kv_cache_v + v_blk_off + ulong(vec_idx) * blocks_per_head * 18u;
+        for (uint j = 0u; j < n_elems; ++j) {
+            const uint d = lane + j * 32u;
+            const uint b = d >> 5;
+            const uint r = d & 31u;
+            device const uchar* blk = v_head + b * 18u;
+            const ushort v_scale_h = ushort(blk[0]) | (ushort(blk[1]) << 8);
+            const float v_scale = udf_k8v4_fp16_bits_to_f32(v_scale_h);
+            const uchar byte_val = blk[2u + (r & 15u)];
+            const int nib = (r < 16u) ? int(byte_val & 0x0Fu) : int((byte_val >> 4) & 0x0Fu);
+            o_reg[j] = o_reg[j] * alpha + p_ij * (v_scale * float(nib - 8));
+        }
+        l_i = l_i * alpha + p_ij;
+        m_i = m_new;
+    }
+
+    threadgroup float sh_m[8];
+    threadgroup float sh_l[8];
+    threadgroup float sh_o[8][256];
+    if (lane == 0u) {
+        sh_m[sg_id] = m_i;
+        sh_l[sg_id] = l_i;
+    }
+    for (uint j = 0u; j < n_elems; ++j) {
+        sh_o[sg_id][lane + j * 32u] = o_reg[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float mg = -1e30f;
+        for (uint s = 0u; s < 8u; ++s) {
+            if (sh_l[s] > 0.0f) mg = max(mg, sh_m[s]);
+        }
+        float lg = 0.0f;
+        float acc[8];
+        for (uint j = 0u; j < n_elems; ++j) acc[j] = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            if (sh_l[s] > 0.0f) {
+                const float w = exp(sh_m[s] - mg);
+                lg += sh_l[s] * w;
+                for (uint j = 0u; j < n_elems; ++j) acc[j] += w * sh_o[s][lane + j * 32u];
+            }
+        }
+        const float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+        for (uint j = 0u; j < n_elems; ++j) {
+            q_sh[lane + j * 32u] = acc[j] * inv_l;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Single inverse Hadamard transform per head after split-KV merge.
+    udf_q4_apply_rt_tg(q_sh, p.head_dim, tid, 256u);
+    for (uint d = tid; d < p.head_dim; d += 256u) {
+        o_head[d] = half(q_sh[d]);
+    }
+}
 )UDF_METAL_SRC";
 
-inline const std::string kMetalKernelsSourceStorage = std::string(kMetalKernelsSourcePart1) + std::string(kMetalKernelsSourcePart2) + std::string(kMetalKernelsSourcePart3) + std::string(kMetalKernelsSourcePart4);
+inline const std::string kMetalKernelsSourceStorage = std::string(kMetalKernelsSourcePart1) + std::string(kMetalKernelsSourcePart2) + std::string(kMetalKernelsSourcePart3) + std::string(kMetalKernelsSourcePart4) + std::string(kMetalKernelsSourcePart5);
 inline const char* const kMetalKernelsSource = kMetalKernelsSourceStorage.c_str();
 
 } // namespace udf::backends::detail

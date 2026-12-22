@@ -55,6 +55,9 @@ struct ParsedOpenAiRequest {
     /// `enable_thinking` (top-level or `chat_template_kwargs.enable_thinking`).
     /// `nullopt` = model default; true/false = explicit template-level switch.
     std::optional<bool> enable_thinking;
+    /// Optional per-request thinking token budget (`max_thinking_tokens` / `thinking_budget`
+    /// / Anthropic `thinking.budget_tokens`). `nullopt` = inherit server default.
+    std::optional<std::uint32_t> max_thinking_tokens;
     /// `stream_options.include_usage`: emit a final usage-only chunk.
     bool include_usage = false;
     /// Tool definitions from the request, and whether tool parsing should be active.

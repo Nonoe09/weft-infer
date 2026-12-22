@@ -58,6 +58,7 @@ struct RunCliOptions {
     std::string kv_type = "auto";
     udf::core::KvCacheQuant kv_quant = udf::core::KvCacheQuant::Fp16;
     std::uint32_t kv_sparse_topk = 64;
+    std::uint32_t max_thinking_tokens = 0;
     std::uint32_t kv_tier0_blocks = 0;
     bool kv_tier0_blocks_set = false; // explicit cap forces Mode A/B tiering
     float temperature = 0.0f;
@@ -94,7 +95,8 @@ void print_run_usage(const char* argv0) {
               << "  --disable-p2p         Force PinnedStaging host bounce links instead of GPU P2P\n"
               << "  --hetero-mode <mode>  MoE offload: auto | cpu_cold | pcie_only (default: auto)\n"
               << "  --kv-cache-dir <path> Directory for NVMe/SSD Tier-2 cold KV cache swaps\n"
-              << "  --kv-type <type>      KV precision: auto | fp16 | q8_0 | k8v4 (default: auto)\n"
+              << "  --kv-type <type>      KV precision: auto | fp16 | q8_0 | k8v4 | q4_0 (default: auto)\n"
+              << "  --max-thinking-tokens <N>  Thinking token budget before auto-close </think> (0=unlimited)\n"
               << "  --ram-kv-budget <spec> Host RAM KV tier ceiling (e.g. 512MiB, 4G; default: auto)\n"
               << "  --kv-sparse-offload <m> Long-context Mode B cold KV offload: off | int8 (default: off)\n"
               << "  --kv-sparse-topk <K>  Mode B cold Top-K block budget (default: 64)\n"
@@ -198,11 +200,15 @@ bool parse_run_cli(int argc, char** argv, RunCliOptions& opts) {
             continue;
         }
         if (arg == "--kv-cache-dir" && i + 1 < argc) { opts.kv_cache_dir = argv[++i]; continue; }
+        if (arg == "--max-thinking-tokens" && i + 1 < argc) {
+            opts.max_thinking_tokens = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
         if (arg == "--kv-type" && i + 1 < argc) {
             const std::string val = argv[++i];
             if (val != "auto" && val != "fp16" && val != "q8_0" && val != "q8" &&
-                val != "k8v4" && val != "q8q4") {
-                std::cerr << "Invalid --kv-type (expected auto|fp16|q8_0|k8v4): " << val << "\n";
+                val != "k8v4" && val != "q8q4" && val != "q4_0" && val != "q4") {
+                std::cerr << "Invalid --kv-type (expected auto|fp16|q8_0|k8v4|q4_0): " << val << "\n";
                 return false;
             }
             opts.kv_type = val;
@@ -620,7 +626,7 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
     }
     udf::core::MvpEngine engine;
     if (auto st = engine.initialize(cfg, session->model_weights(), session.get(),
-                                   batch_capacity, 1, adjusted.max_seq_len);
+                                   batch_capacity, 1, adjusted.max_seq_len, adjusted.kv_quant);
         !st.ok()) {
         std::cerr << "Failed to initialize MvpEngine: " << st.message() << "\n";
         return 1;
@@ -645,13 +651,149 @@ int run_gguf_file(const RunCliOptions& opts, const char* prog_label) {
     if (adjusted.interactive) {
         return run_interactive_repl(engine, tokenizer, sampling, adjusted, prog_label, chat_kind);
     }
-    auto generated = engine.generate_tokens(prompt_tokens, adjusted.max_tokens, sampling,
-                                            tokenizer.eos_token_id());
-    if (!generated.ok()) {
-        std::cerr << "GGUF generation failed: " << generated.status().message() << "\n";
+    // Explicit prefill + decode loop for exact TTFT/Decode telemetry and thinking budget clamp.
+    const std::int32_t think_open_id = tokenizer.token_id("<think>");
+    const std::int32_t think_close_id = tokenizer.token_id("</think>");
+    std::vector<std::int32_t> close_seq;
+    if (think_close_id >= 0) {
+        const auto enc = tokenizer.encode("\n</think>\n", false);
+        if (enc.ok() && !enc.value().empty() &&
+            std::find(enc.value().begin(), enc.value().end(), think_close_id) !=
+                enc.value().end()) {
+            close_seq = enc.value();
+        } else {
+            close_seq = {think_close_id};
+        }
+    }
+    bool thinking_open = false;
+    if (think_open_id >= 0 && think_close_id >= 0) {
+        for (auto it = prompt_tokens.rbegin(); it != prompt_tokens.rend(); ++it) {
+            if (*it == think_close_id) break;
+            if (*it == think_open_id) { thinking_open = true; break; }
+        }
+    }
+    std::uint32_t thinking_tokens_generated = 0;
+    bool thinking_clamped = false;
+    std::vector<std::int32_t> forced_queue;
+    std::size_t forced_head = 0;
+
+    std::vector<std::int32_t> history = prompt_tokens;
+    std::vector<std::int32_t> gen_tokens;
+    gen_tokens.reserve(adjusted.max_tokens);
+    std::vector<std::int32_t> positions(prompt_tokens.size());
+    for (std::size_t i = 0; i < positions.size(); ++i) positions[i] = static_cast<std::int32_t>(i);
+    std::vector<std::int32_t> slots(prompt_tokens.size(), 0);
+    const std::int32_t slot = 0;
+    std::int32_t last_idx = static_cast<std::int32_t>(prompt_tokens.size() - 1U);
+    const std::int32_t* hist_ptr = history.data();
+    std::uint32_t hist_len = static_cast<std::uint32_t>(history.size());
+    std::int32_t sampled = -1;
+
+    udf::core::StepBatchInput in;
+    in.token_ids = prompt_tokens.data();
+    in.positions = positions.data();
+    in.token_seq_slots = slots.data();
+    in.num_tokens = static_cast<std::uint32_t>(prompt_tokens.size());
+    in.last_token_indices = &last_idx;
+    in.active_seq_slots = &slot;
+    in.num_seqs = 1;
+    in.history_ptrs = &hist_ptr;
+    in.history_lens = &hist_len;
+    udf::core::StepBatchOutput out;
+    out.sampled_token_ids = &sampled;
+
+    const auto t_prefill0 = std::chrono::steady_clock::now();
+    if (auto st = engine.step(in, sampling, out); !st.ok()) {
+        std::cerr << "GGUF prefill failed: " << st.message() << "\n";
         return 1;
     }
-    const auto text = tokenizer.decode(generated.value(), true);
+    const auto t_prefill1 = std::chrono::steady_clock::now();
+    const double ttft_ms =
+        std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
+
+    auto update_think = [&](std::int32_t tok) {
+        if (think_open_id < 0 || think_close_id < 0) return;
+        if (tok == think_open_id) {
+            thinking_open = true;
+        } else if (tok == think_close_id) {
+            thinking_open = false;
+        } else if (thinking_open) {
+            ++thinking_tokens_generated;
+            if (adjusted.max_thinking_tokens > 0U && !thinking_clamped &&
+                forced_head >= forced_queue.size()) {
+                const bool hit_budget =
+                    (thinking_tokens_generated >= adjusted.max_thinking_tokens);
+                const bool hit_margin =
+                    (adjusted.max_tokens > close_seq.size() + 16U) &&
+                    (static_cast<std::uint32_t>(gen_tokens.size()) +
+                         static_cast<std::uint32_t>(close_seq.size()) + 16U >=
+                     adjusted.max_tokens);
+                if (hit_budget || hit_margin) {
+                    forced_queue = close_seq;
+                    forced_head = 0;
+                    thinking_clamped = true;
+                }
+            }
+        }
+    };
+
+    const std::int32_t eos_id = tokenizer.eos_token_id();
+    const std::int32_t im_end_id = tokenizer.im_end_token_id();
+    auto is_stop = [&](std::int32_t tok) {
+        return (eos_id >= 0 && tok == eos_id) || (im_end_id >= 0 && tok == im_end_id);
+    };
+
+    std::int32_t cur_tok = sampled;
+    if (adjusted.max_tokens > 0U && !is_stop(cur_tok)) {
+        gen_tokens.push_back(cur_tok);
+        update_think(cur_tok);
+    }
+
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    std::uint32_t decode_steps = 0;
+    while (gen_tokens.size() < adjusted.max_tokens &&
+           history.size() + 1U < adjusted.max_seq_len) {
+        if (is_stop(cur_tok)) break;
+        const std::int32_t pos = static_cast<std::int32_t>(history.size());
+        history.push_back(cur_tok);
+        last_idx = 0;
+        hist_ptr = history.data();
+        hist_len = static_cast<std::uint32_t>(history.size());
+        in.token_ids = &cur_tok;
+        in.positions = &pos;
+        in.token_seq_slots = &slot;
+        in.num_tokens = 1U;
+        in.last_token_indices = &last_idx;
+        in.history_ptrs = &hist_ptr;
+        in.history_lens = &hist_len;
+        if (auto st = engine.step(in, sampling, out); !st.ok()) {
+            std::cerr << "GGUF decode failed: " << st.message() << "\n";
+            return 1;
+        }
+        ++decode_steps;
+        bool forced = false;
+        std::int32_t next_tok = sampled;
+        if (forced_head < forced_queue.size()) {
+            next_tok = forced_queue[forced_head++];
+            forced = true;
+        }
+        if (!forced && is_stop(next_tok)) break;
+        gen_tokens.push_back(next_tok);
+        update_think(next_tok);
+        cur_tok = next_tok;
+    }
+    const auto t_dec1 = std::chrono::steady_clock::now();
+    const double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
+    const double decode_tok_s =
+        (decode_steps > 0U && dec_s > 0.0) ? (static_cast<double>(decode_steps) / dec_s) : 0.0;
+    std::cerr << "[" << prog_label << "] kv_type="
+              << udf::core::kv_cache_quant_name(adjusted.kv_quant)
+              << " gen_tokens=" << gen_tokens.size()
+              << " ttft_ms=" << ttft_ms
+              << " decode_tok_s=" << decode_tok_s
+              << " thinking_tokens=" << thinking_tokens_generated
+              << " thinking_clamped=" << (thinking_clamped ? 1 : 0) << "\n";
+    const auto text = tokenizer.decode(gen_tokens, true);
     if (text.ok()) {
         std::cout << text.value() << std::flush;
     }

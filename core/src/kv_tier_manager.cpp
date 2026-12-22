@@ -200,13 +200,14 @@ Status KvTierManager::initialize(const KvTierConfig& cfg, IKvDiskStore* disk_sto
     cfg_ = cfg;
     disk_store_ = disk_store;
 
-    if (kv_cache_uses_q8_k(cfg_.kv_quant) &&
+    if (cfg_.kv_quant != KvCacheQuant::Fp16 &&
         cfg_.sparse_mode == KvSparseOffloadMode::Int8) {
         return Status::NotSupported("Quantized KV tiering cannot be combined with Mode B INT8 sparsity");
     }
-    if (cfg_.kv_quant == KvCacheQuant::K8V4 && (cfg_.head_dim % kKvQ4BlockElems) != 0U) {
+    if (kv_cache_uses_q4_v(cfg_.kv_quant) && (cfg_.head_dim % kKvQ4BlockElems) != 0U) {
         return Status::InvalidArgument(
-            "K8V4 KV cache requires head_dim to be a multiple of 32 (got " +
+            std::string(kv_cache_quant_name(cfg_.kv_quant)) +
+            " KV cache requires head_dim to be a multiple of 32 (got " +
             std::to_string(cfg_.head_dim) + ")");
     }
     const std::uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;

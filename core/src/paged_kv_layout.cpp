@@ -18,6 +18,7 @@ const char* kv_cache_quant_name(KvCacheQuant quant) noexcept {
         case KvCacheQuant::Fp16: return "fp16";
         case KvCacheQuant::Q8_0: return "q8_0";
         case KvCacheQuant::K8V4: return "k8v4";
+        case KvCacheQuant::Q4_0: return "q4_0";
     }
     return "fp16";
 }
@@ -38,6 +39,9 @@ Result<KvCacheQuant> parse_kv_cache_quant_string(const std::string& raw) {
     if (s == "k8v4" || s == "q8q4") {
         return KvCacheQuant::K8V4;
     }
+    if (s == "q40" || s == "q4" || s == "int4") {
+        return KvCacheQuant::Q4_0;
+    }
     return Status::InvalidArgument("Unknown KV quantization type: " + raw);
 }
 
@@ -53,6 +57,12 @@ std::size_t kv_block_k_bytes(std::uint32_t block_size,
                              std::uint32_t head_dim,
                              std::size_t elem_bytes,
                              KvCacheQuant quant) noexcept {
+    if (kv_cache_uses_q4_k(quant)) {
+        const std::size_t blocks_per_head = static_cast<std::size_t>(head_dim) / kKvQ4BlockElems;
+        const std::size_t raw =
+            static_cast<std::size_t>(block_size) * num_kv_heads * blocks_per_head * kKvQ4BlockBytes;
+        return align_up_size(raw, kKvQ8ScaleAlignBytes);
+    }
     if (kv_cache_uses_q8_k(quant)) {
         const std::size_t scale_region = kv_q8_scale_region_bytes(block_size, num_kv_heads);
         const std::size_t data_region = align_up_size(
@@ -68,7 +78,7 @@ std::size_t kv_block_v_bytes(std::uint32_t block_size,
                              std::uint32_t head_dim,
                              std::size_t elem_bytes,
                              KvCacheQuant quant) noexcept {
-    if (quant == KvCacheQuant::K8V4) {
+    if (kv_cache_uses_q4_v(quant)) {
         const std::size_t blocks_per_head = static_cast<std::size_t>(head_dim) / kKvQ4BlockElems;
         const std::size_t raw =
             static_cast<std::size_t>(block_size) * num_kv_heads * blocks_per_head * kKvQ4BlockBytes;
@@ -106,9 +116,10 @@ Result<PagedKvPoolPlan> PagedKvPoolPlan::build(const ModelConfig& cfg,
     if (max_seq_len == 0 || max_seqs == 0 || (elem_bytes != 2 && elem_bytes != 4)) {
         return Status::InvalidArgument("Invalid KV pool max_seq_len, max_seqs, or elem_bytes");
     }
-    if (kv_quant == KvCacheQuant::K8V4 && (cfg.head_dim % kKvQ4BlockElems) != 0U) {
+    if (kv_cache_uses_q4_v(kv_quant) && (cfg.head_dim % kKvQ4BlockElems) != 0U) {
         return Status::InvalidArgument(
-            "K8V4 KV cache requires head_dim to be a multiple of 32 (got " +
+            std::string(kv_cache_quant_name(kv_quant)) +
+            " KV cache requires head_dim to be a multiple of 32 (got " +
             std::to_string(cfg.head_dim) + ")");
     }
 
@@ -122,10 +133,15 @@ Result<PagedKvPoolPlan> PagedKvPoolPlan::build(const ModelConfig& cfg,
     plan.num_blocks = plan.max_blocks_per_seq * max_seqs + extra_blocks;
     plan.elem_bytes = elem_bytes;
     plan.kv_quant = kv_quant;
-    plan.k_dtype = kv_cache_uses_q8_k(kv_quant) ? KvCacheQuant::Q8_0 : KvCacheQuant::Fp16;
-    plan.v_dtype = kv_cache_uses_q4_v(kv_quant)
-                       ? KvCacheQuant::K8V4
-                       : (kv_quant == KvCacheQuant::Q8_0 ? KvCacheQuant::Q8_0 : KvCacheQuant::Fp16);
+    plan.k_dtype = kv_cache_uses_q4_k(kv_quant)
+                       ? KvCacheQuant::Q4_0
+                       : (kv_cache_uses_q8_k(kv_quant) ? KvCacheQuant::Q8_0 : KvCacheQuant::Fp16);
+    plan.v_dtype = kv_quant == KvCacheQuant::Q4_0
+                       ? KvCacheQuant::Q4_0
+                       : (kv_quant == KvCacheQuant::K8V4
+                              ? KvCacheQuant::K8V4
+                              : (kv_quant == KvCacheQuant::Q8_0 ? KvCacheQuant::Q8_0
+                                                                : KvCacheQuant::Fp16));
 
     plan.k_block_bytes = kv_block_k_bytes(kKvBlockTokens, cfg.num_key_value_heads,
                                           cfg.head_dim, elem_bytes, kv_quant);

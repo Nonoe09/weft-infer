@@ -708,8 +708,9 @@ ControlResult handle_control_request(const udf::pal::HttpRequest& req,
             if (!kv_type_req.ok ||
                 (kv_type_req.value != "auto" && kv_type_req.value != "fp16" &&
                  kv_type_req.value != "q8_0" && kv_type_req.value != "q8" &&
-                 kv_type_req.value != "k8v4" && kv_type_req.value != "q8q4")) {
-                return bad_request("Invalid kv_type (expected auto|fp16|q8_0|k8v4)");
+                 kv_type_req.value != "k8v4" && kv_type_req.value != "q8q4" &&
+                 kv_type_req.value != "q4_0" && kv_type_req.value != "q4")) {
+                return bad_request("Invalid kv_type (expected auto|fp16|q8_0|k8v4|q4_0)");
             }
             overrides.kv_type = kv_type_req.value;
             overridden = true;

@@ -194,7 +194,36 @@ bool parse_anthropic_request(std::string_view body, udf::core::ChatTemplateKind 
             p = end_v;
         } else if (key == "enable_thinking") {
             parse_thinking_directive(body, p, out.enable_thinking);
+        } else if ((key == "max_thinking_tokens" || key == "thinking_budget") &&
+                   p < body.size()) {
+            const std::size_t end_v = skip_json_value(body, p);
+            const std::string raw(body.substr(p, end_v - p));
+            char* stop = nullptr;
+            const long long val = std::strtoll(raw.c_str(), &stop, 10);
+            if (stop != raw.c_str() && val >= 0) {
+                out.max_thinking_tokens =
+                    static_cast<std::uint32_t>(std::min<long long>(val, 1LL << 20));
+            }
+            p = end_v;
         } else if (key == "thinking") {
+            const std::size_t start_v = p;
+            const std::size_t end_v = skip_json_value(body, p);
+            const std::string_view obj = body.substr(start_v, end_v - start_v);
+            const std::size_t bp = obj.find("\"budget_tokens\"");
+            if (bp != std::string_view::npos) {
+                const std::size_t colon = obj.find(':', bp);
+                if (colon != std::string_view::npos) {
+                    const std::size_t vpos = skip_ws(obj, colon + 1);
+                    const std::size_t vend = skip_json_value(obj, vpos);
+                    const std::string raw(obj.substr(vpos, vend - vpos));
+                    char* stop = nullptr;
+                    const long long val = std::strtoll(raw.c_str(), &stop, 10);
+                    if (stop != raw.c_str() && val >= 0) {
+                        out.max_thinking_tokens =
+                            static_cast<std::uint32_t>(std::min<long long>(val, 1LL << 20));
+                    }
+                }
+            }
             parse_thinking_directive(body, p, thinking_field);
         } else if (key == "reasoning_effort") {
             parse_reasoning_effort_directive(body, p, effort_thinking);

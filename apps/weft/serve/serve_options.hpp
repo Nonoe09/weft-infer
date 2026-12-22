@@ -69,6 +69,8 @@ struct ServeCliOptions {
     /// Default thinking mode for this load: auto | on | off. `off` injects an empty
     /// think block on reasoning models unless a request explicitly overrides it.
     std::string thinking_mode = "auto";
+    /// Default thinking token budget across requests (0 = unlimited).
+    std::uint32_t max_thinking_tokens = 0;
     bool show_help = false;
 };
 

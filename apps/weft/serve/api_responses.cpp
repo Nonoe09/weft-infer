@@ -361,6 +361,17 @@ bool parse_responses_request(std::string_view body, udf::core::ChatTemplateKind 
             p = end_v;
         } else if (key == "enable_thinking") {
             parse_thinking_directive(body, p, out.enable_thinking);
+        } else if ((key == "max_thinking_tokens" || key == "thinking_budget") &&
+                   p < body.size()) {
+            const std::size_t end_v = skip_json_value(body, p);
+            const std::string raw(body.substr(p, end_v - p));
+            char* stop = nullptr;
+            const long long val = std::strtoll(raw.c_str(), &stop, 10);
+            if (stop != raw.c_str() && val >= 0) {
+                out.max_thinking_tokens =
+                    static_cast<std::uint32_t>(std::min<long long>(val, 1LL << 20));
+            }
+            p = end_v;
         } else if (key == "thinking") {
             parse_thinking_directive(body, p, thinking_field);
         } else if (key == "reasoning_effort") {

@@ -430,6 +430,17 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
                                   think_close_id >= 0;
         scfg.think_open_token_id = think_open_id;
         scfg.think_close_token_id = think_close_id;
+        scfg.default_max_thinking_tokens = opts.max_thinking_tokens;
+        {
+            const auto close_seq = rt->tokenizer_->encode("\n</think>\n", false);
+            if (close_seq.ok() && !close_seq.value().empty() &&
+                std::find(close_seq.value().begin(), close_seq.value().end(), think_close_id) !=
+                    close_seq.value().end()) {
+                scfg.think_close_token_ids = close_seq.value();
+            } else if (think_close_id >= 0) {
+                scfg.think_close_token_ids = {think_close_id};
+            }
+        }
         scfg.enable_shadow_prefill = scfg.enable_thinking_kv && scfg.enable_radix_cache;
         scfg.shadow_max_visible_tokens = 512U;
         scfg.shadow_reserve_blocks = 32U;
@@ -647,6 +658,17 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
                               think_close_id >= 0;
     scfg.think_open_token_id = think_open_id;
     scfg.think_close_token_id = think_close_id;
+    scfg.default_max_thinking_tokens = opts.max_thinking_tokens;
+    {
+        const auto close_seq = rt->tokenizer_->encode("\n</think>\n", false);
+        if (close_seq.ok() && !close_seq.value().empty() &&
+            std::find(close_seq.value().begin(), close_seq.value().end(), think_close_id) !=
+                close_seq.value().end()) {
+            scfg.think_close_token_ids = close_seq.value();
+        } else if (think_close_id >= 0) {
+            scfg.think_close_token_ids = {think_close_id};
+        }
+    }
     scfg.enable_shadow_prefill = scfg.enable_thinking_kv && scfg.enable_radix_cache;
     scfg.shadow_max_visible_tokens = 512U;
     scfg.shadow_reserve_blocks = 32U;
@@ -818,6 +840,7 @@ void LoadedModelRuntime::start_engine(udf::pal::IHttpServer* server) {
                     oe.prefix_cached_tokens = se.prefix_cached_tokens;
                     oe.generated_tokens = se.generated_tokens;
                     oe.stopped_by_eos = se.stopped_by_eos;
+                    oe.thinking_clamped = se.thinking_clamped;
                     if (!se.error_status.ok()) {
                         std::snprintf(oe.error_msg, sizeof(oe.error_msg), "%s",
                                       se.error_status.message().c_str());

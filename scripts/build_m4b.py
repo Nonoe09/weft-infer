@@ -166,6 +166,8 @@ TESTS = [
     "test_vision_vl",
     "test_split_gguf",
     "test_kv_k8v4",
+    "test_kv_q4_0",
+    "test_thinking_budget",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).
@@ -175,6 +177,7 @@ CLI_TESTS = {
     "test_serve_cluster_pp",
     "test_gguf_gpu_and_serve",
     "test_vision_vl",
+    "test_thinking_budget",
 }
 
 INCLUDES = [

@@ -254,6 +254,8 @@ bool prepare_load_options(ServeCliOptions& opts, PreparedLoad& out, std::string&
         out.kv_quant = udf::core::KvCacheQuant::Q8_0;
     } else if (opts.kv_type == "k8v4" || opts.kv_type == "q8q4") {
         out.kv_quant = udf::core::KvCacheQuant::K8V4;
+    } else if (opts.kv_type == "q4_0" || opts.kv_type == "q4") {
+        out.kv_quant = udf::core::KvCacheQuant::Q4_0;
     } else {
         const bool auto_q8 =
             out.cuda_backend &&

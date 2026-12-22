@@ -1046,7 +1046,7 @@ public:
             return core::Status::NotSupported(
                 "Mode B INT8 KV sparsity cannot be combined with HiRadix tiering");
         }
-        if (core::kv_cache_uses_q8_k(opts_.kv_quant) &&
+        if (opts_.kv_quant != core::KvCacheQuant::Fp16 &&
             opts_.kv_tier.kv_sparse_offload != core::KvSparseOffloadMode::Off) {
             return core::Status::NotSupported(
                 "Quantized KV tiering cannot be combined with Mode B INT8 sparsity");
@@ -3441,6 +3441,22 @@ public:
         const auto* layer_kv_off256 =
             reinterpret_cast<const std::uint32_t*>(s.d_meta + s.meta_layout.arena_kv_off256_off) +
             local_layer * s.arena_kv_slots_per_layer;
+        if (opts_.kv_quant == core::KvCacheQuant::Q4_0) {
+            cuda_kernels::launch_qk_norm_rope_and_append_kv_q4(
+                s.d_scratch + q_off, s.d_scratch + k_off, s.d_scratch + v_off,
+                static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+                s.d_arena,
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.token_seq_slots_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.block_table_off),
+                num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps,
+                s.ctx.compute_stream,
+                layer_kv_off256, static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
+                static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
+                upload_rope_inv_freq(s, rope_inv_freq, head_dim));
+            return core::Status::Ok();
+        }
         if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
             cuda_kernels::launch_qk_norm_rope_and_append_kv_k8v4(
                 s.d_scratch + q_off, s.d_scratch + k_off, s.d_scratch + v_off,
@@ -3665,6 +3681,26 @@ public:
         const auto* layer_kv_off256 =
             reinterpret_cast<const std::uint32_t*>(s.d_meta + s.meta_layout.arena_kv_off256_off) +
             local_layer * s.arena_kv_slots_per_layer;
+        if (opts_.kv_quant == core::KvCacheQuant::Q4_0) {
+            cuda_kernels::launch_qk_norm_rope_and_append_kv_q4(
+                s.d_scratch + q_off, s.d_scratch + k_off, s.d_scratch + v_off,
+                static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+                s.d_arena,
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.token_seq_slots_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.block_table_off),
+                num_tokens, num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps,
+                s.ctx.compute_stream,
+                layer_kv_off256, static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
+                static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
+                upload_rope_inv_freq(s, rope_inv_freq, head_dim),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_t_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_h_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_w_off),
+                mrope_s0, mrope_s1);
+            return core::Status::Ok();
+        }
         if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
             cuda_kernels::launch_qk_norm_rope_and_append_kv_k8v4(
                 s.d_scratch + q_off, s.d_scratch + k_off, s.d_scratch + v_off,
@@ -4024,6 +4060,18 @@ public:
             for (std::uint32_t tt = 1U; tt < num_tokens; ++tt) {
                 if (token_seq_slots[tt] != slot0) { single_seq_batch = false; break; }
             }
+        }
+        if (opts_.kv_quant == core::KvCacheQuant::Q4_0) {
+            cuda_kernels::launch_paged_attention_q4(
+                s.d_scratch + q_off, s.d_arena, d_attn_bt, d_attn_seq_lens,
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
+                reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.token_seq_slots_off),
+                s.d_scratch + out_off, num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
+                attn_bt_stride, inv_sqrt_d, s.ctx.compute_stream, layer_kv_off256,
+                static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
+                static_cast<std::uint32_t>(kv_plan_.v_block_bytes));
+            ++cur_layer_idx_;
+            return core::Status::Ok();
         }
         if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
             cuda_kernels::launch_paged_attention_k8v4(

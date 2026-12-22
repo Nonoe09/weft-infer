@@ -160,12 +160,12 @@ void WeftServeHandler::finish_stream(ActiveRequest& ar, const char* finish_reaso
             "[weft serve] request id=%llu proto=%s model=%s stream=%d prompt_tokens=%u "
             "cached_tokens=%u completion_tokens=%u finish_reason=%s ttft_ms=%.1f "
             "decode_tok_s=%.2f content_chars=%zu reasoning_chars=%zu tool_calls=%zu "
-            "thinking_open=%d fallback=%d\n",
+            "thinking_open=%d thinking_clamped=%d fallback=%d\n",
             static_cast<unsigned long long>(ar.request_id), protocol_name(ar.proto), model,
             ar.stream ? 1 : 0, logged_prompt, ev.prefix_cached_tokens, ev.generated_tokens,
             reason, ttft, tps, ar.full_text.size(), ar.reasoning_text.size(),
             calls.size(),
-            thinking_open ? 1 : 0, fallback_reasoning ? 1 : 0);
+            thinking_open ? 1 : 0, ev.thinking_clamped ? 1 : 0, fallback_reasoning ? 1 : 0);
         std::fflush(stderr);
     }
 

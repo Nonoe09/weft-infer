@@ -169,6 +169,9 @@ Status ContinuousScheduler::enqueue_request(const ScheduledRequestSpec& spec) {
     target->mrope_h.assign(spec.mrope_h.begin(), spec.mrope_h.end());
     target->mrope_w.assign(spec.mrope_w.begin(), spec.mrope_w.end());
     target->mrope_delta = spec.mrope_delta;
+    target->max_thinking_tokens = spec.max_thinking_tokens;
+    target->max_thinking_tokens_set = spec.max_thinking_tokens_set;
+    target->starts_in_thinking = spec.starts_in_thinking;
     target->deterministic_drafts = std::move(drafts);
     ++wait_count_;
     return Status::Ok();
@@ -288,6 +291,11 @@ void ContinuousScheduler::reset_slot(SeqSlotState& sl) noexcept {
     sl.think_state = 0;
     sl.think_started = false;
     sl.think_closed = false;
+    sl.thinking_clamped = false;
+    sl.max_thinking_tokens = 0;
+    sl.thinking_tokens_generated = 0;
+    sl.forced_token_queue.clear();
+    sl.forced_token_head = 0;
     sl.think_start_pos = 0;
     sl.promotion_block_cap = 0xFFFFFFFFU;
     sl.withheld_counted = 0;
@@ -393,36 +401,64 @@ void ContinuousScheduler::promote_completed_blocks(std::uint32_t seq_slot) noexc
 void ContinuousScheduler::record_generated_token(std::uint32_t seq_slot,
                                                   std::int32_t tok) noexcept {
     auto& sl = slots_[seq_slot];
-    if (sl.is_shadow || !sl.track_thinking || sl.generated_count == 0U) return;
-    if (cfg_.think_open_token_id < 0 || cfg_.think_close_token_id < 0) {
-        sl.visible_tokens.push_back(tok);
+    if (sl.is_shadow || sl.generated_count == 0U) return;
+    const bool has_think_ids = cfg_.think_open_token_id >= 0 && cfg_.think_close_token_id >= 0;
+    if (!has_think_ids) {
+        if (sl.track_thinking) sl.visible_tokens.push_back(tok);
         return;
     }
+    const bool need_think_track = sl.track_thinking || sl.max_thinking_tokens > 0U;
+    if (!need_think_track) return;
+
     const std::uint32_t pos = sl.prompt_len + sl.generated_count - 1U;
     if (sl.think_state == 0U) {
         if (tok == cfg_.think_open_token_id) {
             sl.think_state = 1U;
             sl.think_started = true;
             sl.think_start_pos = pos;
-            sl.promotion_block_cap = pos / kKvBlockTokens;
-            if (sl.promoted_blocks > sl.promotion_block_cap) {
-                sl.promoted_blocks = sl.promotion_block_cap;
+            if (sl.track_thinking) {
+                sl.promotion_block_cap = pos / kKvBlockTokens;
+                if (sl.promoted_blocks > sl.promotion_block_cap) {
+                    sl.promoted_blocks = sl.promotion_block_cap;
+                }
+                sl.visible_tokens.clear();
             }
-            // Only tokens emitted after </think> are part of the stripped history;
-            // any stray tokens emitted before <think> are not part of it either.
-            sl.visible_tokens.clear();
         } else if (tok == cfg_.think_close_token_id) {
             sl.think_state = 2U;
             sl.think_closed = true;
-        } else {
+        } else if (sl.track_thinking) {
             sl.visible_tokens.push_back(tok);
         }
     } else if (sl.think_state == 1U) {
         if (tok == cfg_.think_close_token_id) {
             sl.think_state = 2U;
             sl.think_closed = true;
+        } else {
+            ++sl.thinking_tokens_generated;
+            if (sl.max_thinking_tokens > 0U && !sl.thinking_clamped &&
+                sl.forced_token_head >= sl.forced_token_queue.size()) {
+                const std::size_t close_len = !cfg_.think_close_token_ids.empty()
+                                                  ? cfg_.think_close_token_ids.size()
+                                                  : 1U;
+                const bool hit_budget = (sl.thinking_tokens_generated >= sl.max_thinking_tokens);
+                const bool hit_margin =
+                    (sl.max_new_tokens > close_len + 16U) &&
+                    (sl.generated_count + static_cast<std::uint32_t>(close_len) + 16U >=
+                     sl.max_new_tokens);
+                if (hit_budget || hit_margin) {
+                    sl.forced_token_queue.clear();
+                    sl.forced_token_head = 0;
+                    if (!cfg_.think_close_token_ids.empty()) {
+                        sl.forced_token_queue.assign(cfg_.think_close_token_ids.begin(),
+                                                     cfg_.think_close_token_ids.end());
+                    } else {
+                        sl.forced_token_queue.push_back(cfg_.think_close_token_id);
+                    }
+                    sl.thinking_clamped = true;
+                }
+            }
         }
-    } else {
+    } else if (sl.track_thinking) {
         sl.visible_tokens.push_back(tok);
     }
 }
@@ -641,6 +677,7 @@ void ContinuousScheduler::release_slot_and_emit(std::uint32_t seq_slot,
         ev.prefix_cached_tokens = sl.prefix_cached_tokens;
         ev.generated_tokens = sl.generated_count;
         ev.stopped_by_eos = stopped_by_eos;
+        ev.thinking_clamped = sl.thinking_clamped;
         ev.error_status = err;
         out_events[out_count++] = ev;
     }
@@ -738,9 +775,30 @@ void ContinuousScheduler::admit_waiting_requests(StepEvent* out_events,
         sl.is_shadow = false;
         sl.track_thinking = cfg_.enable_thinking_kv &&
                             cfg_.think_open_token_id >= 0 && cfg_.think_close_token_id >= 0;
+        sl.max_thinking_tokens = w.max_thinking_tokens_set
+                                     ? w.max_thinking_tokens
+                                     : cfg_.default_max_thinking_tokens;
+        sl.thinking_tokens_generated = 0;
+        sl.thinking_clamped = false;
+        sl.forced_token_queue.clear();
+        sl.forced_token_head = 0;
         sl.think_state = 0;
         sl.think_started = false;
         sl.think_closed = false;
+        if (w.starts_in_thinking) {
+            sl.think_state = 1;
+            sl.think_started = true;
+        } else if (cfg_.think_open_token_id >= 0 && cfg_.think_close_token_id >= 0) {
+            // Detect prompts rendered with a trailing open <think> tag.
+            for (auto it = w.prompt_tokens.rbegin(); it != w.prompt_tokens.rend(); ++it) {
+                if (*it == cfg_.think_close_token_id) break;
+                if (*it == cfg_.think_open_token_id) {
+                    sl.think_state = 1;
+                    sl.think_started = true;
+                    break;
+                }
+            }
+        }
         sl.think_start_pos = 0;
         sl.promotion_block_cap = 0xFFFFFFFFU;
         sl.last_stop_token = -1;
@@ -1367,13 +1425,18 @@ Status ContinuousScheduler::run_decode_batch(StepEvent* out_events,
         auto& sl = slots_[s];
         promote_completed_blocks(s);
 
-        const std::int32_t tok = batch_sampled_tmp_[i];
+        bool forced_tok = false;
+        std::int32_t tok = batch_sampled_tmp_[i];
+        if (sl.forced_token_head < sl.forced_token_queue.size()) {
+            tok = sl.forced_token_queue[sl.forced_token_head++];
+            forced_tok = true;
+        }
         if (sl.aborted) {
             release_slot_and_emit(s, StepEventKind::Aborted, false, Status::Ok(), out_events,
                                   max_events, out_count);
             continue;
         }
-        if (is_stop_token(sl, tok)) {
+        if (!forced_tok && is_stop_token(sl, tok)) {
             sl.last_stop_token = tok;
             release_slot_and_emit(s, StepEventKind::Finished, true, Status::Ok(), out_events,
                                   max_events, out_count);
