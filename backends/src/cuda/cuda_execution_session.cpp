@@ -7677,9 +7677,16 @@ private:
             }
         }
         if (moe_cpu_threads_ == 0U) moe_cpu_threads_ = 1U;
-        // Step 2B: Prevent 128-thread barrier storms on small 768-row expert matrices.
-        if (opts_.cpu_threads_override == 0U && moe_cpu_threads_ > 16U) {
-            moe_cpu_threads_ = 16U;
+        // Step 2B/2C: Default cap avoids 128-thread barrier storms across NUMA sockets.
+        if (opts_.cpu_threads_override == 0U) {
+            if (const char* env_t = std::getenv("WEFT_MOE_CPU_THREADS")) {
+                const int parsed = std::atoi(env_t);
+                if (parsed > 0 && parsed <= 256) {
+                    moe_cpu_threads_ = static_cast<std::uint32_t>(parsed);
+                }
+            } else if (moe_cpu_threads_ > 16U) {
+                moe_cpu_threads_ = 16U;
+            }
         }
         if (!moe_cpu_team_) {
             moe_cpu_team_ =
@@ -8226,12 +8233,103 @@ private:
         const double _t_gpu_launch = _pf ? weft_now_ms() : 0.0;
         s.moe_total_evals += total_slots;
         if (gguf_moe_hybrid_ && !s.moe_cold_groups.empty()) {
-            for (const auto& cg : s.moe_cold_groups) {
-                cpu_moe_expert_eval_batch(s, *hmeta, s.h_moe_hidden_f32.data(), s.moe_pairs,
-                                          cg.start, cg.count, s.h_moe_cold_accum,
-                                          hidden_size, moe_inter_size);
-            }
             const std::size_t elems = static_cast<std::size_t>(num_tokens) * hidden_size;
+            // Step 2C: Flattened 2-barrier cold expert pool for Decode (num_tokens == 1U).
+            if (num_tokens == 1U && moe_cpu_team_ && moe_cpu_threads_ > 1U) {
+                const std::uint32_t C = static_cast<std::uint32_t>(s.moe_cold_groups.size());
+                if (s.moe_cpu_gate.size() < static_cast<std::size_t>(C) * moe_inter_size) {
+                    s.moe_cpu_gate.resize(static_cast<std::size_t>(C) * moe_inter_size);
+                }
+                if (s.moe_cpu_up.size() < static_cast<std::size_t>(C) * moe_inter_size) {
+                    s.moe_cpu_up.resize(static_cast<std::size_t>(C) * moe_inter_size);
+                }
+                if (s.moe_cpu_out.size() < static_cast<std::size_t>(C) * hidden_size) {
+                    s.moe_cpu_out.resize(static_cast<std::size_t>(C) * hidden_size);
+                }
+                auto make_w = [](const GgufMoeProjMeta& p, std::uint32_t expert) {
+                    CpuGgufLinearWeight w;
+                    w.layout = core::QuantLinearLayout::GgufBlocks;
+                    w.type = p.type;
+                    w.in_features = p.in_features;
+                    w.out_features = p.out_features;
+                    w.row_stride_bytes = p.row_stride_bytes;
+                    w.data = p.host_base + static_cast<std::size_t>(expert) * p.slice_bytes;
+                    return w;
+                };
+                prepare_cpu_q8_activation(s.h_moe_hidden_f32.data(), 1U, hidden_size,
+                                          moe_cpu_qact_);
+                // Stage A: 1 single parallel_for across all (cold_idx, row_tile) for gate+up+SiLU.
+                const std::uint32_t kRowTile = 32U;
+                const std::uint32_t gu_tiles = (moe_inter_size + kRowTile - 1U) / kRowTile;
+                moe_cpu_team_->parallel_for(
+                    static_cast<std::size_t>(C) * gu_tiles, [&](std::size_t t0, std::size_t t1) {
+                        for (std::size_t t = t0; t < t1; ++t) {
+                            const std::uint32_t c = static_cast<std::uint32_t>(t / gu_tiles);
+                            const std::uint32_t r0 =
+                                static_cast<std::uint32_t>(t % gu_tiles) * kRowTile;
+                            const std::uint32_t r1 = std::min(r0 + kRowTile, moe_inter_size);
+                            const std::uint32_t exp = s.moe_cold_groups[c].expert;
+                            float* gp = s.moe_cpu_gate.data() +
+                                        static_cast<std::size_t>(c) * moe_inter_size;
+                            float* up = s.moe_cpu_up.data() +
+                                        static_cast<std::size_t>(c) * moe_inter_size;
+                            (void)cpu_gguf_linear_gemv_q8(make_w(hmeta->gate, exp), moe_cpu_qact_,
+                                                          gp, r0, r1);
+                            (void)cpu_gguf_linear_gemv_q8(make_w(hmeta->up, exp), moe_cpu_qact_,
+                                                          up, r0, r1);
+                            for (std::uint32_t r = r0; r < r1; ++r) {
+                                const float g = gp[r];
+                                gp[r] = (g / (1.0f + std::exp(-g))) * up[r];
+                            }
+                        }
+                    });
+                // Quantize all C intermediate vectors into per-expert buffers (zero alloc in Stage B).
+                prepare_cpu_q8_activation(s.moe_cpu_gate.data(), C, moe_inter_size, moe_cpu_qact_);
+                const std::uint32_t nblk = moe_inter_size / 32U;
+                std::vector<CpuQ8ActivationBuffer> down_qacts(C);
+                for (std::uint32_t c = 0; c < C; ++c) {
+                    const std::size_t qoff = static_cast<std::size_t>(c) * moe_inter_size;
+                    const std::size_t soff = static_cast<std::size_t>(c) * nblk;
+                    down_qacts[c].rows = 1U;
+                    down_qacts[c].cols = moe_inter_size;
+                    down_qacts[c].qs.assign(moe_cpu_qact_.qs.begin() + qoff,
+                                            moe_cpu_qact_.qs.begin() + qoff + moe_inter_size);
+                    down_qacts[c].scales.assign(moe_cpu_qact_.scales.begin() + soff,
+                                                moe_cpu_qact_.scales.begin() + soff + nblk);
+                    down_qacts[c].sums.assign(moe_cpu_qact_.sums.begin() + soff,
+                                              moe_cpu_qact_.sums.begin() + soff + nblk);
+                }
+                // Stage B: 1 single parallel_for across all (cold_idx, hidden_tile) for down.
+                const std::uint32_t dn_tiles = (hidden_size + kRowTile - 1U) / kRowTile;
+                moe_cpu_team_->parallel_for(
+                    static_cast<std::size_t>(C) * dn_tiles, [&](std::size_t t0, std::size_t t1) {
+                        for (std::size_t t = t0; t < t1; ++t) {
+                            const std::uint32_t c = static_cast<std::uint32_t>(t / dn_tiles);
+                            const std::uint32_t r0 =
+                                static_cast<std::uint32_t>(t % dn_tiles) * kRowTile;
+                            const std::uint32_t r1 = std::min(r0 + kRowTile, hidden_size);
+                            const std::uint32_t exp = s.moe_cold_groups[c].expert;
+                            float* op = s.moe_cpu_out.data() +
+                                        static_cast<std::size_t>(c) * hidden_size;
+                            (void)cpu_gguf_linear_gemv_q8(make_w(hmeta->down, exp), down_qacts[c],
+                                                          op, r0, r1);
+                        }
+                    });
+                for (std::uint32_t c = 0; c < C; ++c) {
+                    const float w = s.moe_pairs[s.moe_cold_groups[c].start].weight;
+                    const float* op = s.moe_cpu_out.data() +
+                                      static_cast<std::size_t>(c) * hidden_size;
+                    for (std::uint32_t j = 0; j < hidden_size; ++j) {
+                        s.h_moe_cold_accum[j] += w * op[j];
+                    }
+                }
+            } else {
+                for (const auto& cg : s.moe_cold_groups) {
+                    cpu_moe_expert_eval_batch(s, *hmeta, s.h_moe_hidden_f32.data(), s.moe_pairs,
+                                              cg.start, cg.count, s.h_moe_cold_accum,
+                                              hidden_size, moe_inter_size);
+                }
+            }
             auto* dst16 = static_cast<std::uint16_t*>(s.h_moe_cold_f16_pinned);
             for (std::size_t i = 0; i < elems; ++i) {
                 dst16[i] = core::gguf_f32_to_fp16(s.h_moe_cold_accum[i]);
