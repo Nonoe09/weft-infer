@@ -41,7 +41,80 @@
 #include <string_view>
 #include <vector>
 
+#include <chrono>
+#include <cstdlib>
+
 namespace udf::backends {
+
+namespace {
+
+struct WeftMoeProfStats {
+    bool enabled = false;
+    bool inited = false;
+    std::uint64_t prefill_calls = 0, decode_calls = 0;
+    std::uint64_t total_layers_hint = 48;
+    double p_mig_ms = 0, p_sync_ms = 0, p_sort_ms = 0, p_gpu_ms = 0, p_cpu_ms = 0, p_total_ms = 0;
+    double d_mig_ms = 0, d_sync_ms = 0, d_sort_ms = 0, d_gpu_ms = 0, d_cpu_ms = 0, d_total_ms = 0;
+    std::uint64_t d_hot_evals = 0, d_cold_evals = 0, d_migs = 0, d_gpu_kernels = 0;
+    std::uint64_t p_hot_evals = 0, p_cold_evals = 0, p_migs = 0, p_gpu_kernels = 0;
+    std::uint32_t cpu_threads = 0;
+    bool is_hybrid = false;
+    bool fused_active = false;
+    void init() {
+        if (inited) return;
+        inited = true;
+        const char* e = std::getenv("WEFT_PROFILE_MOE");
+        enabled = (e && e[0] == '1');
+    }
+    ~WeftMoeProfStats() {
+        if (!enabled || (prefill_calls == 0 && decode_calls == 0)) return;
+        std::fprintf(stderr,
+                     "\n=== WEFT_PROFILE_MOE (hybrid=%d fused=%d cpu_threads=%u) ===\n",
+                     is_hybrid ? 1 : 0, fused_active ? 1 : 0, cpu_threads);
+        if (prefill_calls) {
+            std::fprintf(stderr,
+                         "PREFILL calls=%llu | total=%.2fms | mig=%.2fms sync=%.2fms sort+h2d=%.2fms "
+                         "gpu_hot=%.2fms cpu_cold=%.2fms | hot=%llu cold=%llu migs=%llu kernels=%llu\n",
+                         static_cast<unsigned long long>(prefill_calls), p_total_ms, p_mig_ms,
+                         p_sync_ms, p_sort_ms, p_gpu_ms, p_cpu_ms,
+                         static_cast<unsigned long long>(p_hot_evals),
+                         static_cast<unsigned long long>(p_cold_evals),
+                         static_cast<unsigned long long>(p_migs),
+                         static_cast<unsigned long long>(p_gpu_kernels));
+        }
+        if (decode_calls) {
+            const double steps =
+                std::max(1.0, static_cast<double>(decode_calls) / static_cast<double>(total_layers_hint));
+            std::fprintf(stderr,
+                         "DECODE calls=%llu (~%.1f tok) | total=%.2fms (%.3f ms/tok) | "
+                         "mig=%.2fms (%.3f) sync=%.2fms (%.3f) sort+h2d=%.2fms (%.3f) "
+                         "gpu_hot=%.2fms (%.3f) cpu_cold=%.2fms (%.3f) | "
+                         "hot=%llu cold=%llu migs=%llu kernels=%llu\n",
+                         static_cast<unsigned long long>(decode_calls), steps, d_total_ms,
+                         d_total_ms / steps, d_mig_ms, d_mig_ms / steps, d_sync_ms,
+                         d_sync_ms / steps, d_sort_ms, d_sort_ms / steps, d_gpu_ms,
+                         d_gpu_ms / steps, d_cpu_ms, d_cpu_ms / steps,
+                         static_cast<unsigned long long>(d_hot_evals),
+                         static_cast<unsigned long long>(d_cold_evals),
+                         static_cast<unsigned long long>(d_migs),
+                         static_cast<unsigned long long>(d_gpu_kernels));
+        }
+    }
+};
+
+WeftMoeProfStats& weft_moe_prof() {
+    static WeftMoeProfStats st;
+    st.init();
+    return st;
+}
+
+inline double weft_now_ms() {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+}  // namespace
 
 
 namespace {
@@ -2573,6 +2646,86 @@ public:
                 return st;
             }
         }
+        // Step 2A: Build per-layer device expert pointer tables AFTER all experts are uploaded.
+        if (gguf_moe_ && !gguf_moe_hybrid_) {
+            const std::uint32_t E = cfg.num_experts;
+            for (auto& sp : stages_) {
+                cuda::ScopedCudaDevice dev_guard(sp->device_id);
+                if (!dev_guard.ok()) continue;
+                bool all_ready = true;
+                for (std::uint32_t l = sp->layer_start; l < sp->layer_end; ++l) {
+                    if (l - sp->layer_start >= sp->gguf_moe_layers.size() ||
+                        !sp->gguf_moe_layers[l - sp->layer_start]) {
+                        all_ready = false;
+                        continue;
+                    }
+                    auto& meta = *sp->gguf_moe_layers[l - sp->layer_start];
+                    const auto& experts = handles_.layers[l].experts;
+                    if (experts.size() != E) {
+                        all_ready = false;
+                        continue;
+                    }
+                    bool ok_layer = true;
+                    core::GgmlType gt = core::GgmlType::F16;
+                    core::GgmlType ut = core::GgmlType::F16;
+                    core::GgmlType dt = core::GgmlType::F16;
+                    std::vector<const void*> g_ptrs(E, nullptr);
+                    std::vector<const void*> u_ptrs(E, nullptr);
+                    std::vector<const void*> d_ptrs(E, nullptr);
+                    for (std::uint32_t e = 0; e < E; ++e) {
+                        const auto* gw = static_cast<const CudaGgufLinearWeight*>(
+                            experts[e].gate_proj.impl);
+                        const auto* uw = static_cast<const CudaGgufLinearWeight*>(
+                            experts[e].up_proj.impl);
+                        const auto* dw = static_cast<const CudaGgufLinearWeight*>(
+                            experts[e].down_proj.impl);
+                        if (!gw || !uw || !dw || !gw->d_w || !uw->d_w || !dw->d_w) {
+                            ok_layer = false;
+                            break;
+                        }
+                        if (e == 0U) {
+                            gt = gw->type;
+                            ut = uw->type;
+                            dt = dw->type;
+                        } else if (gw->type != gt || uw->type != ut || dw->type != dt) {
+                            ok_layer = false;
+                            break;
+                        }
+                        g_ptrs[e] = gw->d_w;
+                        u_ptrs[e] = uw->d_w;
+                        d_ptrs[e] = dw->d_w;
+                    }
+                    if (ok_layer && gt == ut &&
+                        cuda_kernels::gguf_moe_fused_supported(static_cast<std::uint32_t>(gt)) &&
+                        cuda_kernels::gguf_moe_fused_supported(static_cast<std::uint32_t>(dt)) &&
+                        (cfg.hidden_size & 31U) == 0U &&
+                        (cfg.moe_intermediate_size & 31U) == 0U) {
+                        const std::size_t ptr_bytes =
+                            static_cast<std::size_t>(E) * sizeof(const void*);
+                        meta.d_gate_ptrs =
+                            static_cast<const void**>(sp->alloc_device_bytes(ptr_bytes));
+                        meta.d_up_ptrs =
+                            static_cast<const void**>(sp->alloc_device_bytes(ptr_bytes));
+                        meta.d_down_ptrs =
+                            static_cast<const void**>(sp->alloc_device_bytes(ptr_bytes));
+                        if (meta.d_gate_ptrs && meta.d_up_ptrs && meta.d_down_ptrs &&
+                            cudaMemcpy(meta.d_gate_ptrs, g_ptrs.data(), ptr_bytes,
+                                       cudaMemcpyHostToDevice) == cudaSuccess &&
+                            cudaMemcpy(meta.d_up_ptrs, u_ptrs.data(), ptr_bytes,
+                                       cudaMemcpyHostToDevice) == cudaSuccess &&
+                            cudaMemcpy(meta.d_down_ptrs, d_ptrs.data(), ptr_bytes,
+                                       cudaMemcpyHostToDevice) == cudaSuccess) {
+                            meta.fused_decode_ready = true;
+                        } else {
+                            all_ready = false;
+                        }
+                    } else {
+                        all_ready = false;
+                    }
+                }
+                sp->moe_fused_all_layers_ready = all_ready;
+            }
+        }
         if (auto st = finalize_runtime(cfg, max_seqs, max_batch_tokens, out_failed_stage); !st.ok()) {
             return st;
         }
@@ -2598,8 +2751,17 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool all_stages_moe_fused_ready() const noexcept {
+        if (stages_.empty() || gguf_moe_hybrid_) return false;
+        for (const auto& stg : stages_) {
+            if (stg->layer_count() > 0U && !stg->moe_fused_all_layers_ready) return false;
+        }
+        return true;
+    }
+
     [[nodiscard]] bool stage_graph_eligible(std::uint32_t num_tokens) const noexcept {
-        return !tiered_kv_.active && !partial_stage_ && !hybrid_active_ && !gguf_moe_ &&
+        const bool moe_ok = !gguf_moe_ || (all_stages_moe_fused_ready() && num_tokens == 1U);
+        return !tiered_kv_.active && !partial_stage_ && !hybrid_active_ && moe_ok &&
                !virtual_multi_stage_ && all_stages_full_gpu_resident() &&
                opts_.enable_cuda_graphs && is_decode_bucket(num_tokens);
     }
@@ -7355,13 +7517,15 @@ private:
             s.gguf_moe_slot_stride = s.gguf_moe_down_off + s.gguf_moe_down_cap;
 
             s.moe_max_tokens = std::max<std::uint32_t>(8U, scratch_plan_.max_tokens);
+            s.moe_fused_cap_k = std::max<std::uint32_t>(1U, cfg.num_experts_per_tok);
+            const std::uint32_t scratch_rows = std::max(s.moe_max_tokens, s.moe_fused_cap_k);
             s.moe_max_pairs = s.moe_max_tokens * E;
             const std::size_t max_in_elems =
-                static_cast<std::size_t>(s.moe_max_tokens) * cfg.hidden_size;
+                static_cast<std::size_t>(scratch_rows) * cfg.hidden_size;
             const std::size_t max_inter_elems =
-                static_cast<std::size_t>(s.moe_max_tokens) * cfg.moe_intermediate_size;
+                static_cast<std::size_t>(scratch_rows) * cfg.moe_intermediate_size;
             const std::size_t xq_chunks =
-                static_cast<std::size_t>(s.moe_max_tokens) *
+                static_cast<std::size_t>(scratch_rows) *
                 (std::max(cfg.hidden_size, cfg.moe_intermediate_size) / 32U);
             s.d_moe_gather_x = static_cast<std::uint8_t*>(
                 s.alloc_device_bytes(max_in_elems * sizeof(std::uint16_t)));
@@ -7418,6 +7582,56 @@ private:
             s.moe_promoting.assign(s.gguf_moe_total_experts, 0U);
             s.moe_heat.assign(s.gguf_moe_total_experts, 0.0f);
             s.moe_last_hit_step.assign(s.gguf_moe_total_experts, 0ULL);
+            // Step 2B: Load-time hot-slot warmup (evenly across stage layers) so initial Prefill
+            // immediately hits GPU resident experts instead of running 100% on CPU.
+            if (s.gguf_moe_hot_slots > 0U && s.d_moe_hot != nullptr && nl > 0U) {
+                std::uint32_t next_slot = 0U;
+                const std::uint32_t per_layer_base = s.gguf_moe_hot_slots / nl;
+                const std::uint32_t per_layer_rem = s.gguf_moe_hot_slots % nl;
+                for (std::uint32_t ll = 0U; ll < nl && next_slot < s.gguf_moe_hot_slots; ++ll) {
+                    const std::uint32_t quota = std::min<std::uint32_t>(
+                        E, per_layer_base + (ll < per_layer_rem ? 1U : 0U));
+                    const auto& meta = *s.gguf_moe_layers[ll];
+                    for (std::uint32_t e = 0U; e < quota && next_slot < s.gguf_moe_hot_slots; ++e) {
+                        const std::size_t key = static_cast<std::size_t>(ll) * E + e;
+                        std::uint8_t* dst =
+                            s.d_moe_hot + static_cast<std::size_t>(next_slot) * s.gguf_moe_slot_stride;
+                        const std::uint8_t* gsrc =
+                            meta.gate.host_base + static_cast<std::size_t>(e) * meta.gate.slice_bytes;
+                        const std::uint8_t* usrc =
+                            meta.up.host_base + static_cast<std::size_t>(e) * meta.up.slice_bytes;
+                        const std::uint8_t* dsrc =
+                            meta.down.host_base + static_cast<std::size_t>(e) * meta.down.slice_bytes;
+                        if (cudaMemcpy(dst + s.gguf_moe_gate_off, gsrc, meta.gate.slice_bytes,
+                                       cudaMemcpyHostToDevice) != cudaSuccess ||
+                            cudaMemcpy(dst + s.gguf_moe_up_off, usrc, meta.up.slice_bytes,
+                                       cudaMemcpyHostToDevice) != cudaSuccess ||
+                            cudaMemcpy(dst + s.gguf_moe_down_off, dsrc, meta.down.slice_bytes,
+                                       cudaMemcpyHostToDevice) != cudaSuccess) {
+                            break;
+                        }
+                        auto& slot = s.moe_slots[next_slot];
+                        slot.exp_key = static_cast<std::int32_t>(key);
+                        slot.pending = false;
+                        slot.ready = true;
+                        slot.last_used_step = 0ULL;
+                        slot.pin_step = 0ULL;
+                        s.moe_expert_slot[key] = static_cast<std::int32_t>(next_slot);
+                        s.moe_heat[key] = 1.0f;
+                        ++next_slot;
+                    }
+                }
+            }
+            const std::size_t hptr_bytes =
+                static_cast<std::size_t>(s.moe_fused_cap_k) * sizeof(const void*);
+            s.d_moe_hot_gate_ptrs = static_cast<const void**>(s.alloc_device_bytes(hptr_bytes));
+            s.d_moe_hot_up_ptrs = static_cast<const void**>(s.alloc_device_bytes(hptr_bytes));
+            s.d_moe_hot_down_ptrs = static_cast<const void**>(s.alloc_device_bytes(hptr_bytes));
+            s.h_moe_hot_gate_ptrs.reserve(s.moe_fused_cap_k);
+            s.h_moe_hot_up_ptrs.reserve(s.moe_fused_cap_k);
+            s.h_moe_hot_down_ptrs.reserve(s.moe_fused_cap_k);
+            s.h_moe_hot_ids.reserve(s.moe_fused_cap_k);
+            s.h_moe_hot_w.reserve(s.moe_fused_cap_k);
             if (cudaStreamCreateWithFlags(&s.moe_migrate_stream, cudaStreamNonBlocking) !=
                 cudaSuccess) {
                 return core::Status::InternalError("CUDA MoE migration stream create failed");
@@ -7463,6 +7677,10 @@ private:
             }
         }
         if (moe_cpu_threads_ == 0U) moe_cpu_threads_ = 1U;
+        // Step 2B: Prevent 128-thread barrier storms on small 768-row expert matrices.
+        if (opts_.cpu_threads_override == 0U && moe_cpu_threads_ > 16U) {
+            moe_cpu_threads_ = 16U;
+        }
         if (!moe_cpu_team_) {
             moe_cpu_team_ =
                 std::make_unique<detail::PersistentTeam>(moe_cpu_threads_, sys.get(), false);
@@ -7492,14 +7710,21 @@ private:
                                 const GgufMoeLayerMeta& meta,
                                 std::uint32_t expert,
                                 std::uint32_t& migrations_this_call) {
-        if (!gguf_moe_hybrid_ || s.moe_slots.empty() || migrations_this_call >= 2U) return;
+        if (!gguf_moe_hybrid_ || s.moe_slots.empty() || migrations_this_call >= 1U) return;
+        if (s.moe_mig_budget_step != hetero_step_id_) {
+            s.moe_mig_budget_step = hetero_step_id_;
+            s.moe_mig_budget_used = 0U;
+        }
+        // Step 2B: Global per-step migration budget (<= 4 experts/token across stage)
+        // prevents the 44-migrations/token stall seen during profiling.
+        if (s.moe_mig_budget_used >= 4U) return;
         if (meta.layer < s.layer_start) return;
         const std::uint32_t local_layer = meta.layer - s.layer_start;
         const std::size_t key =
             static_cast<std::size_t>(local_layer) * cfg_.num_experts + expert;
         if (key >= s.moe_expert_slot.size()) return;
         if (s.moe_expert_slot[key] >= 0 || s.moe_promoting[key] != 0U) return;
-        if (s.moe_heat[key] < 1.5f) return;
+        if (s.moe_heat[key] < 3.0f) return;
         std::int32_t best = -1;
         float best_heat = 1.0e30f;
         for (std::uint32_t i = 0; i < s.moe_slots.size(); ++i) {
@@ -7551,6 +7776,7 @@ private:
                         cudaMemcpyHostToDevice, s.moe_migrate_stream);
         cudaEventRecord(slot.ev, s.moe_migrate_stream);
         ++migrations_this_call;
+        ++s.moe_mig_budget_used;
     }
 
     void cpu_moe_run_rows(const CpuGgufLinearWeight& w, const CpuQ8ActivationBuffer& qact,
@@ -7636,6 +7862,83 @@ private:
         }
         const std::size_t x_bytes =
             static_cast<std::size_t>(num_tokens) * hidden_size * sizeof(std::uint16_t);
+        auto& _mp = weft_moe_prof();
+        const bool _pf = _mp.enabled;
+        const bool _is_pre = (num_tokens > 1U);
+        if (_pf) {
+            _mp.cpu_threads = moe_cpu_threads_;
+            _mp.is_hybrid = gguf_moe_hybrid_;
+            _mp.total_layers_hint = std::max<std::uint64_t>(1ULL, cfg_.num_hidden_layers);
+        }
+
+        // Step 2A: Zero-sync full-VRAM Fused Grouped MoE Decode fast path (5 kernels/layer,
+        // ZERO D2H sync, ZERO CPU sort, ZERO H2D upload, 100% deterministic, CUDA Graph safe).
+        if (!gguf_moe_hybrid_ && num_tokens == 1U && top_k <= s.moe_fused_cap_k) {
+            const GgufMoeLayerMeta* fmeta = nullptr;
+            for (const auto& lm : s.gguf_moe_layers) {
+                if (lm && lm->fused_decode_ready) {
+                    const auto* e0 = static_cast<const CudaGgufLinearWeight*>(
+                        experts[0].gate_proj.impl);
+                    const auto* l0 = (lm->layer < handles_.layers.size() &&
+                                      !handles_.layers[lm->layer].experts.empty())
+                                         ? static_cast<const CudaGgufLinearWeight*>(
+                                               handles_.layers[lm->layer].experts[0].gate_proj.impl)
+                                         : nullptr;
+                    if (e0 && l0 && e0->d_w == l0->d_w) {
+                        fmeta = lm.get();
+                        break;
+                    }
+                }
+            }
+            if (fmeta && fmeta->fused_decode_ready) {
+                const double _t0 = _pf ? weft_now_ms() : 0.0;
+                cuda_kernels::launch_quantize_x_q8(
+                    s.d_scratch + h_off, s.d_moe_xq, 1U, hidden_size, s.ctx.compute_stream);
+                cuda_kernels::CudaGgufMoeParams p_gu{};
+                p_gu.in_features = hidden_size;
+                p_gu.out_features = moe_inter_size;
+                p_gu.active_k = top_k;
+                p_gu.num_experts = cfg_.num_experts;
+                p_gu.type = static_cast<std::uint32_t>(fmeta->gate.type);
+                p_gu.row_stride_bytes = static_cast<std::uint32_t>(fmeta->gate.row_stride_bytes);
+                p_gu.block_elems = fmeta->gate.block_elems;
+                p_gu.block_bytes = fmeta->gate.block_bytes;
+                cuda_kernels::launch_moe_fused_gate_up_silu_q8(
+                    fmeta->d_gate_ptrs, fmeta->d_up_ptrs,
+                    reinterpret_cast<const std::int32_t*>(s.d_scratch + ids_off),
+                    s.d_moe_xq, s.d_moe_gate, p_gu, s.ctx.compute_stream);
+                cuda_kernels::launch_quantize_x_q8(
+                    s.d_moe_gate, s.d_moe_xq, top_k, moe_inter_size, s.ctx.compute_stream);
+                cuda_kernels::CudaGgufMoeParams p_dn{};
+                p_dn.in_features = moe_inter_size;
+                p_dn.out_features = hidden_size;
+                p_dn.active_k = top_k;
+                p_dn.num_experts = cfg_.num_experts;
+                p_dn.type = static_cast<std::uint32_t>(fmeta->down.type);
+                p_dn.row_stride_bytes = static_cast<std::uint32_t>(fmeta->down.row_stride_bytes);
+                p_dn.block_elems = fmeta->down.block_elems;
+                p_dn.block_bytes = fmeta->down.block_bytes;
+                cuda_kernels::launch_moe_grouped_down_q8(
+                    fmeta->d_down_ptrs,
+                    reinterpret_cast<const std::int32_t*>(s.d_scratch + ids_off),
+                    s.d_moe_xq, s.d_moe_out, p_dn, s.ctx.compute_stream);
+                cuda_kernels::launch_moe_weighted_reduce_deterministic_f16(
+                    s.d_moe_out, reinterpret_cast<const float*>(s.d_scratch + tw_off),
+                    s.d_scratch + acc_off, top_k, hidden_size, false, s.ctx.compute_stream);
+                s.moe_hot_evals += top_k;
+                s.moe_total_evals += top_k;
+                if (_pf) {
+                    _mp.fused_active = true;
+                    _mp.decode_calls++;
+                    _mp.d_hot_evals += top_k;
+                    _mp.d_gpu_kernels += 5ULL;
+                    _mp.d_total_ms += (weft_now_ms() - _t0);
+                    _mp.d_gpu_ms += (weft_now_ms() - _t0);
+                }
+                return core::Status::Ok();
+            }
+        }
+
         const GgufMoeLayerMeta* hmeta = nullptr;
         if (gguf_moe_hybrid_) {
             hmeta = static_cast<const GgufMoeLayerMeta*>(experts[0].gate_proj.impl);
@@ -7643,7 +7946,9 @@ private:
                 return abort_with(core::Status::InvalidArgument("Null GGUF MoE layer metadata"));
             }
         }
+        const double _t0 = _pf ? weft_now_ms() : 0.0;
         poll_gguf_moe_migrations(s);
+        const double _t_mig0 = _pf ? weft_now_ms() : 0.0;
         cudaMemsetAsync(s.d_scratch + acc_off, 0, x_bytes, s.ctx.compute_stream);
         s.moe_h_ids.resize(total_slots);
         s.moe_h_w.resize(total_slots);
@@ -7664,6 +7969,7 @@ private:
         if (cudaStreamSynchronize(s.ctx.compute_stream) != cudaSuccess) {
             return abort_with(core::Status::InternalError("GGUF MoE router sync failed"));
         }
+        const double _t_sync = _pf ? weft_now_ms() : 0.0;
         const std::uint32_t num_experts = cfg_.num_experts;
         s.moe_pairs.clear();
         for (std::uint32_t t = 0; t < num_tokens; ++t) {
@@ -7785,7 +8091,23 @@ private:
                 s.d_scratch + acc_off, cnt, hidden_size, s.ctx.compute_stream);
             return core::Status::Ok();
         };
+        const double _t_sort = _pf ? weft_now_ms() : 0.0;
+        double _mig_acc = 0.0;
+        std::uint64_t _hot_c = 0, _cold_c = 0, _kern_c = 0;
         s.moe_cold_groups.clear();
+        const bool can_hybrid_fused =
+            gguf_moe_hybrid_ && num_tokens == 1U && top_k <= s.moe_fused_cap_k &&
+            hmeta->gate.type == hmeta->up.type &&
+            cuda_kernels::gguf_moe_fused_supported(static_cast<std::uint32_t>(hmeta->gate.type)) &&
+            cuda_kernels::gguf_moe_fused_supported(static_cast<std::uint32_t>(hmeta->down.type)) &&
+            s.d_moe_hot_gate_ptrs && s.d_moe_hot_up_ptrs && s.d_moe_hot_down_ptrs;
+        if (can_hybrid_fused) {
+            s.h_moe_hot_gate_ptrs.clear();
+            s.h_moe_hot_up_ptrs.clear();
+            s.h_moe_hot_down_ptrs.clear();
+            s.h_moe_hot_ids.clear();
+            s.h_moe_hot_w.clear();
+        }
         std::uint32_t gstart = 0;
         std::uint32_t migrations_this_call = 0;
         while (gstart < total_slots) {
@@ -7817,21 +8139,91 @@ private:
                     s.moe_slots[slot].last_used_step = hetero_step_id_;
                     s.moe_slots[slot].pin_step = hetero_step_id_;
                     s.moe_hot_evals += cnt;
+                    _hot_c += cnt;
                 } else {
-                    maybe_promote_gguf_moe(s, *hmeta, expert, migrations_this_call);
+                    // Step 2B: Disable hot-slot migration during Prefill to prevent thrashing.
+                    if (num_tokens == 1U) {
+                        const double _tm0 = _pf ? weft_now_ms() : 0.0;
+                        maybe_promote_gguf_moe(s, *hmeta, expert, migrations_this_call);
+                        if (_pf) _mig_acc += (weft_now_ms() - _tm0);
+                    }
                     s.moe_cold_groups.push_back(GgufMoeColdGroup{gstart, cnt, expert});
                     s.moe_cold_evals += cnt;
+                    _cold_c += cnt;
                 }
             } else {
                 s.moe_hot_evals += cnt;
+                _hot_c += cnt;
             }
             if (hot) {
-                if (auto st = run_gpu_group(gstart, cnt, expert, slot); !st.ok()) {
-                    return abort_with(st);
+                if (can_hybrid_fused) {
+                    const std::uint8_t* sb =
+                        s.d_moe_hot + static_cast<std::size_t>(slot) * s.gguf_moe_slot_stride;
+                    const std::int32_t local_id =
+                        static_cast<std::int32_t>(s.h_moe_hot_gate_ptrs.size());
+                    s.h_moe_hot_gate_ptrs.push_back(sb + s.gguf_moe_gate_off);
+                    s.h_moe_hot_up_ptrs.push_back(sb + s.gguf_moe_up_off);
+                    s.h_moe_hot_down_ptrs.push_back(sb + s.gguf_moe_down_off);
+                    s.h_moe_hot_ids.push_back(local_id);
+                    s.h_moe_hot_w.push_back(s.moe_pairs[gstart].weight);
+                } else {
+                    _kern_c += 8ULL;
+                    if (auto st = run_gpu_group(gstart, cnt, expert, slot); !st.ok()) {
+                        return abort_with(st);
+                    }
                 }
             }
             gstart = gend;
         }
+        if (can_hybrid_fused && !s.h_moe_hot_gate_ptrs.empty()) {
+            const std::uint32_t hk = static_cast<std::uint32_t>(s.h_moe_hot_gate_ptrs.size());
+            const std::size_t pb = static_cast<std::size_t>(hk) * sizeof(const void*);
+            const std::size_t ib = static_cast<std::size_t>(hk) * sizeof(std::int32_t);
+            const std::size_t wb = static_cast<std::size_t>(hk) * sizeof(float);
+            (void)cudaMemcpyAsync(s.d_moe_hot_gate_ptrs, s.h_moe_hot_gate_ptrs.data(), pb,
+                                  cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            (void)cudaMemcpyAsync(s.d_moe_hot_up_ptrs, s.h_moe_hot_up_ptrs.data(), pb,
+                                  cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            (void)cudaMemcpyAsync(s.d_moe_hot_down_ptrs, s.h_moe_hot_down_ptrs.data(), pb,
+                                  cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            (void)cudaMemcpyAsync(s.d_moe_pair_toks, s.h_moe_hot_ids.data(), ib,
+                                  cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            (void)cudaMemcpyAsync(s.d_moe_pair_w, s.h_moe_hot_w.data(), wb,
+                                  cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            cuda_kernels::launch_quantize_x_q8(
+                s.d_scratch + h_off, s.d_moe_xq, 1U, hidden_size, s.ctx.compute_stream);
+            cuda_kernels::CudaGgufMoeParams p_gu{};
+            p_gu.in_features = hidden_size;
+            p_gu.out_features = moe_inter_size;
+            p_gu.active_k = hk;
+            p_gu.num_experts = hk;
+            p_gu.type = static_cast<std::uint32_t>(hmeta->gate.type);
+            p_gu.row_stride_bytes = static_cast<std::uint32_t>(hmeta->gate.row_stride_bytes);
+            p_gu.block_elems = hmeta->gate.block_elems;
+            p_gu.block_bytes = hmeta->gate.block_bytes;
+            cuda_kernels::launch_moe_fused_gate_up_silu_q8(
+                s.d_moe_hot_gate_ptrs, s.d_moe_hot_up_ptrs, s.d_moe_pair_toks,
+                s.d_moe_xq, s.d_moe_gate, p_gu, s.ctx.compute_stream);
+            cuda_kernels::launch_quantize_x_q8(
+                s.d_moe_gate, s.d_moe_xq, hk, moe_inter_size, s.ctx.compute_stream);
+            cuda_kernels::CudaGgufMoeParams p_dn{};
+            p_dn.in_features = moe_inter_size;
+            p_dn.out_features = hidden_size;
+            p_dn.active_k = hk;
+            p_dn.num_experts = hk;
+            p_dn.type = static_cast<std::uint32_t>(hmeta->down.type);
+            p_dn.row_stride_bytes = static_cast<std::uint32_t>(hmeta->down.row_stride_bytes);
+            p_dn.block_elems = hmeta->down.block_elems;
+            p_dn.block_bytes = hmeta->down.block_bytes;
+            cuda_kernels::launch_moe_grouped_down_q8(
+                s.d_moe_hot_down_ptrs, s.d_moe_pair_toks,
+                s.d_moe_xq, s.d_moe_out, p_dn, s.ctx.compute_stream);
+            cuda_kernels::launch_moe_weighted_reduce_deterministic_f16(
+                s.d_moe_out, s.d_moe_pair_w, s.d_scratch + acc_off, hk, hidden_size,
+                false, s.ctx.compute_stream);
+            _kern_c += 5ULL;
+        }
+        const double _t_gpu_launch = _pf ? weft_now_ms() : 0.0;
         s.moe_total_evals += total_slots;
         if (gguf_moe_hybrid_ && !s.moe_cold_groups.empty()) {
             for (const auto& cg : s.moe_cold_groups) {
@@ -7850,6 +8242,31 @@ private:
             }
             cuda_kernels::launch_add_residual_f16(s.d_moe_cold_f16, s.d_scratch + acc_off,
                                                   num_tokens * hidden_size, s.ctx.compute_stream);
+        }
+        if (_pf) {
+            const double _t_cpu_done = weft_now_ms();
+            cudaStreamSynchronize(s.ctx.compute_stream);
+            const double _t_end = weft_now_ms();
+            const double mig_ms = (_t_mig0 - _t0) + _mig_acc;
+            const double sync_ms = (_t_sync - _t_mig0);
+            const double sort_ms = (_t_sort - _t_sync);
+            const double gpu_ms = (_t_end - _t_cpu_done) + (_t_gpu_launch - _t_sort) - _mig_acc;
+            const double cpu_ms = gguf_moe_hybrid_ ? (_t_cpu_done - _t_gpu_launch) : 0.0;
+            const double tot_ms = (_t_end - _t0);
+            _mp.fused_active = can_hybrid_fused;
+            if (_is_pre) {
+                _mp.prefill_calls++;
+                _mp.p_mig_ms += mig_ms; _mp.p_sync_ms += sync_ms; _mp.p_sort_ms += sort_ms;
+                _mp.p_gpu_ms += gpu_ms; _mp.p_cpu_ms += cpu_ms; _mp.p_total_ms += tot_ms;
+                _mp.p_hot_evals += _hot_c; _mp.p_cold_evals += _cold_c;
+                _mp.p_migs += migrations_this_call; _mp.p_gpu_kernels += _kern_c;
+            } else {
+                _mp.decode_calls++;
+                _mp.d_mig_ms += mig_ms; _mp.d_sync_ms += sync_ms; _mp.d_sort_ms += sort_ms;
+                _mp.d_gpu_ms += gpu_ms; _mp.d_cpu_ms += cpu_ms; _mp.d_total_ms += tot_ms;
+                _mp.d_hot_evals += _hot_c; _mp.d_cold_evals += _cold_c;
+                _mp.d_migs += migrations_this_call; _mp.d_gpu_kernels += _kern_c;
+            }
         }
         return core::Status::Ok();
     }

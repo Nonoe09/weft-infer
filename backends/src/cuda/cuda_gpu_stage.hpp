@@ -123,6 +123,11 @@ struct GgufMoeLayerMeta {
     GgufMoeProjMeta gate;
     GgufMoeProjMeta up;
     GgufMoeProjMeta down;
+    // Device-side flat pointer tables for zero-sync fused grouped Decode.
+    const void** d_gate_ptrs = nullptr;
+    const void** d_up_ptrs = nullptr;
+    const void** d_down_ptrs = nullptr;
+    bool fused_decode_ready = false;
 };
 
 struct GgufMoeHotSlot {
@@ -386,6 +391,18 @@ struct CudaGpuStage {
     void* d_moe_out = nullptr;
     std::int32_t* d_moe_pair_toks = nullptr;
     float* d_moe_pair_w = nullptr;
+    std::uint32_t moe_fused_cap_k = 0;
+    bool moe_fused_all_layers_ready = false;
+    std::uint64_t moe_mig_budget_step = 0;
+    std::uint32_t moe_mig_budget_used = 0;
+    const void** d_moe_hot_gate_ptrs = nullptr;
+    const void** d_moe_hot_up_ptrs = nullptr;
+    const void** d_moe_hot_down_ptrs = nullptr;
+    std::vector<const void*> h_moe_hot_gate_ptrs;
+    std::vector<const void*> h_moe_hot_up_ptrs;
+    std::vector<const void*> h_moe_hot_down_ptrs;
+    std::vector<std::int32_t> h_moe_hot_ids;
+    std::vector<float> h_moe_hot_w;
     void* d_moe_cold_f16 = nullptr;
     void* h_moe_pinned_base = nullptr;
     void* h_moe_hidden_pinned = nullptr;

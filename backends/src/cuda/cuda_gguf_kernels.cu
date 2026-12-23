@@ -1735,5 +1735,176 @@ void launch_lm_head_gguf_q8(const void* w, const CudaQ8Block* xq, float* logits,
     }
 }
 
+namespace {
+
+template <std::uint32_t Type>
+__global__ void moe_fused_gate_up_silu_q8_kernel(const void* const* __restrict__ gate_ptrs,
+                                                 const void* const* __restrict__ up_ptrs,
+                                                 const std::int32_t* __restrict__ expert_ids,
+                                                 const CudaQ8Block* __restrict__ xq,
+                                                 __half* __restrict__ out_f16,
+                                                 CudaGgufMoeParams p) {
+    const std::uint32_t k = blockIdx.y;
+    const std::uint32_t warp = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t row = blockIdx.x * 4u + warp;
+    if (k >= p.active_k || row >= p.out_features) return;
+
+    const std::int32_t eid = expert_ids[k];
+    if (eid < 0 || static_cast<std::uint32_t>(eid) >= p.num_experts) {
+        if (lane == 0u) out_f16[static_cast<std::size_t>(k) * p.out_features + row] = __float2half(0.0f);
+        return;
+    }
+    const auto* gw = static_cast<const unsigned char*>(gate_ptrs[eid]) +
+                     static_cast<std::size_t>(row) * p.row_stride_bytes;
+    const auto* uw = static_cast<const unsigned char*>(up_ptrs[eid]) +
+                     static_cast<std::size_t>(row) * p.row_stride_bytes;
+
+    const std::uint32_t chunks_per_block =
+        (Type == 12u || Type == 13u || Type == 14u) ? 8u : 1u;
+    const std::uint32_t elems_per_chunk = (chunks_per_block == 8u) ? 32u : 32u;
+    const std::uint32_t total_chunks = p.in_features / elems_per_chunk;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (std::uint32_t c_idx = lane; c_idx < total_chunks; c_idx += 32u) {
+        const std::uint32_t blk = c_idx / chunks_per_block;
+        const std::uint32_t c = c_idx % chunks_per_block;
+        const std::size_t boff = static_cast<std::size_t>(blk) * p.block_bytes;
+        const CudaQ8Block& xb = xq[c_idx];
+        acc_g += mmvq_chunk_contrib<Type>(gw + boff, c, xb);
+        acc_u += mmvq_chunk_contrib<Type>(uw + boff, c, xb);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc_g += __shfl_down_sync(0xFFFFFFFFu, acc_g, offset);
+        acc_u += __shfl_down_sync(0xFFFFFFFFu, acc_u, offset);
+    }
+    if (lane == 0u) {
+        const float silu = acc_g / (1.0f + __expf(-acc_g));
+        out_f16[static_cast<std::size_t>(k) * p.out_features + row] = __float2half(silu * acc_u);
+    }
+}
+
+template <std::uint32_t Type>
+__global__ void moe_grouped_down_q8_kernel(const void* const* __restrict__ down_ptrs,
+                                           const std::int32_t* __restrict__ expert_ids,
+                                           const CudaQ8Block* __restrict__ xq,
+                                           __half* __restrict__ out_f16,
+                                           CudaGgufMoeParams p) {
+    const std::uint32_t k = blockIdx.y;
+    const std::uint32_t warp = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t row = blockIdx.x * 4u + warp;
+    if (k >= p.active_k || row >= p.out_features) return;
+
+    const std::int32_t eid = expert_ids[k];
+    if (eid < 0 || static_cast<std::uint32_t>(eid) >= p.num_experts) {
+        if (lane == 0u) out_f16[static_cast<std::size_t>(k) * p.out_features + row] = __float2half(0.0f);
+        return;
+    }
+    const auto* dw = static_cast<const unsigned char*>(down_ptrs[eid]) +
+                     static_cast<std::size_t>(row) * p.row_stride_bytes;
+    const std::uint32_t chunks_per_block =
+        (Type == 12u || Type == 13u || Type == 14u) ? 8u : 1u;
+    const std::uint32_t total_chunks = p.in_features / 32u;
+    const CudaQ8Block* xrow = xq + static_cast<std::size_t>(k) * total_chunks;
+    float acc = 0.0f;
+    for (std::uint32_t c_idx = lane; c_idx < total_chunks; c_idx += 32u) {
+        const std::uint32_t blk = c_idx / chunks_per_block;
+        const std::uint32_t c = c_idx % chunks_per_block;
+        const std::size_t boff = static_cast<std::size_t>(blk) * p.block_bytes;
+        acc += mmvq_chunk_contrib<Type>(dw + boff, c, xrow[c_idx]);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    if (lane == 0u) {
+        out_f16[static_cast<std::size_t>(k) * p.out_features + row] = __float2half(acc);
+    }
+}
+
+__global__ void moe_weighted_reduce_deterministic_f16_kernel(
+    const __half* __restrict__ expert_outs,
+    const float* __restrict__ topk_weights,
+    __half* __restrict__ out_accum,
+    std::uint32_t active_k,
+    std::uint32_t hidden_size,
+    std::uint32_t add_to_existing) {
+    const std::uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= hidden_size) return;
+    float sum = add_to_existing ? __half2float(out_accum[col]) : 0.0f;
+    for (std::uint32_t k = 0u; k < active_k; ++k) {
+        sum += topk_weights[k] * __half2float(expert_outs[static_cast<std::size_t>(k) * hidden_size + col]);
+    }
+    out_accum[col] = __float2half(sum);
+}
+
+}  // namespace
+
+bool gguf_moe_fused_supported(std::uint32_t type) noexcept {
+    return gguf_mmvq_supported(type);
+}
+
+void launch_moe_fused_gate_up_silu_q8(const void* const* gate_ptrs,
+                                      const void* const* up_ptrs,
+                                      const std::int32_t* expert_ids,
+                                      const CudaQ8Block* xq,
+                                      void* out_f16,
+                                      const CudaGgufMoeParams& p,
+                                      cudaStream_t stream) {
+    if (!gate_ptrs || !up_ptrs || !expert_ids || !xq || !out_f16 ||
+        p.active_k == 0u || p.out_features == 0u || (p.in_features & 31u) != 0u) {
+        return;
+    }
+    const dim3 grid((p.out_features + 3u) / 4u, p.active_k, 1u);
+    auto* yb = static_cast<__half*>(out_f16);
+    switch (p.type) {
+        case 12u: moe_fused_gate_up_silu_q8_kernel<12u><<<grid, 128u, 0, stream>>>(gate_ptrs, up_ptrs, expert_ids, xq, yb, p); break;
+        case 13u: moe_fused_gate_up_silu_q8_kernel<13u><<<grid, 128u, 0, stream>>>(gate_ptrs, up_ptrs, expert_ids, xq, yb, p); break;
+        case 14u: moe_fused_gate_up_silu_q8_kernel<14u><<<grid, 128u, 0, stream>>>(gate_ptrs, up_ptrs, expert_ids, xq, yb, p); break;
+        case 8u:  moe_fused_gate_up_silu_q8_kernel<8u><<<grid, 128u, 0, stream>>>(gate_ptrs, up_ptrs, expert_ids, xq, yb, p); break;
+        case 2u:  moe_fused_gate_up_silu_q8_kernel<2u><<<grid, 128u, 0, stream>>>(gate_ptrs, up_ptrs, expert_ids, xq, yb, p); break;
+        case 6u:  moe_fused_gate_up_silu_q8_kernel<6u><<<grid, 128u, 0, stream>>>(gate_ptrs, up_ptrs, expert_ids, xq, yb, p); break;
+        default: break;
+    }
+}
+
+void launch_moe_grouped_down_q8(const void* const* down_ptrs,
+                                const std::int32_t* expert_ids,
+                                const CudaQ8Block* xq,
+                                void* out_f16,
+                                const CudaGgufMoeParams& p,
+                                cudaStream_t stream) {
+    if (!down_ptrs || !expert_ids || !xq || !out_f16 ||
+        p.active_k == 0u || p.out_features == 0u || (p.in_features & 31u) != 0u) {
+        return;
+    }
+    const dim3 grid((p.out_features + 3u) / 4u, p.active_k, 1u);
+    auto* yb = static_cast<__half*>(out_f16);
+    switch (p.type) {
+        case 12u: moe_grouped_down_q8_kernel<12u><<<grid, 128u, 0, stream>>>(down_ptrs, expert_ids, xq, yb, p); break;
+        case 13u: moe_grouped_down_q8_kernel<13u><<<grid, 128u, 0, stream>>>(down_ptrs, expert_ids, xq, yb, p); break;
+        case 14u: moe_grouped_down_q8_kernel<14u><<<grid, 128u, 0, stream>>>(down_ptrs, expert_ids, xq, yb, p); break;
+        case 8u:  moe_grouped_down_q8_kernel<8u><<<grid, 128u, 0, stream>>>(down_ptrs, expert_ids, xq, yb, p); break;
+        case 2u:  moe_grouped_down_q8_kernel<2u><<<grid, 128u, 0, stream>>>(down_ptrs, expert_ids, xq, yb, p); break;
+        case 6u:  moe_grouped_down_q8_kernel<6u><<<grid, 128u, 0, stream>>>(down_ptrs, expert_ids, xq, yb, p); break;
+        default: break;
+    }
+}
+
+void launch_moe_weighted_reduce_deterministic_f16(const void* expert_outs_f16,
+                                                  const float* topk_weights,
+                                                  void* out_accum_f16,
+                                                  std::uint32_t active_k,
+                                                  std::uint32_t hidden_size,
+                                                  bool add_to_existing,
+                                                  cudaStream_t stream) {
+    if (!expert_outs_f16 || !topk_weights || !out_accum_f16 || hidden_size == 0u) return;
+    const dim3 grid((hidden_size + 255u) / 256u, 1u, 1u);
+    moe_weighted_reduce_deterministic_f16_kernel<<<grid, 256u, 0, stream>>>(
+        static_cast<const __half*>(expert_outs_f16), topk_weights,
+        static_cast<__half*>(out_accum_f16), active_k, hidden_size,
+        add_to_existing ? 1u : 0u);
+}
+
 
 }  // namespace udf::backends::cuda_kernels
