@@ -880,6 +880,364 @@ void test_sampling() {
     cudaFree(d_meta);
 }
 
+// Step 4A: k8v4 Split-K (split_count=8) Decode and GQA Prefill parity at seq_len=2048.
+void test_k8v4_split_and_prefill_parity() {
+    constexpr std::uint32_t q_heads = 32U;
+    constexpr std::uint32_t kv_heads = 4U;
+    constexpr std::uint32_t head_dim = 128U;
+    constexpr std::uint32_t block_size = 16U;
+    constexpr std::uint32_t ctx = 2048U;
+    constexpr std::uint32_t max_blocks = ctx / block_size;
+    constexpr std::uint32_t split_count = 8U;
+
+    const auto k_layout = udf::core::KvQ8Layout::build(block_size, kv_heads, head_dim);
+    const std::uint32_t k_bytes = static_cast<std::uint32_t>(k_layout.half_bytes);
+    const std::uint32_t v_bytes =
+        block_size * kv_heads * (head_dim / 32U) * 18U;
+    const std::size_t pair_bytes = static_cast<std::size_t>(k_bytes) + v_bytes;
+
+    std::uint64_t seed = 0x1A2B3C4D5E6F7788ULL;
+    std::vector<std::uint8_t> h_kv(static_cast<std::size_t>(max_blocks) * pair_bytes, 0U);
+    for (std::uint32_t b = 0; b < max_blocks; ++b) {
+        std::uint8_t* blk = h_kv.data() + static_cast<std::size_t>(b) * pair_bytes;
+        // K (Q8_0)
+        std::vector<float> kf(static_cast<std::size_t>(block_size) * kv_heads * head_dim);
+        for (float& x : kf) x = deterministic_float(seed, 0.25f);
+        udf::core::kv_q8_quantize_half_block(kf.data(), block_size, kv_heads, head_dim, blk);
+        // V (Block-32 Q4_0, 18 bytes / 32 elems)
+        std::uint8_t* v_base = blk + k_bytes;
+        for (std::uint32_t off = 0; off < block_size; ++off) {
+            for (std::uint32_t kvh = 0; kvh < kv_heads; ++kvh) {
+                for (std::uint32_t blk32 = 0; blk32 < head_dim / 32U; ++blk32) {
+                    std::uint8_t* dst = v_base +
+                        ((static_cast<std::size_t>(off) * kv_heads + kvh) * (head_dim / 32U) + blk32) * 18U;
+                    const std::uint16_t sc = gguf_f32_to_fp16(0.05f + 0.01f * ((off + kvh + blk32) & 3U));
+                    dst[0] = static_cast<std::uint8_t>(sc & 0xFFU);
+                    dst[1] = static_cast<std::uint8_t>((sc >> 8U) & 0xFFU);
+                    for (std::uint32_t j = 0; j < 16U; ++j) {
+                        const std::uint8_t lo = static_cast<std::uint8_t>((seed = seed * 6364136223846793005ULL + 1ULL, (seed >> 56U) & 0x0FU));
+                        const std::uint8_t hi = static_cast<std::uint8_t>((seed = seed * 6364136223846793005ULL + 1ULL, (seed >> 56U) & 0x0FU));
+                        dst[2U + j] = static_cast<std::uint8_t>(lo | (hi << 4U));
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<std::int32_t> bt(max_blocks);
+    for (std::uint32_t i = 0; i < max_blocks; ++i) bt[i] = static_cast<std::int32_t>(i);
+    std::vector<std::int32_t> sl = {static_cast<std::int32_t>(ctx)};
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    auto* d_kv = dev_alloc<std::uint8_t>(h_kv.size());
+    auto* d_bt = dev_alloc<std::int32_t>(max_blocks);
+    auto* d_sl = dev_alloc<std::int32_t>(1);
+    auto* d_partial = dev_alloc<float>(32ULL * q_heads * split_count * (head_dim + 2U));
+    upload(d_kv, h_kv);
+    upload(d_bt, bt);
+    upload(d_sl, sl);
+
+    // 1. Decode (num_tokens=1): split_count=8 vs split_count=0 reference
+    {
+        const std::size_t q_elems = static_cast<std::size_t>(q_heads) * head_dim;
+        std::vector<std::uint16_t> h_q(q_elems);
+        for (auto& x : h_q) x = gguf_f32_to_fp16(deterministic_float(seed, 0.3f));
+        std::vector<std::int32_t> pos = {static_cast<std::int32_t>(ctx - 1U)};
+        std::vector<std::int32_t> slots = {0};
+        auto* d_q = dev_alloc<std::uint16_t>(q_elems);
+        auto* d_pos = dev_alloc<std::int32_t>(1);
+        auto* d_slots = dev_alloc<std::int32_t>(1);
+        auto* d_ref = dev_alloc<std::uint16_t>(q_elems);
+        auto* d_spl = dev_alloc<std::uint16_t>(q_elems);
+        upload(d_q, h_q);
+        upload(d_pos, pos);
+        upload(d_slots, slots);
+
+        udf::backends::cuda_kernels::launch_paged_attention_k8v4(
+            d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_ref, 1U, q_heads, kv_heads, head_dim,
+            block_size, max_blocks, inv_sqrt_d, 0, nullptr, k_bytes, v_bytes,
+            static_cast<std::uint32_t>(k_layout.scale_region_bytes), nullptr, 0U, false);
+        udf::backends::cuda_kernels::launch_paged_attention_k8v4(
+            d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_spl, 1U, q_heads, kv_heads, head_dim,
+            block_size, max_blocks, inv_sqrt_d, 0, nullptr, k_bytes, v_bytes,
+            static_cast<std::uint32_t>(k_layout.scale_region_bytes), d_partial, split_count, false);
+        check_cuda(cudaDeviceSynchronize(), "sync k8v4 split decode");
+
+        std::vector<std::uint16_t> h_ref(q_elems), h_spl(q_elems);
+        download(h_ref, d_ref);
+        download(h_spl, d_spl);
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < q_elems; ++i) {
+            max_diff = std::max(max_diff, std::fabs(gguf_fp16_to_f32(h_ref[i]) - gguf_fp16_to_f32(h_spl[i])));
+        }
+        expect(max_diff < 1e-3f, "k8v4 split-K decode parity < 1e-3");
+        cudaFree(d_q); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_ref); cudaFree(d_spl);
+    }
+
+    // 2. GQA Prefill (num_tokens=32): single_seq_batch=true vs false reference
+    {
+        constexpr std::uint32_t nt = 32U;
+        const std::size_t q_elems = static_cast<std::size_t>(nt) * q_heads * head_dim;
+        std::vector<std::uint16_t> h_q(q_elems);
+        for (auto& x : h_q) x = gguf_f32_to_fp16(deterministic_float(seed, 0.3f));
+        std::vector<std::int32_t> pos(nt), slots(nt, 0);
+        for (std::uint32_t t = 0; t < nt; ++t) pos[t] = static_cast<std::int32_t>(ctx - nt + t);
+        auto* d_q = dev_alloc<std::uint16_t>(q_elems);
+        auto* d_pos = dev_alloc<std::int32_t>(nt);
+        auto* d_slots = dev_alloc<std::int32_t>(nt);
+        auto* d_ref = dev_alloc<std::uint16_t>(q_elems);
+        auto* d_pre = dev_alloc<std::uint16_t>(q_elems);
+        upload(d_q, h_q);
+        upload(d_pos, pos);
+        upload(d_slots, slots);
+
+        udf::backends::cuda_kernels::launch_paged_attention_k8v4(
+            d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_ref, nt, q_heads, kv_heads, head_dim,
+            block_size, max_blocks, inv_sqrt_d, 0, nullptr, k_bytes, v_bytes,
+            static_cast<std::uint32_t>(k_layout.scale_region_bytes), nullptr, 0U, false);
+        udf::backends::cuda_kernels::launch_paged_attention_k8v4(
+            d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_pre, nt, q_heads, kv_heads, head_dim,
+            block_size, max_blocks, inv_sqrt_d, 0, nullptr, k_bytes, v_bytes,
+            static_cast<std::uint32_t>(k_layout.scale_region_bytes), nullptr, 0U, true);
+        check_cuda(cudaDeviceSynchronize(), "sync k8v4 gqa prefill");
+
+        std::vector<std::uint16_t> h_ref(q_elems), h_pre(q_elems);
+        download(h_ref, d_ref);
+        download(h_pre, d_pre);
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < q_elems; ++i) {
+            max_diff = std::max(max_diff, std::fabs(gguf_fp16_to_f32(h_ref[i]) - gguf_fp16_to_f32(h_pre[i])));
+        }
+        expect(max_diff < 1e-3f, "k8v4 GQA prefill parity < 1e-3");
+        cudaFree(d_q); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_ref); cudaFree(d_pre);
+    }
+
+    cudaFree(d_kv); cudaFree(d_bt); cudaFree(d_sl); cudaFree(d_partial);
+}
+
+// Step 4A: q4_0 rotated-domain Split-K Decode and GQA Prefill parity at seq_len=2048.
+void test_q4_split_and_prefill_parity() {
+    constexpr std::uint32_t q_heads = 32U;
+    constexpr std::uint32_t kv_heads = 4U;
+    constexpr std::uint32_t head_dim = 128U;
+    constexpr std::uint32_t block_size = 16U;
+    constexpr std::uint32_t ctx = 2048U;
+    constexpr std::uint32_t max_blocks = ctx / block_size;
+    constexpr std::uint32_t split_count = 8U;
+
+    const std::uint32_t k_bytes = block_size * kv_heads * (head_dim / 32U) * 18U;
+    const std::uint32_t v_bytes = k_bytes;
+    const std::size_t pair_bytes = static_cast<std::size_t>(k_bytes) + v_bytes;
+
+    std::uint64_t seed = 0x9988776655443322ULL;
+    std::vector<std::uint8_t> h_kv(static_cast<std::size_t>(max_blocks) * pair_bytes, 0U);
+    for (std::uint32_t b = 0; b < max_blocks; ++b) {
+        std::uint8_t* blk = h_kv.data() + static_cast<std::size_t>(b) * pair_bytes;
+        for (int half = 0; half < 2; ++half) {
+            std::uint8_t* base = blk + (half ? k_bytes : 0U);
+            for (std::uint32_t off = 0; off < block_size; ++off) {
+                for (std::uint32_t kvh = 0; kvh < kv_heads; ++kvh) {
+                    for (std::uint32_t blk32 = 0; blk32 < head_dim / 32U; ++blk32) {
+                        std::uint8_t* dst = base +
+                            ((static_cast<std::size_t>(off) * kv_heads + kvh) * (head_dim / 32U) + blk32) * 18U;
+                        const std::uint16_t sc = gguf_f32_to_fp16(0.05f + 0.01f * ((off + kvh + blk32) & 3U));
+                        dst[0] = static_cast<std::uint8_t>(sc & 0xFFU);
+                        dst[1] = static_cast<std::uint8_t>((sc >> 8U) & 0xFFU);
+                        for (std::uint32_t j = 0; j < 16U; ++j) {
+                            const std::uint8_t lo = static_cast<std::uint8_t>((seed = seed * 6364136223846793005ULL + 1ULL, (seed >> 56U) & 0x0FU));
+                            const std::uint8_t hi = static_cast<std::uint8_t>((seed = seed * 6364136223846793005ULL + 1ULL, (seed >> 56U) & 0x0FU));
+                            dst[2U + j] = static_cast<std::uint8_t>(lo | (hi << 4U));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<std::int32_t> bt(max_blocks);
+    for (std::uint32_t i = 0; i < max_blocks; ++i) bt[i] = static_cast<std::int32_t>(i);
+    std::vector<std::int32_t> sl = {static_cast<std::int32_t>(ctx)};
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    auto* d_kv = dev_alloc<std::uint8_t>(h_kv.size());
+    auto* d_bt = dev_alloc<std::int32_t>(max_blocks);
+    auto* d_sl = dev_alloc<std::int32_t>(1);
+    auto* d_partial = dev_alloc<float>(32ULL * q_heads * split_count * (head_dim + 2U));
+    upload(d_kv, h_kv);
+    upload(d_bt, bt);
+    upload(d_sl, sl);
+
+    // 1. Decode (num_tokens=1): split_count=8 rotated-domain + single inverse vs split_count=0
+    {
+        const std::size_t q_elems = static_cast<std::size_t>(q_heads) * head_dim;
+        std::vector<std::uint16_t> h_q(q_elems);
+        for (auto& x : h_q) x = gguf_f32_to_fp16(deterministic_float(seed, 0.3f));
+        std::vector<std::int32_t> pos = {static_cast<std::int32_t>(ctx - 1U)};
+        std::vector<std::int32_t> slots = {0};
+        auto* d_q = dev_alloc<std::uint16_t>(q_elems);
+        auto* d_pos = dev_alloc<std::int32_t>(1);
+        auto* d_slots = dev_alloc<std::int32_t>(1);
+        auto* d_ref = dev_alloc<std::uint16_t>(q_elems);
+        auto* d_spl = dev_alloc<std::uint16_t>(q_elems);
+        upload(d_q, h_q);
+        upload(d_pos, pos);
+        upload(d_slots, slots);
+
+        udf::backends::cuda_kernels::launch_paged_attention_q4(
+            d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_ref, 1U, q_heads, kv_heads, head_dim,
+            block_size, max_blocks, inv_sqrt_d, 0, nullptr, k_bytes, v_bytes, nullptr, 0U, false);
+        udf::backends::cuda_kernels::launch_paged_attention_q4(
+            d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_spl, 1U, q_heads, kv_heads, head_dim,
+            block_size, max_blocks, inv_sqrt_d, 0, nullptr, k_bytes, v_bytes, d_partial, split_count, false);
+        check_cuda(cudaDeviceSynchronize(), "sync q4 split decode");
+
+        std::vector<std::uint16_t> h_ref(q_elems), h_spl(q_elems);
+        download(h_ref, d_ref);
+        download(h_spl, d_spl);
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < q_elems; ++i) {
+            max_diff = std::max(max_diff, std::fabs(gguf_fp16_to_f32(h_ref[i]) - gguf_fp16_to_f32(h_spl[i])));
+        }
+        expect(max_diff < 1e-3f, "q4_0 split-K decode parity < 1e-3");
+        cudaFree(d_q); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_ref); cudaFree(d_spl);
+    }
+
+    // 2. GQA Prefill (num_tokens=32): single_seq_batch=true vs false reference
+    {
+        constexpr std::uint32_t nt = 32U;
+        const std::size_t q_elems = static_cast<std::size_t>(nt) * q_heads * head_dim;
+        std::vector<std::uint16_t> h_q(q_elems);
+        for (auto& x : h_q) x = gguf_f32_to_fp16(deterministic_float(seed, 0.3f));
+        std::vector<std::int32_t> pos(nt), slots(nt, 0);
+        for (std::uint32_t t = 0; t < nt; ++t) pos[t] = static_cast<std::int32_t>(ctx - nt + t);
+        auto* d_q = dev_alloc<std::uint16_t>(q_elems);
+        auto* d_pos = dev_alloc<std::int32_t>(nt);
+        auto* d_slots = dev_alloc<std::int32_t>(nt);
+        auto* d_ref = dev_alloc<std::uint16_t>(q_elems);
+        auto* d_pre = dev_alloc<std::uint16_t>(q_elems);
+        upload(d_q, h_q);
+        upload(d_pos, pos);
+        upload(d_slots, slots);
+
+        udf::backends::cuda_kernels::launch_paged_attention_q4(
+            d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_ref, nt, q_heads, kv_heads, head_dim,
+            block_size, max_blocks, inv_sqrt_d, 0, nullptr, k_bytes, v_bytes, nullptr, 0U, false);
+        udf::backends::cuda_kernels::launch_paged_attention_q4(
+            d_q, d_kv, d_bt, d_sl, d_pos, d_slots, d_pre, nt, q_heads, kv_heads, head_dim,
+            block_size, max_blocks, inv_sqrt_d, 0, nullptr, k_bytes, v_bytes, nullptr, 0U, true);
+        check_cuda(cudaDeviceSynchronize(), "sync q4 gqa prefill");
+
+        std::vector<std::uint16_t> h_ref(q_elems), h_pre(q_elems);
+        download(h_ref, d_ref);
+        download(h_pre, d_pre);
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < q_elems; ++i) {
+            max_diff = std::max(max_diff, std::fabs(gguf_fp16_to_f32(h_ref[i]) - gguf_fp16_to_f32(h_pre[i])));
+        }
+        expect(max_diff < 1e-3f, "q4_0 GQA prefill parity < 1e-3");
+        cudaFree(d_q); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_ref); cudaFree(d_pre);
+    }
+
+    cudaFree(d_kv); cudaFree(d_bt); cudaFree(d_sl); cudaFree(d_partial);
+}
+
+// Step 4A: Fused Grouped MoE batch=4 vs 4x batch=1 bit-exact determinism parity.
+void test_fused_moe_batch4_parity_and_determinism() {
+    constexpr std::uint32_t num_experts = 8U;
+    constexpr std::uint32_t top_k = 2U;
+    constexpr std::uint32_t batch = 4U;
+    constexpr std::uint32_t hidden = 256U;
+    constexpr std::uint32_t inter = 256U;
+    constexpr std::uint32_t type = static_cast<std::uint32_t>(udf::core::GgmlType::Q8_0);
+    constexpr std::uint32_t block_elems = 32U;
+    constexpr std::uint32_t block_bytes = 34U;
+    constexpr std::uint32_t row_stride = (hidden / block_elems) * block_bytes;
+    const std::size_t mat_bytes = static_cast<std::size_t>(inter) * row_stride;
+
+    std::uint64_t seed = 0x55AA1234DEADBEEFULL;
+    std::vector<std::uint8_t*> d_gate(num_experts), d_up(num_experts), d_down(num_experts);
+    std::vector<const void*> h_gp(num_experts), h_up(num_experts), h_dp(num_experts);
+    for (std::uint32_t e = 0; e < num_experts; ++e) {
+        std::vector<std::uint8_t> buf(mat_bytes);
+        auto fill_q8 = [&]() {
+            for (std::size_t blk = 0; blk < mat_bytes / block_bytes; ++blk) {
+                const std::uint16_t sc = gguf_f32_to_fp16(0.01f + 0.005f * (blk & 3U));
+                buf[blk * block_bytes] = static_cast<std::uint8_t>(sc & 0xFFU);
+                buf[blk * block_bytes + 1U] = static_cast<std::uint8_t>((sc >> 8U) & 0xFFU);
+                for (std::size_t j = 2; j < block_bytes; ++j) {
+                    buf[blk * block_bytes + j] = static_cast<std::uint8_t>(
+                        (seed = seed * 6364136223846793005ULL + 1ULL, static_cast<std::int8_t>((seed >> 56U) % 15U) - 7));
+                }
+            }
+        };
+        d_gate[e] = dev_alloc<std::uint8_t>(mat_bytes); fill_q8(); upload(d_gate[e], buf);
+        d_up[e]   = dev_alloc<std::uint8_t>(mat_bytes); fill_q8(); upload(d_up[e], buf);
+        d_down[e] = dev_alloc<std::uint8_t>(mat_bytes); fill_q8(); upload(d_down[e], buf);
+        h_gp[e] = d_gate[e]; h_up[e] = d_up[e]; h_dp[e] = d_down[e];
+    }
+
+    auto* d_gp = dev_alloc<const void*>(num_experts);
+    auto* d_up_p = dev_alloc<const void*>(num_experts);
+    auto* d_dp = dev_alloc<const void*>(num_experts);
+    upload(d_gp, h_gp); upload(d_up_p, h_up); upload(d_dp, h_dp);
+
+    std::vector<std::uint16_t> h_x(batch * hidden);
+    for (auto& v : h_x) v = gguf_f32_to_fp16(deterministic_float(seed, 0.5f));
+    std::vector<std::int32_t> h_ids = {0, 3, 2, 7, 1, 5, 4, 6};
+    std::vector<float> h_w = {0.6f, 0.4f, 0.7f, 0.3f, 0.55f, 0.45f, 0.65f, 0.35f};
+
+    auto* d_x = dev_alloc<std::uint16_t>(batch * hidden);
+    auto* d_ids = dev_alloc<std::int32_t>(batch * top_k);
+    auto* d_w = dev_alloc<float>(batch * top_k);
+    auto* d_xq = dev_alloc<udf::backends::cuda_kernels::CudaQ8Block>(batch * top_k * (hidden / 32U));
+    auto* d_gate_out = dev_alloc<std::uint16_t>(batch * top_k * inter);
+    auto* d_down_out = dev_alloc<std::uint16_t>(batch * top_k * hidden);
+    auto* d_out_b4_a = dev_alloc<std::uint16_t>(batch * hidden);
+    auto* d_out_b4_b = dev_alloc<std::uint16_t>(batch * hidden);
+    auto* d_out_ref  = dev_alloc<std::uint16_t>(batch * hidden);
+    upload(d_x, h_x); upload(d_ids, h_ids); upload(d_w, h_w);
+
+    udf::backends::cuda_kernels::CudaGgufMoeParams p_gu{};
+    p_gu.in_features = hidden; p_gu.out_features = inter; p_gu.active_k = top_k;
+    p_gu.num_experts = num_experts; p_gu.type = type; p_gu.row_stride_bytes = row_stride;
+    p_gu.block_elems = block_elems; p_gu.block_bytes = block_bytes;
+
+    auto run_fused = [&](std::uint32_t tok_off, std::uint32_t nt, std::uint16_t* dst) {
+        udf::backends::cuda_kernels::launch_quantize_x_q8(
+            d_x + tok_off * hidden, d_xq, nt, hidden, 0);
+        udf::backends::cuda_kernels::launch_moe_fused_gate_up_silu_q8(
+            d_gp, d_up_p, d_ids + tok_off * top_k, d_xq, d_gate_out, p_gu, 0, nt);
+        udf::backends::cuda_kernels::launch_quantize_x_q8(
+            d_gate_out, d_xq, nt * top_k, inter, 0);
+        udf::backends::cuda_kernels::launch_moe_grouped_down_q8(
+            d_dp, d_ids + tok_off * top_k, d_xq, d_down_out, p_gu, 0, nt);
+        udf::backends::cuda_kernels::launch_moe_weighted_reduce_deterministic_f16(
+            d_down_out, d_w + tok_off * top_k, dst + tok_off * hidden, top_k, hidden, false, 0, nt);
+    };
+
+    run_fused(0U, batch, d_out_b4_a);
+    run_fused(0U, batch, d_out_b4_b);
+    for (std::uint32_t t = 0; t < batch; ++t) {
+        run_fused(t, 1U, d_out_ref);
+    }
+    check_cuda(cudaDeviceSynchronize(), "sync fused moe batch4");
+
+    std::vector<std::uint16_t> h_a(batch * hidden), h_b(batch * hidden), h_ref(batch * hidden);
+    download(h_a, d_out_b4_a);
+    download(h_b, d_out_b4_b);
+    download(h_ref, d_out_ref);
+    expect(h_a == h_b, "fused MoE batch=4 bit-exact across runs");
+    expect(h_a == h_ref, "fused MoE batch=4 bit-exact vs 4x batch=1");
+
+    for (std::uint32_t e = 0; e < num_experts; ++e) {
+        cudaFree(d_gate[e]); cudaFree(d_up[e]); cudaFree(d_down[e]);
+    }
+    cudaFree(d_gp); cudaFree(d_up_p); cudaFree(d_dp);
+    cudaFree(d_x); cudaFree(d_ids); cudaFree(d_w); cudaFree(d_xq);
+    cudaFree(d_gate_out); cudaFree(d_down_out);
+    cudaFree(d_out_b4_a); cudaFree(d_out_b4_b); cudaFree(d_out_ref);
+}
+
 } // namespace
 
 int main() {
@@ -890,6 +1248,9 @@ int main() {
     test_gguf_mmvq();
     test_attention();
     test_q8_kv_attention();
+    test_k8v4_split_and_prefill_parity();
+    test_q4_split_and_prefill_parity();
+    test_fused_moe_batch4_parity_and_determinism();
     test_fused_elementwise();
     test_sampling();
     std::cout << "[PASS] test_cuda_ops\n";

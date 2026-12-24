@@ -913,9 +913,14 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
                 if (token_seq_slots[tt] != slot0) { single_seq_batch = false; break; }
             }
         }
+        const bool split_cap_ok =
+            !tiered_kv_.active && s.d_attn_partial != nullptr && num_tokens <= 16U &&
+            d_true_seq_lens == nullptr &&
+            s.d_attn_partial_bytes >=
+                16ULL * static_cast<std::size_t>(num_q_heads) * 8ULL *
+                    (static_cast<std::size_t>(head_dim) + 2ULL) * sizeof(float);
         if (opts_.kv_quant == core::KvCacheQuant::Q4_0) {
-            const std::uint32_t q4_split_count =
-                (s.d_attn_partial != nullptr && num_tokens <= 16U) ? 8U : 0U;
+            const std::uint32_t q4_split_count = split_cap_ok ? 8U : 0U;
             cuda_kernels::launch_paged_attention_q4(
                 s.d_scratch + q_off, s.d_arena, d_attn_bt, d_attn_seq_lens,
                 reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
@@ -924,13 +929,12 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
                 attn_bt_stride, inv_sqrt_d, s.ctx.compute_stream, layer_kv_off256,
                 static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
                 static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
-                s.d_attn_partial, q4_split_count, single_seq_batch);
+                split_cap_ok ? s.d_attn_partial : nullptr, q4_split_count, single_seq_batch);
             ++cur_layer_idx_;
             return core::Status::Ok();
         }
         if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
-            const std::uint32_t k8v4_split_count =
-                (s.d_attn_partial != nullptr && num_tokens <= 16U) ? 8U : 0U;
+            const std::uint32_t k8v4_split_count = split_cap_ok ? 8U : 0U;
             cuda_kernels::launch_paged_attention_k8v4(
                 s.d_scratch + q_off, s.d_arena, d_attn_bt, d_attn_seq_lens,
                 reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
@@ -941,7 +945,7 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
                 static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
                 static_cast<std::uint32_t>(
                     core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
-                s.d_attn_partial, k8v4_split_count, single_seq_batch);
+                split_cap_ok ? s.d_attn_partial : nullptr, k8v4_split_count, single_seq_batch);
             ++cur_layer_idx_;
             return core::Status::Ok();
         }
