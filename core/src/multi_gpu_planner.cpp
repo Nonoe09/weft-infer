@@ -96,6 +96,72 @@ Status validate_inputs(const ModelLayoutSpec& spec, const PlanRequest& request) 
     return Status::Ok();
 }
 
+Result<ModelExecutionSpec> resolve_execution_spec(const ModelLayoutSpec& spec) {
+    if (spec.execution_spec.layers.empty()) {
+        if (!spec.execution_spec.lookup_tables.empty()) {
+            return Status::InvalidArgument(
+                "ModelLayoutSpec::execution_spec.layers must be populated when lookup_tables are specified");
+        }
+        return make_default_execution_spec(spec.config);
+    }
+    if (auto st = spec.execution_spec.validate(); !st.ok()) {
+        return st;
+    }
+    if (spec.execution_spec.layers.size() != spec.config.num_hidden_layers) {
+        return Status::InvalidArgument(
+            "ModelLayoutSpec::execution_spec.layers size must match config.num_hidden_layers");
+    }
+    return spec.execution_spec;
+}
+
+std::vector<bool> build_boundary_valid_mask(const ModelExecutionSpec& exec_spec) {
+    const std::uint32_t L = static_cast<std::uint32_t>(exec_spec.layers.size());
+    const std::vector<std::uint32_t> span_end = exec_spec.kv_group_span_end();
+    std::vector<bool> valid(static_cast<std::size_t>(L) + 1U, true);
+    std::uint32_t max_end = 0U;
+    for (std::uint32_t k = 1U; k <= L; ++k) {
+        max_end = std::max(max_end, span_end[k - 1U]);
+        valid[k] = (max_end <= k);
+    }
+    return valid;
+}
+
+Status allocate_host_lookup_tables(const ModelExecutionSpec& exec_spec,
+                                   bool has_host_ram_limit,
+                                   std::uint64_t& ram_rem,
+                                   MultiGpuLoadPlan& plan,
+                                   std::vector<std::string>& diagnostics) {
+    for (const auto& tbl : exec_spec.lookup_tables) {
+        if (!has_host_ram_limit) {
+            plan.host_lookup_resident_bytes += tbl.total_bytes;
+            continue;
+        }
+        if (tbl.total_bytes <= ram_rem) {
+            plan.host_lookup_resident_bytes += tbl.total_bytes;
+            ram_rem -= tbl.total_bytes;
+            continue;
+        }
+        if (tbl.allow_nvme_backing) {
+            const std::uint64_t resident = ram_rem;
+            const std::uint64_t overflow = tbl.total_bytes - resident;
+            plan.host_lookup_resident_bytes += resident;
+            plan.nvme_lookup_overflow_bytes += overflow;
+            ram_rem = 0ULL;
+            diagnostics.push_back(
+                "HostLookup table '" + tbl.name + "' (" + fmt_gib(tbl.total_bytes) +
+                ") exceeds remaining host RAM; resident=" + fmt_gib(resident) +
+                ", nvme_overflow=" + fmt_gib(overflow));
+            continue;
+        }
+        std::ostringstream oss;
+        oss << "HostLookup table '" << tbl.name << "' (" << fmt_gib(tbl.total_bytes)
+            << ") exceeds remaining host RAM (" << fmt_gib(ram_rem)
+            << ") and NVMe backing is disabled";
+        return Status::InvalidArgument(oss.str());
+    }
+    return Status::Ok();
+}
+
 Result<std::vector<UsableDevice>> build_usable_devices(
     const DeviceSelectionResult& sel,
     std::uint64_t scratchpad_bytes,
@@ -195,6 +261,8 @@ bool partition_contiguous_dense(std::uint32_t num_layers,
                                 const std::vector<std::uint64_t>& layer_cost_prefix,
                                 const std::vector<std::uint64_t>& stage_cap,
                                 const std::vector<double>& target_weights,
+                                const std::vector<bool>& boundary_valid,
+                                bool allow_empty_stages,
                                 std::vector<std::pair<std::uint32_t, std::uint32_t>>& out_ranges) {
     const std::size_t N = stage_cap.size();
     out_ranges.assign(N, {0U, 0U});
@@ -206,7 +274,7 @@ bool partition_contiguous_dense(std::uint32_t num_layers,
     }
 
     const std::uint64_t total_cost = layer_cost_prefix[num_layers];
-    const bool allow_empty = (num_layers < N);
+    const bool allow_empty = (num_layers < N) || allow_empty_stages;
     const double kInf = std::numeric_limits<double>::infinity();
 
     std::vector<std::vector<double>> dp(
@@ -217,6 +285,9 @@ bool partition_contiguous_dense(std::uint32_t num_layers,
     // Base case: stage 0 takes [0, end)
     const std::uint32_t min_end_0 = allow_empty ? 0U : 1U;
     for (std::uint32_t e = min_end_0; e <= num_layers; ++e) {
+        if (!boundary_valid[e]) {
+            continue;
+        }
         const std::uint64_t cost = layer_cost_prefix[e];
         if (cost > stage_cap[0]) {
             break;
@@ -230,12 +301,15 @@ bool partition_contiguous_dense(std::uint32_t num_layers,
 
     for (std::size_t i = 1U; i < N; ++i) {
         for (std::uint32_t e = 0U; e <= num_layers; ++e) {
+            if (!boundary_valid[e]) {
+                continue;
+            }
             const std::uint32_t s_max = allow_empty ? e : (e > 0U ? e - 1U : 0U);
             if (!allow_empty && e == 0U) {
                 continue;
             }
             for (std::uint32_t s = 0U; s <= s_max; ++s) {
-                if (!std::isfinite(dp[i - 1U][s])) {
+                if (!boundary_valid[s] || !std::isfinite(dp[i - 1U][s])) {
                     continue;
                 }
                 const std::uint64_t seg = layer_cost_prefix[e] - layer_cost_prefix[s];
@@ -325,6 +399,7 @@ std::vector<double> compute_waterfilled_hot_targets(
 
 Result<MultiGpuLoadPlan> plan_dense_internal(
     const ModelLayoutSpec& spec,
+    const ModelExecutionSpec& exec_spec,
     const std::vector<UsableDevice>& usable,
     const DeviceSelectionResult& sel,
     const PlanRequest& request,
@@ -335,16 +410,33 @@ Result<MultiGpuLoadPlan> plan_dense_internal(
     std::vector<std::string> diagnostics) {
     const std::uint32_t L = spec.config.num_hidden_layers;
     const std::size_t N = usable.size();
+    const std::vector<bool> boundary_valid = build_boundary_valid_mask(exec_spec);
 
     std::vector<std::uint64_t> layer_cost_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
     std::vector<std::uint64_t> layer_weight_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
+    std::vector<std::uint64_t> layer_kv_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
+    std::vector<std::uint64_t> layer_state_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
     for (std::uint32_t l = 0; l < L; ++l) {
+        const auto& ls = exec_spec.layers[l];
+        const std::uint64_t l_kv =
+            (ls.kv_role == KvRole::ProduceAndConsume) ? per_layer_kv_bytes : 0ULL;
+        const std::uint64_t l_state =
+            (ls.attn_kind == LayerAttnKind::LinearRecurrent)
+                ? (static_cast<std::uint64_t>(request.max_seqs) * ls.state_bytes_per_seq)
+                : 0ULL;
         layer_weight_prefix[l + 1U] = layer_weight_prefix[l] + spec.layer_total_bytes[l];
+        layer_kv_prefix[l + 1U] = layer_kv_prefix[l] + l_kv;
+        layer_state_prefix[l + 1U] = layer_state_prefix[l] + l_state;
         layer_cost_prefix[l + 1U] =
-            layer_cost_prefix[l] + spec.layer_total_bytes[l] + per_layer_kv_bytes;
+            layer_cost_prefix[l] + spec.layer_total_bytes[l] + l_kv + l_state;
     }
 
-    auto try_gpu_prefix = [&](std::uint32_t gpu_layers, MultiGpuLoadPlan& out) -> bool {
+    auto try_gpu_prefix = [&](std::uint32_t gpu_layers, MultiGpuLoadPlan& out,
+                              std::vector<std::string>& out_diag,
+                              std::string* lookup_err = nullptr) -> bool {
+        if (gpu_layers < L && !boundary_valid[gpu_layers]) {
+            return false;
+        }
         const bool all_gpu = (gpu_layers == L);
         const bool has_split = !sel.normalized_split.empty();
         const bool lm_head_returns =
@@ -396,14 +488,24 @@ Result<MultiGpuLoadPlan> plan_dense_internal(
         }
 
         std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
-        if (!partition_contiguous_dense(gpu_layers, layer_cost_prefix, cap, target_w, ranges)) {
+        if (!partition_contiguous_dense(
+                gpu_layers, layer_cost_prefix, cap, target_w, boundary_valid,
+                exec_spec.has_cross_layer_kv_sharing(), ranges)) {
             return false;
         }
+
+        const bool has_host_ram_limit = (request.host_avail_ram_bytes > 0ULL);
+        const std::uint64_t host_safe =
+            has_host_ram_limit
+                ? static_cast<std::uint64_t>(std::floor(
+                      static_cast<double>(request.host_avail_ram_bytes) *
+                      request.host_ram_safety_ratio))
+                : 0ULL;
+        std::uint64_t ram_rem = host_safe;
 
         // Check host RAM budget for CPU suffix if hybrid.
         CpuOffloadStagePlan cpu_stage;
         if (!all_gpu) {
-            const std::uint32_t cpu_layers = L - gpu_layers;
             cpu_stage.active = true;
             cpu_stage.layer_start = gpu_layers;
             cpu_stage.layer_end = L;
@@ -418,26 +520,34 @@ Result<MultiGpuLoadPlan> plan_dense_internal(
                 spec.final_norm_bytes +
                 (cpu_stage.has_lm_head ? spec.lm_head_bytes : 0ULL);
             cpu_stage.cpu_weight_bytes = suffix_w + cpu_anchor;
-            cpu_stage.cpu_kv_bytes = static_cast<std::uint64_t>(cpu_layers) * per_layer_kv_bytes;
+            cpu_stage.cpu_kv_bytes = layer_kv_prefix[L] - layer_kv_prefix[gpu_layers];
 
-            const std::uint64_t host_safe =
-                request.host_avail_ram_bytes > 0ULL
-                    ? static_cast<std::uint64_t>(std::floor(
-                          static_cast<double>(request.host_avail_ram_bytes) *
-                          request.host_ram_safety_ratio))
-                    : 0ULL;
-            if (host_safe > 0ULL &&
-                cpu_stage.cpu_weight_bytes + cpu_stage.cpu_kv_bytes > host_safe) {
+            const std::uint64_t cpu_state_bytes =
+                layer_state_prefix[L] - layer_state_prefix[gpu_layers];
+            const std::uint64_t cpu_need =
+                cpu_stage.cpu_weight_bytes + cpu_stage.cpu_kv_bytes + cpu_state_bytes;
+            if (has_host_ram_limit && cpu_need > host_safe) {
                 return false;
             }
-            out.host_safe_ram_budget_bytes = host_safe;
-        } else {
-            out.host_safe_ram_budget_bytes =
-                request.host_avail_ram_bytes > 0ULL
-                    ? static_cast<std::uint64_t>(std::floor(
-                          static_cast<double>(request.host_avail_ram_bytes) *
-                          request.host_ram_safety_ratio))
-                    : 0ULL;
+            if (has_host_ram_limit) {
+                ram_rem = host_safe - cpu_need;
+            }
+        }
+
+        out = MultiGpuLoadPlan{};
+        out.host_safe_ram_budget_bytes = host_safe;
+        out.total_recurrent_state_bytes = layer_state_prefix[L];
+        out_diag.clear();
+        if (auto st = allocate_host_lookup_tables(
+                exec_spec, has_host_ram_limit, ram_rem, out, out_diag);
+            !st.ok()) {
+            if (lookup_err != nullptr) {
+                *lookup_err = st.message();
+            }
+            return false;
+        }
+        if (has_host_ram_limit) {
+            out.host_kv_tier_budget_bytes = ram_rem;
         }
 
         out.effective_mode =
@@ -472,7 +582,9 @@ Result<MultiGpuLoadPlan> plan_dense_internal(
             sp.anchor_bytes = anchor[i];
             sp.skeleton_weight_bytes =
                 layer_weight_prefix[sp.layer_end] - layer_weight_prefix[sp.layer_start];
-            sp.kv_cache_bytes = static_cast<std::uint64_t>(sp.layer_count()) * per_layer_kv_bytes;
+            sp.kv_cache_bytes = layer_kv_prefix[sp.layer_end] - layer_kv_prefix[sp.layer_start];
+            sp.recurrent_state_bytes =
+                layer_state_prefix[sp.layer_end] - layer_state_prefix[sp.layer_start];
             out.stages.push_back(std::move(sp));
         }
 
@@ -481,21 +593,39 @@ Result<MultiGpuLoadPlan> plan_dense_internal(
     };
 
     MultiGpuLoadPlan plan;
+    std::vector<std::string> lookup_diag;
+    std::string lookup_err;
     if (request.mode == MultiGpuRunMode::PureGpuDense) {
-        if (!try_gpu_prefix(L, plan)) {
+        if (!try_gpu_prefix(L, plan, lookup_diag, &lookup_err)) {
+            if (!lookup_err.empty()) {
+                return Status::InvalidArgument(lookup_err);
+            }
+            if (exec_spec.has_cross_layer_kv_sharing()) {
+                return Status::InvalidArgument(
+                    "PureGpuDense plan infeasible: model weights, KV, or an indivisible cross-layer KV sharing group exceed usable multi-GPU VRAM");
+            }
             return Status::InvalidArgument(
                 "PureGpuDense plan infeasible: model weights and KV exceed usable multi-GPU VRAM");
         }
+        diagnostics.insert(diagnostics.end(), lookup_diag.begin(), lookup_diag.end());
         plan.excluded_devices = std::move(excluded_devices);
         plan.diagnostics = std::move(diagnostics);
         return plan;
     }
 
     if (!allow_cpu_hybrid) {
-        if (!try_gpu_prefix(L, plan)) {
+        if (!try_gpu_prefix(L, plan, lookup_diag, &lookup_err)) {
+            if (!lookup_err.empty()) {
+                return Status::InvalidArgument(lookup_err);
+            }
+            if (exec_spec.has_cross_layer_kv_sharing()) {
+                return Status::InvalidArgument(
+                    "Model weights, KV, or an indivisible cross-layer KV sharing group exceed usable multi-GPU VRAM (CPU hybrid disabled)");
+            }
             return Status::InvalidArgument(
                 "Model weights and KV exceed usable multi-GPU VRAM (CPU hybrid disabled)");
         }
+        diagnostics.insert(diagnostics.end(), lookup_diag.begin(), lookup_diag.end());
         plan.excluded_devices = std::move(excluded_devices);
         plan.diagnostics = std::move(diagnostics);
         return plan;
@@ -505,39 +635,52 @@ Result<MultiGpuLoadPlan> plan_dense_internal(
     if (request.requested_gpu_layers >= 0) {
         const std::uint32_t g = std::min<std::uint32_t>(
             static_cast<std::uint32_t>(request.requested_gpu_layers), L);
-        if (try_gpu_prefix(g, plan)) {
+        if (try_gpu_prefix(g, plan, lookup_diag, &lookup_err)) {
             if (g < L) {
                 diagnostics.push_back(
                     "Dense+CPU Hybrid offloaded suffix layers [" + std::to_string(g) + ", " +
                     std::to_string(L) + ") to host CPU");
             }
+            diagnostics.insert(diagnostics.end(), lookup_diag.begin(), lookup_diag.end());
             plan.excluded_devices = std::move(excluded_devices);
             plan.diagnostics = std::move(diagnostics);
             return plan;
+        }
+        if (!lookup_err.empty()) {
+            return Status::InvalidArgument(lookup_err);
         }
         return Status::InvalidArgument(
             "DenseCpuHybrid plan infeasible for requested_gpu_layers=" + std::to_string(g));
     }
 
     for (std::uint32_t g = L; g >= 1U; --g) {
-        if (try_gpu_prefix(g, plan)) {
+        if (try_gpu_prefix(g, plan, lookup_diag, &lookup_err)) {
             if (g < L) {
                 diagnostics.push_back(
                     "Dense+CPU Hybrid offloaded suffix layers [" + std::to_string(g) + ", " +
                     std::to_string(L) + ") to host CPU");
             }
+            diagnostics.insert(diagnostics.end(), lookup_diag.begin(), lookup_diag.end());
             plan.excluded_devices = std::move(excluded_devices);
             plan.diagnostics = std::move(diagnostics);
             return plan;
         }
     }
 
+    if (!lookup_err.empty()) {
+        return Status::InvalidArgument(lookup_err);
+    }
+    if (exec_spec.has_cross_layer_kv_sharing()) {
+        return Status::InvalidArgument(
+            "DenseCpuHybrid plan infeasible: indivisible cross-layer KV sharing group or CPU suffix exceeds VRAM/RAM budgets");
+    }
     return Status::InvalidArgument(
         "DenseCpuHybrid plan infeasible: even 1 GPU layer + anchor or CPU suffix exceeds VRAM/RAM budgets");
 }
 
 Result<MultiGpuLoadPlan> plan_moe_internal(
     const ModelLayoutSpec& spec,
+    const ModelExecutionSpec& exec_spec,
     const std::vector<UsableDevice>& usable,
     const DeviceSelectionResult& sel,
     const PlanRequest& request,
@@ -548,18 +691,30 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
     const std::uint32_t L = spec.config.num_hidden_layers;
     const std::uint32_t E = std::max<std::uint32_t>(1U, spec.config.num_experts);
     const std::size_t N = usable.size();
+    const std::vector<bool> boundary_valid = build_boundary_valid_mask(exec_spec);
 
     std::vector<std::uint64_t> skel_kv_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
     std::vector<std::uint64_t> skel_w_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
+    std::vector<std::uint64_t> kv_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
+    std::vector<std::uint64_t> state_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
     std::vector<std::uint64_t> exp_prefix(static_cast<std::size_t>(L) + 1U, 0ULL);
     std::uint64_t max_one_expert_raw = 0ULL;
     std::uint64_t min_layer_skel_kv = std::numeric_limits<std::uint64_t>::max();
 
     for (std::uint32_t l = 0; l < L; ++l) {
+        const auto& ls = exec_spec.layers[l];
+        const std::uint64_t l_kv =
+            (ls.kv_role == KvRole::ProduceAndConsume) ? per_layer_kv_bytes : 0ULL;
+        const std::uint64_t l_state =
+            (ls.attn_kind == LayerAttnKind::LinearRecurrent)
+                ? (static_cast<std::uint64_t>(request.max_seqs) * ls.state_bytes_per_seq)
+                : 0ULL;
         const std::uint64_t eb = spec.layer_expert_bytes.empty() ? 0ULL : spec.layer_expert_bytes[l];
         const std::uint64_t skel = spec.layer_total_bytes[l] - eb;
-        const std::uint64_t skel_kv = skel + per_layer_kv_bytes;
+        const std::uint64_t skel_kv = skel + l_kv + l_state;
         skel_w_prefix[l + 1U] = skel_w_prefix[l] + skel;
+        kv_prefix[l + 1U] = kv_prefix[l] + l_kv;
+        state_prefix[l + 1U] = state_prefix[l] + l_state;
         skel_kv_prefix[l + 1U] = skel_kv_prefix[l] + skel_kv;
         exp_prefix[l + 1U] = exp_prefix[l] + eb;
         min_layer_skel_kv = std::min(min_layer_skel_kv, skel_kv);
@@ -669,7 +824,7 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
 
     // Exact DP over stages 0..N-1 and layers [0, L) minimizing cold expert bytes,
     // starvation penalty (0 hot slots on any stage), and deviation from bandwidth-weighted target_hot.
-    const bool allow_empty = (L < N);
+    const bool allow_empty = (L < N) || exec_spec.has_cross_layer_kv_sharing();
     const double kInf = std::numeric_limits<double>::infinity();
     std::vector<std::vector<double>> dp(
         N, std::vector<double>(static_cast<std::size_t>(L) + 1U, kInf));
@@ -711,6 +866,9 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
 
     const std::uint32_t min_end_0 = allow_empty ? 0U : 1U;
     for (std::uint32_t e = min_end_0; e <= L; ++e) {
+        if (!boundary_valid[e]) {
+            continue;
+        }
         double c = 0.0;
         if (!eval_segment(0U, 0U, e, c)) {
             break;
@@ -721,12 +879,15 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
 
     for (std::size_t i = 1U; i < N; ++i) {
         for (std::uint32_t e = 0U; e <= L; ++e) {
+            if (!boundary_valid[e]) {
+                continue;
+            }
             if (!allow_empty && e == 0U) {
                 continue;
             }
             const std::uint32_t s_max = allow_empty ? e : (e - 1U);
             for (std::uint32_t s = 0U; s <= s_max; ++s) {
-                if (!std::isfinite(dp[i - 1U][s])) {
+                if (!boundary_valid[s] || !std::isfinite(dp[i - 1U][s])) {
                     continue;
                 }
                 double seg_cost = 0.0;
@@ -743,6 +904,11 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
     }
 
     if (!std::isfinite(dp[N - 1U][L])) {
+        if (exec_spec.has_cross_layer_kv_sharing()) {
+            return Status::ResourceExhausted(
+                "MoE Hybrid: indivisible cross-layer KV sharing group cannot fit on any single GPU among " +
+                std::to_string(N) + " device(s) (refusing to silently split shared KV across stages)");
+        }
         return Status::InvalidArgument(
             "MoE Hybrid: unable to partition all " + std::to_string(L) +
             " skeleton layers + KV across " + std::to_string(N) + " GPUs");
@@ -765,6 +931,7 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
     plan.tied_embeddings = spec.tied_embeddings;
     plan.lm_head_returns_to_stage0 = lm_head_returns;
     plan.host_avail_ram_bytes = request.host_avail_ram_bytes;
+    plan.total_recurrent_state_bytes = state_prefix[L];
 
     std::uint64_t total_covered_expert_bytes = 0ULL;
     for (std::size_t i = 0; i < N; ++i) {
@@ -785,9 +952,11 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
         sp.has_lm_head = stage_head[i];
         sp.anchor_bytes = anchor[i];
         sp.skeleton_weight_bytes = skel_w_prefix[sp.layer_end] - skel_w_prefix[sp.layer_start];
-        sp.kv_cache_bytes = static_cast<std::uint64_t>(sp.layer_count()) * per_layer_kv_bytes;
+        sp.kv_cache_bytes = kv_prefix[sp.layer_end] - kv_prefix[sp.layer_start];
+        sp.recurrent_state_bytes = state_prefix[sp.layer_end] - state_prefix[sp.layer_start];
 
-        const std::uint64_t skel_kv = sp.skeleton_weight_bytes + sp.kv_cache_bytes;
+        const std::uint64_t skel_kv =
+            sp.skeleton_weight_bytes + sp.kv_cache_bytes + sp.recurrent_state_bytes;
         const std::uint64_t headroom = cap[i] > skel_kv ? (cap[i] - skel_kv) : 0ULL;
         const std::uint32_t seg_experts = sp.layer_count() * E;
         const std::uint32_t cap_slots = static_cast<std::uint32_t>(headroom / slot_bytes);
@@ -818,7 +987,8 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
             : 0ULL;
     plan.host_cold_expert_bytes = cold_expert_bytes;
 
-    // Host RAM hard partitioning: deduct cold experts from safety watermark, then cap Tier-1 RAM KV.
+    // Host RAM hard partitioning order (Invariant 4):
+    //   cold_experts -> lookup_table_resident (optional NVMe overflow) -> hiradix_tier1 KV/State.
     if (request.host_avail_ram_bytes > 0ULL) {
         const std::uint64_t host_safe = static_cast<std::uint64_t>(std::floor(
             static_cast<double>(request.host_avail_ram_bytes) * request.host_ram_safety_ratio));
@@ -831,16 +1001,23 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
             return Status::InvalidArgument(oss.str());
         }
 
-        const std::uint64_t ram_rem = host_safe - cold_expert_bytes;
+        std::uint64_t ram_rem = host_safe - cold_expert_bytes;
+        if (auto st = allocate_host_lookup_tables(
+                exec_spec, true, ram_rem, plan, diagnostics);
+            !st.ok()) {
+            return st;
+        }
+        const std::uint64_t num_producers =
+            std::max<std::uint32_t>(1U, exec_spec.num_kv_producer_layers());
         const std::uint64_t one_logical_kv_block =
-            static_cast<std::uint64_t>(L) *
+            num_producers *
             kv_block_pair_bytes(kKvBlockTokens, spec.config.num_key_value_heads,
                                 spec.config.head_dim, sizeof(std::uint16_t),
                                 request.kv_quant);
         if (ram_rem < one_logical_kv_block) {
             plan.host_kv_tier_budget_bytes = 0ULL;
             diagnostics.push_back(
-                "Remaining host RAM after cold experts (" + fmt_mib(ram_rem) +
+                "Remaining host RAM after cold experts/lookup (" + fmt_mib(ram_rem) +
                 ") is smaller than 1 logical KV block (" + fmt_mib(one_logical_kv_block) +
                 "); host_kv_tier_budget_bytes set to 0");
         } else {
@@ -849,6 +1026,12 @@ Result<MultiGpuLoadPlan> plan_moe_internal(
     } else {
         plan.host_safe_ram_budget_bytes = 0ULL;
         plan.host_kv_tier_budget_bytes = 0ULL;
+        std::uint64_t dummy_rem = 0ULL;
+        if (auto st = allocate_host_lookup_tables(
+                exec_spec, false, dummy_rem, plan, diagnostics);
+            !st.ok()) {
+            return st;
+        }
         if (cold_expert_bytes > 0ULL) {
             diagnostics.push_back(
                 "host_avail_ram_bytes not specified; host_kv_tier_budget_bytes set to 0");
@@ -919,8 +1102,11 @@ std::string MultiGpuLoadPlan::format_plan_summary() const {
             << " | layers=[" << s.layer_start << ", " << s.layer_end << ")"
             << " | anchor=" << fmt_mib(s.anchor_bytes)
             << ", skeleton=" << fmt_mib(s.skeleton_weight_bytes)
-            << ", kv=" << fmt_mib(s.kv_cache_bytes)
-            << ", hot_expert_budget=" << fmt_mib(s.hot_expert_budget_bytes)
+            << ", kv=" << fmt_mib(s.kv_cache_bytes);
+        if (s.recurrent_state_bytes > 0ULL) {
+            oss << ", state=" << fmt_mib(s.recurrent_state_bytes);
+        }
+        oss << ", hot_expert_budget=" << fmt_mib(s.hot_expert_budget_bytes)
             << " (" << s.hot_expert_slots << " slots)"
             << ", slack=" << fmt_mib(s.slack_vram_bytes())
             << " [";
@@ -954,11 +1140,18 @@ std::string MultiGpuLoadPlan::format_plan_summary() const {
         }
     }
 
-    if (host_avail_ram_bytes > 0ULL || host_cold_expert_bytes > 0ULL) {
+    if (host_avail_ram_bytes > 0ULL || host_cold_expert_bytes > 0ULL ||
+        host_lookup_resident_bytes > 0ULL || nvme_lookup_overflow_bytes > 0ULL) {
         oss << "  Host RAM Partition: avail=" << fmt_gib(host_avail_ram_bytes)
             << ", safe_watermark=" << fmt_gib(host_safe_ram_budget_bytes)
-            << ", cold_experts=" << fmt_gib(host_cold_expert_bytes)
-            << ", hiradix_tier1_kv_budget=" << fmt_gib(host_kv_tier_budget_bytes) << "\n";
+            << ", cold_experts=" << fmt_gib(host_cold_expert_bytes);
+        if (host_lookup_resident_bytes > 0ULL) {
+            oss << ", lookup_ram=" << fmt_gib(host_lookup_resident_bytes);
+        }
+        if (nvme_lookup_overflow_bytes > 0ULL) {
+            oss << ", lookup_nvme=" << fmt_gib(nvme_lookup_overflow_bytes);
+        }
+        oss << ", hiradix_tier1_kv_budget=" << fmt_gib(host_kv_tier_budget_bytes) << "\n";
     }
 
     if (!excluded_devices.empty()) {
@@ -987,6 +1180,12 @@ Result<MultiGpuLoadPlan> MultiGpuContextPlanner::plan(
     if (auto st = validate_inputs(spec, request); !st.ok()) {
         return st;
     }
+
+    auto exec_spec_res = resolve_execution_spec(spec);
+    if (!exec_spec_res.ok()) {
+        return exec_spec_res.status();
+    }
+    const ModelExecutionSpec& exec_spec = exec_spec_res.value();
 
     auto sel_res = select_eligible_devices(devices, policy);
     if (!sel_res.ok()) {
@@ -1028,7 +1227,7 @@ Result<MultiGpuLoadPlan> MultiGpuContextPlanner::plan(
             return Status::InvalidArgument("MoeHybrid mode requires ModelArchKind::SparseMoE");
         }
         return plan_moe_internal(
-            spec, usable_res.value(), sel_res.value(), request,
+            spec, exec_spec, usable_res.value(), sel_res.value(), request,
             per_layer_kv_bytes, logical_kv_blocks,
             std::move(excluded), std::move(diagnostics));
     }
@@ -1041,7 +1240,7 @@ Result<MultiGpuLoadPlan> MultiGpuContextPlanner::plan(
         (effective_req_mode == MultiGpuRunMode::Auto && request.host_avail_ram_bytes > 0ULL);
 
     return plan_dense_internal(
-        spec, usable_res.value(), sel_res.value(), request,
+        spec, exec_spec, usable_res.value(), sel_res.value(), request,
         per_layer_kv_bytes, logical_kv_blocks, allow_cpu,
         std::move(excluded), std::move(diagnostics));
 }

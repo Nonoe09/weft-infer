@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "udf/core/execution_spec.hpp"
 #include "udf/core/model_config.hpp"
 #include "udf/core/multi_gpu_topology.hpp"
 #include "udf/core/paged_kv_layout.hpp"
@@ -49,6 +50,10 @@ struct ModelLayoutSpec {
     std::uint64_t max_layer_scratchpad_bytes = 0;
     /// Reserved cuBLAS workspace per GPU context.
     std::uint64_t cublas_workspace_bytes = 32ULL * 1024ULL * 1024ULL;
+
+    /// Optional static execution contract. If `layers` is empty, the planner builds
+    /// a lossless default via `make_default_execution_spec(config)`.
+    ModelExecutionSpec execution_spec;
 };
 
 /// Planner request specifying context, batching, KV precision, and host RAM constraints.
@@ -92,6 +97,7 @@ struct StagePlan {
     std::uint64_t anchor_bytes = 0;
     std::uint64_t skeleton_weight_bytes = 0;
     std::uint64_t kv_cache_bytes = 0;
+    std::uint64_t recurrent_state_bytes = 0;
     std::uint64_t hot_expert_budget_bytes = 0;
     std::uint32_t hot_expert_slots = 0;
 
@@ -100,7 +106,8 @@ struct StagePlan {
     }
 
     [[nodiscard]] std::uint64_t total_allocated_vram_bytes() const noexcept {
-        return anchor_bytes + skeleton_weight_bytes + kv_cache_bytes + hot_expert_budget_bytes;
+        return anchor_bytes + skeleton_weight_bytes + kv_cache_bytes +
+               recurrent_state_bytes + hot_expert_budget_bytes;
     }
 
     [[nodiscard]] std::uint64_t slack_vram_bytes() const noexcept {
@@ -143,6 +150,9 @@ struct MultiGpuLoadPlan {
     std::uint64_t host_safe_ram_budget_bytes = 0;
     std::uint64_t host_cold_expert_bytes = 0;
     std::uint64_t host_kv_tier_budget_bytes = 0;
+    std::uint64_t total_recurrent_state_bytes = 0;
+    std::uint64_t host_lookup_resident_bytes = 0;
+    std::uint64_t nvme_lookup_overflow_bytes = 0;
 
     std::vector<GpuDeviceInfo> excluded_devices;
     std::vector<std::string> diagnostics;

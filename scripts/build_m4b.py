@@ -34,6 +34,7 @@ CORE_SOURCES = [
     "src/pp_negotiation.cpp",
     "src/pp_recovery.cpp",
     "src/forward_graph.cpp",
+    "src/execution_spec.cpp",
     "src/hetero_planner.cpp",
     "src/hf_model_loader.cpp",
     "src/json_writer.cpp",
@@ -169,6 +170,7 @@ TESTS = [
     "test_kv_q4_0",
     "test_sub4_quant",
     "test_thinking_budget",
+    "test_execution_spec",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).

@@ -298,4 +298,13 @@ add_executable(test_thinking_budget
 target_link_libraries(test_thinking_budget PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
 udf_configure_test(test_thinking_budget)
 udf_add_test(thinking_budget test_thinking_budget)
+
+# v0.2.2 Step 1: ModelExecutionSpec contract and topology-aware MultiGpuContextPlanner.
+add_executable(test_execution_spec
+    test_execution_spec.cpp
+)
+target_link_libraries(test_execution_spec PRIVATE udf::core)
+udf_configure_test(test_execution_spec)
+udf_add_test(execution_spec test_execution_spec)
+
 udf_add_test(vision_vl test_vision_vl)

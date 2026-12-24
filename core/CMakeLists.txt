@@ -8,6 +8,7 @@ add_library(udf_core STATIC
     src/pp_negotiation.cpp
     src/pp_recovery.cpp
     src/forward_graph.cpp
+    src/execution_spec.cpp
     src/hetero_planner.cpp
     src/hf_model_loader.cpp
     src/json_writer.cpp
