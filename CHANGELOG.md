@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+Scale, context compression, sub-4-bit GGUF quantization, thinking budget control, and a 3.8× CUDA MoE throughput breakthrough on consumer workstations.
+
+### Added
+
+- **Split-GGUF native sharded loading & directory aggregation** — automatically detects standard `*-00001-of-0000N.gguf` shards (resolving non-first shard paths back to shard 1), validates `split.no`, `split.count`, and `split.tensors.count` across multiple `mmap` handles (`std::vector<MappedShard>`), and aggregates multi-shard models into a single logical entry with summed size across `--models-dir`, `/v1/models`, and Model Library.
+- **Safe non-LM auxiliary tensor skipping** — pure-text GGUF loading skips known multimodal/vision projection prefixes (`v.*`, `mm.*`, `vision.*`) with a summary log instead of failing, enabling direct text-only loading of Ollama single-file VL GGUF blobs while keeping strict validation on LM core tensors.
+- **Asymmetric `K8V4` and Hadamard-rotated `Q4_0` KV compression** — `--kv-type k8v4` (`K=Q8_0, V=Block-32 Q4_0`, **-22.5% KV** vs `q8_0`) and `--kv-type q4_0` (orthogonal Walsh-Hadamard rotation `R = H D` with zero inner-loop inverse transform, **-45% KV** vs `q8_0`, **-72%** vs `fp16`), fully wired through `PagedKvLayout`, `MultiGpuContextPlanner`, three-tier HiRadix (`VRAM <-> RAM <-> NVMe`), CPU, Apple Metal, and NVIDIA CUDA.
+- **Sub-4-bit GGUF weight kernels (`Q2_K`, `Q3_K`, `IQ4_XS`)** — exact ggml block layouts (`84 B`, `110 B`, `136 B` per 256 elements including standard `kvalues_iq4nl` table) with bit-exact dequantization (`dequant_max_err = 0`) and GEMV/GEMM/Embed/`lm_head` support across CPU, Apple Metal, and NVIDIA CUDA.
+- **Universal thinking budget & auto-close `</think>`** — new `--max-thinking-tokens <N>` CLI flag and per-request overrides (`max_thinking_tokens`, `thinking_budget`, Anthropic `thinking.budget_tokens`) across OpenAI Chat, Anthropic Messages, and OpenAI Responses; deterministically injects the model's closing tag sequence and transitions SSE streaming from `reasoning_content`/`thinking` to `content`/`text`.
+- **Lightweight MoE profiling switch** — optional `WEFT_PROFILE_MOE=1` breakdown (zero overhead when disabled) for tracking `Router+Sync`, `GPU_Hot`, `CPU_Cold`, `Migration_H2D`, and kernel counts.
+
+### Performance
+
+- **CUDA MoE full-VRAM throughput: `55.8 -> 211.9 tok/s` (3.8×) on RTX 4090** — replaced per-layer D2H `top_k` synchronization and 64 serial micro-kernels with a device-side pointer table, 5-kernel deterministic Fused Grouped MoE Decode (no `atomicAdd`), Per-Stage CUDA Graph replay, and a 2-kernel full-SM coalesced `float4` router GEMV + parallel warp softmax top-k (eliminating the `5.39 ms/tok` single-block router bottleneck).
+- **CUDA MoE 14G dual-GPU hybrid: `TTFT 6.18s -> 1.41s`, `Decode 12.8 -> 34.0 tok/s`** — load-time hot-slot warmup (eliminating cold Prefill `hot=0`), 2-barrier flattened CPU cold-expert pool (NUMA-aware default cap of 16 threads on EPYC 7B13), Prefill migration freeze, global per-step migration throttling (`<= 4/step`), and hysteresis (`heat >= 3.0`).
+
+### Changed
+
+- Version bumped to `0.2.1` across CMake, C++ (`weft --version`, `/health`, `/v1/system/telemetry`), Web console (`weft-console`), and Weft Studio (`tauri.conf.json`, `Cargo.toml`, `Cargo.lock`).
+- Updated `README.md` and `README_ZH.md` with `--kv-type k8v4|q4_0`, `--max-thinking-tokens`, and latest dual RTX 4090 benchmarks.
+
 ## [0.2.0] - 2026-12-18
 
 Single-process heterogeneous multi-GPU memory pooling, cross-device pipelined execution, MoE tiered-KV enablement, and multi-GPU telemetry across CLI, server, and Weft Studio.
@@ -87,3 +110,4 @@ First public release of `weft-infer` and **Weft Studio**, licensed under Apache-
 [0.1.0]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.1.0
 [0.1.1]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.1.1
 [0.2.0]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.2.0
+[0.2.1]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.2.1
