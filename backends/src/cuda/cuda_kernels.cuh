@@ -410,7 +410,8 @@ void launch_moe_router_topk_f32(const void* hidden_f16,
                                 std::uint32_t num_experts,
                                 std::uint32_t top_k,
                                 bool norm_topk_prob,
-                                cudaStream_t stream);
+                                cudaStream_t stream,
+                                float* router_logits_scratch = nullptr);
 
 void launch_moe_linear_indirect_w4a16(const std::uint32_t* w_u32,
                                       const void* scales_f16,

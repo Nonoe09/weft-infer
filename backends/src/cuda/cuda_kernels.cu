@@ -4272,6 +4272,119 @@ void launch_gather_rows_f16(const void* src_f16,
         row_elems);
 }
 
+// Fast 2-kernel MoE router for Decode/Prefill:
+// 1) Coalesced float4 GEMV saturating all SMs (1 block per expert per token)
+// 2) Parallel warp softmax + deterministic top-k selection
+__global__ void moe_router_gemv_f32_kernel(const half* __restrict__ hidden,
+                                           const float* __restrict__ router_w,
+                                           float* __restrict__ logits_out,
+                                           std::uint32_t num_tokens,
+                                           std::uint32_t hidden_size,
+                                           std::uint32_t num_experts) {
+    const std::uint32_t e = blockIdx.x;
+    const std::uint32_t t = blockIdx.y;
+    if (e >= num_experts || t >= num_tokens) return;
+
+    const half* x = hidden + static_cast<std::size_t>(t) * hidden_size;
+    const float* rw = router_w + static_cast<std::size_t>(e) * hidden_size;
+    float acc = 0.0f;
+
+    const std::uint32_t vec_end = hidden_size & ~3U;
+    const float4* rw4 = reinterpret_cast<const float4*>(rw);
+    const half2* x2 = reinterpret_cast<const half2*>(x);
+    const std::uint32_t n4 = vec_end >> 2U;
+    for (std::uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 wv = rw4[i];
+        const float2 x01 = __half22float2(x2[i * 2U]);
+        const float2 x23 = __half22float2(x2[i * 2U + 1U]);
+        acc += x01.x * wv.x + x01.y * wv.y + x23.x * wv.z + x23.y * wv.w;
+    }
+    for (std::uint32_t c = vec_end + threadIdx.x; c < hidden_size; c += blockDim.x) {
+        acc += __half2float(x[c]) * rw[c];
+    }
+
+    // Warp reduction
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    __shared__ float smem[4];
+    const std::uint32_t warp = threadIdx.x >> 5U;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    if (lane == 0U) smem[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        logits_out[static_cast<std::size_t>(t) * num_experts + e] =
+            smem[0] + smem[1] + smem[2] + smem[3];
+    }
+}
+
+__global__ void moe_router_softmax_topk_kernel(const float* __restrict__ logits_in,
+                                               std::int32_t* __restrict__ topk_ids_out,
+                                               float* __restrict__ topk_weights_out,
+                                               std::uint32_t num_tokens,
+                                               std::uint32_t num_experts,
+                                               std::uint32_t top_k,
+                                               bool norm_topk_prob) {
+    const std::uint32_t t = blockIdx.x;
+    if (t >= num_tokens) return;
+    __shared__ float probs[256];
+    const std::uint32_t tid = threadIdx.x;
+    const float v = (tid < num_experts)
+                        ? logits_in[static_cast<std::size_t>(t) * num_experts + tid]
+                        : -1e38f;
+
+    // Parallel block max reduction
+    float mx = v;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        mx = fmaxf(mx, __shfl_down_sync(0xFFFFFFFFu, mx, offset));
+    }
+    __shared__ float smax[8];
+    __shared__ float ssum[8];
+    const std::uint32_t warp = tid >> 5U;
+    const std::uint32_t lane = tid & 31U;
+    if (lane == 0U) smax[warp] = mx;
+    __syncthreads();
+    float bmax = smax[0];
+    for (int i = 1; i < 8; ++i) bmax = fmaxf(bmax, smax[i]);
+
+    const float ex = (tid < num_experts) ? expf(v - bmax) : 0.0f;
+    float s = ex;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        s += __shfl_down_sync(0xFFFFFFFFu, s, offset);
+    }
+    if (lane == 0U) ssum[warp] = s;
+    __syncthreads();
+    float bsum = 0.0f;
+    for (int i = 0; i < 8; ++i) bsum += ssum[i];
+    const float inv_s = (bsum > 0.0f) ? (1.0f / bsum) : 1.0f;
+    if (tid < num_experts) probs[tid] = ex * inv_s;
+    __syncthreads();
+
+    if (tid == 0U) {
+        float sel_sum = 0.0f;
+        for (std::uint32_t k = 0; k < top_k; ++k) {
+            float best_p = -1.0f;
+            std::int32_t best_e = 0;
+            for (std::uint32_t e = 0; e < num_experts; ++e) {
+                if (probs[e] > best_p) {
+                    best_p = probs[e];
+                    best_e = static_cast<std::int32_t>(e);
+                }
+            }
+            topk_ids_out[static_cast<std::size_t>(t) * top_k + k] = best_e;
+            topk_weights_out[static_cast<std::size_t>(t) * top_k + k] = best_p;
+            sel_sum += best_p;
+            probs[best_e] = -1.0f;
+        }
+        if (norm_topk_prob && sel_sum > 0.0f) {
+            const float inv_sel = 1.0f / sel_sum;
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                topk_weights_out[static_cast<std::size_t>(t) * top_k + k] *= inv_sel;
+            }
+        }
+    }
+}
+
 void launch_moe_router_topk_f32(const void* hidden_f16,
                                 const float* router_w_f32,
                                 std::int32_t* topk_ids_out,
@@ -4281,7 +4394,21 @@ void launch_moe_router_topk_f32(const void* hidden_f16,
                                 std::uint32_t num_experts,
                                 std::uint32_t top_k,
                                 bool norm_topk_prob,
-                                cudaStream_t stream) {
+                                cudaStream_t stream,
+                                float* router_logits_scratch) {
+    if (router_logits_scratch != nullptr && num_experts <= 256U &&
+        num_experts >= 16U && (hidden_size & 3U) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(router_w_f32) & 15U) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(hidden_f16) & 3U) == 0U) {
+        const dim3 grid(num_experts, num_tokens, 1U);
+        moe_router_gemv_f32_kernel<<<grid, 128, 0, stream>>>(
+            static_cast<const half*>(hidden_f16), router_w_f32, router_logits_scratch,
+            num_tokens, hidden_size, num_experts);
+        moe_router_softmax_topk_kernel<<<num_tokens, 256, 0, stream>>>(
+            router_logits_scratch, topk_ids_out, topk_weights_out,
+            num_tokens, num_experts, top_k, norm_topk_prob);
+        return;
+    }
     moe_router_topk_f32_kernel<<<num_tokens, 256, 0, stream>>>(
         static_cast<const half*>(hidden_f16), router_w_f32, topk_ids_out, topk_weights_out,
         num_tokens, hidden_size, num_experts, top_k, norm_topk_prob);

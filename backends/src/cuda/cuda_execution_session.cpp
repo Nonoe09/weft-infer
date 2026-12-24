@@ -4380,11 +4380,16 @@ public:
             !s.resolve_scratch_offset(topk_weights_out, host_scratch_base_, w_off)) {
             return abort_with(core::Status::InvalidArgument("Invalid moe_router_topk buffers"));
         }
+        float* router_scratch =
+            (s.d_moe_pair_w != nullptr &&
+             static_cast<std::uint64_t>(num_tokens) * num_experts <= s.moe_max_pairs)
+                ? s.d_moe_pair_w
+                : nullptr;
         cuda_kernels::launch_moe_router_topk_f32(
             s.d_scratch + h_off, static_cast<const float*>(router_w.ptr),
             reinterpret_cast<std::int32_t*>(s.d_scratch + ids_off),
             reinterpret_cast<float*>(s.d_scratch + w_off), num_tokens, hidden_size, num_experts,
-            top_k, norm_topk_prob, s.ctx.compute_stream);
+            top_k, norm_topk_prob, s.ctx.compute_stream, router_scratch);
         return core::Status::Ok();
     }
 
