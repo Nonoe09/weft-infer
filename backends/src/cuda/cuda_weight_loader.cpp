@@ -1879,7 +1879,7 @@ core::Status CudaExecutionSession::prepare_gguf_moe(const core::ModelConfig& cfg
 
             s.moe_max_tokens = std::max<std::uint32_t>(8U, scratch_plan_.max_tokens);
             s.moe_fused_cap_k = std::max<std::uint32_t>(1U, cfg.num_experts_per_tok);
-            const std::uint32_t scratch_rows = std::max(s.moe_max_tokens, s.moe_fused_cap_k);
+            const std::uint32_t scratch_rows = std::max(s.moe_max_tokens, 8U * s.moe_fused_cap_k);
             s.moe_max_pairs = s.moe_max_tokens * E;
             const std::size_t max_in_elems =
                 static_cast<std::size_t>(scratch_rows) * cfg.hidden_size;

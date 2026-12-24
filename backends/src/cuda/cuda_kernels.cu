@@ -4033,6 +4033,755 @@ void launch_qk_norm_rope_and_append_kv_q4(
         mrope_s0, mrope_s1);
 }
 
+__device__ __forceinline__ void q4_load8_f32(const unsigned char* head_ptr,
+                                             std::uint32_t d_base,
+                                             float out[8]) {
+    // d_base is always a multiple of 8; all 8 elements share one 18-byte Q4_0 block.
+    const unsigned char* blk = head_ptr + (d_base >> 5u) * 18u;
+    const std::uint16_t bits =
+        static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8u);
+    const float sc = __half2float(__ushort_as_half(bits));
+    const std::uint32_t r0 = d_base & 31u;
+    const std::uint32_t byte_off = 2u + (r0 & 15u);
+    const bool high = (r0 >= 16u);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const unsigned char b = __ldg(&blk[byte_off + static_cast<std::uint32_t>(i)]);
+        const int nib = high ? static_cast<int>((b >> 4u) & 0x0Fu)
+                             : static_cast<int>(b & 0x0Fu);
+        out[i] = sc * static_cast<float>(nib - 8);
+    }
+}
+
+template <std::uint32_t HeadDim, std::uint32_t ThreadsPerTok>
+__global__ void paged_attention_k8v4_split_kernel(
+    const half* __restrict__ q_buf,
+    const unsigned char* __restrict__ kv_base,
+    const std::int32_t* __restrict__ block_table,
+    const std::int32_t* __restrict__ seq_lens,
+    const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ token_seq_slots,
+    const std::uint32_t* __restrict__ arena_kv_off256,
+    std::uint32_t kv_k_bytes,
+    std::uint32_t kv_v_bytes,
+    std::uint32_t scale_region_bytes,
+    float* __restrict__ partial,
+    std::uint32_t num_splits,
+    std::uint32_t num_tokens,
+    std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads,
+    std::uint32_t block_size,
+    std::uint32_t max_blocks_per_seq,
+    float inv_sqrt_d) {
+    const std::uint32_t qh = blockIdx.x;
+    const std::uint32_t split = blockIdx.y;
+    const std::uint32_t t = blockIdx.z;
+    if (qh >= num_q_heads || t >= num_tokens || split >= num_splits) return;
+    constexpr std::uint32_t TokensPerWarp = 32U / ThreadsPerTok;
+    const std::uint32_t wid = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t sub = lane / ThreadsPerTok;
+    const std::uint32_t d_lane = lane & (ThreadsPerTok - 1U);
+    const std::uint32_t d_base = d_lane * 8U;
+    const std::uint32_t stride = HeadDim + 2U;
+    float* dst = partial + ((static_cast<std::size_t>(t) * num_q_heads + qh) * num_splits +
+                            split) * stride;
+    const std::uint32_t gqa_ratio = num_q_heads / num_kv_heads;
+    const std::uint32_t kvh = qh / gqa_ratio;
+    const std::uint32_t seq_slot = static_cast<std::uint32_t>(token_seq_slots[t]);
+    const std::uint32_t pos = static_cast<std::uint32_t>(positions[t]);
+    const std::int32_t seq_len = seq_lens[seq_slot];
+    const std::size_t out_base = (static_cast<std::size_t>(t) * num_q_heads + qh) * HeadDim;
+    if (seq_len <= 0) {
+        if (threadIdx.x < HeadDim) dst[2U + threadIdx.x] = 0.0f;
+        if (threadIdx.x == 0U) { dst[0] = -1e38f; dst[1] = 0.0f; }
+        return;
+    }
+    const std::uint32_t max_attend_pos = min(static_cast<std::uint32_t>(seq_len - 1), pos);
+    const std::uint32_t num_blocks = max_attend_pos / block_size + 1U;
+    const std::size_t blocks_per_head = static_cast<std::size_t>(HeadDim >> 5u);
+    const uint4 q4 = __ldg(reinterpret_cast<const uint4*>(q_buf + out_base + d_base));
+    const half2* qh2 = reinterpret_cast<const half2*>(&q4);
+    float2 q_f2[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) q_f2[j] = __half22float2(qh2[j]);
+    float m_sub = -1e38f;
+    float l_sub = 0.0f;
+    float o_reg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o_reg[i] = 0.0f;
+    const std::uint32_t num_workers = num_splits * 8U;
+    for (std::uint32_t lb = split * 8U + wid; lb < num_blocks; lb += num_workers) {
+        const std::int32_t phys_blk =
+            block_table[static_cast<std::size_t>(seq_slot) * max_blocks_per_seq + lb];
+        if (phys_blk < 0) continue;
+        const std::size_t blk_base =
+            arena_kv_off256
+                ? (static_cast<std::size_t>(arena_kv_off256[phys_blk]) << 8)
+                : (static_cast<std::size_t>(phys_blk) * (kv_k_bytes + kv_v_bytes));
+        const std::uint32_t blk_start_pos = lb * block_size;
+        for (std::uint32_t off_base = 0; off_base < block_size; off_base += TokensPerWarp) {
+            const std::uint32_t off = off_base + sub;
+            const std::uint32_t gpos = blk_start_pos + off;
+            const bool tok_ok = (off < block_size) && (gpos <= max_attend_pos);
+            float dot = 0.0f;
+            if (tok_ok) {
+                const std::size_t scale_idx = static_cast<std::size_t>(kvh) * block_size + off;
+                const std::size_t data_off = scale_region_bytes + scale_idx * HeadDim + d_base;
+                const half k_scale = __ldg(reinterpret_cast<const half*>(
+                    kv_base + blk_base + scale_idx * sizeof(half)));
+                float kf[8];
+                q8_load8_f32(kv_base + blk_base + data_off, k_scale, kf);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    dot += q_f2[j].x * kf[j * 2] + q_f2[j].y * kf[j * 2 + 1];
+                }
+            }
+            for (int offset = static_cast<int>(ThreadsPerTok >> 1); offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset, ThreadsPerTok);
+            }
+            if (tok_ok) {
+                const float score = dot * inv_sqrt_d;
+                const float new_m = (l_sub > 0.0f) ? fmaxf(m_sub, score) : score;
+                const float alpha = (l_sub > 0.0f) ? __expf(m_sub - new_m) : 0.0f;
+                const float beta = __expf(score - new_m);
+                const std::size_t v_vec_idx = static_cast<std::size_t>(off) * num_kv_heads + kvh;
+                const unsigned char* v_head =
+                    kv_base + blk_base + kv_k_bytes + v_vec_idx * blocks_per_head * 18u;
+                float vf[8];
+                q4_load8_f32(v_head, d_base, vf);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o_reg[j] = o_reg[j] * alpha + beta * vf[j];
+                }
+                m_sub = new_m;
+                l_sub = l_sub * alpha + beta;
+            }
+        }
+    }
+    auto merge_sub = [&](int xor_mask) {
+        const float m_o = __shfl_xor_sync(0xFFFFFFFFU, m_sub, xor_mask);
+        const float l_o = __shfl_xor_sync(0xFFFFFFFFU, l_sub, xor_mask);
+        float o_o[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o_o[i] = __shfl_xor_sync(0xFFFFFFFFU, o_reg[i], xor_mask);
+        if (l_sub > 0.0f || l_o > 0.0f) {
+            const float m_new = (l_sub > 0.0f && l_o > 0.0f) ? fmaxf(m_sub, m_o)
+                                                             : ((l_sub > 0.0f) ? m_sub : m_o);
+            const float a = (l_sub > 0.0f) ? __expf(m_sub - m_new) : 0.0f;
+            const float b = (l_o > 0.0f) ? __expf(m_o - m_new) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o_reg[i] = o_reg[i] * a + o_o[i] * b;
+            m_sub = m_new;
+            l_sub = l_sub * a + l_o * b;
+        }
+    };
+    merge_sub(16);
+    if constexpr (ThreadsPerTok == 8U) merge_sub(8);
+    __shared__ float sh_m[8];
+    __shared__ float sh_l[8];
+    __shared__ float sh_o[8][HeadDim];
+    if (lane == 0U) { sh_m[wid] = m_sub; sh_l[wid] = l_sub; }
+    if (sub == 0U) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sh_o[wid][d_base + static_cast<std::uint32_t>(i)] = o_reg[i];
+    }
+    __syncthreads();
+    if (threadIdx.x < HeadDim) {
+        float m_all = -1e38f;
+        for (int k = 0; k < 8; ++k) if (sh_l[k] > 0.0f) m_all = fmaxf(m_all, sh_m[k]);
+        float l_all = 0.0f;
+        float acc = 0.0f;
+        if (m_all > -1e37f) {
+            for (int k = 0; k < 8; ++k) {
+                if (sh_l[k] > 0.0f) {
+                    const float wk = __expf(sh_m[k] - m_all);
+                    l_all += wk * sh_l[k];
+                    acc += wk * sh_o[k][threadIdx.x];
+                }
+            }
+        }
+        dst[0] = m_all;
+        dst[1] = l_all;
+        dst[2U + threadIdx.x] = acc;
+    }
+}
+
+template <std::uint32_t HeadDim, std::uint32_t Gqa>
+__global__ void paged_attention_k8v4_prefill_kernel(
+    const half* __restrict__ q_buf,
+    const unsigned char* __restrict__ kv_base,
+    const std::int32_t* __restrict__ block_table,
+    const std::int32_t* __restrict__ seq_lens,
+    const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ token_seq_slots,
+    const std::uint32_t* __restrict__ arena_kv_off256,
+    std::uint32_t kv_k_bytes,
+    std::uint32_t kv_v_bytes,
+    std::uint32_t scale_region_bytes,
+    half* __restrict__ out_buf,
+    std::uint32_t num_tokens,
+    std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads,
+    std::uint32_t block_size,
+    std::uint32_t max_blocks_per_seq,
+    float inv_sqrt_d) {
+    constexpr std::uint32_t BQ = (32U / Gqa) > 0U ? (32U / Gqa) : 1U;
+    constexpr std::uint32_t BK = 16U;
+    constexpr std::uint32_t DimsPerLane = HeadDim / 8U;
+    constexpr std::uint32_t VecPerLane = DimsPerLane / 8U;
+    constexpr std::uint32_t VecsPerToken = HeadDim / 8U;
+    const std::uint32_t kvh = blockIdx.x;
+    const std::uint32_t q_start = blockIdx.y * BQ;
+    if (kvh >= num_kv_heads || q_start >= num_tokens) return;
+    const std::uint32_t q_count = min(BQ, num_tokens - q_start);
+    const std::uint32_t warp = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t sub = lane >> 3u;
+    const std::uint32_t lane8 = lane & 7u;
+    const std::uint32_t pair = warp * 4U + sub;
+    const bool pair_valid = pair < BQ * Gqa;
+    const std::uint32_t q_local = pair_valid ? (pair / Gqa) : 0U;
+    const std::uint32_t qh = pair_valid ? (pair % Gqa) : 0U;
+    const bool active = pair_valid && q_local < q_count;
+    const std::uint32_t seq_slot = static_cast<std::uint32_t>(token_seq_slots[q_start]);
+    const std::int32_t seq_len = seq_lens[seq_slot];
+    std::int32_t max_pos = positions[q_start];
+    for (std::uint32_t i = 1U; i < q_count; ++i) max_pos = max(max_pos, positions[q_start + i]);
+    const std::size_t out_base =
+        (static_cast<std::size_t>(q_start + q_local) * num_q_heads + kvh * Gqa + qh) * HeadDim;
+    if (seq_len <= 0 || max_pos < 0) {
+        if (active) {
+            const std::uint32_t d0 = lane8 * DimsPerLane;
+#pragma unroll
+            for (std::uint32_t i = 0; i < DimsPerLane; ++i) out_buf[out_base + d0 + i] = __float2half(0.0f);
+        }
+        return;
+    }
+    const std::int32_t* bt_row =
+        block_table + static_cast<std::size_t>(seq_slot) * max_blocks_per_seq;
+    const std::size_t blocks_per_head = static_cast<std::size_t>(HeadDim >> 5u);
+    __shared__ __align__(16) half sk[BK * HeadDim];
+    __shared__ __align__(16) half sv[BK * HeadDim];
+    float qreg[DimsPerLane];
+    float oreg[DimsPerLane];
+    const std::uint32_t d_off = lane8 * DimsPerLane;
+    if (active) {
+        const half* qptr = q_buf + out_base;
+#pragma unroll
+        for (std::uint32_t i = 0; i < DimsPerLane; ++i) qreg[i] = __half2float(qptr[d_off + i]);
+    } else {
+#pragma unroll
+        for (std::uint32_t i = 0; i < DimsPerLane; ++i) qreg[i] = 0.0f;
+    }
+#pragma unroll
+    for (std::uint32_t i = 0; i < DimsPerLane; ++i) oreg[i] = 0.0f;
+    float mreg = -1e38f;
+    float lreg = 0.0f;
+    const int32_t qpos = active ? positions[q_start + q_local] : -1;
+    const std::uint32_t max_pos_u = static_cast<std::uint32_t>(max_pos);
+    const std::uint32_t seq_len_u = static_cast<std::uint32_t>(seq_len);
+    for (std::uint32_t kv_base_pos = 0; kv_base_pos <= max_pos_u; kv_base_pos += BK) {
+        for (std::uint32_t vi = threadIdx.x; vi < BK * VecsPerToken; vi += blockDim.x) {
+            const std::uint32_t ki = vi / VecsPerToken;
+            const std::uint32_t vj = vi - ki * VecsPerToken;
+            const std::uint32_t d0 = vj * 8U;
+            const std::uint32_t kvp = kv_base_pos + ki;
+            half kh[8];
+            half vh[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { kh[j] = __float2half(0.0f); vh[j] = __float2half(0.0f); }
+            if (kvp <= max_pos_u && kvp < seq_len_u) {
+                const std::uint32_t lb = kvp / block_size;
+                const std::uint32_t off = kvp % block_size;
+                const std::int32_t phys = bt_row[lb];
+                if (phys >= 0) {
+                    const std::size_t blk_base =
+                        arena_kv_off256
+                            ? (static_cast<std::size_t>(arena_kv_off256[phys]) << 8)
+                            : (static_cast<std::size_t>(phys) * (kv_k_bytes + kv_v_bytes));
+                    const std::size_t k_scale_idx = static_cast<std::size_t>(kvh) * block_size + off;
+                    const std::size_t k_data_off = scale_region_bytes + k_scale_idx * HeadDim + d0;
+                    const half ks = __ldg(reinterpret_cast<const half*>(
+                        kv_base + blk_base + k_scale_idx * sizeof(half)));
+                    const std::size_t v_vec_idx = static_cast<std::size_t>(off) * num_kv_heads + kvh;
+                    const unsigned char* v_head =
+                        kv_base + blk_base + kv_k_bytes + v_vec_idx * blocks_per_head * 18u;
+                    float kf[8];
+                    float vf[8];
+                    q8_load8_f32(kv_base + blk_base + k_data_off, ks, kf);
+                    q4_load8_f32(v_head, d0, vf);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        kh[j] = __float2half_rn(kf[j]);
+                        vh[j] = __float2half_rn(vf[j]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                reinterpret_cast<half2*>(&sk[ki * HeadDim + d0])[j] =
+                    __halves2half2(kh[j * 2], kh[j * 2 + 1]);
+                reinterpret_cast<half2*>(&sv[ki * HeadDim + d0])[j] =
+                    __halves2half2(vh[j * 2], vh[j * 2 + 1]);
+            }
+        }
+        __syncthreads();
+        for (std::uint32_t ki = 0; ki < BK; ++ki) {
+            const std::uint32_t kvp = kv_base_pos + ki;
+            const bool valid = active && kvp <= static_cast<std::uint32_t>(qpos) && kvp < seq_len_u;
+            float kf[DimsPerLane];
+            const half* kp = &sk[ki * HeadDim + d_off];
+#pragma unroll
+            for (std::uint32_t v = 0; v < VecPerLane; ++v) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(kp + v * 8U);
+                const half2* hp = reinterpret_cast<const half2*>(&raw);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __half22float2(hp[j]);
+                    kf[v * 8U + static_cast<std::uint32_t>(j) * 2U] = f.x;
+                    kf[v * 8U + static_cast<std::uint32_t>(j) * 2U + 1U] = f.y;
+                }
+            }
+            float dot = 0.0f;
+            if (valid) {
+#pragma unroll
+                for (std::uint32_t i = 0; i < DimsPerLane; ++i) dot += qreg[i] * kf[i];
+            }
+            dot += __shfl_xor_sync(0xFFFFFFFFU, dot, 4, 8);
+            dot += __shfl_xor_sync(0xFFFFFFFFU, dot, 2, 8);
+            dot += __shfl_xor_sync(0xFFFFFFFFU, dot, 1, 8);
+            if (valid) {
+                float vf[DimsPerLane];
+                const half* vp = &sv[ki * HeadDim + d_off];
+#pragma unroll
+                for (std::uint32_t v = 0; v < VecPerLane; ++v) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(vp + v * 8U);
+                    const half2* hp = reinterpret_cast<const half2*>(&raw);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 f = __half22float2(hp[j]);
+                        vf[v * 8U + static_cast<std::uint32_t>(j) * 2U] = f.x;
+                        vf[v * 8U + static_cast<std::uint32_t>(j) * 2U + 1U] = f.y;
+                    }
+                }
+                const float score = dot * inv_sqrt_d;
+                const float new_m = (lreg > 0.0f) ? fmaxf(mreg, score) : score;
+                const float alpha = (lreg > 0.0f) ? __expf(mreg - new_m) : 0.0f;
+                const float beta = __expf(score - new_m);
+#pragma unroll
+                for (std::uint32_t i = 0; i < DimsPerLane; ++i) oreg[i] = oreg[i] * alpha + beta * vf[i];
+                mreg = new_m;
+                lreg = lreg * alpha + beta;
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        const float inv = (lreg > 0.0f) ? (1.0f / lreg) : 0.0f;
+#pragma unroll
+        for (std::uint32_t i = 0; i < DimsPerLane; ++i) {
+            out_buf[out_base + d_off + i] = __float2half_rn(oreg[i] * inv);
+        }
+    }
+}
+
+template <std::uint32_t HeadDim, std::uint32_t ThreadsPerTok>
+__global__ void paged_attention_q4_split_kernel(
+    const half* __restrict__ q_buf,
+    const unsigned char* __restrict__ kv_base,
+    const std::int32_t* __restrict__ block_table,
+    const std::int32_t* __restrict__ seq_lens,
+    const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ token_seq_slots,
+    const std::uint32_t* __restrict__ arena_kv_off256,
+    std::uint32_t kv_k_bytes,
+    std::uint32_t kv_v_bytes,
+    float* __restrict__ partial,
+    std::uint32_t num_splits,
+    std::uint32_t num_tokens,
+    std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads,
+    std::uint32_t block_size,
+    std::uint32_t max_blocks_per_seq,
+    float inv_sqrt_d) {
+    const std::uint32_t qh = blockIdx.x;
+    const std::uint32_t split = blockIdx.y;
+    const std::uint32_t t = blockIdx.z;
+    if (qh >= num_q_heads || t >= num_tokens || split >= num_splits) return;
+    constexpr std::uint32_t TokensPerWarp = 32U / ThreadsPerTok;
+    const std::uint32_t wid = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t sub = lane / ThreadsPerTok;
+    const std::uint32_t d_lane = lane & (ThreadsPerTok - 1U);
+    const std::uint32_t d_base = d_lane * 8U;
+    const std::uint32_t stride = HeadDim + 2U;
+    float* dst = partial + ((static_cast<std::size_t>(t) * num_q_heads + qh) * num_splits +
+                            split) * stride;
+    const std::uint32_t gqa_ratio = num_q_heads / num_kv_heads;
+    const std::uint32_t kvh = qh / gqa_ratio;
+    const std::uint32_t seq_slot = static_cast<std::uint32_t>(token_seq_slots[t]);
+    const std::uint32_t pos = static_cast<std::uint32_t>(positions[t]);
+    const std::int32_t seq_len = seq_lens[seq_slot];
+    const std::size_t out_base = (static_cast<std::size_t>(t) * num_q_heads + qh) * HeadDim;
+    if (seq_len <= 0) {
+        if (threadIdx.x < HeadDim) dst[2U + threadIdx.x] = 0.0f;
+        if (threadIdx.x == 0U) { dst[0] = -1e38f; dst[1] = 0.0f; }
+        return;
+    }
+    __shared__ float q_sh[HeadDim];
+    for (std::uint32_t d = threadIdx.x; d < HeadDim; d += blockDim.x) {
+        q_sh[d] = __half2float(q_buf[out_base + d]);
+    }
+    __syncthreads();
+    q4_apply_r_sh(q_sh, HeadDim);
+
+    const std::uint32_t max_attend_pos = min(static_cast<std::uint32_t>(seq_len - 1), pos);
+    const std::uint32_t num_blocks = max_attend_pos / block_size + 1U;
+    const std::size_t blocks_per_head = static_cast<std::size_t>(HeadDim >> 5u);
+    float q_reg[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) q_reg[j] = q_sh[d_base + static_cast<std::uint32_t>(j)];
+    float m_sub = -1e38f;
+    float l_sub = 0.0f;
+    float o_reg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o_reg[i] = 0.0f;
+    const std::uint32_t num_workers = num_splits * 8U;
+    for (std::uint32_t lb = split * 8U + wid; lb < num_blocks; lb += num_workers) {
+        const std::int32_t phys_blk =
+            block_table[static_cast<std::size_t>(seq_slot) * max_blocks_per_seq + lb];
+        if (phys_blk < 0) continue;
+        const std::size_t blk_base =
+            arena_kv_off256
+                ? (static_cast<std::size_t>(arena_kv_off256[phys_blk]) << 8)
+                : (static_cast<std::size_t>(phys_blk) * (kv_k_bytes + kv_v_bytes));
+        const std::uint32_t blk_start_pos = lb * block_size;
+        for (std::uint32_t off_base = 0; off_base < block_size; off_base += TokensPerWarp) {
+            const std::uint32_t off = off_base + sub;
+            const std::uint32_t gpos = blk_start_pos + off;
+            const bool tok_ok = (off < block_size) && (gpos <= max_attend_pos);
+            float dot = 0.0f;
+            if (tok_ok) {
+                const std::size_t vec_idx = static_cast<std::size_t>(off) * num_kv_heads + kvh;
+                const unsigned char* k_head =
+                    kv_base + blk_base + vec_idx * blocks_per_head * 18u;
+                float kf[8];
+                q4_load8_f32(k_head, d_base, kf);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) dot += q_reg[j] * kf[j];
+            }
+            for (int offset = static_cast<int>(ThreadsPerTok >> 1); offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset, ThreadsPerTok);
+            }
+            if (tok_ok) {
+                const float score = dot * inv_sqrt_d;
+                const float new_m = (l_sub > 0.0f) ? fmaxf(m_sub, score) : score;
+                const float alpha = (l_sub > 0.0f) ? __expf(m_sub - new_m) : 0.0f;
+                const float beta = __expf(score - new_m);
+                const std::size_t vec_idx = static_cast<std::size_t>(off) * num_kv_heads + kvh;
+                const unsigned char* v_head =
+                    kv_base + blk_base + kv_k_bytes + vec_idx * blocks_per_head * 18u;
+                float vf[8];
+                q4_load8_f32(v_head, d_base, vf);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o_reg[j] = o_reg[j] * alpha + beta * vf[j];
+                m_sub = new_m;
+                l_sub = l_sub * alpha + beta;
+            }
+        }
+    }
+    auto merge_sub = [&](int xor_mask) {
+        const float m_o = __shfl_xor_sync(0xFFFFFFFFU, m_sub, xor_mask);
+        const float l_o = __shfl_xor_sync(0xFFFFFFFFU, l_sub, xor_mask);
+        float o_o[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o_o[i] = __shfl_xor_sync(0xFFFFFFFFU, o_reg[i], xor_mask);
+        if (l_sub > 0.0f || l_o > 0.0f) {
+            const float m_new = (l_sub > 0.0f && l_o > 0.0f) ? fmaxf(m_sub, m_o)
+                                                             : ((l_sub > 0.0f) ? m_sub : m_o);
+            const float a = (l_sub > 0.0f) ? __expf(m_sub - m_new) : 0.0f;
+            const float b = (l_o > 0.0f) ? __expf(m_o - m_new) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o_reg[i] = o_reg[i] * a + o_o[i] * b;
+            m_sub = m_new;
+            l_sub = l_sub * a + l_o * b;
+        }
+    };
+    merge_sub(16);
+    if constexpr (ThreadsPerTok == 8U) merge_sub(8);
+    __shared__ float sh_m[8];
+    __shared__ float sh_l[8];
+    __shared__ float sh_o[8][HeadDim];
+    if (lane == 0U) { sh_m[wid] = m_sub; sh_l[wid] = l_sub; }
+    if (sub == 0U) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sh_o[wid][d_base + static_cast<std::uint32_t>(i)] = o_reg[i];
+    }
+    __syncthreads();
+    if (threadIdx.x < HeadDim) {
+        float m_all = -1e38f;
+        for (int k = 0; k < 8; ++k) if (sh_l[k] > 0.0f) m_all = fmaxf(m_all, sh_m[k]);
+        float l_all = 0.0f;
+        float acc = 0.0f;
+        if (m_all > -1e37f) {
+            for (int k = 0; k < 8; ++k) {
+                if (sh_l[k] > 0.0f) {
+                    const float wk = __expf(sh_m[k] - m_all);
+                    l_all += wk * sh_l[k];
+                    acc += wk * sh_o[k][threadIdx.x];
+                }
+            }
+        }
+        dst[0] = m_all;
+        dst[1] = l_all;
+        dst[2U + threadIdx.x] = acc;
+    }
+}
+
+template <std::uint32_t HeadDim>
+__global__ void paged_attention_q4_split_reduce_kernel(
+    const float* __restrict__ partial,
+    half* __restrict__ out_buf,
+    std::uint32_t num_splits,
+    std::uint32_t num_tokens,
+    std::uint32_t num_q_heads) {
+    const std::uint32_t qh = blockIdx.x;
+    const std::uint32_t t = blockIdx.y;
+    const std::uint32_t d = threadIdx.x;
+    if (qh >= num_q_heads || t >= num_tokens || d >= HeadDim) return;
+    const std::uint32_t stride = HeadDim + 2U;
+    const float* base = partial + (static_cast<std::size_t>(t) * num_q_heads + qh) * num_splits * stride;
+    float m_all = -1e38f;
+    for (std::uint32_t s = 0; s < num_splits; ++s) {
+        const float ls = base[s * stride + 1U];
+        if (ls > 0.0f) m_all = fmaxf(m_all, base[s * stride]);
+    }
+    float l_all = 0.0f;
+    float acc = 0.0f;
+    if (m_all > -1e37f) {
+        for (std::uint32_t s = 0; s < num_splits; ++s) {
+            const float ls = base[s * stride + 1U];
+            if (ls > 0.0f) {
+                const float ws = __expf(base[s * stride] - m_all);
+                l_all += ws * ls;
+                acc += ws * base[s * stride + 2U + d];
+            }
+        }
+    }
+    __shared__ float o_sh[HeadDim];
+    o_sh[d] = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
+    __syncthreads();
+    q4_apply_rt_sh(o_sh, HeadDim);
+    out_buf[(static_cast<std::size_t>(t) * num_q_heads + qh) * HeadDim + d] =
+        __float2half_rn(o_sh[d]);
+}
+
+template <std::uint32_t HeadDim, std::uint32_t Gqa>
+__global__ void paged_attention_q4_prefill_kernel(
+    const half* __restrict__ q_buf,
+    const unsigned char* __restrict__ kv_base,
+    const std::int32_t* __restrict__ block_table,
+    const std::int32_t* __restrict__ seq_lens,
+    const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ token_seq_slots,
+    const std::uint32_t* __restrict__ arena_kv_off256,
+    std::uint32_t kv_k_bytes,
+    std::uint32_t kv_v_bytes,
+    half* __restrict__ out_buf,
+    std::uint32_t num_tokens,
+    std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads,
+    std::uint32_t block_size,
+    std::uint32_t max_blocks_per_seq,
+    float inv_sqrt_d) {
+    constexpr std::uint32_t BQ = (32U / Gqa) > 0U ? (32U / Gqa) : 1U;
+    constexpr std::uint32_t BK = 16U;
+    constexpr std::uint32_t DimsPerLane = HeadDim / 8U;
+    constexpr std::uint32_t VecPerLane = DimsPerLane / 8U;
+    constexpr std::uint32_t VecsPerToken = HeadDim / 8U;
+    constexpr std::uint32_t TotalPairs = BQ * Gqa;
+    const std::uint32_t kvh = blockIdx.x;
+    const std::uint32_t q_start = blockIdx.y * BQ;
+    if (kvh >= num_kv_heads || q_start >= num_tokens) return;
+    const std::uint32_t q_count = min(BQ, num_tokens - q_start);
+    const std::uint32_t warp = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t sub = lane >> 3u;
+    const std::uint32_t lane8 = lane & 7u;
+    const std::uint32_t pair = warp * 4U + sub;
+    const bool pair_valid = pair < TotalPairs;
+    const std::uint32_t q_local = pair_valid ? (pair / Gqa) : 0U;
+    const std::uint32_t qh = pair_valid ? (pair % Gqa) : 0U;
+    const bool active = pair_valid && q_local < q_count;
+    const std::uint32_t seq_slot = static_cast<std::uint32_t>(token_seq_slots[q_start]);
+    const std::int32_t seq_len = seq_lens[seq_slot];
+    std::int32_t max_pos = positions[q_start];
+    for (std::uint32_t i = 1U; i < q_count; ++i) max_pos = max(max_pos, positions[q_start + i]);
+    const std::size_t out_base =
+        (static_cast<std::size_t>(q_start + q_local) * num_q_heads + kvh * Gqa + qh) * HeadDim;
+    if (seq_len <= 0 || max_pos < 0) {
+        if (active) {
+            const std::uint32_t d0 = lane8 * DimsPerLane;
+#pragma unroll
+            for (std::uint32_t i = 0; i < DimsPerLane; ++i) out_buf[out_base + d0 + i] = __float2half(0.0f);
+        }
+        return;
+    }
+    const std::int32_t* bt_row =
+        block_table + static_cast<std::size_t>(seq_slot) * max_blocks_per_seq;
+    const std::size_t blocks_per_head = static_cast<std::size_t>(HeadDim >> 5u);
+    __shared__ __align__(16) half sk[BK * HeadDim];
+    __shared__ __align__(16) half sv[BK * HeadDim];
+    __shared__ float rot_sh[HeadDim];
+
+    // Pre-rotate each active Q row once into Hadamard domain (zero inner-loop inverse cost).
+    float qreg[DimsPerLane];
+    float oreg[DimsPerLane];
+    const std::uint32_t d_off = lane8 * DimsPerLane;
+    for (std::uint32_t p_i = 0; p_i < TotalPairs; ++p_i) {
+        const std::uint32_t ql = p_i / Gqa;
+        const std::uint32_t qh_i = p_i % Gqa;
+        if (ql >= q_count) continue;
+        const std::size_t q_row_base =
+            (static_cast<std::size_t>(q_start + ql) * num_q_heads + kvh * Gqa + qh_i) * HeadDim;
+        for (std::uint32_t d = threadIdx.x; d < HeadDim; d += blockDim.x) {
+            rot_sh[d] = __half2float(q_buf[q_row_base + d]);
+        }
+        __syncthreads();
+        q4_apply_r_sh(rot_sh, HeadDim);
+        if (pair == p_i) {
+#pragma unroll
+            for (std::uint32_t i = 0; i < DimsPerLane; ++i) qreg[i] = rot_sh[d_off + i];
+        }
+        __syncthreads();
+    }
+    if (!active) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < DimsPerLane; ++i) qreg[i] = 0.0f;
+    }
+#pragma unroll
+    for (std::uint32_t i = 0; i < DimsPerLane; ++i) oreg[i] = 0.0f;
+    float mreg = -1e38f;
+    float lreg = 0.0f;
+    const int32_t qpos = active ? positions[q_start + q_local] : -1;
+    const std::uint32_t max_pos_u = static_cast<std::uint32_t>(max_pos);
+    const std::uint32_t seq_len_u = static_cast<std::uint32_t>(seq_len);
+    for (std::uint32_t kv_base_pos = 0; kv_base_pos <= max_pos_u; kv_base_pos += BK) {
+        for (std::uint32_t vi = threadIdx.x; vi < BK * VecsPerToken; vi += blockDim.x) {
+            const std::uint32_t ki = vi / VecsPerToken;
+            const std::uint32_t vj = vi - ki * VecsPerToken;
+            const std::uint32_t d0 = vj * 8U;
+            const std::uint32_t kvp = kv_base_pos + ki;
+            half kh[8];
+            half vh[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { kh[j] = __float2half(0.0f); vh[j] = __float2half(0.0f); }
+            if (kvp <= max_pos_u && kvp < seq_len_u) {
+                const std::uint32_t lb = kvp / block_size;
+                const std::uint32_t off = kvp % block_size;
+                const std::int32_t phys = bt_row[lb];
+                if (phys >= 0) {
+                    const std::size_t blk_base =
+                        arena_kv_off256
+                            ? (static_cast<std::size_t>(arena_kv_off256[phys]) << 8)
+                            : (static_cast<std::size_t>(phys) * (kv_k_bytes + kv_v_bytes));
+                    const std::size_t vec_idx = static_cast<std::size_t>(off) * num_kv_heads + kvh;
+                    const unsigned char* k_head =
+                        kv_base + blk_base + vec_idx * blocks_per_head * 18u;
+                    const unsigned char* v_head =
+                        kv_base + blk_base + kv_k_bytes + vec_idx * blocks_per_head * 18u;
+                    float kf[8];
+                    float vf[8];
+                    q4_load8_f32(k_head, d0, kf);
+                    q4_load8_f32(v_head, d0, vf);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        kh[j] = __float2half_rn(kf[j]);
+                        vh[j] = __float2half_rn(vf[j]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                reinterpret_cast<half2*>(&sk[ki * HeadDim + d0])[j] =
+                    __halves2half2(kh[j * 2], kh[j * 2 + 1]);
+                reinterpret_cast<half2*>(&sv[ki * HeadDim + d0])[j] =
+                    __halves2half2(vh[j * 2], vh[j * 2 + 1]);
+            }
+        }
+        __syncthreads();
+        for (std::uint32_t ki = 0; ki < BK; ++ki) {
+            const std::uint32_t kvp = kv_base_pos + ki;
+            const bool valid = active && kvp <= static_cast<std::uint32_t>(qpos) && kvp < seq_len_u;
+            float kf[DimsPerLane];
+            const half* kp = &sk[ki * HeadDim + d_off];
+#pragma unroll
+            for (std::uint32_t v = 0; v < VecPerLane; ++v) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(kp + v * 8U);
+                const half2* hp = reinterpret_cast<const half2*>(&raw);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __half22float2(hp[j]);
+                    kf[v * 8U + static_cast<std::uint32_t>(j) * 2U] = f.x;
+                    kf[v * 8U + static_cast<std::uint32_t>(j) * 2U + 1U] = f.y;
+                }
+            }
+            float dot = 0.0f;
+            if (valid) {
+#pragma unroll
+                for (std::uint32_t i = 0; i < DimsPerLane; ++i) dot += qreg[i] * kf[i];
+            }
+            dot += __shfl_xor_sync(0xFFFFFFFFU, dot, 4, 8);
+            dot += __shfl_xor_sync(0xFFFFFFFFU, dot, 2, 8);
+            dot += __shfl_xor_sync(0xFFFFFFFFU, dot, 1, 8);
+            if (valid) {
+                float vf[DimsPerLane];
+                const half* vp = &sv[ki * HeadDim + d_off];
+#pragma unroll
+                for (std::uint32_t v = 0; v < VecPerLane; ++v) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(vp + v * 8U);
+                    const half2* hp = reinterpret_cast<const half2*>(&raw);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 f = __half22float2(hp[j]);
+                        vf[v * 8U + static_cast<std::uint32_t>(j) * 2U] = f.x;
+                        vf[v * 8U + static_cast<std::uint32_t>(j) * 2U + 1U] = f.y;
+                    }
+                }
+                const float score = dot * inv_sqrt_d;
+                const float new_m = (lreg > 0.0f) ? fmaxf(mreg, score) : score;
+                const float alpha = (lreg > 0.0f) ? __expf(mreg - new_m) : 0.0f;
+                const float beta = __expf(score - new_m);
+#pragma unroll
+                for (std::uint32_t i = 0; i < DimsPerLane; ++i) oreg[i] = oreg[i] * alpha + beta * vf[i];
+                mreg = new_m;
+                lreg = lreg * alpha + beta;
+            }
+        }
+        __syncthreads();
+    }
+    // Single inverse Hadamard transform per output row after accumulating V_rot.
+    const float inv = (lreg > 0.0f) ? (1.0f / lreg) : 0.0f;
+    for (std::uint32_t p_i = 0; p_i < TotalPairs; ++p_i) {
+        const std::uint32_t ql = p_i / Gqa;
+        const std::uint32_t qh_i = p_i % Gqa;
+        if (ql >= q_count) continue;
+        if (pair == p_i) {
+#pragma unroll
+            for (std::uint32_t i = 0; i < DimsPerLane; ++i) rot_sh[d_off + i] = oreg[i] * inv;
+        }
+        __syncthreads();
+        q4_apply_rt_sh(rot_sh, HeadDim);
+        const std::size_t o_row_base =
+            (static_cast<std::size_t>(q_start + ql) * num_q_heads + kvh * Gqa + qh_i) * HeadDim;
+        for (std::uint32_t d = threadIdx.x; d < HeadDim; d += blockDim.x) {
+            out_buf[o_row_base + d] = __float2half_rn(rot_sh[d]);
+        }
+        __syncthreads();
+    }
+}
+
 void launch_paged_attention_q4(const void* q_f16,
                                const void* kv_base,
                                const std::int32_t* block_table,
@@ -4050,10 +4799,71 @@ void launch_paged_attention_q4(const void* q_f16,
                                cudaStream_t stream,
                                const std::uint32_t* arena_kv_off256,
                                std::uint32_t kv_k_bytes,
-                               std::uint32_t kv_v_bytes) {
+                               std::uint32_t kv_v_bytes,
+                               float* split_partial,
+                               std::uint32_t split_count,
+                               bool single_seq_batch) {
+    const auto* kv_u8 = static_cast<const unsigned char*>(kv_base);
+    const std::uint32_t gqa = num_kv_heads ? (num_q_heads / num_kv_heads) : 0U;
+    if (single_seq_batch && num_tokens > 8U &&
+        (head_dim == 64U || head_dim == 128U) && (num_q_heads % num_kv_heads) == 0U &&
+        gqa >= 1U && gqa <= 8U) {
+        auto launch_gqa = [&](auto dim_tag, auto gqa_tag) {
+            constexpr std::uint32_t Dim = decltype(dim_tag)::value;
+            constexpr std::uint32_t G = decltype(gqa_tag)::value;
+            constexpr std::uint32_t BQ = (32U / G) > 0U ? (32U / G) : 1U;
+            const dim3 pgrid(num_kv_heads, (num_tokens + BQ - 1U) / BQ, 1U);
+            paged_attention_q4_prefill_kernel<Dim, G><<<pgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes,
+                static_cast<half*>(out_f16), num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+        };
+        auto dispatch_gqa = [&](auto dim_tag) {
+            switch (gqa) {
+                case 1U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 1U>{}); break;
+                case 2U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 2U>{}); break;
+                case 3U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 3U>{}); break;
+                case 4U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 4U>{}); break;
+                case 5U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 5U>{}); break;
+                case 6U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 6U>{}); break;
+                case 7U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 7U>{}); break;
+                case 8U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 8U>{}); break;
+                default: break;
+            }
+        };
+        if (head_dim == 64U) dispatch_gqa(std::integral_constant<std::uint32_t, 64U>{});
+        else dispatch_gqa(std::integral_constant<std::uint32_t, 128U>{});
+        return;
+    }
+    if (split_partial != nullptr && split_count > 0U && num_tokens <= 16U &&
+        ((head_dim == 64U && block_size >= 4U && (block_size & 3U) == 0U) ||
+         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U))) {
+        const dim3 sgrid(num_q_heads, split_count, num_tokens);
+        if (head_dim == 64U) {
+            paged_attention_q4_split_kernel<64U, 8U><<<sgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes,
+                split_partial, split_count, num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+            const dim3 rgrid(num_q_heads, num_tokens);
+            paged_attention_q4_split_reduce_kernel<64U><<<rgrid, 64, 0, stream>>>(
+                split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
+        } else {
+            paged_attention_q4_split_kernel<128U, 16U><<<sgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes,
+                split_partial, split_count, num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+            const dim3 rgrid(num_q_heads, num_tokens);
+            paged_attention_q4_split_reduce_kernel<128U><<<rgrid, 128, 0, stream>>>(
+                split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
+        }
+        return;
+    }
     const dim3 grid(num_q_heads, num_tokens);
     paged_attention_q4_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const half*>(q_f16), static_cast<const unsigned char*>(kv_base),
+        static_cast<const half*>(q_f16), kv_u8,
         block_table, seq_lens, positions, token_seq_slots, arena_kv_off256, kv_k_bytes,
         kv_v_bytes, static_cast<half*>(out_f16), num_tokens, num_q_heads, num_kv_heads,
         head_dim, block_size, max_blocks_per_seq, inv_sqrt_d);
@@ -4099,12 +4909,74 @@ void launch_paged_attention_k8v4(const void* q_f16,
                                  std::uint32_t kv_k_bytes,
                                  std::uint32_t kv_v_bytes,
                                  std::uint32_t scale_region_bytes,
-                                 float* /*split_partial*/,
-                                 std::uint32_t /*split_count*/,
-                                 bool /*single_seq_batch*/) {
+                                 float* split_partial,
+                                 std::uint32_t split_count,
+                                 bool single_seq_batch) {
+    const auto* kv_u8 = static_cast<const unsigned char*>(kv_base);
+    const bool aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(q_f16) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(kv_base) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(out_f16) & 15U) == 0U);
+    const std::uint32_t gqa = num_kv_heads ? (num_q_heads / num_kv_heads) : 0U;
+    if (single_seq_batch && num_tokens > 8U && aligned16 &&
+        (head_dim == 64U || head_dim == 128U) && (num_q_heads % num_kv_heads) == 0U &&
+        gqa >= 1U && gqa <= 8U) {
+        auto launch_gqa = [&](auto dim_tag, auto gqa_tag) {
+            constexpr std::uint32_t Dim = decltype(dim_tag)::value;
+            constexpr std::uint32_t G = decltype(gqa_tag)::value;
+            constexpr std::uint32_t BQ = (32U / G) > 0U ? (32U / G) : 1U;
+            const dim3 pgrid(num_kv_heads, (num_tokens + BQ - 1U) / BQ, 1U);
+            paged_attention_k8v4_prefill_kernel<Dim, G><<<pgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes, scale_region_bytes,
+                static_cast<half*>(out_f16), num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+        };
+        auto dispatch_gqa = [&](auto dim_tag) {
+            switch (gqa) {
+                case 1U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 1U>{}); break;
+                case 2U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 2U>{}); break;
+                case 3U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 3U>{}); break;
+                case 4U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 4U>{}); break;
+                case 5U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 5U>{}); break;
+                case 6U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 6U>{}); break;
+                case 7U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 7U>{}); break;
+                case 8U: launch_gqa(dim_tag, std::integral_constant<std::uint32_t, 8U>{}); break;
+                default: break;
+            }
+        };
+        if (head_dim == 64U) dispatch_gqa(std::integral_constant<std::uint32_t, 64U>{});
+        else dispatch_gqa(std::integral_constant<std::uint32_t, 128U>{});
+        return;
+    }
+    if (aligned16 && split_partial != nullptr && split_count > 0U && num_tokens <= 16U &&
+        ((head_dim == 64U && block_size >= 4U && (block_size & 3U) == 0U) ||
+         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U))) {
+        const dim3 sgrid(num_q_heads, split_count, num_tokens);
+        if (head_dim == 64U) {
+            paged_attention_k8v4_split_kernel<64U, 8U><<<sgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes, scale_region_bytes,
+                split_partial, split_count, num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+            const dim3 rgrid(num_q_heads, num_tokens);
+            paged_attention_f16_split_reduce_kernel<64U><<<rgrid, 64, 0, stream>>>(
+                split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
+        } else {
+            paged_attention_k8v4_split_kernel<128U, 16U><<<sgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes, scale_region_bytes,
+                split_partial, split_count, num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+            const dim3 rgrid(num_q_heads, num_tokens);
+            paged_attention_f16_split_reduce_kernel<128U><<<rgrid, 128, 0, stream>>>(
+                split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
+        }
+        return;
+    }
     const dim3 grid(num_q_heads, num_tokens);
     paged_attention_k8v4_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const half*>(q_f16), static_cast<const unsigned char*>(kv_base),
+        static_cast<const half*>(q_f16), kv_u8,
         block_table, seq_lens, positions, token_seq_slots, arena_kv_off256, kv_k_bytes,
         kv_v_bytes, scale_region_bytes, static_cast<half*>(out_f16), num_tokens, num_q_heads,
         num_kv_heads, head_dim, block_size, max_blocks_per_seq, inv_sqrt_d);

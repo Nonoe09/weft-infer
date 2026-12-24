@@ -914,6 +914,8 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
             }
         }
         if (opts_.kv_quant == core::KvCacheQuant::Q4_0) {
+            const std::uint32_t q4_split_count =
+                (s.d_attn_partial != nullptr && num_tokens <= 16U) ? 8U : 0U;
             cuda_kernels::launch_paged_attention_q4(
                 s.d_scratch + q_off, s.d_arena, d_attn_bt, d_attn_seq_lens,
                 reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
@@ -921,11 +923,14 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
                 s.d_scratch + out_off, num_tokens, num_q_heads, num_kv_heads, head_dim, block_size,
                 attn_bt_stride, inv_sqrt_d, s.ctx.compute_stream, layer_kv_off256,
                 static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
-                static_cast<std::uint32_t>(kv_plan_.v_block_bytes));
+                static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
+                s.d_attn_partial, q4_split_count, single_seq_batch);
             ++cur_layer_idx_;
             return core::Status::Ok();
         }
         if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+            const std::uint32_t k8v4_split_count =
+                (s.d_attn_partial != nullptr && num_tokens <= 16U) ? 8U : 0U;
             cuda_kernels::launch_paged_attention_k8v4(
                 s.d_scratch + q_off, s.d_arena, d_attn_bt, d_attn_seq_lens,
                 reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off),
@@ -936,7 +941,7 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
                 static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
                 static_cast<std::uint32_t>(
                     core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
-                s.d_attn_partial, 0U, single_seq_batch);
+                s.d_attn_partial, k8v4_split_count, single_seq_batch);
             ++cur_layer_idx_;
             return core::Status::Ok();
         }

@@ -273,7 +273,10 @@ void launch_paged_attention_q4(const void* q_f16,
                                cudaStream_t stream,
                                const std::uint32_t* arena_kv_off256,
                                std::uint32_t kv_k_bytes,
-                               std::uint32_t kv_v_bytes);
+                               std::uint32_t kv_v_bytes,
+                               float* split_partial = nullptr,
+                               std::uint32_t split_count = 0,
+                               bool single_seq_batch = false);
 
 void launch_qk_norm_rope_and_append_kv_k8v4(
     void* q_f16,

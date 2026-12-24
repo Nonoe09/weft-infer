@@ -92,16 +92,18 @@ void launch_moe_fused_gate_up_silu_q8(const void* const* gate_ptrs,
                                       const CudaQ8Block* xq,
                                       void* out_f16,
                                       const CudaGgufMoeParams& p,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream,
+                                      std::uint32_t num_tokens = 1u);
 
-// Grouped down projection for Decode batch=1 (each active_k slot reads its own xq row).
-// Output layout: [active_k, out_features] in FP16. Zero atomicAdd (100% deterministic).
+// Grouped down projection for Decode batch=1..8 (each pair slot reads its own xq row).
+// Output layout: [num_tokens, active_k, out_features] in FP16. Zero atomicAdd (100% deterministic).
 void launch_moe_grouped_down_q8(const void* const* down_ptrs,
                                 const std::int32_t* expert_ids,
                                 const CudaQ8Block* xq,
                                 void* out_f16,
                                 const CudaGgufMoeParams& p,
-                                cudaStream_t stream);
+                                cudaStream_t stream,
+                                std::uint32_t num_tokens = 1u);
 
 // Deterministic weighted reduction over active_k rows into out_accum (no atomicAdd).
 // If add_to_existing is true, adds to out_accum instead of overwriting.
@@ -111,6 +113,7 @@ void launch_moe_weighted_reduce_deterministic_f16(const void* expert_outs_f16,
                                                   std::uint32_t active_k,
                                                   std::uint32_t hidden_size,
                                                   bool add_to_existing,
-                                                  cudaStream_t stream);
+                                                  cudaStream_t stream,
+                                                  std::uint32_t num_tokens = 1u);
 
 } // namespace udf::backends::cuda_kernels

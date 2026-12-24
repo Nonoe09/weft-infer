@@ -1749,12 +1749,15 @@ __global__ void moe_fused_gate_up_silu_q8_kernel(const void* const* __restrict__
     __shared__ CudaQ8Block s_xq[kMaxSmemChunks];
 
     const std::uint32_t k = blockIdx.y;
+    const std::uint32_t tok = blockIdx.z;
+    const std::uint32_t pair = tok * p.active_k + k;
     const std::uint32_t chunks_per_row = p.in_features >> 5u;
+    const CudaQ8Block* xtok = xq + static_cast<std::size_t>(tok) * chunks_per_row;
     const bool use_smem = (chunks_per_row <= kMaxSmemChunks);
     if (use_smem) {
         // Cooperative coalesced copy of xq into shared memory (128 threads, 96B blocks)
         const std::uint32_t total_u4 = chunks_per_row * (sizeof(CudaQ8Block) / 16u);
-        const uint4* src4 = reinterpret_cast<const uint4*>(xq);
+        const uint4* src4 = reinterpret_cast<const uint4*>(xtok);
         uint4* dst4 = reinterpret_cast<uint4*>(s_xq);
         for (std::uint32_t i = threadIdx.x; i < total_u4; i += 128u) {
             dst4[i] = src4[i];
@@ -1769,10 +1772,10 @@ __global__ void moe_fused_gate_up_silu_q8_kernel(const void* const* __restrict__
     const std::uint32_t row = (blockIdx.x * kWarpsPerBlock + warp) * 4u + row_in_warp;
     if (k >= p.active_k || row >= p.out_features) return;
 
-    const std::int32_t eid = expert_ids[k];
+    const std::int32_t eid = expert_ids[pair];
     if (eid < 0 || static_cast<std::uint32_t>(eid) >= p.num_experts) {
         if (chunk == 0u) {
-            out_f16[static_cast<std::size_t>(k) * p.out_features + row] = __float2half(0.0f);
+            out_f16[static_cast<std::size_t>(pair) * p.out_features + row] = __float2half(0.0f);
         }
         return;
     }
@@ -1783,7 +1786,7 @@ __global__ void moe_fused_gate_up_silu_q8_kernel(const void* const* __restrict__
 
     constexpr std::uint32_t chunks_per_block =
         (Type == 12u || Type == 13u || Type == 14u) ? 8u : 1u;
-    const CudaQ8Block* x_base = use_smem ? s_xq : xq;
+    const CudaQ8Block* x_base = use_smem ? s_xq : xtok;
     float acc_g = 0.0f;
     float acc_u = 0.0f;
     for (std::uint32_t idx = chunk; idx < chunks_per_row; idx += 8u) {
@@ -1798,7 +1801,7 @@ __global__ void moe_fused_gate_up_silu_q8_kernel(const void* const* __restrict__
     const float u = reduce_row8(acc_u);
     if (chunk == 0u) {
         const float silu = g / (1.0f + __expf(-g));
-        out_f16[static_cast<std::size_t>(k) * p.out_features + row] = __float2half(silu * u);
+        out_f16[static_cast<std::size_t>(pair) * p.out_features + row] = __float2half(silu * u);
     }
 }
 
@@ -1813,8 +1816,10 @@ __global__ void moe_grouped_down_q8_kernel(const void* const* __restrict__ down_
     __shared__ CudaQ8Block s_xq[kMaxSmemChunks];
 
     const std::uint32_t k = blockIdx.y;
+    const std::uint32_t tok = blockIdx.z;
+    const std::uint32_t pair = tok * p.active_k + k;
     const std::uint32_t chunks_per_row = p.in_features >> 5u;
-    const CudaQ8Block* xrow = xq + static_cast<std::size_t>(k) * chunks_per_row;
+    const CudaQ8Block* xrow = xq + static_cast<std::size_t>(pair) * chunks_per_row;
     const bool use_smem = (chunks_per_row <= kMaxSmemChunks);
     if (use_smem) {
         const std::uint32_t total_u4 = chunks_per_row * (sizeof(CudaQ8Block) / 16u);
@@ -1833,10 +1838,10 @@ __global__ void moe_grouped_down_q8_kernel(const void* const* __restrict__ down_
     const std::uint32_t row = (blockIdx.x * kWarpsPerBlock + warp) * 4u + row_in_warp;
     if (k >= p.active_k || row >= p.out_features) return;
 
-    const std::int32_t eid = expert_ids[k];
+    const std::int32_t eid = expert_ids[pair];
     if (eid < 0 || static_cast<std::uint32_t>(eid) >= p.num_experts) {
         if (chunk == 0u) {
-            out_f16[static_cast<std::size_t>(k) * p.out_features + row] = __float2half(0.0f);
+            out_f16[static_cast<std::size_t>(pair) * p.out_features + row] = __float2half(0.0f);
         }
         return;
     }
@@ -1854,7 +1859,7 @@ __global__ void moe_grouped_down_q8_kernel(const void* const* __restrict__ down_
     }
     const float sum = reduce_row8(acc);
     if (chunk == 0u) {
-        out_f16[static_cast<std::size_t>(k) * p.out_features + row] = __float2half(sum);
+        out_f16[static_cast<std::size_t>(pair) * p.out_features + row] = __float2half(sum);
     }
 }
 
@@ -1866,12 +1871,17 @@ __global__ void moe_weighted_reduce_deterministic_f16_kernel(
     std::uint32_t hidden_size,
     std::uint32_t add_to_existing) {
     const std::uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const std::uint32_t tok = blockIdx.y;
     if (col >= hidden_size) return;
-    float sum = add_to_existing ? __half2float(out_accum[col]) : 0.0f;
+    const __half* e_tok =
+        expert_outs + static_cast<std::size_t>(tok) * active_k * hidden_size;
+    const float* w_tok = topk_weights + static_cast<std::size_t>(tok) * active_k;
+    __half* o_tok = out_accum + static_cast<std::size_t>(tok) * hidden_size;
+    float sum = add_to_existing ? __half2float(o_tok[col]) : 0.0f;
     for (std::uint32_t k = 0u; k < active_k; ++k) {
-        sum += topk_weights[k] * __half2float(expert_outs[static_cast<std::size_t>(k) * hidden_size + col]);
+        sum += w_tok[k] * __half2float(e_tok[static_cast<std::size_t>(k) * hidden_size + col]);
     }
-    out_accum[col] = __float2half(sum);
+    o_tok[col] = __float2half(sum);
 }
 
 }  // namespace
@@ -1886,12 +1896,14 @@ void launch_moe_fused_gate_up_silu_q8(const void* const* gate_ptrs,
                                       const CudaQ8Block* xq,
                                       void* out_f16,
                                       const CudaGgufMoeParams& p,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream,
+                                      std::uint32_t num_tokens) {
     if (!gate_ptrs || !up_ptrs || !expert_ids || !xq || !out_f16 ||
-        p.active_k == 0u || p.out_features == 0u || (p.in_features & 31u) != 0u) {
+        p.active_k == 0u || p.out_features == 0u || (p.in_features & 31u) != 0u ||
+        num_tokens == 0u) {
         return;
     }
-    const dim3 grid((p.out_features + 15u) / 16u, p.active_k, 1u);
+    const dim3 grid((p.out_features + 15u) / 16u, p.active_k, num_tokens);
     auto* yb = static_cast<__half*>(out_f16);
     switch (p.type) {
         case 12u: moe_fused_gate_up_silu_q8_kernel<12u><<<grid, 128u, 0, stream>>>(gate_ptrs, up_ptrs, expert_ids, xq, yb, p); break;
@@ -1909,12 +1921,14 @@ void launch_moe_grouped_down_q8(const void* const* down_ptrs,
                                 const CudaQ8Block* xq,
                                 void* out_f16,
                                 const CudaGgufMoeParams& p,
-                                cudaStream_t stream) {
+                                cudaStream_t stream,
+                                std::uint32_t num_tokens) {
     if (!down_ptrs || !expert_ids || !xq || !out_f16 ||
-        p.active_k == 0u || p.out_features == 0u || (p.in_features & 31u) != 0u) {
+        p.active_k == 0u || p.out_features == 0u || (p.in_features & 31u) != 0u ||
+        num_tokens == 0u) {
         return;
     }
-    const dim3 grid((p.out_features + 15u) / 16u, p.active_k, 1u);
+    const dim3 grid((p.out_features + 15u) / 16u, p.active_k, num_tokens);
     auto* yb = static_cast<__half*>(out_f16);
     switch (p.type) {
         case 12u: moe_grouped_down_q8_kernel<12u><<<grid, 128u, 0, stream>>>(down_ptrs, expert_ids, xq, yb, p); break;
@@ -1933,9 +1947,11 @@ void launch_moe_weighted_reduce_deterministic_f16(const void* expert_outs_f16,
                                                   std::uint32_t active_k,
                                                   std::uint32_t hidden_size,
                                                   bool add_to_existing,
-                                                  cudaStream_t stream) {
-    if (!expert_outs_f16 || !topk_weights || !out_accum_f16 || hidden_size == 0u) return;
-    const dim3 grid((hidden_size + 255u) / 256u, 1u, 1u);
+                                                  cudaStream_t stream,
+                                                  std::uint32_t num_tokens) {
+    if (!expert_outs_f16 || !topk_weights || !out_accum_f16 || hidden_size == 0u ||
+        num_tokens == 0u) return;
+    const dim3 grid((hidden_size + 255u) / 256u, num_tokens, 1u);
     moe_weighted_reduce_deterministic_f16_kernel<<<grid, 256u, 0, stream>>>(
         static_cast<const __half*>(expert_outs_f16), topk_weights,
         static_cast<__half*>(out_accum_f16), active_k, hidden_size,

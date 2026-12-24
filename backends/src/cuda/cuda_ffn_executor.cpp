@@ -1181,9 +1181,11 @@ core::Status CudaExecutionSession::moe_grouped_forward_gguf(
             _mp.total_layers_hint = std::max<std::uint64_t>(1ULL, cfg_.num_hidden_layers);
         }
 
-        // Step 2A: Zero-sync full-VRAM Fused Grouped MoE Decode fast path (5 kernels/layer,
-        // ZERO D2H sync, ZERO CPU sort, ZERO H2D upload, 100% deterministic, CUDA Graph safe).
-        if (!gguf_moe_hybrid_ && num_tokens == 1U && top_k <= s.moe_fused_cap_k) {
+        // Step 2A / 4A: Zero-sync full-VRAM Fused Grouped MoE Decode fast path for batch=1..8
+        // (5 kernels/layer, ZERO D2H sync, ZERO CPU sort, ZERO H2D upload, 100% deterministic,
+        // Per-Stage CUDA Graph safe).
+        if (!gguf_moe_hybrid_ && num_tokens >= 1U && num_tokens <= 8U &&
+            top_k <= s.moe_fused_cap_k) {
             const GgufMoeLayerMeta* fmeta = nullptr;
             for (const auto& lm : s.gguf_moe_layers) {
                 if (lm && lm->fused_decode_ready) {
@@ -1203,7 +1205,7 @@ core::Status CudaExecutionSession::moe_grouped_forward_gguf(
             if (fmeta && fmeta->fused_decode_ready) {
                 const double _t0 = _pf ? weft_now_ms() : 0.0;
                 cuda_kernels::launch_quantize_x_q8(
-                    s.d_scratch + h_off, s.d_moe_xq, 1U, hidden_size, s.ctx.compute_stream);
+                    s.d_scratch + h_off, s.d_moe_xq, num_tokens, hidden_size, s.ctx.compute_stream);
                 cuda_kernels::CudaGgufMoeParams p_gu{};
                 p_gu.in_features = hidden_size;
                 p_gu.out_features = moe_inter_size;
@@ -1216,9 +1218,9 @@ core::Status CudaExecutionSession::moe_grouped_forward_gguf(
                 cuda_kernels::launch_moe_fused_gate_up_silu_q8(
                     fmeta->d_gate_ptrs, fmeta->d_up_ptrs,
                     reinterpret_cast<const std::int32_t*>(s.d_scratch + ids_off),
-                    s.d_moe_xq, s.d_moe_gate, p_gu, s.ctx.compute_stream);
+                    s.d_moe_xq, s.d_moe_gate, p_gu, s.ctx.compute_stream, num_tokens);
                 cuda_kernels::launch_quantize_x_q8(
-                    s.d_moe_gate, s.d_moe_xq, top_k, moe_inter_size, s.ctx.compute_stream);
+                    s.d_moe_gate, s.d_moe_xq, total_slots, moe_inter_size, s.ctx.compute_stream);
                 cuda_kernels::CudaGgufMoeParams p_dn{};
                 p_dn.in_features = moe_inter_size;
                 p_dn.out_features = hidden_size;
@@ -1231,16 +1233,17 @@ core::Status CudaExecutionSession::moe_grouped_forward_gguf(
                 cuda_kernels::launch_moe_grouped_down_q8(
                     fmeta->d_down_ptrs,
                     reinterpret_cast<const std::int32_t*>(s.d_scratch + ids_off),
-                    s.d_moe_xq, s.d_moe_out, p_dn, s.ctx.compute_stream);
+                    s.d_moe_xq, s.d_moe_out, p_dn, s.ctx.compute_stream, num_tokens);
                 cuda_kernels::launch_moe_weighted_reduce_deterministic_f16(
                     s.d_moe_out, reinterpret_cast<const float*>(s.d_scratch + tw_off),
-                    s.d_scratch + acc_off, top_k, hidden_size, false, s.ctx.compute_stream);
-                s.moe_hot_evals += top_k;
-                s.moe_total_evals += top_k;
+                    s.d_scratch + acc_off, top_k, hidden_size, false, s.ctx.compute_stream,
+                    num_tokens);
+                s.moe_hot_evals += total_slots;
+                s.moe_total_evals += total_slots;
                 if (_pf) {
                     _mp.fused_active = true;
                     _mp.decode_calls++;
-                    _mp.d_hot_evals += top_k;
+                    _mp.d_hot_evals += total_slots;
                     _mp.d_gpu_kernels += 5ULL;
                     _mp.d_total_ms += (weft_now_ms() - _t0);
                     _mp.d_gpu_ms += (weft_now_ms() - _t0);
