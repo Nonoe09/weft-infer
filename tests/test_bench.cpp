@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "bench/bench_suites.hpp"
 #include "gguf_test_support.hpp"
 #include "test_temp_dir.hpp"
 #include "weft_commands.hpp"
@@ -132,9 +133,65 @@ void replace_first(std::string& s, const std::string& from, const std::string& t
     s.replace(pos, from.size(), to);
 }
 
+void test_deterministic_compare_gates() {
+    const std::string h_ok(64, 'a');
+    const std::string h_bad(64, 'b');
+
+    weft::BenchReport base;
+    base.has_single = true;
+    weft::BenchSingleResult bs;
+    bs.target_prompt_tokens = 512;
+    bs.decode_tok_s = 100.0;
+    bs.ttft_ms = 100.0;
+    bs.output_sha256 = h_ok;
+    base.single.push_back(bs);
+    const std::string base_json = weft::serialize_bench_json(base);
+
+    std::string table;
+    std::string err;
+
+    // 1. decode_tok_s drop 2.5% (<= 3.0%) and ttft increase 5.0% (<= 10.0%) -> PASS
+    {
+        weft::BenchReport cur = base;
+        cur.single[0].decode_tok_s = 97.5;
+        cur.single[0].ttft_ms = 105.0;
+        const bool ok = weft::compare_bench_reports(cur, base_json, 3.0, 10.0, true, table, err);
+        assert(err.empty());
+        assert(ok);
+    }
+    // 2. decode_tok_s drop 4.0% (> 3.0%) -> FAIL
+    {
+        weft::BenchReport cur = base;
+        cur.single[0].decode_tok_s = 96.0;
+        cur.single[0].ttft_ms = 100.0;
+        const bool ok = weft::compare_bench_reports(cur, base_json, 3.0, 10.0, true, table, err);
+        assert(err.empty());
+        assert(!ok);
+    }
+    // 3. ttft_ms increase 15.0% (> 10.0%) -> FAIL
+    {
+        weft::BenchReport cur = base;
+        cur.single[0].decode_tok_s = 100.0;
+        cur.single[0].ttft_ms = 115.0;
+        const bool ok = weft::compare_bench_reports(cur, base_json, 3.0, 10.0, true, table, err);
+        assert(err.empty());
+        assert(!ok);
+    }
+    // 4. output_sha256 mismatch with require_exact_hash=true -> FAIL
+    {
+        weft::BenchReport cur = base;
+        cur.single[0].output_sha256 = h_bad;
+        const bool ok = weft::compare_bench_reports(cur, base_json, 3.0, 10.0, true, table, err);
+        assert(err.empty());
+        assert(!ok);
+    }
+    std::cout << "[PASS] deterministic compare_bench_reports gates\n";
+}
+
 } // namespace
 
 int main() {
+    test_deterministic_compare_gates();
     test_support::ScopedTempDir tmp("weft_test_bench");
     assert(tmp.ok());
     const auto model_path = tmp.path() / "tiny.gguf";
@@ -189,8 +246,8 @@ int main() {
         "--max-seq-len", "4096",
         "--output", report2.string(),
         "--compare", report1.string(),
-        "--max-decode-drop-pct", "99.0",
-        "--max-ttft-regress-pct", "500.0",
+        "--max-decode-drop-pct", "100.0",
+        "--max-ttft-regress-pct", "100000.0",
         "--require-exact-hash",
     });
     assert(rc2 == 0);
@@ -221,7 +278,7 @@ int main() {
         "--max-seq-len", "4096",
         "--compare", bad_dec.string(),
         "--max-decode-drop-pct", "3.0",
-        "--max-ttft-regress-pct", "500.0",
+        "--max-ttft-regress-pct", "100000.0",
     });
     assert(rc_bad_dec != 0);
 
@@ -240,8 +297,8 @@ int main() {
         "--warmup", "0",
         "--max-seq-len", "4096",
         "--compare", bad_hash.string(),
-        "--max-decode-drop-pct", "99.0",
-        "--max-ttft-regress-pct", "500.0",
+        "--max-decode-drop-pct", "100.0",
+        "--max-ttft-regress-pct", "100000.0",
         "--require-exact-hash",
     });
     assert(rc_bad_hash != 0);

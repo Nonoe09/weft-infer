@@ -222,6 +222,9 @@ StreamCallStats run_chat_stream(const ParsedHttpUrl& base,
     if (got_first) {
         st.ttft_ms = ms_since(t_start, t_first);
         st.decode_ms = ms_since(t_first, t_last);
+        if (st.completion_tokens > 1U && st.decode_ms < 0.05) {
+            st.decode_ms = std::max(st.decode_ms, ms_since(t_first, t_end));
+        }
         if (st.ttft_ms > 0.0) {
             st.prefill_tok_s = static_cast<double>(st.prompt_tokens) * 1000.0 / st.ttft_ms;
         }
