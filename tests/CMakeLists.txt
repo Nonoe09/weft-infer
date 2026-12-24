@@ -307,4 +307,12 @@ target_link_libraries(test_execution_spec PRIVATE udf::core)
 udf_configure_test(test_execution_spec)
 udf_add_test(execution_spec test_execution_spec)
 
+# v0.2.2 Step 2: weft bench standardized suites and --compare regression gate.
+add_executable(test_bench
+    test_bench.cpp
+)
+target_link_libraries(test_bench PRIVATE weft_cli udf::core udf::pal udf::backends ${CMAKE_DL_LIBS})
+udf_configure_test(test_bench)
+udf_add_test(bench test_bench)
+
 udf_add_test(vision_vl test_vision_vl)

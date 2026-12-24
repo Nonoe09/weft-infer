@@ -95,6 +95,8 @@ std::string openai_usage_chunk(const StreamIds& ids, const UsageTotals& usage) {
         << "\"created\":" << ids.created_ts << ",\"model\":\"" << json_escape(ids.model)
         << "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" << usage.prompt_tokens
         << ",\"completion_tokens\":" << usage.completion_tokens
+        << ",\"cached_tokens\":" << usage.cached_tokens
+        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << usage.cached_tokens << "}"
         << ",\"total_tokens\":" << (usage.prompt_tokens + usage.completion_tokens) << "}}";
     return oss.str();
 }

@@ -4,6 +4,9 @@ add_library(weft_cli STATIC
     cmd_run.cpp
     cmd_serve.cpp
     cmd_bench.cpp
+    bench/bench_options.cpp
+    bench/bench_http.cpp
+    bench/bench_suites.cpp
     net_probe.cpp
     cmd_pp.cpp
     pp/pp_stage.cpp

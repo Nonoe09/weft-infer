@@ -101,6 +101,9 @@ WEFT_CLI_SOURCES = [
     "cmd_run.cpp",
     "cmd_serve.cpp",
     "cmd_bench.cpp",
+    "bench/bench_options.cpp",
+    "bench/bench_http.cpp",
+    "bench/bench_suites.cpp",
     "net_probe.cpp",
     "cmd_pp.cpp",
     "pp/pp_stage.cpp",
@@ -171,6 +174,7 @@ TESTS = [
     "test_sub4_quant",
     "test_thinking_budget",
     "test_execution_spec",
+    "test_bench",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).
@@ -181,6 +185,7 @@ CLI_TESTS = {
     "test_gguf_gpu_and_serve",
     "test_vision_vl",
     "test_thinking_budget",
+    "test_bench",
 }
 
 INCLUDES = [

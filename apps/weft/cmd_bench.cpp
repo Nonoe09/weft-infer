@@ -1,11 +1,21 @@
 #include "weft_commands.hpp"
+#include "weft_version.hpp"
 #include "speculative_support.hpp"
+#include "bench/bench_http.hpp"
+#include "bench/bench_options.hpp"
+#include "bench/bench_suites.hpp"
+#include "serve/http_handler.hpp"
+#include "serve/json_util.hpp"
+#include "serve/model_supervisor.hpp"
+#include "serve/serve_options.hpp"
 
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "udf/backends/compute_backend.hpp"
@@ -15,6 +25,7 @@
 #include "udf/core/roofline.hpp"
 #include "udf/core/sampler.hpp"
 #include "udf/core/tokenizer.hpp"
+#include "udf/pal/http_server.hpp"
 #include "udf/pal/mapped_file.hpp"
 #include "udf/pal/sys_probe.hpp"
 
@@ -22,7 +33,7 @@ namespace weft {
 
 namespace {
 
-void print_bench_usage(const char* argv0) {
+void print_legacy_bench_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
               << speculative_usage
               << "  --vram-budget <spec> Joint draft + target GPU memory budget\n"
@@ -34,9 +45,212 @@ void print_bench_usage(const char* argv0) {
               << "  --help             Show this help message\n";
 }
 
+std::string extract_first_model_id_from_list(const std::string& json) {
+    const std::string pat = "\"id\"";
+    const auto pos = json.find(pat);
+    if (pos == std::string::npos) return {};
+    std::size_t p = skip_ws(json, pos + pat.size());
+    if (p >= json.size() || json[p] != ':') return {};
+    p = skip_ws(json, p + 1);
+    std::string out;
+    if (p < json.size() && json[p] == '"' && parse_json_string(json, p, out)) {
+        return out;
+    }
+    return {};
+}
+
+int run_standardized_bench(int argc, char** argv) {
+    BenchOptions opts;
+    std::string err;
+    if (!parse_bench_cli(argc, argv, opts, err)) {
+        std::cerr << "[weft bench] " << err << "\n\n";
+        print_bench_usage(argv[0]);
+        return 1;
+    }
+    if (opts.show_help) {
+        print_bench_usage(argv[0]);
+        return 0;
+    }
+
+    BenchReport report;
+    report.weft_version = kWefVersion;
+    report.gpus = opts.gpus;
+    report.vram_budget = opts.vram_budget;
+    report.kv_type = opts.kv_type;
+    report.kv_tiered = opts.kv_tiered;
+    report.hardware.backend = opts.backend;
+
+    const std::string profile_path = resolve_or_auto_profile(opts.profile_path, true);
+    std::string prof_txt;
+    if (!profile_path.empty() && read_text_file(profile_path, prof_txt)) {
+        report.hardware.host_stream_bw_gbps = extract_json_number_field(prof_txt, "effective_stream_bw_gbps");
+        report.hardware.cpu_w4a8_bw_gbps = extract_json_number_field(prof_txt, "all_core_gemv_bw_gbps");
+        const double cu_bw = extract_gpu_vram_bw_for_backend(prof_txt, "cuda");
+        const double mt_bw = extract_gpu_vram_bw_for_backend(prof_txt, "metal");
+        report.hardware.gpu_vram_bw_gbps = (cu_bw > 0.0) ? cu_bw : mt_bw;
+    }
+
+    bool ok = false;
+    if (!opts.url.empty()) {
+        report.mode = "external";
+        report.target_url = opts.url;
+        ParsedHttpUrl base;
+        if (!parse_http_base_url(opts.url, base, err)) {
+            std::cerr << "[weft bench] " << err << "\n";
+            return 1;
+        }
+        std::string model_id = opts.model;
+        if (model_id.empty()) {
+            const auto models_resp = bench_http_get(base, "/v1/models", opts.api_key);
+            if (models_resp.status_code >= 200 && models_resp.status_code < 300) {
+                model_id = extract_first_model_id_from_list(models_resp.body);
+            }
+            if (model_id.empty()) {
+                model_id = "default";
+            }
+        }
+        ok = run_bench_suites(base, model_id, opts, report, err);
+    } else {
+        report.mode = "self-hosted";
+        ServeCliOptions sopts;
+        sopts.model_dir = opts.model;
+        sopts.host = "127.0.0.1";
+        sopts.port = 0; // dynamic port
+        sopts.api_key = opts.api_key;
+        sopts.profile_path = profile_path;
+        sopts.backend = opts.backend;
+        sopts.gpus = opts.gpus;
+        sopts.tensor_split = opts.tensor_split;
+        sopts.disable_p2p = opts.disable_p2p;
+        sopts.kv_type = opts.kv_type;
+        if (opts.kv_type == "q8_0") sopts.kv_quant = udf::core::KvCacheQuant::Q8_0;
+        else if (opts.kv_type == "k8v4") sopts.kv_quant = udf::core::KvCacheQuant::K8V4;
+        else if (opts.kv_type == "q4_0") sopts.kv_quant = udf::core::KvCacheQuant::Q4_0;
+        else sopts.kv_quant = udf::core::KvCacheQuant::Fp16;
+        sopts.kv_tiered = opts.kv_tiered;
+        sopts.kv_cache_dir = opts.kv_cache_dir;
+        sopts.max_seq_len = opts.max_seq_len;
+        sopts.max_seq_len_set = opts.max_seq_len_set;
+        sopts.max_concurrency =
+            opts.max_concurrency > 0U ? opts.max_concurrency : std::max<std::uint32_t>(4U, opts.clients);
+        sopts.prefill_chunk = opts.prefill_chunk;
+        sopts.gpu_layers = opts.gpu_layers;
+        sopts.threads = opts.threads;
+        sopts.thinking_mode = opts.thinking_mode;
+        sopts.max_thinking_tokens = opts.max_thinking_tokens;
+        if (!opts.vram_budget.empty()) {
+            auto parsed = udf::core::parse_vram_budget_string(opts.vram_budget);
+            if (!parsed.ok()) {
+                std::cerr << "[weft bench] " << parsed.status().message() << "\n";
+                return 1;
+            }
+            sopts.vram_budget_bytes = parsed.value();
+        }
+
+        auto http_server = udf::pal::create_http_server();
+        if (!http_server) {
+            std::cerr << "[weft bench] Failed to create HTTP server\n";
+            return 1;
+        }
+        if (auto st = http_server->bind_and_listen("127.0.0.1", 0); !st.ok()) {
+            std::cerr << "[weft bench] bind failed: " << st.message() << "\n";
+            return 1;
+        }
+
+        ModelSupervisor supervisor(sopts, http_server.get());
+        if (!supervisor.load(sopts.model_dir, err)) {
+            std::cerr << "[weft bench] Model load failed: " << err << "\n";
+            return 1;
+        }
+
+        WeftServeHandler handler(supervisor, http_server.get(), sopts.api_key);
+        std::thread server_thread([&]() { (void)http_server->run_loop(&handler); });
+
+        ParsedHttpUrl base;
+        base.host = "127.0.0.1";
+        base.port = std::to_string(http_server->bound_port());
+        report.target_url = "http://" + base.host + ":" + base.port;
+        const std::string model_id = supervisor.current_model_id();
+
+        if (auto rt = supervisor.current()) {
+            auto& h = rt->health();
+            std::lock_guard<std::mutex> lk(h.mu);
+            if (!h.backend.empty()) {
+                report.hardware.backend = h.backend;
+            }
+            if (!h.kv_quant.empty()) {
+                report.kv_type = h.kv_quant;
+            }
+            report.planner_summary = "backend=" + h.backend +
+                                     " device=" + h.device_name +
+                                     " kv=" + h.kv_quant +
+                                     " max_seq_len=" + std::to_string(h.max_seq_len) +
+                                     " max_concurrency=" + std::to_string(h.max_concurrency) +
+                                     " vram_used_mb=" + std::to_string(static_cast<std::uint64_t>(h.vram_used_mb)) +
+                                     " vram_budget_mb=" + std::to_string(static_cast<std::uint64_t>(h.vram_budget_mb)) +
+                                     " kv_tiering=" + (h.kv_tiering_active ? "true" : "false");
+        }
+
+        ok = run_bench_suites(base, model_id, opts, report, err);
+
+        http_server->stop();
+        http_server->wake();
+        server_thread.join();
+        handler.shutdown();
+        supervisor.join_background();
+        std::string unload_err;
+        (void)supervisor.unload(unload_err);
+    }
+
+    if (!ok) {
+        std::cerr << "[weft bench] Failed: " << err << "\n";
+        return 1;
+    }
+
+    std::cout << format_bench_markdown(report);
+
+    if (!opts.output_path.empty()) {
+        std::ofstream ofs(opts.output_path);
+        if (!ofs) {
+            std::cerr << "[weft bench] Failed to write output JSON: " << opts.output_path << "\n";
+            return 1;
+        }
+        ofs << serialize_bench_json(report);
+        std::cout << "\nSaved report to " << opts.output_path << "\n";
+    }
+
+    if (!opts.compare_path.empty()) {
+        std::string baseline_json;
+        if (!read_text_file(opts.compare_path, baseline_json)) {
+            std::cerr << "[weft bench] Failed to read baseline JSON: " << opts.compare_path << "\n";
+            return 1;
+        }
+        std::string cmp_table;
+        const bool passed = compare_bench_reports(
+            report, baseline_json,
+            opts.max_decode_drop_pct, opts.max_ttft_regress_pct, opts.require_exact_hash,
+            cmp_table, err);
+        if (!err.empty()) {
+            std::cerr << "[weft bench] Compare failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << cmp_table;
+        if (!passed) {
+            std::cerr << "[weft bench] REGRESSION GATE FAILED\n";
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 } // namespace
 
 int cmd_bench(int argc, char** argv) {
+    if (!is_legacy_bench_invocation(argc, argv)) {
+        return run_standardized_bench(argc, argv);
+    }
+
     SpeculativeOptions speculative;
     std::uint64_t vram_budget_bytes = 0;
     std::string model_dir;
@@ -57,7 +271,7 @@ int cmd_bench(int argc, char** argv) {
             continue;
         }
         if (arg == "--help" || arg == "-h") {
-            print_bench_usage(argv[0]);
+            print_legacy_bench_usage(argv[0]);
             return 0;
         }
         if (arg == "--model" && i + 1 < argc) { model_dir = argv[++i]; continue; }
@@ -69,7 +283,7 @@ int cmd_bench(int argc, char** argv) {
             continue;
         }
         std::cerr << "Unknown argument: " << arg << "\n";
-        print_bench_usage(argv[0]);
+        print_legacy_bench_usage(argv[0]);
         return 1;
     }
 

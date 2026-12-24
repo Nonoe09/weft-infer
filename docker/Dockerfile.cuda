@@ -1,0 +1,56 @@
+# Multi-stage Linux CUDA image for `weft` (zero Python / compiler toolchain at runtime).
+# Build: docker build -f docker/Dockerfile.cuda -t weft:cuda .
+# Run:   docker run --gpus all -p 8080:8080 -v /path/to/models:/models -v /path/to/cache:/cache weft:cuda
+
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS builder
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG CUDA_ARCHITECTURES="75;80;86;89;90"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        ninja-build \
+        zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY core ./core
+COPY pal ./pal
+COPY backends ./backends
+COPY apps ./apps
+
+RUN cmake -S . -B /build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DUDF_ENABLE_CUDA=ON \
+        -DUDF_ENABLE_METAL=OFF \
+        -DUDF_BUILD_TESTS=OFF \
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
+        -DCMAKE_CXX_FLAGS="-Werror" \
+    && cmake --build /build --target weft --parallel "$(nproc)" \
+    && strip /build/weft
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04 AS runtime
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libstdc++6 \
+        zlib1g \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 weft \
+    && useradd --system --uid 10001 --gid weft --home-dir /home/weft --create-home weft \
+    && mkdir -p /models /cache \
+    && chown -R weft:weft /models /cache
+
+COPY --from=builder /build/weft /usr/local/bin/weft
+
+USER weft
+VOLUME ["/models", "/cache"]
+EXPOSE 8080
+
+ENTRYPOINT ["weft"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8080", "--models-dir", "/models", "--kv-cache-dir", "/cache"]

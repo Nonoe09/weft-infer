@@ -1,0 +1,16 @@
+.git
+.github
+build
+build-*
+web/node_modules
+studio/src-tauri/target
+tests
+docs
+scripts
+*.md
+!README.md
+!README_ZH.md
+*.gguf
+*.safetensors
+.DS_Store
+/tmp

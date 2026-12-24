@@ -72,6 +72,7 @@ void test_paradigm_standard_moe_parity() {
         make_gpu(1, 24ULL * kGiB),
     };
     MultiGpuPolicy policy;
+    policy.respect_cuda_visible_devices = false;
     PlanRequest req;
     req.target_context_tokens = 8192U;
     req.max_seqs = 2U;
@@ -154,6 +155,7 @@ void test_paradigm_hybrid_linear_sparse_lookup() {
         make_gpu(1, 24ULL * kGiB),
     };
     MultiGpuPolicy policy;
+    policy.respect_cuda_visible_devices = false;
     PlanRequest req;
     req.target_context_tokens = 16384U;
     req.max_seqs = 4U;
@@ -238,6 +240,7 @@ void test_paradigm_cross_layer_kv_sharing() {
         make_gpu(1, 24ULL * kGiB),
     };
     MultiGpuPolicy policy;
+    policy.respect_cuda_visible_devices = false;
     PlanRequest req;
     req.mode = MultiGpuRunMode::PureGpuDense;
     req.target_context_tokens = 4096U;
