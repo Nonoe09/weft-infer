@@ -20,6 +20,9 @@ if(UDF_USE_CUDA)
         src/cuda/cuda_vision_kernels.cu
         src/cuda/cuda_vision.cu
         src/cuda/cuda_execution_session.cpp
+        src/cuda/cuda_weight_loader.cpp
+        src/cuda/cuda_attn_executor.cpp
+        src/cuda/cuda_ffn_executor.cpp
         src/cuda/cuda_gguf_hybrid.cpp
     )
 endif()
