@@ -44,6 +44,7 @@ CORE_SOURCES = [
     "src/paged_kv_layout.cpp",
     "src/profile_schema.cpp",
     "src/radix_cache.cpp",
+    "src/recurrent_state.cpp",
     "src/rope.cpp",
     "src/reasoning_stream.cpp",
     "src/tool_call_stream.cpp",
@@ -175,6 +176,7 @@ TESTS = [
     "test_thinking_budget",
     "test_execution_spec",
     "test_bench",
+    "test_state_hiradix",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).

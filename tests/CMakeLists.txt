@@ -315,4 +315,12 @@ target_link_libraries(test_bench PRIVATE weft_cli udf::core udf::pal udf::backen
 udf_configure_test(test_bench)
 udf_add_test(bench test_bench)
 
+# v0.3.0 Phase 1A: State-Aware HiRadix, StateSnapshotStore and <think> rollback.
+add_executable(test_state_hiradix
+    test_state_hiradix.cpp
+)
+target_link_libraries(test_state_hiradix PRIVATE udf::core)
+udf_configure_test(test_state_hiradix)
+udf_add_test(state_hiradix test_state_hiradix)
+
 udf_add_test(vision_vl test_vision_vl)

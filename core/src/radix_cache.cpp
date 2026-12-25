@@ -1,8 +1,82 @@
 #include "udf/core/radix_cache.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace udf::core {
+
+// -----------------------------------------------------------------------------
+// SnapshotTriggerPolicy
+// -----------------------------------------------------------------------------
+
+SnapshotTriggerPolicy::SnapshotTriggerPolicy(std::uint32_t stride,
+                                             bool block_persist_inside_think) noexcept
+    : stride_(stride), block_persist_inside_think_(block_persist_inside_think) {}
+
+void SnapshotTriggerPolicy::reset(std::uint32_t start_pos) noexcept {
+    in_thinking_ = false;
+    last_snapshot_pos_ = floor_block_aligned(start_pos);
+    think_entry_aligned_pos_ = last_snapshot_pos_;
+}
+
+void SnapshotTriggerPolicy::set_last_snapshot_pos(std::uint32_t aligned_pos) noexcept {
+    last_snapshot_pos_ = floor_block_aligned(aligned_pos);
+}
+
+SnapshotTriggerDecision SnapshotTriggerPolicy::on_prefill_progress(
+    std::uint32_t token_pos) noexcept {
+    SnapshotTriggerDecision d;
+    d.aligned_token_pos = floor_block_aligned(token_pos);
+    d.allow_persistent_snapshot = persist_allowed();
+    if (!d.allow_persistent_snapshot || stride_ == 0U) {
+        return d;
+    }
+    if (d.aligned_token_pos >= last_snapshot_pos_ + stride_ &&
+        d.aligned_token_pos > last_snapshot_pos_) {
+        d.should_snapshot = true;
+        d.reason = SnapshotTriggerReason::PeriodicStride;
+        last_snapshot_pos_ = d.aligned_token_pos;
+    }
+    return d;
+}
+
+SnapshotTriggerDecision SnapshotTriggerPolicy::on_turn_boundary(
+    std::uint32_t token_pos) noexcept {
+    SnapshotTriggerDecision d;
+    d.aligned_token_pos = floor_block_aligned(token_pos);
+    d.allow_persistent_snapshot = persist_allowed();
+    if (!d.allow_persistent_snapshot) {
+        return d;
+    }
+    if (d.aligned_token_pos > last_snapshot_pos_) {
+        d.should_snapshot = true;
+        d.reason = SnapshotTriggerReason::TurnBoundary;
+        last_snapshot_pos_ = d.aligned_token_pos;
+    }
+    return d;
+}
+
+SnapshotTriggerDecision SnapshotTriggerPolicy::on_enter_think(
+    std::uint32_t token_pos) noexcept {
+    SnapshotTriggerDecision d;
+    // Always capture strictly before `<think>` at the nearest 16-aligned block boundary.
+    d.aligned_token_pos = floor_block_aligned(token_pos);
+    d.allow_persistent_snapshot = true;
+    think_entry_aligned_pos_ = d.aligned_token_pos;
+    if (!in_thinking_ && d.aligned_token_pos >= last_snapshot_pos_) {
+        if (d.aligned_token_pos > last_snapshot_pos_ || d.aligned_token_pos > 0U) {
+            d.should_snapshot = true;
+            d.reason = SnapshotTriggerReason::ThinkEntry;
+            last_snapshot_pos_ = d.aligned_token_pos;
+        }
+    }
+    in_thinking_ = true;
+    return d;
+}
+
+void SnapshotTriggerPolicy::on_exit_think(std::uint32_t /*token_pos*/) noexcept {
+    in_thinking_ = false;
+}
 
 std::uint64_t RadixPrefixTree::hash_edge(std::int32_t parent_node,
                                          const std::int32_t* tokens_16) noexcept {
@@ -181,6 +255,149 @@ std::uint32_t RadixPrefixTree::match_prefix(const std::int32_t* tokens,
         stats_.cached_tokens_reused += static_cast<std::uint64_t>(matched) * kKvBlockTokens;
     }
     return matched;
+}
+
+HybridPrefixMatch RadixPrefixTree::match_prefix_hybrid(
+    const std::int32_t* tokens,
+    std::uint32_t num_tokens,
+    std::int32_t* out_phys_blocks,
+    std::uint32_t max_out_blocks,
+    bool require_state_snapshot,
+    StateSnapshotStore* snapshot_store) noexcept {
+    HybridPrefixMatch result;
+    if (!require_state_snapshot) {
+        std::int32_t tail = 0;
+        const std::uint32_t matched =
+            match_prefix(tokens, num_tokens, out_phys_blocks, max_out_blocks, tail);
+        result.matched_blocks = matched;
+        result.reused_tokens = matched * kKvBlockTokens;
+        result.tail_node = tail;
+        return result;
+    }
+
+    ++stats_.prefix_lookups;
+    if (!tokens || num_tokens <= kKvBlockTokens || !out_phys_blocks || max_nodes_ == 0U) {
+        return result;
+    }
+
+    const std::uint32_t matchable_blocks =
+        std::min((num_tokens - 1U) / kKvBlockTokens, max_out_blocks);
+    std::int32_t cur = 0;
+    std::int32_t kv_tail = 0;
+    std::uint32_t kv_matched = 0;
+    for (std::uint32_t lb = 0; lb < matchable_blocks; ++lb) {
+        const std::int32_t* blk_toks = tokens + static_cast<std::size_t>(lb) * kKvBlockTokens;
+        const std::uint64_t h = hash_edge(cur, blk_toks);
+        const std::int32_t child = find_child(cur, h, blk_toks);
+        if (child <= 0) {
+            break;
+        }
+        auto& cn = nodes_[static_cast<std::size_t>(child)];
+        if (cn.in_lru) {
+            lru_remove(child);
+        }
+        ++cn.active_seq_refcount;
+        out_phys_blocks[kv_matched++] = cn.phys_block;
+        cur = child;
+        kv_tail = cur;
+    }
+
+    if (kv_matched == 0U) {
+        return result;
+    }
+
+    // Invariant 1: walk back from deepest matched KV node to locate the deepest valid
+    // (and atomically pinned, if a store is attached) state snapshot.
+    std::int32_t chosen_node = 0;
+    std::uint32_t chosen_depth = 0;
+    StateSnapshotId chosen_snap = kInvalidStateSnapshotId;
+    bool chosen_pinned = false;
+
+    std::int32_t walk = kv_tail;
+    std::uint32_t depth = kv_matched;
+    while (walk > 0 && static_cast<std::size_t>(walk) < nodes_.size()) {
+        auto& wn = nodes_[static_cast<std::size_t>(walk)];
+        if (wn.state_snapshot_id != kInvalidStateSnapshotId) {
+            if (snapshot_store == nullptr) {
+                chosen_node = walk;
+                chosen_depth = depth;
+                chosen_snap = wn.state_snapshot_id;
+                chosen_pinned = false;
+                break;
+            }
+            if (snapshot_store->pin(wn.state_snapshot_id)) {
+                chosen_node = walk;
+                chosen_depth = depth;
+                chosen_snap = wn.state_snapshot_id;
+                chosen_pinned = true;
+                break;
+            }
+            // Snapshot was evicted or invalid; clear stale reference and continue upward.
+            wn.state_snapshot_id = kInvalidStateSnapshotId;
+        }
+        walk = wn.parent;
+        if (depth > 0U) {
+            --depth;
+        }
+    }
+
+    // Release active refcounts on excess KV nodes strictly deeper than `chosen_node`.
+    std::int32_t trim = kv_tail;
+    while (trim != chosen_node && trim > 0 && static_cast<std::size_t>(trim) < nodes_.size()) {
+        auto& tn = nodes_[static_cast<std::size_t>(trim)];
+        if (tn.active_seq_refcount > 0U) {
+            --tn.active_seq_refcount;
+        }
+        const std::int32_t next_parent = tn.parent;
+        if (tn.active_seq_refcount == 0U && tn.child_count == 0U && !tn.in_lru) {
+            lru_push_back(trim);
+        }
+        trim = next_parent;
+    }
+
+    if (chosen_node <= 0 || chosen_depth == 0U) {
+        return result;
+    }
+
+    result.matched_blocks = chosen_depth;
+    result.reused_tokens = chosen_depth * kKvBlockTokens;
+    result.tail_node = chosen_node;
+    result.snapshot_id = chosen_snap;
+    result.snapshot_pinned = chosen_pinned;
+    ++stats_.prefix_hits;
+    stats_.cached_tokens_reused += static_cast<std::uint64_t>(result.reused_tokens);
+    return result;
+}
+
+void RadixPrefixTree::set_node_state_snapshot(std::int32_t node_idx,
+                                              StateSnapshotId snapshot_id) noexcept {
+    if (node_idx <= 0 || static_cast<std::size_t>(node_idx) >= nodes_.size()) {
+        return;
+    }
+    auto& n = nodes_[static_cast<std::size_t>(node_idx)];
+    if (!n.in_use) {
+        return;
+    }
+    n.state_snapshot_id = snapshot_id;
+}
+
+StateSnapshotId RadixPrefixTree::node_state_snapshot(std::int32_t node_idx) const noexcept {
+    if (node_idx <= 0 || static_cast<std::size_t>(node_idx) >= nodes_.size()) {
+        return kInvalidStateSnapshotId;
+    }
+    const auto& n = nodes_[static_cast<std::size_t>(node_idx)];
+    return n.in_use ? n.state_snapshot_id : kInvalidStateSnapshotId;
+}
+
+void RadixPrefixTree::clear_state_snapshot(StateSnapshotId snapshot_id) noexcept {
+    if (snapshot_id == kInvalidStateSnapshotId) {
+        return;
+    }
+    for (std::size_t i = 1; i < nodes_.size(); ++i) {
+        if (nodes_[i].in_use && nodes_[i].state_snapshot_id == snapshot_id) {
+            nodes_[i].state_snapshot_id = kInvalidStateSnapshotId;
+        }
+    }
 }
 
 Status RadixPrefixTree::promote_full_block(std::int32_t parent_node,

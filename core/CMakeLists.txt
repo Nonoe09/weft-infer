@@ -18,6 +18,7 @@ add_library(udf_core STATIC
     src/paged_kv_layout.cpp
     src/profile_schema.cpp
     src/radix_cache.cpp
+    src/recurrent_state.cpp
     src/rope.cpp
     src/reasoning_stream.cpp
     src/tool_call_stream.cpp
