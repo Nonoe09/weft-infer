@@ -323,4 +323,12 @@ target_link_libraries(test_state_hiradix PRIVATE udf::core)
 udf_configure_test(test_state_hiradix)
 udf_add_test(state_hiradix test_state_hiradix)
 
+# v0.3.0 Phase 1B-1: Gated DeltaNet spec, recurrence parity and Prefill Tail Split.
+add_executable(test_gated_deltanet_cpu
+    test_gated_deltanet_cpu.cpp
+)
+target_link_libraries(test_gated_deltanet_cpu PRIVATE udf::core)
+udf_configure_test(test_gated_deltanet_cpu)
+udf_add_test(gated_deltanet_cpu test_gated_deltanet_cpu)
+
 udf_add_test(vision_vl test_vision_vl)

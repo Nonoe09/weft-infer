@@ -4,8 +4,10 @@
 #include "udf/backends/kv_tier_helper.hpp"
 #include "udf/backends/speculative_distribution.hpp"
 #include "udf/core/activation_codec.hpp"
+#include "udf/core/execution_spec.hpp"
 #include "udf/core/gguf_quant.hpp"
 #include "udf/core/kv_k8v4.hpp"
+#include "udf/core/recurrent_state.hpp"
 #include <array>
 #include "udf/pal/sys_probe.hpp"
 
@@ -1021,46 +1023,113 @@ public:
 
         const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
         const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        const core::ModelExecutionSpec exec_spec = core::make_default_execution_spec(cfg);
         std::uint32_t max_in_features = std::max({cfg.hidden_size, q_dim});
+
+        recurrent_layout_ = core::RecurrentStateLayout{};
+        recurrent_state_buf_.clear();
+        if (exec_spec.num_linear_recurrent_layers() > 0U) {
+            auto lay_res = core::RecurrentStateLayout::from_execution_spec(
+                exec_spec, core::RecurrentStateLayout::kDefaultAlignmentBytes);
+            if (!lay_res.ok()) {
+                return lay_res.status();
+            }
+            recurrent_layout_ = std::move(lay_res.value());
+            const std::uint32_t max_seqs_rs = std::max<std::uint32_t>(1U, opts_.max_seqs);
+            recurrent_state_buf_.assign(
+                static_cast<std::size_t>(recurrent_layout_.total_pool_bytes(max_seqs_rs)), 0U);
+        }
 
         for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const std::string lp = "model.layers." + std::to_string(l);
             auto& lw = handles_.layers[l];
+            const auto& ls = exec_spec.layers[l];
             std::uint64_t b_q = 0, b_k = 0, b_v = 0, b_o = 0;
             if (auto st = add_float_slice(lp + ".input_layernorm.weight",
                                           lw.input_layernorm_w);
                 !st.ok()) {
                 return st;
             }
-            if (auto st = add_gguf_linear(lp + ".self_attn.q_proj", cfg.hidden_size, q_dim,
-                                          cfg.use_qkv_bias, lw.q_proj, b_q);
-                !st.ok()) {
-                return st;
-            }
-            if (auto st = add_gguf_linear(lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
-                                          cfg.use_qkv_bias, lw.k_proj, b_k);
-                !st.ok()) {
-                return st;
-            }
-            if (auto st = add_gguf_linear(lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
-                                          cfg.use_qkv_bias, lw.v_proj, b_v);
-                !st.ok()) {
-                return st;
-            }
-            if (cfg.use_qk_norm) {
-                if (auto st = add_float_slice(lp + ".self_attn.q_norm.weight", lw.q_norm_w);
+            if (ls.attn_kind == core::LayerAttnKind::LinearRecurrent) {
+                const std::uint32_t z_dim = ls.ssm_num_v_heads * ls.ssm_v_head_dim;
+                std::uint64_t b_qkv = 0, b_z = 0, b_a = 0, b_b = 0, b_out = 0;
+                if (auto st = add_gguf_linear(lp + ".linear_attn.in_proj_qkv", cfg.hidden_size,
+                                              ls.conv_channels, false, lw.ssm_qkv_proj, b_qkv);
                     !st.ok()) {
                     return st;
                 }
-                if (auto st = add_float_slice(lp + ".self_attn.k_norm.weight", lw.k_norm_w);
+                if (auto st = add_gguf_linear(lp + ".linear_attn.in_proj_z", cfg.hidden_size,
+                                              z_dim, false, lw.ssm_gate_proj, b_z);
                     !st.ok()) {
                     return st;
                 }
-            }
-            if (auto st = add_gguf_linear(lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
-                                          false, lw.o_proj, b_o);
-                !st.ok()) {
-                return st;
+                if (auto st = add_gguf_linear(lp + ".linear_attn.in_proj_a", cfg.hidden_size,
+                                              ls.ssm_num_v_heads, false, lw.ssm_alpha_proj, b_a);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_gguf_linear(lp + ".linear_attn.in_proj_b", cfg.hidden_size,
+                                              ls.ssm_num_v_heads, false, lw.ssm_beta_proj, b_b);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_float_slice(lp + ".linear_attn.conv1d.weight", lw.ssm_conv1d_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_float_slice(lp + ".linear_attn.A_log", lw.ssm_a_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_float_slice(lp + ".linear_attn.dt_bias", lw.ssm_dt_bias_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_float_slice(lp + ".linear_attn.norm.weight", lw.ssm_norm_w);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_gguf_linear(lp + ".linear_attn.out_proj", z_dim,
+                                              cfg.hidden_size, false, lw.ssm_out_proj, b_out);
+                    !st.ok()) {
+                    return st;
+                }
+                max_in_features = std::max(max_in_features, z_dim);
+                stats_.active_decode_weight_bytes +=
+                    b_qkv + b_z + b_a + b_b + b_out + lw.ssm_conv1d_w.byte_size +
+                    lw.ssm_a_w.byte_size + lw.ssm_dt_bias_w.byte_size + lw.ssm_norm_w.byte_size;
+            } else {
+                const std::uint32_t q_out_dim = ls.has_attn_output_gate ? (2U * q_dim) : q_dim;
+                if (auto st = add_gguf_linear(lp + ".self_attn.q_proj", cfg.hidden_size, q_out_dim,
+                                              cfg.use_qkv_bias, lw.q_proj, b_q);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_gguf_linear(lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
+                                              cfg.use_qkv_bias, lw.k_proj, b_k);
+                    !st.ok()) {
+                    return st;
+                }
+                if (auto st = add_gguf_linear(lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
+                                              cfg.use_qkv_bias, lw.v_proj, b_v);
+                    !st.ok()) {
+                    return st;
+                }
+                if (cfg.use_qk_norm) {
+                    if (auto st = add_float_slice(lp + ".self_attn.q_norm.weight", lw.q_norm_w);
+                        !st.ok()) {
+                        return st;
+                    }
+                    if (auto st = add_float_slice(lp + ".self_attn.k_norm.weight", lw.k_norm_w);
+                        !st.ok()) {
+                        return st;
+                    }
+                }
+                if (auto st = add_gguf_linear(lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
+                                              false, lw.o_proj, b_o);
+                    !st.ok()) {
+                    return st;
+                }
             }
             if (auto st = add_float_slice(lp + ".post_attention_layernorm.weight",
                                           lw.post_attn_layernorm_w);
@@ -2543,6 +2612,297 @@ public:
         kv_ensured_this_step_ = false;
     }
 
+    void unbind_kv_sequence_slot(std::uint32_t seq_slot) noexcept override {
+        if (!recurrent_state_buf_.empty() && recurrent_layout_.total_bytes_per_seq > 0ULL) {
+            const std::uint64_t off =
+                static_cast<std::uint64_t>(seq_slot) * recurrent_layout_.total_bytes_per_seq;
+            if (off + recurrent_layout_.total_bytes_per_seq <= recurrent_state_buf_.size()) {
+                std::memset(recurrent_state_buf_.data() + off, 0,
+                            static_cast<std::size_t>(recurrent_layout_.total_bytes_per_seq));
+            }
+        }
+    }
+
+    core::Status apply_attn_output_gate(void* attn_out_ptr,
+                                          const void* gate_ptr,
+                                          std::uint32_t count) override {
+        auto* out = static_cast<float*>(attn_out_ptr);
+        const auto* gate = static_cast<const float*>(gate_ptr);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const float g = gate[i];
+            const float sig = 1.0f / (1.0f + std::exp(-g));
+            out[i] *= sig;
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status qk_norm_rope_and_append_kv_partial(
+        void* q_buf_ptr, void* k_buf_ptr, const void* v_buf_ptr,
+        const core::DeviceSlice& q_norm_w, const core::DeviceSlice& k_norm_w,
+        void* kv_cache_k_ptr, void* kv_cache_v_ptr,
+        const std::int32_t* block_table, const std::int32_t* positions,
+        const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+        std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+        std::uint32_t rotary_dim, bool rope_is_imrope,
+        std::uint32_t block_size, std::uint32_t max_blocks_per_seq,
+        float rope_theta, float rms_eps, const float* rope_inv_freq) override {
+        (void)rope_is_imrope;
+        if (rotary_dim == 0U || rotary_dim >= head_dim) {
+            return qk_norm_rope_and_append_kv(
+                q_buf_ptr, k_buf_ptr, v_buf_ptr, q_norm_w, k_norm_w, kv_cache_k_ptr,
+                kv_cache_v_ptr, block_table, positions, token_seq_slots, num_tokens,
+                num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+                rope_theta, rms_eps, rope_inv_freq);
+        }
+        auto* q_buf = static_cast<float*>(q_buf_ptr);
+        auto* k_buf = static_cast<float*>(k_buf_ptr);
+        const auto* v_buf = static_cast<const float*>(v_buf_ptr);
+        const auto* q_nw = static_cast<const float*>(q_norm_w.ptr);
+        const auto* k_nw = static_cast<const float*>(k_norm_w.ptr);
+        auto* kc = static_cast<float*>(kv_cache_k_ptr);
+        auto* vc = static_cast<float*>(kv_cache_v_ptr);
+
+        const std::uint32_t q_dim = num_q_heads * head_dim;
+        const std::uint32_t kv_dim = num_kv_heads * head_dim;
+        const std::uint32_t half_rot = rotary_dim / 2U;
+
+        auto apply_head_norm = [&](float* head, const float* norm_w) {
+            if (!norm_w) return;
+            double ss = 0.0;
+            for (std::uint32_t d = 0; d < head_dim; ++d) {
+                ss += static_cast<double>(head[d]) * static_cast<double>(head[d]);
+            }
+            const float inv =
+                static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(head_dim) + rms_eps));
+            for (std::uint32_t d = 0; d < head_dim; ++d) {
+                head[d] = head[d] * inv * norm_w[d];
+            }
+        };
+
+        std::vector<float> inv_freq(half_rot);
+        for (std::uint32_t d = 0; d < half_rot; ++d) {
+            inv_freq[d] =
+                1.0f / std::pow(rope_theta, static_cast<float>(2U * d) / static_cast<float>(rotary_dim));
+        }
+
+        auto apply_partial_imrope = [&](float* head, const float* cos_tbl, const float* sin_tbl) {
+            for (std::uint32_t d = 0; d < half_rot; ++d) {
+                const float c = cos_tbl[d];
+                const float s = sin_tbl[d];
+                const float x0 = head[d];
+                const float x1 = head[d + half_rot];
+                head[d] = x0 * c - x1 * s;
+                head[d + half_rot] = x1 * c + x0 * s;
+            }
+        };
+
+        std::vector<float> cos_tbl(half_rot);
+        std::vector<float> sin_tbl(half_rot);
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            const std::int32_t pos = positions[t];
+            const std::uint32_t seq_slot = static_cast<std::uint32_t>(token_seq_slots[t]);
+            const std::uint32_t logical_blk = static_cast<std::uint32_t>(pos) / block_size;
+            const std::uint32_t slot_in_blk = static_cast<std::uint32_t>(pos) % block_size;
+            const std::int32_t phys_blk =
+                block_table[static_cast<std::size_t>(seq_slot) * max_blocks_per_seq + logical_blk];
+            if (phys_blk < 0) {
+                return core::Status::NotFound("Unallocated KV block during partial RoPE append");
+            }
+            for (std::uint32_t d = 0; d < half_rot; ++d) {
+                const float angle = static_cast<float>(pos) * inv_freq[d];
+                cos_tbl[d] = std::cos(angle);
+                sin_tbl[d] = std::sin(angle);
+            }
+            float* q_tok = q_buf + static_cast<std::size_t>(t) * q_dim;
+            for (std::uint32_t h = 0; h < num_q_heads; ++h) {
+                float* q_head = q_tok + static_cast<std::size_t>(h) * head_dim;
+                apply_head_norm(q_head, q_nw);
+                apply_partial_imrope(q_head, cos_tbl.data(), sin_tbl.data());
+            }
+            float* k_tok = k_buf + static_cast<std::size_t>(t) * kv_dim;
+            const float* v_tok = v_buf + static_cast<std::size_t>(t) * kv_dim;
+            const std::size_t kv_dst_base =
+                (static_cast<std::size_t>(phys_blk) * block_size + slot_in_blk) * kv_dim;
+            for (std::uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+                float* k_head = k_tok + static_cast<std::size_t>(kh) * head_dim;
+                apply_head_norm(k_head, k_nw);
+                apply_partial_imrope(k_head, cos_tbl.data(), sin_tbl.data());
+                std::memcpy(kc + kv_dst_base + static_cast<std::size_t>(kh) * head_dim, k_head,
+                            static_cast<std::size_t>(head_dim) * sizeof(float));
+                std::memcpy(vc + kv_dst_base + static_cast<std::size_t>(kh) * head_dim,
+                            v_tok + static_cast<std::size_t>(kh) * head_dim,
+                            static_cast<std::size_t>(head_dim) * sizeof(float));
+            }
+        }
+        return core::Status::Ok();
+    }
+
+    core::Status gated_deltanet_layer(const void* norm_out_ptr,
+                                      void* out_proj_ptr,
+                                      const core::LayerWeightHandles& lw,
+                                      const core::LayerSpec& ls,
+                                      const std::int32_t* token_seq_slots,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size,
+                                      float rms_eps) override {
+        (void)hidden_size;
+        const auto* slot_layout = recurrent_layout_.find_by_slot(ls.state_slot_idx);
+        if (!slot_layout) {
+            return core::Status::InvalidArgument(
+                "Missing RecurrentStateLayout entry for LinearRecurrent layer");
+        }
+        const std::uint32_t conv_k = ls.conv_kernel_size;
+        const std::uint32_t conv_c = ls.conv_channels;
+        const std::uint32_t n_k = ls.ssm_num_k_heads;
+        const std::uint32_t n_v = ls.ssm_num_v_heads;
+        const std::uint32_t k_dim = ls.ssm_k_head_dim;
+        const std::uint32_t v_dim = ls.ssm_v_head_dim;
+        const std::uint32_t z_dim = n_v * v_dim;
+        const std::uint32_t hist_k = conv_k - 1U;
+
+        std::vector<float> qkv_buf(static_cast<std::size_t>(num_tokens) * conv_c);
+        std::vector<float> z_buf(static_cast<std::size_t>(num_tokens) * z_dim);
+        std::vector<float> alpha_buf(static_cast<std::size_t>(num_tokens) * n_v);
+        std::vector<float> beta_buf(static_cast<std::size_t>(num_tokens) * n_v);
+        std::vector<float> attn_out_buf(static_cast<std::size_t>(num_tokens) * z_dim);
+
+        if (auto st = linear_quant(norm_out_ptr, lw.ssm_qkv_proj, qkv_buf.data(), num_tokens);
+            !st.ok()) return st;
+        if (auto st = linear_quant(norm_out_ptr, lw.ssm_gate_proj, z_buf.data(), num_tokens);
+            !st.ok()) return st;
+        if (auto st = linear_quant(norm_out_ptr, lw.ssm_alpha_proj, alpha_buf.data(), num_tokens);
+            !st.ok()) return st;
+        if (auto st = linear_quant(norm_out_ptr, lw.ssm_beta_proj, beta_buf.data(), num_tokens);
+            !st.ok()) return st;
+
+        const auto* conv_w = static_cast<const float*>(lw.ssm_conv1d_w.ptr);
+        const auto* ssm_a = static_cast<const float*>(lw.ssm_a_w.ptr);
+        const auto* dt_bias = static_cast<const float*>(lw.ssm_dt_bias_w.ptr);
+        const auto* ssm_norm = static_cast<const float*>(lw.ssm_norm_w.ptr);
+
+        std::vector<float> conv_out(conv_c);
+        std::vector<float> delta(v_dim);
+        const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_dim));
+        const std::size_t q_offset = 0U;
+        const std::size_t k_offset = static_cast<std::size_t>(n_k) * k_dim;
+        const std::size_t v_offset = 2ULL * static_cast<std::size_t>(n_k) * k_dim;
+
+        auto l2_norm = [&](float* vec, std::uint32_t dim) {
+            double ss = 0.0;
+            for (std::uint32_t i = 0; i < dim; ++i) {
+                ss += static_cast<double>(vec[i]) * static_cast<double>(vec[i]);
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(ss + static_cast<double>(rms_eps)));
+            for (std::uint32_t i = 0; i < dim; ++i) {
+                vec[i] *= inv;
+            }
+        };
+
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            const std::uint32_t seq_slot = static_cast<std::uint32_t>(token_seq_slots[t]);
+            const std::uint64_t seq_base =
+                static_cast<std::uint64_t>(seq_slot) * recurrent_layout_.total_bytes_per_seq;
+            if (seq_base + recurrent_layout_.total_bytes_per_seq > recurrent_state_buf_.size()) {
+                return core::Status::InvalidArgument("Recurrent state seq_slot out of bounds");
+            }
+            auto* conv_state = reinterpret_cast<float*>(
+                recurrent_state_buf_.data() + seq_base + slot_layout->conv_offset);
+            auto* ssm_state = reinterpret_cast<float*>(
+                recurrent_state_buf_.data() + seq_base + slot_layout->ssm_offset);
+
+            const float* x_t = qkv_buf.data() + static_cast<std::size_t>(t) * conv_c;
+            for (std::uint32_t c = 0; c < conv_c; ++c) {
+                float* cs = conv_state + static_cast<std::size_t>(c) * hist_k;
+                const float* cw = conv_w + static_cast<std::size_t>(c) * conv_k;
+                float acc = 0.0f;
+                for (std::uint32_t k = 0; k < hist_k; ++k) {
+                    acc += cs[k] * cw[k];
+                }
+                acc += x_t[c] * cw[hist_k];
+                for (std::uint32_t k = 0; k + 1U < hist_k; ++k) {
+                    cs[k] = cs[k + 1U];
+                }
+                cs[hist_k - 1U] = x_t[c];
+                // SiLU activation after causal conv1d.
+                conv_out[c] = acc / (1.0f + std::exp(-acc));
+            }
+
+            float* q_all = conv_out.data() + q_offset;
+            float* k_all = conv_out.data() + k_offset;
+            const float* v_all = conv_out.data() + v_offset;
+            for (std::uint32_t hk = 0; hk < n_k; ++hk) {
+                l2_norm(q_all + static_cast<std::size_t>(hk) * k_dim, k_dim);
+                l2_norm(k_all + static_cast<std::size_t>(hk) * k_dim, k_dim);
+            }
+
+            const float* a_t = alpha_buf.data() + static_cast<std::size_t>(t) * n_v;
+            const float* b_t = beta_buf.data() + static_cast<std::size_t>(t) * n_v;
+            const float* z_t = z_buf.data() + static_cast<std::size_t>(t) * z_dim;
+            float* o_t = attn_out_buf.data() + static_cast<std::size_t>(t) * z_dim;
+
+            for (std::uint32_t hv = 0; hv < n_v; ++hv) {
+                // Match llama.cpp head broadcast: iq1 = iv1 % neq1.
+                const std::uint32_t hk = hv % n_k;
+                const float* q_h = q_all + static_cast<std::size_t>(hk) * k_dim;
+                const float* k_h = k_all + static_cast<std::size_t>(hk) * k_dim;
+                const float* v_h = v_all + static_cast<std::size_t>(hv) * v_dim;
+                const float* z_h = z_t + static_cast<std::size_t>(hv) * v_dim;
+                float* o_h = o_t + static_cast<std::size_t>(hv) * v_dim;
+                float* s_h = ssm_state + static_cast<std::size_t>(hv) * v_dim * k_dim;
+
+                const float beta_val = 1.0f / (1.0f + std::exp(-b_t[hv]));
+                const float ab = a_t[hv] + dt_bias[hv];
+                const float sp = ab > 20.0f ? ab : std::log1p(std::exp(ab));
+                const float decay = std::exp(sp * ssm_a[hv]);
+
+                // 1. Decay state: S *= exp(g)
+                const std::size_t s_elems = static_cast<std::size_t>(v_dim) * k_dim;
+                for (std::size_t idx = 0; idx < s_elems; ++idx) {
+                    s_h[idx] *= decay;
+                }
+                // 2. Delta: delta[j] = (v[j] - dot(S[j,:], k)) * beta
+                for (std::uint32_t j = 0; j < v_dim; ++j) {
+                    const float* s_row = s_h + static_cast<std::size_t>(j) * k_dim;
+                    float sum = 0.0f;
+                    for (std::uint32_t i = 0; i < k_dim; ++i) {
+                        sum += s_row[i] * k_h[i];
+                    }
+                    delta[j] = (v_h[j] - sum) * beta_val;
+                }
+                // 3. Outer update: S[j, i] += delta[j] * k[i]
+                for (std::uint32_t j = 0; j < v_dim; ++j) {
+                    float* s_row = s_h + static_cast<std::size_t>(j) * k_dim;
+                    const float dj = delta[j];
+                    for (std::uint32_t i = 0; i < k_dim; ++i) {
+                        s_row[i] += dj * k_h[i];
+                    }
+                }
+                // 4. Query output: o[j] = dot(S[j, :], q) * (1 / sqrt(k_dim))
+                double ss_o = 0.0;
+                for (std::uint32_t j = 0; j < v_dim; ++j) {
+                    const float* s_row = s_h + static_cast<std::size_t>(j) * k_dim;
+                    float sum = 0.0f;
+                    for (std::uint32_t i = 0; i < k_dim; ++i) {
+                        sum += s_row[i] * q_h[i];
+                    }
+                    const float oj = sum * q_scale;
+                    o_h[j] = oj;
+                    ss_o += static_cast<double>(oj) * static_cast<double>(oj);
+                }
+                // 5. Gated RMSNorm: RMSNorm(o, ssm_norm, eps) * SiLU(z)
+                const float inv_rms = static_cast<float>(
+                    1.0 / std::sqrt(ss_o / static_cast<double>(v_dim) + static_cast<double>(rms_eps)));
+                for (std::uint32_t j = 0; j < v_dim; ++j) {
+                    const float normed = o_h[j] * inv_rms * ssm_norm[j];
+                    const float zj = z_h[j];
+                    o_h[j] = normed * (zj / (1.0f + std::exp(-zj)));
+                }
+            }
+        }
+
+        return linear_quant(attn_out_buf.data(), lw.ssm_out_proj, out_proj_ptr, num_tokens);
+    }
+
 private:
     static double speculative_uniform(std::uint64_t& state) noexcept {
         state += 0x9E3779B97F4A7C15ULL;
@@ -2657,6 +3017,8 @@ private:
     std::vector<float> mode_b_q_pos_;
     std::vector<float> mode_b_q_neg_;
     float cached_rope_theta_ = 0.0f;
+    core::RecurrentStateLayout recurrent_layout_;
+    std::vector<std::uint8_t> recurrent_state_buf_;
 };
 
 } // namespace

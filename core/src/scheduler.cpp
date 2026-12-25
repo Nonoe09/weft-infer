@@ -34,6 +34,7 @@ Status ContinuousScheduler::initialize(const SchedulerConfig& cfg, MvpEngine* en
             : -1;
 
     const std::uint32_t total_kv_blocks = engine_->total_kv_block_count();
+    has_recurrent_state_ = engine_->execution_spec().num_linear_recurrent_layers() > 0U;
     radix_enabled_ = cfg.enable_radix_cache && (total_kv_blocks > 0U);
     if (radix_enabled_) {
         const std::uint32_t radix_nodes =
@@ -865,8 +866,18 @@ Status ContinuousScheduler::run_prefill_chunk(std::uint32_t seq_slot,
     sl.prefill_age_ticks = 0;
     const std::uint32_t remaining = sl.prompt_len - sl.prefill_cursor;
     const std::uint32_t limit = max_chunk_tokens == 0U ? cfg_.prefill_chunk_size : max_chunk_tokens;
-    const std::uint32_t chunk = std::min(remaining, limit);
-    const std::uint32_t new_end = sl.prefill_cursor + chunk;
+    std::uint32_t chunk = std::min(remaining, limit);
+    std::uint32_t new_end = sl.prefill_cursor + chunk;
+    // RFC-v0.3.0 §4 Prefill Tail Split: for hybrid models with irreversible recurrent
+    // state, stop at `floor(new_end / 16) * 16` first so the snapshot captures exact
+    // block-aligned state before advancing the remaining 1..15 tail tokens.
+    if (has_recurrent_state_) {
+        const std::uint32_t aligned_end = (new_end / kKvBlockTokens) * kKvBlockTokens;
+        if (sl.prefill_cursor < aligned_end && aligned_end < new_end) {
+            chunk = aligned_end - sl.prefill_cursor;
+            new_end = aligned_end;
+        }
+    }
     const std::uint32_t prev_blks =
         (sl.prefill_cursor + kKvBlockTokens - 1U) / kKvBlockTokens;
     const std::uint32_t end_blks = (new_end + kKvBlockTokens - 1U) / kKvBlockTokens;

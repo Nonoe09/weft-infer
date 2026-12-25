@@ -185,13 +185,64 @@ ModelExecutionSpec make_default_execution_spec(const ModelConfig& config) {
     ModelExecutionSpec spec;
     const std::uint32_t L = config.num_hidden_layers;
     spec.layers.reserve(L);
+    if (config.full_attention_interval == 0U) {
+        for (std::uint32_t i = 0; i < L; ++i) {
+            LayerSpec ls;
+            ls.attn_kind = LayerAttnKind::FullAttention;
+            ls.kv_role = KvRole::ProduceAndConsume;
+            ls.kv_group_id = static_cast<std::int32_t>(i);
+            ls.state_slot_idx = -1;
+            ls.state_bytes_per_seq = 0ULL;
+            ls.lookup_table_idx = -1;
+            ls.rotary_dim = config.rotary_dim;
+            ls.rope_is_imrope = config.rope_is_imrope;
+            ls.rope_sections = config.rope_sections;
+            ls.has_attn_output_gate = config.has_attn_output_gate;
+            spec.layers.push_back(ls);
+        }
+        return spec;
+    }
+
+    std::int32_t next_kv_group = 0;
+    std::int32_t next_state_slot = 0;
+    const std::uint32_t k_heads = config.ssm_group_count;
+    const std::uint32_t v_heads = config.ssm_time_step_rank;
+    const std::uint32_t k_dim = config.ssm_state_size;
+    const std::uint32_t v_dim = config.ssm_state_size;
+    const std::uint32_t conv_k = config.ssm_conv_kernel;
+    const std::uint32_t conv_channels = 2U * k_heads * k_dim + v_heads * v_dim;
+    const std::uint64_t conv_bytes =
+        conv_k > 1U ? static_cast<std::uint64_t>(conv_k - 1U) * conv_channels * sizeof(float)
+                    : 0ULL;
+    const std::uint64_t ssm_bytes =
+        static_cast<std::uint64_t>(v_heads) * k_dim * v_dim * sizeof(float);
+
     for (std::uint32_t i = 0; i < L; ++i) {
         LayerSpec ls;
-        ls.attn_kind = LayerAttnKind::FullAttention;
-        ls.kv_role = KvRole::ProduceAndConsume;
-        ls.kv_group_id = static_cast<std::int32_t>(i);
-        ls.state_slot_idx = -1;
-        ls.state_bytes_per_seq = 0ULL;
+        const bool is_full = ((i + 1U) % config.full_attention_interval == 0U);
+        if (is_full) {
+            ls.attn_kind = LayerAttnKind::FullAttention;
+            ls.kv_role = KvRole::ProduceAndConsume;
+            ls.kv_group_id = next_kv_group++;
+            ls.state_slot_idx = -1;
+            ls.state_bytes_per_seq = 0ULL;
+            ls.rotary_dim = config.rotary_dim;
+            ls.rope_is_imrope = config.rope_is_imrope;
+            ls.rope_sections = config.rope_sections;
+            ls.has_attn_output_gate = config.has_attn_output_gate;
+        } else {
+            ls.attn_kind = LayerAttnKind::LinearRecurrent;
+            ls.kv_role = KvRole::None;
+            ls.kv_group_id = -1;
+            ls.state_slot_idx = next_state_slot++;
+            ls.state_bytes_per_seq = conv_bytes + ssm_bytes;
+            ls.conv_kernel_size = conv_k;
+            ls.conv_channels = conv_channels;
+            ls.ssm_num_k_heads = k_heads;
+            ls.ssm_num_v_heads = v_heads;
+            ls.ssm_k_head_dim = k_dim;
+            ls.ssm_v_head_dim = v_dim;
+        }
         ls.lookup_table_idx = -1;
         spec.layers.push_back(ls);
     }

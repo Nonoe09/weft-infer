@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "udf/core/execution_spec.hpp"
 #include "udf/core/model_config.hpp"
 #include "udf/core/paged_kv_layout.hpp"
 #include "udf/core/sampler.hpp"
@@ -59,6 +60,17 @@ struct LayerWeightHandles {
     std::vector<ExpertWeightsHandles> experts;
     ExpertWeightsHandles shared_expert;   // Optional (Qwen1.5-MoE)
     DeviceSlice shared_expert_gate_w;     // Optional [hidden_size] float
+
+    // LinearRecurrent (Gated DeltaNet / SSM) weights (used when attn_kind == LinearRecurrent).
+    QuantLinearHandle ssm_qkv_proj;
+    QuantLinearHandle ssm_gate_proj;
+    QuantLinearHandle ssm_alpha_proj;
+    QuantLinearHandle ssm_beta_proj;
+    DeviceSlice ssm_conv1d_w;             // [conv_channels, conv_kernel_size] float
+    DeviceSlice ssm_a_w;                  // [ssm_num_v_heads] float (-exp(A_log))
+    DeviceSlice ssm_dt_bias_w;            // [ssm_num_v_heads] float
+    DeviceSlice ssm_norm_w;               // [ssm_v_head_dim] float
+    QuantLinearHandle ssm_out_proj;
 };
 
 struct ModelWeightHandles {
@@ -362,6 +374,50 @@ public:
     /// Notifies backends when a deduplicated duplicate physical block is discarded
     /// without going through the normal release_kv_blocks path (HiRadix cleanup).
     virtual void drop_kv_block_phys(std::int32_t /*phys_blk*/) noexcept {}
+
+    /// Optional LinearRecurrent (Gated DeltaNet) layer executor.
+    /// Reads `norm_out [num_tokens, hidden_size]` and writes `out_proj [num_tokens, hidden_size]`,
+    /// updating the per-sequence recurrent state in-place for each token's `seq_slot`.
+    virtual Status gated_deltanet_layer(const void* /*norm_out*/,
+                                        void* /*out_proj*/,
+                                        const LayerWeightHandles& /*lw*/,
+                                        const LayerSpec& /*ls*/,
+                                        const std::int32_t* /*token_seq_slots*/,
+                                        std::uint32_t /*num_tokens*/,
+                                        std::uint32_t /*hidden_size*/,
+                                        float /*rms_eps*/) {
+        return Status::NotSupported("LinearRecurrent layer not supported on this backend");
+    }
+
+    /// Optional element-wise attention output gate: `attn_out[i] *= sigmoid(gate[i])`.
+    virtual Status apply_attn_output_gate(void* /*attn_out*/,
+                                          const void* /*gate*/,
+                                          std::uint32_t /*count*/) {
+        return Status::NotSupported("Attention output gate not supported on this backend");
+    }
+
+    /// Optional partial-RoPE / IMROPE QK-norm + KV append. Falls back to full-head RoPE
+    /// when `rotary_dim == 0` or `rotary_dim == head_dim`.
+    virtual Status qk_norm_rope_and_append_kv_partial(
+        void* q_buf, void* k_buf, const void* v_buf,
+        const DeviceSlice& q_norm_w, const DeviceSlice& k_norm_w,
+        void* kv_cache_k, void* kv_cache_v,
+        const std::int32_t* block_table, const std::int32_t* positions,
+        const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+        std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+        std::uint32_t rotary_dim, bool rope_is_imrope,
+        std::uint32_t block_size, std::uint32_t max_blocks_per_seq,
+        float rope_theta, float rms_eps, const float* rope_inv_freq = nullptr) {
+        if (rotary_dim == 0U || rotary_dim == head_dim) {
+            return qk_norm_rope_and_append_kv(
+                q_buf, k_buf, v_buf, q_norm_w, k_norm_w, kv_cache_k, kv_cache_v,
+                block_table, positions, token_seq_slots, num_tokens, num_q_heads,
+                num_kv_heads, head_dim, block_size, max_blocks_per_seq, rope_theta,
+                rms_eps, rope_inv_freq);
+        }
+        (void)rope_is_imrope;
+        return Status::NotSupported("Partial RoPE is not supported on this backend");
+    }
 };
 
 /// Pure C++20 single-node MVP forward execution engine (zero dynamic allocations in step()).
@@ -464,6 +520,7 @@ public:
         return scratch_plan_;
     }
     [[nodiscard]] const PagedKvPoolPlan& kv_plan() const noexcept { return kv_plan_; }
+    [[nodiscard]] const ModelExecutionSpec& execution_spec() const noexcept { return exec_spec_; }
 
 private:
     StageMode stage_mode_ = StageMode::Full;
@@ -476,6 +533,7 @@ private:
     std::uint64_t forward_epoch_ = 0;
     std::vector<std::int32_t> all_row_indices_;
     ModelConfig cfg_;
+    ModelExecutionSpec exec_spec_;
     ModelWeightHandles weights_;
     IKernelExecutor* executor_ = nullptr;
 
@@ -484,6 +542,8 @@ private:
     PagedKvBlockAllocator kv_allocator_;
 
     std::vector<std::uint8_t> scratch_storage_;
+    std::vector<std::uint8_t> hybrid_q_full_buf_;
+    std::vector<std::uint8_t> hybrid_gate_buf_;
     std::vector<std::uint8_t> kv_cache_k_;
     std::vector<std::uint8_t> kv_cache_v_;
     std::vector<std::uint64_t> rng_states_;

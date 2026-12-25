@@ -78,6 +78,13 @@ Result<RecurrentStateLayout> RecurrentStateLayout::from_execution_spec(
                 return Status::InvalidArgument(
                     "conv_bytes exceeds state_bytes_per_seq at layer " + std::to_string(i));
             }
+        } else if (ls.conv_kernel_size > 1U && ls.conv_channels > 0U) {
+            const std::uint64_t derived =
+                static_cast<std::uint64_t>(ls.conv_kernel_size - 1U) *
+                static_cast<std::uint64_t>(ls.conv_channels) * sizeof(float);
+            if (derived <= ls.state_bytes_per_seq) {
+                conv_bytes = derived;
+            }
         }
         const std::uint64_t ssm_bytes = ls.state_bytes_per_seq - conv_bytes;
 

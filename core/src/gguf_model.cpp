@@ -205,6 +205,10 @@ Status GgufModelLoader::init_from_reader() {
         const std::uint32_t s0 = static_cast<std::uint32_t>(sections->array[0].as_u64());
         const std::uint32_t s1 = static_cast<std::uint32_t>(sections->array[1].as_u64());
         const std::uint32_t s2 = static_cast<std::uint32_t>(sections->array[2].as_u64());
+        const std::uint32_t s3 = sections->array.size() >= 4
+                                     ? static_cast<std::uint32_t>(sections->array[3].as_u64())
+                                     : 0U;
+        cfg_.rope_sections = {s0, s1, s2, s3};
         if (s0 + s1 + s2 == cfg_.head_dim / 2U && s0 > 0 && s1 > 0) {
             cfg_.use_mrope = true;
             cfg_.mrope_s0 = s0;
@@ -212,9 +216,36 @@ Status GgufModelLoader::init_from_reader() {
         }
     }
 
-    cfg_.use_qkv_bias = find_raw("model.layers.0.self_attn.q_proj.bias") != nullptr;
-    cfg_.use_qk_norm = find_raw("model.layers.0.self_attn.q_norm.weight") != nullptr &&
-                       find_raw("model.layers.0.self_attn.k_norm.weight") != nullptr;
+    // Hybrid linear-recurrent + full-attention metadata (generic prefix lookup).
+    cfg_.full_attention_interval =
+        static_cast<std::uint32_t>(meta.u64("full_attention_interval", 0));
+    cfg_.ssm_conv_kernel = static_cast<std::uint32_t>(meta.u64("ssm.conv_kernel", 0));
+    cfg_.ssm_state_size = static_cast<std::uint32_t>(meta.u64("ssm.state_size", 0));
+    cfg_.ssm_group_count = static_cast<std::uint32_t>(meta.u64("ssm.group_count", 0));
+    cfg_.ssm_time_step_rank = static_cast<std::uint32_t>(meta.u64("ssm.time_step_rank", 0));
+    cfg_.ssm_inner_size = static_cast<std::uint32_t>(meta.u64("ssm.inner_size", 0));
+    const std::uint32_t rope_dim = static_cast<std::uint32_t>(meta.u64("rope.dimension_count", 0));
+    if (rope_dim > 0U && rope_dim < cfg_.head_dim) {
+        cfg_.rotary_dim = rope_dim;
+    }
+    if (architecture_ == "qwen35" || architecture_ == "qwen35moe") {
+        cfg_.rope_is_imrope = true;
+    }
+
+    // Inspect the first full-attention layer for qkv bias, qk norm, and gated Q output.
+    const std::uint32_t first_attn_layer =
+        cfg_.full_attention_interval > 0U ? (cfg_.full_attention_interval - 1U) : 0U;
+    const std::string attn0 = "model.layers." + std::to_string(first_attn_layer) + ".self_attn.";
+    cfg_.use_qkv_bias = find_raw(attn0 + "q_proj.bias") != nullptr;
+    cfg_.use_qk_norm = find_raw(attn0 + "q_norm.weight") != nullptr &&
+                       find_raw(attn0 + "k_norm.weight") != nullptr;
+    if (const auto* q_info = find_raw(attn0 + "q_proj.weight"); q_info && q_info->n_dims == 2) {
+        const std::uint64_t expected_q =
+            static_cast<std::uint64_t>(cfg_.num_attention_heads) * cfg_.head_dim;
+        if (q_info->dims[1] == 2ULL * expected_q) {
+            cfg_.has_attn_output_gate = true;
+        }
+    }
     cfg_.tie_word_embeddings = find_raw("lm_head.weight") == nullptr &&
                                find_raw("model.embed_tokens.weight") != nullptr;
 

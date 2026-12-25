@@ -177,6 +177,7 @@ TESTS = [
     "test_execution_spec",
     "test_bench",
     "test_state_hiradix",
+    "test_gated_deltanet_cpu",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).

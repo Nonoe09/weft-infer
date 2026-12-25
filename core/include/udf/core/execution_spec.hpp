@@ -6,6 +6,7 @@
 // Core invariant: planners and executors branch strictly on fields in this spec,
 // never on model architecture names.
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -54,6 +55,20 @@ struct LayerSpec {
 
     /// Optional sparse top-K block budget hint (0 = unspecified / full attention).
     std::uint32_t sparse_topk_blocks = 0;
+
+    /// Pure mathematical parameters for `LinearRecurrent` layers (0 for attention layers).
+    std::uint32_t conv_kernel_size = 0;
+    std::uint32_t conv_channels = 0;
+    std::uint32_t ssm_num_k_heads = 0;
+    std::uint32_t ssm_num_v_heads = 0;
+    std::uint32_t ssm_k_head_dim = 0;
+    std::uint32_t ssm_v_head_dim = 0;
+
+    /// Pure mathematical parameters for `FullAttention` / `SparseAttention` layers.
+    std::uint32_t rotary_dim = 0; // 0 = full head_dim
+    bool rope_is_imrope = false;
+    std::array<std::uint32_t, 4> rope_sections{0, 0, 0, 0};
+    bool has_attn_output_gate = false;
 };
 
 /// Host-pinned / NVMe-backed asynchronous lookup table descriptor (e.g. PLE / Engram).

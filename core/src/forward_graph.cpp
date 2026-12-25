@@ -34,6 +34,7 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
     }
 
     cfg_ = cfg;
+    exec_spec_ = make_default_execution_spec(cfg_);
     weights_ = weights;
     executor_ = executor;
     scratch_plan_ = sp_res.value();
@@ -44,6 +45,17 @@ Status MvpEngine::initialize(const ModelConfig& cfg,
     }
 
     scratch_storage_.assign(scratch_plan_.total_bytes, 0);
+    if (cfg_.has_attn_output_gate) {
+        const std::size_t q_dim =
+            static_cast<std::size_t>(cfg_.num_attention_heads) * cfg_.head_dim;
+        const std::size_t gate_bytes =
+            static_cast<std::size_t>(scratch_plan_.max_tokens) * q_dim * elem_bytes;
+        hybrid_q_full_buf_.assign(gate_bytes * 2ULL, 0);
+        hybrid_gate_buf_.assign(gate_bytes, 0);
+    } else {
+        hybrid_q_full_buf_.clear();
+        hybrid_gate_buf_.clear();
+    }
     executor_->bind_host_scratch(scratch_storage_.data());
     if (executor_->manages_own_kv_pool()) {
         // Executor backs KV cache directly inside VRAM Arena / tiered manager; keep tiny per-layer
@@ -194,6 +206,7 @@ Status MvpEngine::step(const StepBatchInput& input,
 
     for (std::uint32_t layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
         const auto& lw = weights_.layers[layer];
+        const auto& ls = exec_spec_.layers[layer];
 
         // 1. Input LayerNorm (residual already holds current hidden state).
         if (auto st = executor_->rmsnorm_residual(
@@ -203,60 +216,108 @@ Status MvpEngine::step(const StepBatchInput& input,
             return st;
         }
 
-        // 2. Q / K / V projections.
-        if (auto st = executor_->linear_quant(norm_out, lw.q_proj, q_buf, input.num_tokens);
-            !st.ok()) {
-            return st;
-        }
-        if (auto st = executor_->linear_quant(norm_out, lw.k_proj, k_buf, input.num_tokens);
-            !st.ok()) {
-            return st;
-        }
-        if (auto st = executor_->linear_quant(norm_out, lw.v_proj, v_buf, input.num_tokens);
-            !st.ok()) {
-            return st;
-        }
-
-        const std::size_t kv_layer_stride =
-            executor_->manages_own_kv_pool() ? 64ULL : kv_plan_.k_or_v_layer_bytes;
-        std::uint8_t* layer_k_cache = kv_cache_k_.data() + layer * kv_layer_stride;
-        std::uint8_t* layer_v_cache = kv_cache_v_.data() + layer * kv_layer_stride;
-
-        // 3. Fused QK-Norm (if enabled) + RoPE + Paged KV Append.
-        const float* rope_freq_ptr = rope_inv_freq_.empty() ? nullptr : rope_inv_freq_.data();
-        Status rope_st;
-        if (mrope_active) {
-            rope_st = executor_->qk_norm_rope_and_append_kv_mrope(
-                q_buf, k_buf, v_buf, lw.q_norm_w, lw.k_norm_w, layer_k_cache, layer_v_cache,
-                kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
-                input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq(),
-                cfg_.rope_theta, cfg_.rms_norm_eps, rope_freq_ptr, input.positions_t,
-                input.positions_h, input.positions_w, cfg_.mrope_s0, cfg_.mrope_s1);
+        if (ls.attn_kind == LayerAttnKind::LinearRecurrent) {
+            if (auto st = executor_->gated_deltanet_layer(
+                    norm_out, o_proj_out, lw, ls, input.token_seq_slots,
+                    input.num_tokens, cfg_.hidden_size, cfg_.rms_norm_eps);
+                !st.ok()) {
+                return st;
+            }
         } else {
-            rope_st = executor_->qk_norm_rope_and_append_kv(
-                q_buf, k_buf, v_buf, lw.q_norm_w, lw.k_norm_w, layer_k_cache, layer_v_cache,
-                kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
-                input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq(),
-                cfg_.rope_theta, cfg_.rms_norm_eps, rope_freq_ptr);
-        }
-        if (!rope_st.ok()) {
-            return rope_st;
-        }
+            // 2. Q / K / V projections (optional interleaved [Q | gate] when gated).
+            const bool gated_q = ls.has_attn_output_gate && !hybrid_q_full_buf_.empty();
+            if (gated_q) {
+                if (auto st = executor_->linear_quant(
+                        norm_out, lw.q_proj, hybrid_q_full_buf_.data(), input.num_tokens);
+                    !st.ok()) {
+                    return st;
+                }
+                const std::size_t elem_b = scratch_plan_.elem_bytes;
+                const std::size_t head_bytes = static_cast<std::size_t>(cfg_.head_dim) * elem_b;
+                const std::size_t total_heads =
+                    static_cast<std::size_t>(input.num_tokens) * cfg_.num_attention_heads;
+                auto* q_dst = static_cast<std::uint8_t*>(q_buf);
+                auto* g_dst = hybrid_gate_buf_.data();
+                const auto* qf_src = hybrid_q_full_buf_.data();
+                for (std::size_t h = 0; h < total_heads; ++h) {
+                    std::memcpy(q_dst + h * head_bytes, qf_src + (2ULL * h) * head_bytes,
+                                head_bytes);
+                    std::memcpy(g_dst + h * head_bytes, qf_src + (2ULL * h + 1ULL) * head_bytes,
+                                head_bytes);
+                }
+            } else {
+                if (auto st = executor_->linear_quant(norm_out, lw.q_proj, q_buf, input.num_tokens);
+                    !st.ok()) {
+                    return st;
+                }
+            }
+            if (auto st = executor_->linear_quant(norm_out, lw.k_proj, k_buf, input.num_tokens);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = executor_->linear_quant(norm_out, lw.v_proj, v_buf, input.num_tokens);
+                !st.ok()) {
+                return st;
+            }
 
-        // 4. Paged causal Attention + O_proj.
-        if (auto st = executor_->paged_attention(
-                q_buf, layer_k_cache, layer_v_cache, kv_allocator_.block_table_data(),
-                kv_allocator_.seq_lens_data(), input.positions, input.token_seq_slots, attn_out,
-                input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq());
-            !st.ok()) {
-            return st;
-        }
-        if (auto st = executor_->linear_quant(attn_out, lw.o_proj, o_proj_out, input.num_tokens);
-            !st.ok()) {
-            return st;
+            const std::size_t kv_layer_stride =
+                executor_->manages_own_kv_pool() ? 64ULL : kv_plan_.k_or_v_layer_bytes;
+            std::uint8_t* layer_k_cache = kv_cache_k_.data() + layer * kv_layer_stride;
+            std::uint8_t* layer_v_cache = kv_cache_v_.data() + layer * kv_layer_stride;
+
+            // 3. Fused QK-Norm (if enabled) + RoPE (Full / Partial IMROPE / M-RoPE) + KV Append.
+            const float* rope_freq_ptr = rope_inv_freq_.empty() ? nullptr : rope_inv_freq_.data();
+            Status rope_st;
+            if (mrope_active) {
+                rope_st = executor_->qk_norm_rope_and_append_kv_mrope(
+                    q_buf, k_buf, v_buf, lw.q_norm_w, lw.k_norm_w, layer_k_cache, layer_v_cache,
+                    kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
+                    input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq(),
+                    cfg_.rope_theta, cfg_.rms_norm_eps, rope_freq_ptr, input.positions_t,
+                    input.positions_h, input.positions_w, cfg_.mrope_s0, cfg_.mrope_s1);
+            } else if (ls.rotary_dim > 0U && ls.rotary_dim < cfg_.head_dim) {
+                rope_st = executor_->qk_norm_rope_and_append_kv_partial(
+                    q_buf, k_buf, v_buf, lw.q_norm_w, lw.k_norm_w, layer_k_cache, layer_v_cache,
+                    kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
+                    input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.head_dim, ls.rotary_dim, ls.rope_is_imrope, kv_plan_.block_size,
+                    kv_allocator_.max_blocks_per_seq(), cfg_.rope_theta, cfg_.rms_norm_eps,
+                    rope_freq_ptr);
+            } else {
+                rope_st = executor_->qk_norm_rope_and_append_kv(
+                    q_buf, k_buf, v_buf, lw.q_norm_w, lw.k_norm_w, layer_k_cache, layer_v_cache,
+                    kv_allocator_.block_table_data(), input.positions, input.token_seq_slots,
+                    input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq(),
+                    cfg_.rope_theta, cfg_.rms_norm_eps, rope_freq_ptr);
+            }
+            if (!rope_st.ok()) {
+                return rope_st;
+            }
+
+            // 4. Paged causal Attention + optional sigmoid output gate + O_proj.
+            if (auto st = executor_->paged_attention(
+                    q_buf, layer_k_cache, layer_v_cache, kv_allocator_.block_table_data(),
+                    kv_allocator_.seq_lens_data(), input.positions, input.token_seq_slots, attn_out,
+                    input.num_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.head_dim, kv_plan_.block_size, kv_allocator_.max_blocks_per_seq());
+                !st.ok()) {
+                return st;
+            }
+            if (gated_q) {
+                const std::uint32_t gate_elems =
+                    input.num_tokens * cfg_.num_attention_heads * cfg_.head_dim;
+                if (auto st = executor_->apply_attn_output_gate(
+                        attn_out, hybrid_gate_buf_.data(), gate_elems);
+                    !st.ok()) {
+                    return st;
+                }
+            }
+            if (auto st = executor_->linear_quant(attn_out, lw.o_proj, o_proj_out, input.num_tokens);
+                !st.ok()) {
+                return st;
+            }
         }
 
         // 5. Fused Post-Attention Residual Add + RMSNorm.

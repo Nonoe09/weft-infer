@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -67,6 +68,19 @@ struct ModelConfig {
     std::uint32_t mrope_s0 = 16;
     std::uint32_t mrope_s1 = 24;
 
+    // Generic hybrid linear-recurrent + full-attention parameters (model-agnostic;
+    // zero/false defaults preserve existing pure-Transformer models identically).
+    std::uint32_t full_attention_interval = 0; // 0 = all FullAttention; >0 = every Nth layer
+    std::uint32_t ssm_conv_kernel = 0;
+    std::uint32_t ssm_state_size = 0;
+    std::uint32_t ssm_group_count = 0;
+    std::uint32_t ssm_time_step_rank = 0;
+    std::uint32_t ssm_inner_size = 0;
+    std::uint32_t rotary_dim = 0; // 0 = full head_dim
+    bool rope_is_imrope = false;
+    std::array<std::uint32_t, 4> rope_sections{0, 0, 0, 0};
+    bool has_attn_output_gate = false;
+
     // Weight quantization settings.
     std::uint32_t group_size = 128;
     QuantZeroMode quant_zero_mode = QuantZeroMode::Symmetric8;
@@ -105,6 +119,17 @@ struct ModelConfig {
             (cfg.shared_expert_intermediate_size % cfg.group_size) != 0) {
             return Status::InvalidArgument(
                 "shared_expert_intermediate_size must be divisible by group_size");
+        }
+    }
+    if (cfg.full_attention_interval > 0) {
+        if (cfg.ssm_conv_kernel < 2 || cfg.ssm_state_size == 0 || cfg.ssm_group_count == 0 ||
+            cfg.ssm_time_step_rank == 0 || cfg.ssm_inner_size == 0) {
+            return Status::InvalidArgument(
+                "Hybrid linear-recurrent config requires ssm_conv_kernel >= 2 and positive SSM dims");
+        }
+        if (cfg.ssm_inner_size != cfg.ssm_time_step_rank * cfg.ssm_state_size) {
+            return Status::InvalidArgument(
+                "ssm_inner_size must equal ssm_time_step_rank * ssm_state_size");
         }
     }
     return Status::Ok();

@@ -80,3 +80,71 @@ Step t3: B/C/D 各自从 RecurrentStateSlotPool::acquire_slot() 获取独立 slo
      - `require_state_snapshot == false`：完全等价原 `match_prefix`；
      - `require_state_snapshot == true`：严格执行不变量 1，$L_{\text{reuse}} = \min(L_{\text{kv}}, P_{\text{deepest\_valid\_state\_snapshot}})$，回滚多余 KV 节点的 `active_seq_refcount` 并原子 `pin` 命中快照。
    - 新增 `SnapshotTriggerPolicy`（纯状态机，默认 `stride = 512`）：封装周期步长、Turn 边界、`<think>` 入口边界判定及思考段禁写持久快照标记。
+
+---
+
+## 4. Phase 1B 补充契约：末块预切分（Prefill Tail Split）
+
+核查 `core/src/scheduler.cpp` 发现：当前 `run_prefill_chunk()` 直接按 `chunk = min(remaining, limit)` 推进至非 16 对齐的 `prompt_len`（如 `4101`）。由于线性递归状态**不可逆**，单次前向一旦跨过 `4096`，实时状态即被 `[4096..4101)` 污染，无法回退拍取 `4096` 快照。
+
+**契约要求（Phase 1B 落地至 `scheduler.cpp`）**：
+- 仅当 `num_linear_recurrent_layers() > 0`（纯 Transformer 零改动）：
+  - 若当前 chunk 范围 `[prefill_cursor, new_end)` 跨过 `aligned_end = (new_end / kKvBlockTokens) * kKvBlockTokens` 且 `prefill_cursor < aligned_end < new_end`（或跨越 `SnapshotTriggerPolicy` 触发点）：
+  - **先将本次 chunk 截断到 `aligned_end`**，执行前向并拍取精确的 `aligned_end` 不可变快照；
+  - 下一拍再执行剩余 `1..15` 个尾 token，保证快照状态与 `block=16` KV 边界逐 token 严格一致。
+
+---
+
+## 5. `Qwen3.5-4B-Q4_K_M.gguf` 实测规范与 `llama.cpp` 数学契约
+
+> 验证靶机：`zcp:/home/shared1/weft-e2e-models/Qwen3.5-4B-Q4_K_M.gguf`（2.6 GiB，`unsloth/Qwen3.5-4B-GGUF`，GGUF v3，`426` tensors，`46` KV）
+> 参考实现：`zcp:/home/shared1/tools/llama.cpp`（`b1-0376b39`，CPU 版 `build-cpu/bin/llama-cli`）
+
+### 5.1 核心元数据键
+| 键名 | 实测值 |
+|---|---|
+| `general.architecture` | `qwen35` |
+| `qwen35.block_count` / `embedding_length` / `feed_forward_length` | `32` / `2560` / `9216` |
+| `qwen35.context_length` | `262144` |
+| `qwen35.attention.head_count` / `head_count_kv` / `key_length` / `value_length` | `16` / `4` / `256` / `256` |
+| `qwen35.attention.layer_norm_rms_epsilon` | `1e-6` |
+| `qwen35.rope.freq_base` / `rope.dimension_count` / `rope.dimension_sections` | `10000000.0` / `64` / `[11, 11, 10, 0]` |
+| `qwen35.full_attention_interval` | `4`（`blk.0,1,2` Linear，`blk.3` Full Attn） |
+| `qwen35.ssm.conv_kernel` / `state_size` / `group_count` / `time_step_rank` / `inner_size` | `4` / `128` / `16` / `32` / `4096` |
+| `tokenizer.ggml.model` / `eos_token_id` | `gpt2` / `248046` |
+
+### 5.2 张量布局要点（`blk.0..2` vs `blk.3`）
+- **注意**：`ffn_norm` 在真实 GGUF 中命名为 **`post_attention_norm.weight`**（`gguf_names.cpp` 需新增映射）。
+- **Linear 层 (`blk.0..2`)**：分离式 `ssm_alpha.weight` `[2560, 32] Q8_0`、`ssm_beta.weight` `[2560, 32] Q8_0`、`attn_qkv.weight` `[2560, 8192] Q5_K`、`attn_gate.weight` `[2560, 4096] Q4_K`、`ssm_conv1d.weight` `[4, 8192] F32`、`ssm_a` `[32] F32`、`ssm_dt.bias` `[32] F32`、`ssm_norm.weight` `[128] F32`、`ssm_out.weight` `[4096, 2560] Q5_K`。
+- **Full Attention 层 (`blk.3`)**：`attn_q.weight` `[2560, 8192] Q4_K`（**`8192 = 2 * 16 * 256`，按 head 交错拼接 Q 与 sigmoid gate**）、`attn_k.weight` `[2560, 1024] Q4_K`、`attn_v.weight` `[2560, 1024] Q6_K`、`attn_output.weight` `[4096, 2560] Q4_K`、`attn_q_norm.weight` `[256] F32`、`attn_k_norm.weight` `[256] F32`。
+
+### 5.3 六项数学契约（直读 `llama.cpp` 源码与 GGUF 实测统计）
+1. **门控参数**：分离式 `ssm_alpha` / `ssm_beta`（无融合 `ssm_ba`）。
+   - `beta = sigmoid(alpha_proj_beta)`
+   - `ssm_a` 实测全负（`blk.0: [-0.3810, -0.0147]`，已预计算为 `-exp(A_log)`）
+   - `g = softplus(alpha + ssm_dt.bias) * ssm_a`（严格 `< 0`，衰减系数 `exp(g) in (0, 1)`）
+2. **因果短卷积与激活**：`conv_input = concat(conv_state[K-1, C], qkv_mixed[T, C])` → `ggml_ssm_conv(conv_input, ssm_conv1d)` → **`SiLU`** 后再切分 `Q [128, 16]`、`K [128, 16]`、`V [128, 32]`。
+3. **L2 Norm 与 Q 缩放**：
+   - `build_gdn_l2_norm(x, eps)`: `rms_norm(x, eps / n) * (1 / sqrt(n))`，等价于 `x / sqrt(sum(x^2) + eps)`（`eps = 1e-6`）；
+   - DeltaNet 内 `scale = 1 / sqrt(S_v) = 1 / sqrt(128)`。
+4. **DeltaNet 状态更新与输出门控 RMSNorm**：
+   - 每步：`S *= exp(g)` → `delta = (v - S^T k) * beta` → `S += k * delta^T` → `o = (S^T q) * (1/sqrt(S_v))`（H_v=32 对 H_k=16 循环映射 `iq1 = iv1 % neq1`）；
+   - 输出门控：`build_norm_gated`: `RMSNorm(o, ssm_norm, eps=1e-6) * SiLU(z)`，按 `head_v_dim = 128` 归一化。
+5. **Full Attention 细节**：
+   - `attn_q` 按 head 交错切分（stride `2 * 256`）：偏移 `0` 为 `Q`，偏移 `256` 为 `gate`，输出 `attn_out * sigmoid(gate)`；
+   - `Q/K` 经 `RMSNorm`（`eps=1e-6`）后应用 **Partial IMROPE**（`LLAMA_ROPE_TYPE_IMROPE`，`rope.dimension_count = 64` / `head_dim = 256`，`rope.dimension_sections = [11, 11, 10, 0]`，`freq_base = 1e7`）。
+6. **RMSNorm 偏移（实测 float32 均值验证）**：**全部 6 类 Norm 权重均已烘焙 `+1`，运行时直接乘 `w`（不加 `+1`）**：
+   - `output_norm.weight`: `mean=3.1954`
+   - `blk.0.attn_norm.weight`: `mean=1.1386`
+   - `blk.0.post_attention_norm.weight`: `mean=0.9500`
+   - `blk.0.ssm_norm.weight`: `mean=0.9223`
+   - `blk.3.attn_q_norm.weight`: `mean=1.3567`
+   - `blk.3.attn_k_norm.weight`: `mean=1.3434`
+
+### 5.4 `llama-cli` 黄金基线（`--temp 0 --seed 0`）
+> 注：`llama-cli` 默认套用对话模板；Phase 1B-1 做 CPU 逐 token 与 logits 对齐时，将直接对比同一输入 token 序列的贪心输出。
+- **Prompt 1**（`"The capital of France is"`, `-n 32`, Prefill 54.7 t/s, Gen 10.2 t/s）：
+  `[Start thinking]\n\nThinking Process:\n\n1.  **Analyze the Request:** The user is asking for the capital of France.\n2.  **Retrieve Knowledge:** Access`
+- **Prompt 2**（`"<|im_start|>user\nWrite a C++20 function to compute factorial recursively.<|im_end|>\n<|im_start|>assistant\n<think>\n"`, `-n 64`, Prefill 80.5 t/s, Gen 9.9 t/s）：
+  `<think>\n\n</think>\n\nHere is a C++20 function to compute the factorial recursively.\n\nWhile C++20 introduced \`std::ranges\` and \`std::execution\` policies, the core logic for a simple recursive factorial remains the same as in previous versions. However, I will include a note about **stack`
+

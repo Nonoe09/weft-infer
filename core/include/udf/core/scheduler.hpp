@@ -336,6 +336,9 @@ private:
     std::unordered_map<std::uint64_t, std::vector<DeterministicDraftRule>> pending_drafts_;
     RadixPrefixTree radix_;
     bool radix_enabled_ = false;
+    /// True when the attached engine contains `LinearRecurrent` layers (enables
+    /// Prefill Tail Split at `floor(L/16)*16` for exact irreversible state snapshots).
+    bool has_recurrent_state_ = false;
     bool initialized_ = false;
     std::int32_t dedicated_pad_slot_ = -1;
     std::uint32_t consecutive_decode_steps_ = 0;
