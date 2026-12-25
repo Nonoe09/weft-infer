@@ -5,7 +5,7 @@
 **A lightweight C++20 inference engine and desktop workbench for local and remote LLM workstations.**
 `weft-infer` turns consumer hardware — a 24 GB discrete GPU, Apple Silicon unified memory, host RAM and an NVMe SSD — into a practical serving stack for coding agents and OpenAI-compatible clients. It ships as a single `weft` binary with a native three-protocol HTTP/SSE server, an embedded single-file Web UI, and **Weft Studio**, a Tauri v2 desktop shell for profiles, workspaces and an audited coding agent.
 
-Licensed under [Apache-2.0](LICENSE). Version `0.2.1`.
+Licensed under [Apache-2.0](LICENSE). Version `0.2.2`.
 
 ---
 
@@ -90,18 +90,18 @@ All figures below are measured results from this repository's build on an **NVID
 
 > Notes: measurements used the repository's Qwen3-8B and Qwen3-30B-A3B GGUF files with `--kv-type q8_0` where stated. The tiered-KV comparison uses the same greedy prompt across full-VRAM, VRAM/RAM and VRAM/NVMe paths.
 
-### Dual RTX 4090 (24 GB × 2) multi-GPU & `v0.2.1` results
+### Dual RTX 4090 (24 GB × 2) multi-GPU & `v0.2.2` results
 
 Measured on dual **NVIDIA GeForce RTX 4090 (24 GB)** cards bridged across NUMA nodes over PCIe **`PinnedStaging`** fallback (verified with `CrossDeviceLink` 4 KB P2P canary):
 
 | Model / workload | Configuration | Measured result |
 |---|---|---|
-| `Qwen3-30B-A3B-Q4_K_M` | `--gpus 0` full-VRAM (`q8_0`, 5-kernel Fused MoE + CUDA Graph + `float4` router) | **`185.2–211.9 tok/s`** (`TTFT 142 ms`, **3.8×** vs `v0.2.0` `55.8 tok/s`) |
-| `Qwen3-30B-A3B-Q4_K_M` | `--gpus 0,1` full-VRAM dual-GPU (`q8_0`) | **`206.2 tok/s`** (`TTFT 149 ms`, all 6,144 experts resident across 2 cards) |
-| `Qwen3-30B-A3B-Q4_K_M` | `--gpus 0,1 --tensor-split 10,12 --vram-budget 14G --kv-type k8v4` | **`33.96 tok/s`**, **`TTFT 1.41 s`** (vs `v0.2.0` `12.77 tok/s` / `6.18 s`; **2.66×** Decode / **4.39×** TTFT) |
-| `Qwen3-30B-A3B-Q4_K_M` (32K KV) | `14G` hybrid: `q8_0` / `k8v4` / `q4_0` | `33.0` / `25.5` (**-22.7%**) / **`18.0 MiB/layer`** (**-45.5%**, **+248** hot expert slots) |
-| `Qwen3-8B-Q4_K_M` | `--gpus 0` vs `--gpus 0,1` (`q8_0`, 4K) | Single-GPU **`131.0 tok/s`** (`TTFT 32.3 ms`) / Dual-GPU **`125.9 tok/s`** (`TTFT 33.7 ms`) |
-| `Qwen3-8B-Q4_K_M` (32K KV) | `--gpus 0,1`: `q8_0` / `k8v4` / `q4_0` | `121.2` (`65.0 MiB/L`) / `114.2` (`50.5 MiB/L`, **-22.3%**) / `109.2 tok/s` (`36.0 MiB/L`, **-44.6%**) |
+| `Qwen3-30B-A3B-Q4_K_M` (4K single) | `--gpus 0` full-VRAM (`q8_0`, 5-kernel Fused MoE + CUDA Graph + `float4` router) | **`218.9 tok/s`** @ 618 tok / **`195.6 tok/s`** @ 2,392 tok (**3.9×** vs `v0.2.0` `55.8 tok/s`) |
+| `Qwen3-30B-A3B-Q4_K_M` (32K single 24G) | `--gpus 0 --kv-type q4_0 --max-seq-len 32768` (full-VRAM, `cold_experts=0`) | **`207.1 tok/s`** @ 618 / **`94.7 tok/s`** @ 19K / **`69.6 tok/s`** @ 31.7K |
+| `Qwen3-30B-A3B-Q4_K_M` (32K dual-GPU) | `--gpus 0,1 --kv-type k8v4 --max-seq-len 32768` (Split-K + GQA Prefill) | **`197.9`** @ 618 / **`89.6`** @ 19K (**10.4×**) / **`65.4 tok/s`** @ 31.7K (**12.2×**, TTFT **4.4×** faster) |
+| `Qwen3-30B-A3B-Q4_K_M` (4-client) | `--suite concurrent --clients 4` (`q8_0` dual-GPU / `q4_0` single 24G) | **`207.9 agg tok/s`** (**2.28×** vs `91.1`, `tpot_p95=12.6 ms`) / **`205.2 agg tok/s`** (`tpot_p95=13.0 ms`) |
+| `Qwen3-30B-A3B-Q4_K_M` (14G hybrid) | `--gpus 0,1 --tensor-split 10,12 --vram-budget 14G --kv-type k8v4` | **`33.0–40.3 tok/s`**, 5-turn Agent **`3.5×–12.5×`** TTFT speedup via HiRadix |
+| `Qwen3-8B-Q4_K_M` (4K / 32K) | `--gpus 0` / `--gpus 0,1` (`q8_0` / `k8v4` / `q4_0`) | Single **`131.0 tok/s`** / Dual **`125.9 tok/s`**; 32K `121.2` / `114.2` / `109.2 tok/s` |
 
 ---
 
@@ -123,7 +123,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
       -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/weft --version          # weft 0.2.1
+./build/weft --version          # weft 0.2.2
 ```
 
 Without CMake on a macOS host, the source-only build script mirrors the same flags:
@@ -173,7 +173,7 @@ Open `http://localhost:8080/` for the built-in dashboard, or verify the server:
 
 ```bash
 curl -s http://localhost:8080/health | jq '{status, version, model, max_seq_len, kv_quant}'
-# {"status":"ok","version":"0.2.1", ...}
+# {"status":"ok","version":"0.2.2", ...}
 ```
 
 Common options:
@@ -250,6 +250,25 @@ Tool schemas are canonicalized identically across OpenAI, Anthropic and Response
 
 ---
 
+### Docker (Linux CUDA) & `weft bench`
+
+```bash
+# Run official multi-stage CUDA image (sm_75;80;86;89;90)
+docker run --gpus all -p 8080:8080 \
+  -v /path/to/models:/models -v /path/to/cache:/cache \
+  ghcr.io/nonoe09/weft:cuda
+
+# Standardized benchmark suite (single / agent / concurrent) with regression gate
+./build/weft bench --model /path/to/models/Qwen3-30B-A3B-Q4_K_M.gguf \
+  --gpus 0 --kv-type q8_0 --max-seq-len 4096 \
+  --suite all --output baseline.json
+./build/weft bench --model /path/to/models/Qwen3-30B-A3B-Q4_K_M.gguf \
+  --gpus 0 --kv-type q8_0 --max-seq-len 4096 \
+  --suite all --compare baseline.json --require-exact-hash
+```
+
+---
+
 ## Weft Studio desktop app
 
 **Weft Studio** wraps the same `web/dist/index.html` console in a Tauri v2 + Rust desktop shell and adds native capabilities: service profiles stored in a local SQLite database, workspace binding, attachment handling, an audited coding agent with snapshot/revert, permission modes and MCP/media integrations.
@@ -260,14 +279,14 @@ Tool schemas are canonicalized identically across OpenAI, Anthropic and Response
 
 Install a release build:
 
-- **macOS (Apple Silicon):** open `Weft-Studio_0.2.1_aarch64.dmg`, copy **Weft Studio.app** into `/Applications`, then clear Gatekeeper's quarantine attribute if macOS blocks the first launch:
+- **macOS (Apple Silicon):** open `Weft-Studio_0.2.2_aarch64.dmg`, copy **Weft Studio.app** into `/Applications`, then clear Gatekeeper's quarantine attribute if macOS blocks the first launch:
 
 ```bash
 xattr -cr "/Applications/Weft Studio.app"
 ```
 
-- **Linux x86_64:** install `Weft-Studio_0.2.1_amd64.deb` or run `Weft-Studio_0.2.1_amd64.AppImage`.
-- **Windows x86_64:** install `Weft-Studio_0.2.1_x64.msi` or `Weft-Studio_0.2.1_x64-setup.exe`, then connect to a remote Linux/CUDA host or local WSL2.
+- **Linux x86_64:** install `Weft-Studio_0.2.2_amd64.deb` or run `Weft-Studio_0.2.2_amd64.AppImage`.
+- **Windows x86_64:** install `Weft-Studio_0.2.2_x64.msi` or `Weft-Studio_0.2.2_x64-setup.exe`, then connect to a remote Linux/CUDA host or local WSL2.
 
 Security defaults:
 
@@ -317,10 +336,11 @@ docs/           Architecture RFCs, design notes and release notes
 - **v0.1.1** — built-in macOS/Linux engine sidecar, unified offline model-library UX, Windows Weft Studio packaging, and cross-platform CI.
 - **v0.2.0** — single-process heterogeneous multi-GPU memory pool (`--gpus`, `--tensor-split`, `CrossDeviceLink` P2P/PinnedStaging with 4 KB canary), balanced MoE Hybrid + `--kv-tiered`, and multi-GPU Advisor/Studio integration.
 - **v0.2.1** — Split-GGUF sharded loading & `v.*` auxiliary skip, `--kv-type k8v4` / Hadamard `q4_0` KV, `Q2_K`/`Q3_K`/`IQ4_XS` sub-4-bit kernels, `--max-thinking-tokens` auto-close, and **211.9 tok/s** CUDA MoE on RTX 4090.
+- **v0.2.2** — Split-K/GQA Prefill for `k8v4`/`q4_0` (**10.4×–12.2×** long-context Decode, single 24G 32K `69.6 tok/s`), `batch=1..8` Fused MoE + CUDA Graph (**207.9 agg tok/s**), `weft bench`, CUDA Docker/GHCR, `docs/ARCHITECTURE.md` & `ModelExecutionSpec`.
 - **Next** — next-generation hybrid linear attention support.
 
 ---
 
 ## License
 
-[Apache License 2.0](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history (`v0.2.1` and earlier) and [docs/RELEASE_NOTES_v0.1.1.md](docs/RELEASE_NOTES_v0.1.1.md) / [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md) for prior release notes.
+[Apache License 2.0](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history (`v0.2.2` and earlier) and [docs/RELEASE_NOTES_v0.1.1.md](docs/RELEASE_NOTES_v0.1.1.md) / [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md) for prior release notes.

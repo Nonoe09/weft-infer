@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-25
+
+Long-context low-bit KV acceleration, batched multi-client CUDA MoE with CUDA Graph, standardized `weft bench` regression gating, official CUDA Docker publishing, and architectural stabilization.
+
+### Performance
+
+- **Long-context low-bit KV acceleration (`k8v4` / `q4_0`)** — added Split-K Decode, GQA Prefill tiling, and `--kv-tiered` Mode A Split-K support for asymmetric `--kv-type k8v4` and Hadamard-rotated `--kv-type q4_0`, delivering **10.4×–12.2×** faster 19K–31K Decode and **3.6×–4.6×** lower TTFT on RTX 4090. A single 24 GB RTX 4090 now runs `Qwen3-30B-A3B-Q4_K_M` at full-VRAM **32K context** with zero cold experts at **`69.6 tok/s`**.
+- **Multi-client MoE device-side batching (`batch=1..8`)** — generalized the 5-kernel deterministic Fused Grouped MoE path and Per-Stage CUDA Graph replay from `batch=1` to `batch=1..8` (fixed pre-allocated scratch buffers, zero D2H routing sync, no `atomicAdd`). 4-client concurrent throughput improved **2.28×** (`91.1 -> 207.9 agg tok/s` dual-GPU `q8_0`, `205.2 agg tok/s` single-GPU 24G `q4_0`), cutting `tpot_p95` from `36.8 ms` to `12.6 ms`.
+
+### Added
+
+- **Standardized `weft bench` subcommand** — pure C++20 benchmarking suite (`single` / `agent` / `concurrent`) supporting self-hosted loopback `weft serve` and external OpenAI-compatible endpoints, structured JSON reports, deterministic `output_sha256` fingerprinting, and automated `--compare` regression gates. Defaults `max_concurrency` to `1` for `single` and `agent` suites.
+- **Official Linux CUDA Docker & GHCR pipeline** — multi-stage `docker/Dockerfile.cuda` targeting `sm_75;80;86;89;90` with a minimal runtime image (non-root `weft` user, `/models` and `/cache` volumes) and `.github/workflows/docker-cuda.yml` for PR build checks and tag-driven GHCR publishing.
+
+### Changed
+
+- **Engine architecture stabilization** — published `docs/ARCHITECTURE.md` defining the four-layer unidirectional dependency boundary and five system invariants; introduced static `ModelExecutionSpec` contract and upgraded `MultiGpuContextPlanner` with native accounting for `LinearRecurrent` state slots, `HostLookupSpec` resident/NVMe tiers, and cross-layer KV sharing guards; completed a zero-behavior-change 5-module split of `cuda_execution_session.cpp` (`cuda_session_state.hpp`, `cuda_weight_loader.cpp`, `cuda_attn_executor.cpp`, `cuda_ffn_executor.cpp`, `cuda_execution_session.cpp`).
+- Version bumped to `0.2.2` across CMake, C++ (`weft --version`, `/health`, `/v1/system/telemetry`), Web console (`weft-console`), and Weft Studio (`tauri.conf.json`, `Cargo.toml`, `Cargo.lock`).
+- Updated `README.md` and `README_ZH.md` with `weft bench`, Docker quickstart commands, and latest RTX 4090 long-context and concurrency benchmarks.
+
 ## [0.2.1] - 2026-12-24
 
 Scale, context compression, sub-4-bit GGUF quantization, thinking budget control, and a 3.8× CUDA MoE throughput breakthrough on consumer workstations.
@@ -111,3 +131,4 @@ First public release of `weft-infer` and **Weft Studio**, licensed under Apache-
 [0.1.1]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.1.1
 [0.2.0]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.2.1
+[0.2.2]: https://github.com/Nonoe09/weft-infer/releases/tag/v0.2.2

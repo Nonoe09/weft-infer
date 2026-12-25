@@ -24,7 +24,7 @@ export function LoomZeroState() {
       </div>
       <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">{t('Weft Loom')}</h1>
       <p className="mt-1 text-[11px] tracking-[0.16em] text-[var(--text-tertiary)] uppercase">
-        {locale === 'zh-CN' ? '精工织纬 · v0.2.1' : 'woven with care · v0.2.1'}
+        {locale === 'zh-CN' ? '精工织纬 · v0.2.2' : 'woven with care · v0.2.2'}
       </p>
       <p className="mt-4 max-w-[470px] text-[12px] leading-relaxed text-[var(--text-secondary)]">
         {bound ? t('The agent reads the project, edits surgically, and verifies with real commands.') : t('Ask anything: this session is pure chat. Bind a folder to read, edit, and run code.')}
