@@ -132,7 +132,9 @@ int run_standardized_bench(int argc, char** argv) {
         sopts.max_seq_len = opts.max_seq_len;
         sopts.max_seq_len_set = opts.max_seq_len_set;
         sopts.max_concurrency =
-            opts.max_concurrency > 0U ? opts.max_concurrency : std::max<std::uint32_t>(4U, opts.clients);
+            opts.max_concurrency > 0U
+                ? opts.max_concurrency
+                : (opts.run_concurrent ? std::max<std::uint32_t>(1U, opts.clients) : 1U);
         sopts.prefill_chunk = opts.prefill_chunk;
         sopts.gpu_layers = opts.gpu_layers;
         sopts.threads = opts.threads;

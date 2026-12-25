@@ -913,8 +913,10 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
                 if (token_seq_slots[tt] != slot0) { single_seq_batch = false; break; }
             }
         }
+        const bool tiered_all_resident =
+            !tiered_kv_.active || hiradix_active_ || !tiered_kv_.has_offloaded_blocks();
         const bool split_cap_ok =
-            !tiered_kv_.active && s.d_attn_partial != nullptr && num_tokens <= 16U &&
+            tiered_all_resident && s.d_attn_partial != nullptr && num_tokens <= 16U &&
             d_true_seq_lens == nullptr &&
             s.d_attn_partial_bytes >=
                 16ULL * static_cast<std::size_t>(num_q_heads) * 8ULL *
