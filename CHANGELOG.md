@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+State-Aware HiRadix with `<think>` rollback, native three-backend Gated DeltaNet (`LinearRecurrent`) hybrid architecture support, full `head_dim=256` long-context acceleration (3.65× @ 39K), and the `agent-think-branch` benchmark suite.
+
+### Added
+
+- **State-Aware HiRadix & `<think>` branch rollback (model-agnostic core)** — introduced `RecurrentStateLayout`, `RecurrentStateSlotPool`, `StateSnapshotStore` (Tier-1 RAM LRU with atomic `pin` protection), dual-track `match_prefix_hybrid()` enforcing Invariant 1 ($L_{\text{reuse}} = \min(L_{\text{kv}}, P_{\text{state}})$), **Prefill Tail Split (`floor(L/16)*16`)** for irreversible recurrent state checkpoints, and the `<think>` pollution lock. Multi-agent concurrent `<think>`-stripping achieves **99%+ long-prefix reuse, 20×–30× TTFT speedup, and 100% token-exact `sha256` parity**.
+- **Native three-backend Gated DeltaNet (`LinearRecurrent`)** — driven purely by `ModelExecutionSpec` / `LayerSpec` with zero model-name branching (validated on `Qwen3.5-4B-Q4_K_M` 3:1 hybrid architecture): **CUDA** (`V_TILE=32` shared-memory resident kernel, 0 spills, Per-Stage CUDA Graph), **Apple Silicon Metal** (`MTLResourceStorageModeShared` zero-copy `RecurrentStatePool`), and **CPU** golden reference aligned token-for-token with `llama.cpp`.
+- **Full `head_dim=256` long-context pipeline** — added split-half Partial IMROPE, interleaved `[Q | gate]` output gating, and `head_dim=256` Split-K Decode across `fp16` / `q8_0` / `k8v4` / `q4_0` (**3.65×** faster 39K decode: `29.60 -> 108.06 tok/s` on RTX 4090).
+- **`weft bench --suite agent-think-branch`** — standardized multi-client coding-agent benchmark measuring shared long-prefix reuse with `<think>...</think>` stripping across turns, per-turn TTFT (`p50`/`p95`), aggregate decode throughput, and deterministic `combined_sha256` parity.
+
+### Fixed
+
+- **CUDA `HeadDim=256` Split-K cross-half reduction bug** — guarded all 5 `merge_sub(16)` calls in `paged_attention_*` kernels with `if constexpr (ThreadsPerTok <= 16U)`, eliminating cross-chunk divergence (`max_abs_diff`: `2.1147 -> 0.0637`, `corr`: `0.9845 -> 0.999980`) and restoring 100% exact `sha256` match across all 3 turns × 4 clients.
+- **Shadow prefill Invariant 1 enforcement** — updated `ContinuousScheduler::try_start_shadow_slot()` to use `match_prefix_hybrid()` + `import_recurrent_state()` on hybrid models instead of legacy KV-only `match_prefix()`.
+- Version bumped to `0.3.0` across CMake, C++ (`weft --version`, `/health`, `/v1/system/telemetry`), Web console (`weft-console`), and Weft Studio (`tauri.conf.json`, `Cargo.toml`, `Cargo.lock`).
+
 ## [0.2.2] - 2026-12-25
 
 Long-context low-bit KV acceleration, batched multi-client CUDA MoE with CUDA Graph, standardized `weft bench` regression gating, official CUDA Docker publishing, and architectural stabilization.

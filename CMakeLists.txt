@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(undifine
-    VERSION 0.2.2
+    VERSION 0.3.0
     DESCRIPTION "Hardware-aware tiered heterogeneous & distributed LLM inference engine"
     LANGUAGES CXX
 )

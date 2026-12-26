@@ -5,7 +5,7 @@
 **面向本地与远端 LLM 工作站、轻量且零重依赖的 C++20 推理引擎与桌面工作台。**
 `weft-infer` 把消费级硬件——24 GB 独立显卡、Apple Silicon 统一内存、主机内存与 NVMe SSD——变成可用于编码 Agent 和 OpenAI 兼容客户端的实用推理底座。它以单个 `weft` 二进制交付，内置原生三协议 HTTP/SSE 服务、嵌入式单文件 Web UI，以及基于 Tauri v2 的 **Weft Studio** 桌面端（服务配置、工作区与受审计的编码 Agent）。
 
-采用 [Apache-2.0](LICENSE) 协议开源。当前版本 `0.2.2`。
+采用 [Apache-2.0](LICENSE) 协议开源。当前版本 `0.3.0`。
 
 ---
 
@@ -90,13 +90,15 @@
 
 > 说明：以上测量使用本仓库的 Qwen3-8B 与 Qwen3-30B-A3B GGUF 模型，在注明处启用 `--kv-type q8_0`；分层 KV 对比使用同一贪心提示词，分别跑全显存、显存/RAM 与显存/NVMe 路径。
 
-### 双 RTX 4090 (24 GB × 2) 多卡与 `v0.2.2` 实测基准
+### 双 RTX 4090 (24 GB × 2) 多卡与 `v0.3.0` 实测基准
 
-以下结果来自跨 NUMA 节点的双 **NVIDIA GeForce RTX 4090 (24 GB)** 实机测得（通过 `CrossDeviceLink` 启动期 4 KB 哨兵校验并运行于 **`PinnedStaging`** PCIe 跨节点链路）：
+以下结果来自 **NVIDIA GeForce RTX 4090 (24 GB)** 实机测得（双卡跨 NUMA 节点通过 `CrossDeviceLink` 启动期 4 KB 哨兵校验并运行于 **`PinnedStaging`** PCIe 链路）：
 
 | 模型 / 场景 | 配置 | 实测结果 |
 |---|---|---|
-| `Qwen3-30B-A3B-Q4_K_M`（4K 单流） | `--gpus 0` 全显存（`q8_0`，5 核 Fused MoE + CUDA Graph + `float4` 路由核） | **`218.9 tok/s`** @ 618 tok / **`195.6 tok/s`** @ 2,392 tok（相对 `v0.2.0` `55.8 tok/s` **提速 3.9×**） |
+| `Qwen3.5-4B-Q4_K_M`（3:1 混合，39K） | `--gpus 0 --kv-type q8_0 --suite single`（`head_dim=256` Split-K + GDN） | **`173.8`** @ 632 / **`163.4`** @ 4.9K / **`133.4`** @ 19.6K / **`108.1 tok/s`** @ 39.2K（相对 `29.6` **提速 3.65×**） |
+| `Qwen3.5-4B-Q4_K_M`（`agent-think-branch`） | `--clients 4 --agent-prefix-tokens 16384 --agent-turns 3 --kv-type q8_0` | Turn 2/3 **`99.1%–99.2%`** 命中（`19,264–19,424` tok），TTFT **21.9×–26.5×** 加速，**12/12 请求 `sha256` 全一致**（`ON == OFF`） |
+| `Qwen3-30B-A3B-Q4_K_M`（4K 单流） | `--gpus 0` 全显存（`q8_0`，5 核 Fused MoE + CUDA Graph + `float4` 路由核） | **`212.6–218.9 tok/s`** @ 618 tok / **`190.3–195.6 tok/s`** @ 2,392 tok（相对 `v0.2.0` `55.8 tok/s` **提速 3.9×**） |
 | `Qwen3-30B-A3B-Q4_K_M`（单卡 24G 32K） | `--gpus 0 --kv-type q4_0 --max-seq-len 32768`（全显存，`cold_experts=0`） | **`207.1 tok/s`** @ 618 / **`94.7 tok/s`** @ 19K / **`69.6 tok/s`** @ 31.7K |
 | `Qwen3-30B-A3B-Q4_K_M`（双卡 32K） | `--gpus 0,1 --kv-type k8v4 --max-seq-len 32768`（Split-K + GQA Prefill） | **`197.9`** @ 618 / **`89.6`** @ 19K（**10.4×**）/ **`65.4 tok/s`** @ 31.7K（**12.2×**，TTFT **4.4×**） |
 | `Qwen3-30B-A3B-Q4_K_M`（4 路并发） | `--suite concurrent --clients 4`（双卡 `q8_0` / 单卡 24G `q4_0`） | **`207.9 agg tok/s`**（相对 `91.1` **2.28×**，`tpot_p95=12.6 ms`）/ **`205.2 agg tok/s`**（`tpot_p95=13.0 ms`） |
@@ -123,7 +125,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
       -DUDF_ENABLE_METAL=ON -DUDF_ENABLE_CUDA=OFF
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/weft --version          # weft 0.2.2
+./build/weft --version          # weft 0.3.0
 ```
 
 macOS 主机没有 CMake 时，可使用等价编译参数的脚本：
@@ -173,7 +175,7 @@ chmod 600 ./weft.key
 
 ```bash
 curl -s http://localhost:8080/health | jq '{status, version, model, max_seq_len, kv_quant}'
-# {"status":"ok","version":"0.2.2", ...}
+# {"status":"ok","version":"0.3.0", ...}
 ```
 
 常用参数：
@@ -279,14 +281,14 @@ docker run --gpus all -p 8080:8080 \
 
 安装发行版本：
 
-- **macOS（Apple Silicon）：** 打开 `Weft-Studio_0.2.2_aarch64.dmg`，将 **Weft Studio.app** 拖入 `/Applications`；若首次启动被 Gatekeeper 拦截，执行以下命令清除隔离属性：
+- **macOS（Apple Silicon）：** 打开 `Weft-Studio_0.3.0_aarch64.dmg`，将 **Weft Studio.app** 拖入 `/Applications`；若首次启动被 Gatekeeper 拦截，执行以下命令清除隔离属性：
 
 ```bash
 xattr -cr "/Applications/Weft Studio.app"
 ```
 
-- **Linux x86_64：** 安装 `Weft-Studio_0.2.2_amd64.deb`，或运行 `Weft-Studio_0.2.2_amd64.AppImage`。
-- **Windows x86_64：** 安装 `Weft-Studio_0.2.2_x64.msi` 或 `Weft-Studio_0.2.2_x64-setup.exe`，然后连接远程 Linux/CUDA 主机或本机 WSL2。
+- **Linux x86_64：** 安装 `Weft-Studio_0.3.0_amd64.deb`，或运行 `Weft-Studio_0.3.0_amd64.AppImage`。
+- **Windows x86_64：** 安装 `Weft-Studio_0.3.0_x64.msi` 或 `Weft-Studio_0.3.0_x64-setup.exe`，然后连接远程 Linux/CUDA 主机或本机 WSL2。
 
 安全默认值：
 
@@ -336,6 +338,7 @@ docs/           架构 RFC、设计说明与发行说明
 - **v0.1.1** — macOS/Linux 内置引擎 Sidecar、统一离线模型库体验、Windows 版 Weft Studio 打包与跨平台 CI。
 - **v0.2.0** — 单进程通用异构多卡显存池（`--gpus`、`--tensor-split`、含 4 KB 哨兵校验的 `CrossDeviceLink`）、多卡 MoE Hybrid + `--kv-tiered` 解禁与 Advisor/Studio 多卡联动。
 - **v0.2.1** — Split-GGUF 分片加载与 `v.*` 辅助张量跳过、`--kv-type k8v4` / Hadamard `q4_0` KV、`Q2_K`/`Q3_K`/`IQ4_XS` 次 4-bit 权重核、`--max-thinking-tokens` 自动闭合，以及 RTX 4090 上 **`211.9 tok/s`** MoE 极致吞吐。
+- **v0.3.0** — State-Aware HiRadix 与 `<think>` 分支回滚（99%+ 命中、TTFT **21.9×–26.5×**、`sha256` 逐字一致）、CUDA/Metal/CPU 三端原生 Gated DeltaNet、`head_dim=256` Split-K（39K **3.65×**）与 `weft bench --suite agent-think-branch`。
 - **v0.2.2** — `k8v4`/`q4_0` Split-K 与 GQA Prefill（长上下文 Decode **10.4×–12.2×**、单卡 24G 32K `69.6 tok/s`）、`batch=1..8` Fused MoE + CUDA Graph（**207.9 agg tok/s**）、`weft bench`、CUDA Docker/GHCR、`docs/ARCHITECTURE.md` 与 `ModelExecutionSpec`。
 - **Next** — 新一代混合线性注意力架构支持。
 

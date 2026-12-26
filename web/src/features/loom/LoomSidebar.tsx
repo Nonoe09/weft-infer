@@ -241,7 +241,7 @@ export function LoomSidebar({ drawer = false, onClose }: { drawer?: boolean; onC
           </button>
         </div>
         <p className="mt-1 px-1 text-[10px] text-[var(--text-tertiary)] opacity-70">
-          {locale === 'zh-CN' ? 'Weft Loom · 精工织纬' : 'Weft Loom · woven with care'} · v0.2.2
+          {locale === 'zh-CN' ? 'Weft Loom · 精工织纬' : 'Weft Loom · woven with care'} · v0.3.0
         </p>
       </div>
     </aside>
