@@ -339,4 +339,12 @@ target_link_libraries(test_gated_deltanet_cpu PRIVATE udf::core)
 udf_configure_test(test_gated_deltanet_cpu)
 udf_add_test(gated_deltanet_cpu test_gated_deltanet_cpu)
 
+# v0.3.0 Phase 1C: end-to-end State-Aware HiRadix, Tail Split, <think> rollback and branching.
+add_executable(test_state_hiradix_e2e
+    test_state_hiradix_e2e.cpp
+)
+target_link_libraries(test_state_hiradix_e2e PRIVATE udf::core)
+udf_configure_test(test_state_hiradix_e2e)
+udf_add_test(state_hiradix_e2e test_state_hiradix_e2e)
+
 udf_add_test(vision_vl test_vision_vl)

@@ -443,6 +443,101 @@ bool run_bench_suites(const ParsedHttpUrl& base,
         report.concurrent.tpot_p95_ms = percentile(tpots, 95.0);
     }
 
+    if (opts.run_agent_think_branch) {
+        report.has_think_branch = true;
+        report.think_branch = BenchThinkBranchResult{};
+        report.think_branch.prefix_tokens = opts.agent_prefix_tokens;
+        report.think_branch.clients = opts.clients;
+
+        const std::string shared_prefix =
+            "System codebase snapshot for concurrent thinking-agent analysis:\n\n" +
+            make_deterministic_code_corpus(opts.agent_prefix_tokens, 777U);
+
+        std::vector<std::vector<ChatMessage>> client_msgs(opts.clients);
+        for (std::uint32_t c = 0; c < opts.clients; ++c) {
+            client_msgs[c].push_back({"system", shared_prefix});
+        }
+
+        const std::uint32_t turns = std::max<std::uint32_t>(1U, opts.agent_turns);
+        for (std::uint32_t t = 0; t < turns; ++t) {
+            std::vector<std::string> texts(opts.clients);
+            std::vector<std::uint32_t> prompt_toks(opts.clients, 0U);
+            std::vector<std::uint32_t> cached_toks(opts.clients, 0U);
+            std::vector<double> ttfts;
+            std::atomic<std::uint32_t> ok_count{0};
+            std::atomic<std::uint64_t> comp_sum{0};
+            std::mutex mu;
+
+            const auto wall_start = Clock::now();
+            std::vector<std::thread> workers;
+            workers.reserve(opts.clients);
+            for (std::uint32_t c = 0; c < opts.clients; ++c) {
+                client_msgs[c].push_back(
+                    {"user", "Turn " + std::to_string(t + 1U) + " branch #" +
+                             std::to_string(c + 1U) + ": inspect fn_777_" +
+                             std::to_string(c + t) + " and output a concise summary."});
+                workers.emplace_back([&, c]() {
+                    const auto st = run_chat_stream(base, model_id, opts.api_key,
+                                                    client_msgs[c], opts.gen_tokens, 700U + t);
+                    if (!st.ok) return;
+                    ok_count.fetch_add(1U, std::memory_order_relaxed);
+                    comp_sum.fetch_add(st.completion_tokens, std::memory_order_relaxed);
+                    texts[c] = st.output_text;
+                    prompt_toks[c] = st.prompt_tokens;
+                    cached_toks[c] = st.cached_tokens;
+                    std::lock_guard<std::mutex> lk(mu);
+                    ttfts.push_back(st.ttft_ms);
+                });
+            }
+            for (auto& th : workers) th.join();
+            const double wall_ms = ms_since(wall_start, Clock::now());
+
+            // Strip any `<think>...</think>` blocks before appending visible answer for next turn.
+            std::string combined;
+            std::uint64_t pt_sum = 0, ct_sum = 0;
+            for (std::uint32_t c = 0; c < opts.clients; ++c) {
+                std::string vis = texts[c];
+                while (true) {
+                    const auto a = vis.find("<think>");
+                    if (a == std::string::npos) break;
+                    const auto b = vis.find("</think>", a);
+                    if (b == std::string::npos) {
+                        vis.erase(a);
+                        break;
+                    }
+                    vis.erase(a, (b + 8U) - a);
+                }
+                client_msgs[c].push_back({"assistant", vis});
+                combined += "[c" + std::to_string(c) + "]" + vis + "\n";
+                pt_sum += prompt_toks[c];
+                ct_sum += cached_toks[c];
+            }
+
+            BenchThinkBranchTurnResult tr;
+            tr.turn_idx = t + 1U;
+            tr.clients = opts.clients;
+            tr.ok = ok_count.load();
+            tr.avg_prompt_tokens = opts.clients ? static_cast<std::uint32_t>(pt_sum / opts.clients) : 0U;
+            tr.avg_cached_tokens = opts.clients ? static_cast<std::uint32_t>(ct_sum / opts.clients) : 0U;
+            tr.ttft_p50_ms = percentile(ttfts, 50.0);
+            tr.ttft_p95_ms = percentile(ttfts, 95.0);
+            tr.agg_decode_tok_s = wall_ms > 0.0 ? (static_cast<double>(comp_sum.load()) * 1000.0 / wall_ms) : 0.0;
+            tr.combined_sha256 = bench_sha256_hex(combined);
+            report.think_branch.turns.push_back(std::move(tr));
+        }
+
+        if (report.think_branch.turns.size() >= 2U) {
+            double warm_sum = 0.0;
+            for (std::size_t i = 1; i < report.think_branch.turns.size(); ++i) {
+                warm_sum += report.think_branch.turns[i].ttft_p50_ms;
+            }
+            const double warm_avg = warm_sum / static_cast<double>(report.think_branch.turns.size() - 1U);
+            if (warm_avg > 0.0) {
+                report.think_branch.ttft_speedup = report.think_branch.turns[0].ttft_p50_ms / warm_avg;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -500,6 +595,24 @@ std::string format_bench_markdown(const BenchReport& r) {
             << " | " << fmt_num(c.ttft_p95_ms)
             << " | " << fmt_num(c.tpot_p50_ms)
             << " | " << fmt_num(c.tpot_p95_ms) << " |\n";
+    }
+    if (r.has_think_branch) {
+        const auto& tb = r.think_branch;
+        oss << "\n#### Agent Think Branch (prefix=" << tb.prefix_tokens
+            << ", clients=" << tb.clients
+            << ", ttft_speedup=" << fmt_num(tb.ttft_speedup, 2) << "x)\n"
+            << "| turn | ok | avg_prompt | avg_cached | ttft_p50_ms | ttft_p95_ms | agg_decode_tok/s | sha256 |\n"
+            << "|---:|---:|---:|---:|---:|---:|---:|:---|\n";
+        for (const auto& t : tb.turns) {
+            oss << "| " << t.turn_idx
+                << " | " << t.ok
+                << " | " << t.avg_prompt_tokens
+                << " | " << t.avg_cached_tokens
+                << " | " << fmt_num(t.ttft_p50_ms)
+                << " | " << fmt_num(t.ttft_p95_ms)
+                << " | " << fmt_num(t.agg_decode_tok_s, 2)
+                << " | `" << t.combined_sha256.substr(0, 12) << "` |\n";
+        }
     }
     return oss.str();
 }
@@ -583,7 +696,31 @@ std::string serialize_bench_json(const BenchReport& r) {
         << "    \"ttft_p95_ms\": " << c.ttft_p95_ms << ",\n"
         << "    \"tpot_p50_ms\": " << c.tpot_p50_ms << ",\n"
         << "    \"tpot_p95_ms\": " << c.tpot_p95_ms << "\n"
-        << "  }\n}\n";
+        << "  },\n";
+
+    const auto& tb = r.think_branch;
+    oss << "  \"think_branch\": {\n"
+        << "    \"prefix_tokens\": " << tb.prefix_tokens << ",\n"
+        << "    \"clients\": " << tb.clients << ",\n"
+        << "    \"ttft_speedup\": " << tb.ttft_speedup << ",\n"
+        << "    \"turns\": [";
+    for (std::size_t i = 0; i < tb.turns.size(); ++i) {
+        const auto& t = tb.turns[i];
+        if (i > 0) oss << ",";
+        oss << "\n      {"
+            << "\"turn_idx\": " << t.turn_idx << ", "
+            << "\"clients\": " << t.clients << ", "
+            << "\"ok\": " << t.ok << ", "
+            << "\"avg_prompt_tokens\": " << t.avg_prompt_tokens << ", "
+            << "\"avg_cached_tokens\": " << t.avg_cached_tokens << ", "
+            << "\"ttft_p50_ms\": " << t.ttft_p50_ms << ", "
+            << "\"ttft_p95_ms\": " << t.ttft_p95_ms << ", "
+            << "\"agg_decode_tok_s\": " << t.agg_decode_tok_s << ", "
+            << "\"combined_sha256\": \"" << json_escape(t.combined_sha256) << "\""
+            << "}";
+    }
+    if (!tb.turns.empty()) oss << "\n    ";
+    oss << "]\n  }\n}\n";
     return oss.str();
 }
 

@@ -2613,14 +2613,55 @@ public:
     }
 
     void unbind_kv_sequence_slot(std::uint32_t seq_slot) noexcept override {
-        if (!recurrent_state_buf_.empty() && recurrent_layout_.total_bytes_per_seq > 0ULL) {
+        reset_recurrent_slot(static_cast<std::int32_t>(seq_slot));
+    }
+
+    std::size_t recurrent_state_bytes_per_seq() const noexcept override {
+        return static_cast<std::size_t>(recurrent_layout_.total_bytes_per_seq);
+    }
+
+    void reset_recurrent_slot(std::int32_t slot_id) noexcept override {
+        if (slot_id >= 0 && !recurrent_state_buf_.empty() &&
+            recurrent_layout_.total_bytes_per_seq > 0ULL) {
             const std::uint64_t off =
-                static_cast<std::uint64_t>(seq_slot) * recurrent_layout_.total_bytes_per_seq;
+                static_cast<std::uint64_t>(slot_id) * recurrent_layout_.total_bytes_per_seq;
             if (off + recurrent_layout_.total_bytes_per_seq <= recurrent_state_buf_.size()) {
                 std::memset(recurrent_state_buf_.data() + off, 0,
                             static_cast<std::size_t>(recurrent_layout_.total_bytes_per_seq));
             }
         }
+    }
+
+    core::Status export_recurrent_state(std::int32_t slot_id,
+                                        void* dst_host,
+                                        std::size_t size) const override {
+        const std::size_t bytes = recurrent_state_bytes_per_seq();
+        if (slot_id < 0 || !dst_host || size < bytes || bytes == 0U) {
+            return core::Status::InvalidArgument("Invalid CPU export_recurrent_state arguments");
+        }
+        const std::uint64_t off =
+            static_cast<std::uint64_t>(slot_id) * recurrent_layout_.total_bytes_per_seq;
+        if (off + bytes > recurrent_state_buf_.size()) {
+            return core::Status::InvalidArgument("CPU recurrent state slot_id out of bounds");
+        }
+        std::memcpy(dst_host, recurrent_state_buf_.data() + off, bytes);
+        return core::Status::Ok();
+    }
+
+    core::Status import_recurrent_state(std::int32_t slot_id,
+                                        const void* src_host,
+                                        std::size_t size) override {
+        const std::size_t bytes = recurrent_state_bytes_per_seq();
+        if (slot_id < 0 || !src_host || size < bytes || bytes == 0U) {
+            return core::Status::InvalidArgument("Invalid CPU import_recurrent_state arguments");
+        }
+        const std::uint64_t off =
+            static_cast<std::uint64_t>(slot_id) * recurrent_layout_.total_bytes_per_seq;
+        if (off + bytes > recurrent_state_buf_.size()) {
+            return core::Status::InvalidArgument("CPU recurrent state slot_id out of bounds");
+        }
+        std::memcpy(recurrent_state_buf_.data() + off, src_host, bytes);
+        return core::Status::Ok();
     }
 
     core::Status apply_attn_output_gate(void* attn_out_ptr,

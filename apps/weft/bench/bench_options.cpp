@@ -46,6 +46,7 @@ bool parse_suite_spec(const std::string& spec, BenchOptions& opts) {
     opts.run_single = false;
     opts.run_agent = false;
     opts.run_concurrent = false;
+    opts.run_agent_think_branch = false;
     if (spec == "all") {
         opts.run_single = true;
         opts.run_agent = true;
@@ -65,6 +66,9 @@ bool parse_suite_spec(const std::string& spec, BenchOptions& opts) {
             any = true;
         } else if (tok == "concurrent") {
             opts.run_concurrent = true;
+            any = true;
+        } else if (tok == "agent-think-branch") {
+            opts.run_agent_think_branch = true;
             any = true;
         } else {
             return false;

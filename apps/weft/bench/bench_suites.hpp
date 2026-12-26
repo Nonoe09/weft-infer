@@ -53,6 +53,25 @@ struct BenchConcurrentResult {
     double tpot_p95_ms = 0.0;
 };
 
+struct BenchThinkBranchTurnResult {
+    std::uint32_t turn_idx = 0;
+    std::uint32_t clients = 0;
+    std::uint32_t ok = 0;
+    std::uint32_t avg_prompt_tokens = 0;
+    std::uint32_t avg_cached_tokens = 0;
+    double ttft_p50_ms = 0.0;
+    double ttft_p95_ms = 0.0;
+    double agg_decode_tok_s = 0.0;
+    std::string combined_sha256;
+};
+
+struct BenchThinkBranchResult {
+    std::uint32_t prefix_tokens = 0;
+    std::uint32_t clients = 0;
+    double ttft_speedup = 1.0;
+    std::vector<BenchThinkBranchTurnResult> turns;
+};
+
 struct BenchHardwareInfo {
     std::string backend;
     double host_stream_bw_gbps = 0.0;
@@ -84,6 +103,8 @@ struct BenchReport {
     BenchAgentResult agent;
     bool has_concurrent = false;
     BenchConcurrentResult concurrent;
+    bool has_think_branch = false;
+    BenchThinkBranchResult think_branch;
 };
 
 /// Generates deterministic code-like text approximately matching `approx_tokens`.

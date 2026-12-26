@@ -2673,7 +2673,8 @@ void launch_paged_attention_f16(const void* q_f16,
     if (split_partial != nullptr && split_count > 0U && num_tokens <= 16U &&
         true_seq_lens == nullptr && aligned16 &&
         ((head_dim == 64U && block_size >= 4U && (block_size & 3U) == 0U) ||
-         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U))) {
+         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U) ||
+         (head_dim == 256U && block_size >= 1U))) {
         const dim3 sgrid(num_q_heads, split_count, num_tokens);
         if (head_dim == 64U) {
             paged_attention_f16_split_kernel<64U, 8U><<<sgrid, 256, 0, stream>>>(
@@ -2685,7 +2686,7 @@ void launch_paged_attention_f16(const void* q_f16,
             const dim3 rgrid(num_q_heads, num_tokens);
             paged_attention_f16_split_reduce_kernel<64U><<<rgrid, 64, 0, stream>>>(
                 split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
-        } else {
+        } else if (head_dim == 128U) {
             paged_attention_f16_split_kernel<128U, 16U><<<sgrid, 256, 0, stream>>>(
                 static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
                 static_cast<const half*>(kv_v_f16), block_table, seq_lens, true_seq_lens,
@@ -2694,6 +2695,16 @@ void launch_paged_attention_f16(const void* q_f16,
                 max_blocks_per_seq, inv_sqrt_d);
             const dim3 rgrid(num_q_heads, num_tokens);
             paged_attention_f16_split_reduce_kernel<128U><<<rgrid, 128, 0, stream>>>(
+                split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
+        } else {
+            paged_attention_f16_split_kernel<256U, 32U><<<sgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), static_cast<const half*>(kv_k_f16),
+                static_cast<const half*>(kv_v_f16), block_table, seq_lens, true_seq_lens,
+                positions, token_seq_slots, arena_kv_off256, arena_v_half_elems,
+                split_partial, split_count, num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+            const dim3 rgrid(num_q_heads, num_tokens);
+            paged_attention_f16_split_reduce_kernel<256U><<<rgrid, 256, 0, stream>>>(
                 split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
         }
         return;
@@ -4838,7 +4849,8 @@ void launch_paged_attention_q4(const void* q_f16,
     }
     if (split_partial != nullptr && split_count > 0U && num_tokens <= 16U &&
         ((head_dim == 64U && block_size >= 4U && (block_size & 3U) == 0U) ||
-         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U))) {
+         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U) ||
+         (head_dim == 256U && block_size >= 1U))) {
         const dim3 sgrid(num_q_heads, split_count, num_tokens);
         if (head_dim == 64U) {
             paged_attention_q4_split_kernel<64U, 8U><<<sgrid, 256, 0, stream>>>(
@@ -4849,7 +4861,7 @@ void launch_paged_attention_q4(const void* q_f16,
             const dim3 rgrid(num_q_heads, num_tokens);
             paged_attention_q4_split_reduce_kernel<64U><<<rgrid, 64, 0, stream>>>(
                 split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
-        } else {
+        } else if (head_dim == 128U) {
             paged_attention_q4_split_kernel<128U, 16U><<<sgrid, 256, 0, stream>>>(
                 static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
                 token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes,
@@ -4857,6 +4869,15 @@ void launch_paged_attention_q4(const void* q_f16,
                 max_blocks_per_seq, inv_sqrt_d);
             const dim3 rgrid(num_q_heads, num_tokens);
             paged_attention_q4_split_reduce_kernel<128U><<<rgrid, 128, 0, stream>>>(
+                split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
+        } else {
+            paged_attention_q4_split_kernel<256U, 32U><<<sgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes,
+                split_partial, split_count, num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+            const dim3 rgrid(num_q_heads, num_tokens);
+            paged_attention_q4_split_reduce_kernel<256U><<<rgrid, 256, 0, stream>>>(
                 split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
         }
         return;
@@ -4951,7 +4972,8 @@ void launch_paged_attention_k8v4(const void* q_f16,
     }
     if (aligned16 && split_partial != nullptr && split_count > 0U && num_tokens <= 16U &&
         ((head_dim == 64U && block_size >= 4U && (block_size & 3U) == 0U) ||
-         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U))) {
+         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U) ||
+         (head_dim == 256U && block_size >= 1U))) {
         const dim3 sgrid(num_q_heads, split_count, num_tokens);
         if (head_dim == 64U) {
             paged_attention_k8v4_split_kernel<64U, 8U><<<sgrid, 256, 0, stream>>>(
@@ -4962,7 +4984,7 @@ void launch_paged_attention_k8v4(const void* q_f16,
             const dim3 rgrid(num_q_heads, num_tokens);
             paged_attention_f16_split_reduce_kernel<64U><<<rgrid, 64, 0, stream>>>(
                 split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
-        } else {
+        } else if (head_dim == 128U) {
             paged_attention_k8v4_split_kernel<128U, 16U><<<sgrid, 256, 0, stream>>>(
                 static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
                 token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes, scale_region_bytes,
@@ -4970,6 +4992,15 @@ void launch_paged_attention_k8v4(const void* q_f16,
                 max_blocks_per_seq, inv_sqrt_d);
             const dim3 rgrid(num_q_heads, num_tokens);
             paged_attention_f16_split_reduce_kernel<128U><<<rgrid, 128, 0, stream>>>(
+                split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
+        } else {
+            paged_attention_k8v4_split_kernel<256U, 32U><<<sgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_k_bytes, kv_v_bytes, scale_region_bytes,
+                split_partial, split_count, num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+            const dim3 rgrid(num_q_heads, num_tokens);
+            paged_attention_f16_split_reduce_kernel<256U><<<rgrid, 256, 0, stream>>>(
                 split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
         }
         return;
@@ -5063,7 +5094,8 @@ void launch_paged_attention_q8(const void* q_f16,
     }
     if (aligned16 && split_partial != nullptr && split_count > 0U && num_tokens <= 16U &&
         ((head_dim == 64U && block_size >= 4U && (block_size & 3U) == 0U) ||
-         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U))) {
+         (head_dim == 128U && block_size >= 2U && (block_size & 1U) == 0U) ||
+         (head_dim == 256U && block_size >= 1U))) {
         const dim3 sgrid(num_q_heads, split_count, num_tokens);
         if (head_dim == 64U) {
             paged_attention_q8_split_kernel<64U, 8U><<<sgrid, 256, 0, stream>>>(
@@ -5074,7 +5106,7 @@ void launch_paged_attention_q8(const void* q_f16,
             const dim3 rgrid(num_q_heads, num_tokens);
             paged_attention_f16_split_reduce_kernel<64U><<<rgrid, 64, 0, stream>>>(
                 split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
-        } else {
+        } else if (head_dim == 128U) {
             paged_attention_q8_split_kernel<128U, 16U><<<sgrid, 256, 0, stream>>>(
                 static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
                 token_seq_slots, arena_kv_off256, kv_half_bytes, scale_region_bytes,
@@ -5082,6 +5114,15 @@ void launch_paged_attention_q8(const void* q_f16,
                 max_blocks_per_seq, inv_sqrt_d);
             const dim3 rgrid(num_q_heads, num_tokens);
             paged_attention_f16_split_reduce_kernel<128U><<<rgrid, 128, 0, stream>>>(
+                split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
+        } else {
+            paged_attention_q8_split_kernel<256U, 32U><<<sgrid, 256, 0, stream>>>(
+                static_cast<const half*>(q_f16), kv_u8, block_table, seq_lens, positions,
+                token_seq_slots, arena_kv_off256, kv_half_bytes, scale_region_bytes,
+                split_partial, split_count, num_tokens, num_q_heads, num_kv_heads, block_size,
+                max_blocks_per_seq, inv_sqrt_d);
+            const dim3 rgrid(num_q_heads, num_tokens);
+            paged_attention_f16_split_reduce_kernel<256U><<<rgrid, 256, 0, stream>>>(
                 split_partial, static_cast<half*>(out_f16), split_count, num_tokens, num_q_heads);
         }
         return;

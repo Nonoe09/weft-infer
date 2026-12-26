@@ -178,6 +178,7 @@ TESTS = [
     "test_bench",
     "test_state_hiradix",
     "test_gated_deltanet_cpu",
+    "test_state_hiradix_e2e",
 ]
 
 # Tests that link the CLI library (the serve control plane lives there).

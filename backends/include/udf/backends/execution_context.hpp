@@ -323,24 +323,6 @@ public:
                                             std::uint32_t /*end_block*/) {
         return core::Status::NotSupported("KV tier swap-out not enabled on this backend");
     }
-
-    // -------------------------------------------------------------------------
-    // Recurrent state snapshot API (Phase 1C HiRadix integration points)
-    // -------------------------------------------------------------------------
-    [[nodiscard]] virtual std::size_t recurrent_state_bytes_per_seq() const noexcept {
-        return 0U;
-    }
-    virtual void reset_recurrent_slot(std::int32_t /*slot_id*/) noexcept {}
-    virtual core::Status export_recurrent_state(std::int32_t /*slot_id*/,
-                                                void* /*dst_host*/,
-                                                std::size_t /*size*/) const {
-        return core::Status::NotSupported("Recurrent state export not enabled on this backend");
-    }
-    virtual core::Status import_recurrent_state(std::int32_t /*slot_id*/,
-                                                const void* /*src_host*/,
-                                                std::size_t /*size*/) {
-        return core::Status::NotSupported("Recurrent state import not enabled on this backend");
-    }
 };
 
 [[nodiscard]] std::unique_ptr<IExecutionSession> create_cpu_execution_session(

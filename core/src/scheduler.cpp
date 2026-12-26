@@ -36,11 +36,29 @@ Status ContinuousScheduler::initialize(const SchedulerConfig& cfg, MvpEngine* en
     const std::uint32_t total_kv_blocks = engine_->total_kv_block_count();
     has_recurrent_state_ = engine_->execution_spec().num_linear_recurrent_layers() > 0U;
     radix_enabled_ = cfg.enable_radix_cache && (total_kv_blocks > 0U);
+    state_snapshots_active_ = false;
+    state_snapshot_hits_ = 0;
+    state_snapshot_stores_ = 0;
+    state_snap_tmp_.clear();
     if (radix_enabled_) {
         const std::uint32_t radix_nodes =
             std::max<std::uint32_t>(64U, total_kv_blocks * 2U);
         if (auto st = radix_.initialize(radix_nodes); !st.ok()) {
             return st;
+        }
+    }
+    if (has_recurrent_state_ && cfg_.enable_state_snapshots && radix_enabled_) {
+        const std::size_t state_bytes = engine_->recurrent_state_bytes_per_seq();
+        if (state_bytes > 0U) {
+            const std::uint64_t budget =
+                cfg_.state_snapshot_ram_budget_bytes > 0ULL
+                    ? cfg_.state_snapshot_ram_budget_bytes
+                    : (1024ULL * 1024ULL * 1024ULL);
+            if (auto st = state_store_.initialize(budget); !st.ok()) {
+                return st;
+            }
+            state_snap_tmp_.assign(state_bytes, 0U);
+            state_snapshots_active_ = true;
         }
     }
 
@@ -250,6 +268,8 @@ SchedulerStats ContinuousScheduler::stats() const noexcept {
     s.total_decode_steps = total_decode_steps_;
     s.total_prefill_steps = total_prefill_steps_;
     s.total_bucket_padded_steps = total_bucket_padded_steps_;
+    s.state_snapshot_hits = state_snapshot_hits_;
+    s.state_snapshot_stores = state_snapshot_stores_;
     if (radix_enabled_) {
         s.radix = radix_.stats();
     }
@@ -293,6 +313,9 @@ void ContinuousScheduler::reset_slot(SeqSlotState& sl) noexcept {
     sl.think_started = false;
     sl.think_closed = false;
     sl.thinking_clamped = false;
+    sl.state_dirty_think = false;
+    sl.trigger_policy = SnapshotTriggerPolicy(cfg_.state_snapshot_stride, true);
+    sl.trigger_policy.reset(0U);
     sl.max_thinking_tokens = 0;
     sl.thinking_tokens_generated = 0;
     sl.forced_token_queue.clear();
@@ -417,12 +440,16 @@ void ContinuousScheduler::record_generated_token(std::uint32_t seq_slot,
             sl.think_state = 1U;
             sl.think_started = true;
             sl.think_start_pos = pos;
-            if (sl.track_thinking) {
+            sl.state_dirty_think = true;
+            if (state_snapshots_active_) {
+                (void)sl.trigger_policy.on_enter_think(pos);
+            }
+            if (sl.track_thinking || has_recurrent_state_) {
                 sl.promotion_block_cap = pos / kKvBlockTokens;
                 if (sl.promoted_blocks > sl.promotion_block_cap) {
                     sl.promoted_blocks = sl.promotion_block_cap;
                 }
-                sl.visible_tokens.clear();
+                if (sl.track_thinking) sl.visible_tokens.clear();
             }
         } else if (tok == cfg_.think_close_token_id) {
             sl.think_state = 2U;
@@ -819,7 +846,44 @@ void ContinuousScheduler::admit_waiting_requests(StepEvent* out_events,
         sl.deterministic_drafts = w.deterministic_drafts;
 
         std::uint32_t reused_len = 0;
-        if (radix_enabled_) {
+        sl.state_dirty_think = (sl.think_state == 1U);
+        sl.trigger_policy = SnapshotTriggerPolicy(cfg_.state_snapshot_stride, true);
+        sl.trigger_policy.reset(0U);
+        if (state_snapshots_active_) {
+            const std::int32_t* rtok =
+                w.radix_tokens.empty() ? w.prompt_tokens.data() : w.radix_tokens.data();
+            const HybridPrefixMatch hm = radix_.match_prefix_hybrid(
+                rtok, prompt_len, matched_phys_tmp_.data(),
+                static_cast<std::uint32_t>(matched_phys_tmp_.size()),
+                /*require_state_snapshot=*/true, &state_store_);
+            if (hm.matched_blocks > 0U && hm.snapshot_id != kInvalidStateSnapshotId) {
+                const auto view = state_store_.get(hm.snapshot_id);
+                if (view.has_value() &&
+                    engine_->attach_shared_prefix_blocks(
+                        s, matched_phys_tmp_.data(), hm.matched_blocks, hm.reused_tokens).ok() &&
+                    engine_->import_recurrent_state(s, view->data, view->size).ok()) {
+                    sl.radix_tail_node = hm.tail_node;
+                    sl.promoted_blocks = hm.matched_blocks;
+                    sl.prefix_cached_tokens = hm.reused_tokens;
+                    sl.prefill_cursor = hm.reused_tokens;
+                    sl.trigger_policy.reset(hm.reused_tokens);
+                    reused_len = hm.reused_tokens;
+                    ++state_snapshot_hits_;
+                } else {
+                    engine_->release_sequence(s);
+                    radix_.detach_sequence(hm.tail_node);
+                    engine_->reset_recurrent_slot(s);
+                }
+                if (hm.snapshot_pinned) {
+                    (void)state_store_.unpin(hm.snapshot_id);
+                }
+            } else {
+                engine_->reset_recurrent_slot(s);
+            }
+        } else if (has_recurrent_state_) {
+            // Invariant 1: never reuse KV without a matching recurrent state snapshot.
+            engine_->reset_recurrent_slot(s);
+        } else if (radix_enabled_) {
             std::int32_t tail_node = 0;
             const std::int32_t* rtok =
                 w.radix_tokens.empty() ? w.prompt_tokens.data() : w.radix_tokens.data();
@@ -947,6 +1011,28 @@ Status ContinuousScheduler::run_prefill_chunk(std::uint32_t seq_slot,
 
     sl.prefill_cursor = new_end;
     promote_completed_blocks(seq_slot);
+    if (state_snapshots_active_ && !sl.state_dirty_think && sl.prefill_cursor > 0U &&
+        (sl.prefill_cursor % kKvBlockTokens) == 0U && sl.radix_tail_node > 0 &&
+        sl.promoted_blocks == (sl.prefill_cursor / kKvBlockTokens) &&
+        radix_.node_state_snapshot(sl.radix_tail_node) == kInvalidStateSnapshotId) {
+        const std::uint32_t prompt_aligned = (sl.prompt_len / kKvBlockTokens) * kKvBlockTokens;
+        const bool at_turn_boundary = (sl.prefill_cursor == prompt_aligned);
+        const SnapshotTriggerDecision dec =
+            at_turn_boundary ? sl.trigger_policy.on_turn_boundary(sl.prefill_cursor)
+                             : sl.trigger_policy.on_prefill_progress(sl.prefill_cursor);
+        if ((dec.should_snapshot || at_turn_boundary) && dec.allow_persistent_snapshot) {
+            if (engine_->export_recurrent_state(
+                    static_cast<std::int32_t>(seq_slot),
+                    state_snap_tmp_.data(), state_snap_tmp_.size()).ok()) {
+                auto sr = state_store_.store(
+                    state_snap_tmp_.data(), state_snap_tmp_.size(), sl.prefill_cursor);
+                if (sr.ok()) {
+                    radix_.set_node_state_snapshot(sl.radix_tail_node, sr.value());
+                    ++state_snapshot_stores_;
+                }
+            }
+        }
+    }
     ++total_steps_;
     ++total_prefill_steps_;
     consecutive_decode_steps_ = 0;

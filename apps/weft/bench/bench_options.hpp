@@ -35,6 +35,7 @@ struct BenchOptions {
     bool run_single = true;
     bool run_agent = true;
     bool run_concurrent = true;
+    bool run_agent_think_branch = false;
     std::string suite = "all";
     std::vector<std::uint32_t> prompt_tokens = {512U, 4096U};
     std::uint32_t gen_tokens = 128U;

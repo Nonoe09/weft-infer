@@ -432,6 +432,24 @@ public:
         (void)rope_is_imrope;
         return Status::NotSupported("Partial RoPE is not supported on this backend");
     }
+
+    // -------------------------------------------------------------------------
+    // Recurrent state snapshot API (Phase 1C State-Aware HiRadix integration)
+    // -------------------------------------------------------------------------
+    [[nodiscard]] virtual std::size_t recurrent_state_bytes_per_seq() const noexcept {
+        return 0U;
+    }
+    virtual void reset_recurrent_slot(std::int32_t /*slot_id*/) noexcept {}
+    virtual Status export_recurrent_state(std::int32_t /*slot_id*/,
+                                          void* /*dst_host*/,
+                                          std::size_t /*size*/) const {
+        return Status::NotSupported("Recurrent state export not enabled on this backend");
+    }
+    virtual Status import_recurrent_state(std::int32_t /*slot_id*/,
+                                          const void* /*src_host*/,
+                                          std::size_t /*size*/) {
+        return Status::NotSupported("Recurrent state import not enabled on this backend");
+    }
 };
 
 /// Pure C++20 single-node MVP forward execution engine (zero dynamic allocations in step()).
@@ -535,6 +553,22 @@ public:
     }
     [[nodiscard]] const PagedKvPoolPlan& kv_plan() const noexcept { return kv_plan_; }
     [[nodiscard]] const ModelExecutionSpec& execution_spec() const noexcept { return exec_spec_; }
+
+    /// Forwards recurrent state snapshot primitives to the active backend executor.
+    [[nodiscard]] std::size_t recurrent_state_bytes_per_seq() const noexcept {
+        return executor_ ? executor_->recurrent_state_bytes_per_seq() : 0U;
+    }
+    void reset_recurrent_slot(std::int32_t slot_id) noexcept {
+        if (executor_) executor_->reset_recurrent_slot(slot_id);
+    }
+    Status export_recurrent_state(std::int32_t slot_id, void* dst_host, std::size_t size) const {
+        return executor_ ? executor_->export_recurrent_state(slot_id, dst_host, size)
+                         : Status::NotSupported("No executor attached");
+    }
+    Status import_recurrent_state(std::int32_t slot_id, const void* src_host, std::size_t size) {
+        return executor_ ? executor_->import_recurrent_state(slot_id, src_host, size)
+                         : Status::NotSupported("No executor attached");
+    }
 
 private:
     StageMode stage_mode_ = StageMode::Full;

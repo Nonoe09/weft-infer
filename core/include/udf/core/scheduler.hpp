@@ -6,6 +6,7 @@
 
 #include "udf/core/forward_graph.hpp"
 #include "udf/core/radix_cache.hpp"
+#include "udf/core/recurrent_state.hpp"
 #include "udf/core/sampler.hpp"
 #include "udf/core/status.hpp"
 #include "udf/core/speculative.hpp"
@@ -24,6 +25,11 @@ struct SchedulerConfig {
     std::uint32_t interleave_prefill_tokens = 64;
     bool align_decode_buckets = true;
     bool enable_radix_cache = true;
+    /// State-Aware HiRadix snapshots for hybrid models (`num_linear_recurrent_layers() > 0`).
+    /// Ignored for pure Transformers (zero overhead).
+    bool enable_state_snapshots = true;
+    std::uint64_t state_snapshot_ram_budget_bytes = 0; // 0 = auto (1 GiB default)
+    std::uint32_t state_snapshot_stride = 512U;
     /// Strata-style Delay Hit: hold a same-prefix waiter briefly while an active PrefillChunk
     /// predecessor computes the shared prefix, then reuse its promoted blocks.
     bool enable_delay_hit = true;
@@ -154,6 +160,8 @@ struct SchedulerStats {
     std::uint64_t shadow_prefills_completed = 0;
     std::uint64_t shadow_prefills_aborted = 0;
     std::uint64_t thinking_blocks_withheld = 0;
+    std::uint64_t state_snapshot_hits = 0;
+    std::uint64_t state_snapshot_stores = 0;
     double mean_accepted = 0.0;
     double acceptance = 0.0;
     RadixCacheStats radix;
@@ -219,6 +227,8 @@ private:
         bool think_started = false;
         bool think_closed = false;
         bool thinking_clamped = false;
+        bool state_dirty_think = false;
+        SnapshotTriggerPolicy trigger_policy{};
         std::uint32_t max_thinking_tokens = 0;
         std::uint32_t thinking_tokens_generated = 0;
         std::vector<std::int32_t> forced_token_queue;
@@ -339,6 +349,11 @@ private:
     /// True when the attached engine contains `LinearRecurrent` layers (enables
     /// Prefill Tail Split at `floor(L/16)*16` for exact irreversible state snapshots).
     bool has_recurrent_state_ = false;
+    bool state_snapshots_active_ = false;
+    StateSnapshotStore state_store_;
+    std::vector<std::uint8_t> state_snap_tmp_;
+    std::uint64_t state_snapshot_hits_ = 0;
+    std::uint64_t state_snapshot_stores_ = 0;
     bool initialized_ = false;
     std::int32_t dedicated_pad_slot_ = -1;
     std::uint32_t consecutive_decode_steps_ = 0;

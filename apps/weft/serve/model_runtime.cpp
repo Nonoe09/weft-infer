@@ -423,6 +423,9 @@ std::shared_ptr<LoadedModelRuntime> LoadedModelRuntime::create(const ServeCliOpt
         scfg.align_decode_buckets = (rt->session_->backend_name() == "cuda");
         scfg.enable_radix_cache = opts.enable_radix_cache &&
                                   (!kv_tiered || rt->session_->backend_name() == "cuda");
+        const char* disable_snap_env = std::getenv("WEFT_DISABLE_STATE_SNAPSHOTS");
+        scfg.enable_state_snapshots =
+            !(disable_snap_env && disable_snap_env[0] == '1');
         scfg.enable_delay_hit = scfg.enable_radix_cache;
         scfg.delay_hit_min_tokens = 64U;
         scfg.delay_hit_timeout_steps = 1024U;
