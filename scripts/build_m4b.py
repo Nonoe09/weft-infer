@@ -151,6 +151,7 @@ TESTS = [
     "test_mvp_engine",
     "test_hf_loader_and_tokenizer",
     "test_metal_execution",
+    "test_metal_gdn",
     "test_cuda_execution",
     "test_vram_arena",
     "test_multi_gpu_planner",
@@ -298,7 +299,11 @@ def main() -> int:
     cli = [ROOT / "apps" / "weft" / s for s in WEFT_CLI_SOURCES]
     mains = [ROOT / "apps" / "weft" / "main.cpp", ROOT / "apps" / "profiler" / "main.cpp",
              ROOT / "apps" / "run" / "main.cpp"]
-    tests = [ROOT / "tests" / (name + ".cpp") for name in TESTS]
+    tests = [
+        (ROOT / "tests" / (name + ".mm")) if (ROOT / "tests" / (name + ".mm")).exists()
+        else (ROOT / "tests" / (name + ".cpp"))
+        for name in TESTS
+    ]
 
     jobs: list[tuple[pathlib.Path, list[str]]] = []
     for source in [*core, *pal, *mains]:
@@ -317,6 +322,8 @@ def main() -> int:
             # CMake's udf_configure_test adds -UNDEBUG so assertions stay active; without
             # it -DNDEBUG strips every assert and -Werror flags their operands as unused.
             extra = ["-UNDEBUG"]
+            if source.suffix == ".mm":
+                extra.append("-fobjc-arc")
             if source.stem in {"test_core_schema_roofline", "test_serve_ui_and_system_api"}:
                 extra.append("-DUDF_SOURCE_DIR=\"%s\"" % ROOT)
             jobs.append((source, extra))
@@ -347,7 +354,9 @@ def main() -> int:
         link("udf-run", [*libs, *cli_objects, objects[ROOT / "apps" / "run" / "main.cpp"]])
 
     for name in TESTS:
-        source = ROOT / "tests" / (name + ".cpp")
+        source = ROOT / "tests" / (name + ".mm")
+        if source not in objects:
+            source = ROOT / "tests" / (name + ".cpp")
         if source not in objects:
             continue
         extra = cli_objects if name in CLI_TESTS else []

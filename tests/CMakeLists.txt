@@ -70,6 +70,16 @@ udf_configure_test(test_metal_execution)
 udf_allow_malloc_new_delete_hooks(test_metal_execution)
 udf_add_test(metal_execution test_metal_execution)
 
+if(UDF_HAS_METAL)
+    add_executable(test_metal_gdn test_metal_gdn.mm)
+    target_compile_options(test_metal_gdn PRIVATE -fobjc-arc)
+    target_link_libraries(test_metal_gdn PRIVATE
+        udf::core
+        "-framework Metal" "-framework Foundation")
+    udf_configure_test(test_metal_gdn)
+    udf_add_test(metal_gdn test_metal_gdn)
+endif()
+
 add_executable(test_cuda_execution
     test_cuda_execution.cpp
 )

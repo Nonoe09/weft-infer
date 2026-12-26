@@ -3125,3 +3125,455 @@ kernel void udf_paged_attention_q4_f16(device const half* q_buf [[buffer(0)]],
         o_head[d] = half(q_sh[d]);
     }
 }
+
+// =============================================================================
+// v0.3.0 Phase 1D: Gated DeltaNet (LinearRecurrent), Partial IMROPE & Q-Gate
+// =============================================================================
+
+struct GdnConv1dParams {
+    ulong seq_state_stride;
+    ulong layer_conv_off;
+    uint num_seqs;
+    uint seq_len;
+    uint conv_channels;
+    uint conv_k;
+};
+
+struct GdnRecurrenceParams {
+    ulong seq_state_stride;
+    ulong layer_ssm_off;
+    uint num_seqs;
+    uint seq_len;
+    uint num_k_heads;
+    uint num_v_heads;
+    uint v_dim;
+    float rms_eps;
+};
+
+struct GdnGatedNormParams {
+    uint num_tokens;
+    uint num_v_heads;
+    uint v_dim;
+    float rms_eps;
+};
+
+struct GdnQGateParams {
+    uint num_tokens;
+    uint num_q_heads;
+    uint head_dim;
+    uint count;
+};
+
+struct QkNormPartialRopeParams {
+    uint num_tokens;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint rotary_dim;
+    uint block_size;
+    uint max_blocks_per_seq;
+    uint has_q_norm;
+    uint has_k_norm;
+    uint use_arena_kv;
+    uint arena_v_half_elems;
+    uint has_inv_freq;
+    float rope_theta;
+    float rms_eps;
+};
+
+inline float udf_silu_f32(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+inline float udf_sigmoid_f32(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+inline float udf_softplus_f32(float x) {
+    return x > 20.0f ? x : log(1.0f + exp(x));
+}
+
+// 1. Causal 1D short convolution + SiLU (per-channel, zero cross-TG race).
+kernel void udf_gdn_conv1d_silu_f16(device const half* qkv_in [[buffer(0)]],
+                                    device const float* conv_w [[buffer(1)]],
+                                    device float* state_pool [[buffer(2)]],
+                                    device const int* slot_ids [[buffer(3)]],
+                                    device float* qkv_conv_out [[buffer(4)]],
+                                    constant GdnConv1dParams& p [[buffer(5)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    const uint c = gid.x;
+    const uint b = gid.y;
+    if (c >= p.conv_channels || b >= p.num_seqs) {
+        return;
+    }
+    const uint slot = uint(slot_ids[b]);
+    const uint hist_k = p.conv_k - 1u;
+    device float* cs = state_pool + ulong(slot) * p.seq_state_stride +
+                       p.layer_conv_off + ulong(c) * hist_k;
+    device const float* cw = conv_w + ulong(c) * p.conv_k;
+
+    float h[7];
+    float w[8];
+    for (uint k = 0u; k < hist_k && k < 7u; ++k) {
+        h[k] = cs[k];
+    }
+    for (uint k = 0u; k < p.conv_k && k < 8u; ++k) {
+        w[k] = cw[k];
+    }
+
+    const ulong tok_base = ulong(b) * p.seq_len;
+    for (uint t = 0u; t < p.seq_len; ++t) {
+        const ulong idx = (tok_base + t) * p.conv_channels + c;
+        const float x = float(qkv_in[idx]);
+        float acc = x * w[hist_k];
+        if (hist_k == 3u) {
+            acc = fma(h[0], w[0], acc);
+            acc = fma(h[1], w[1], acc);
+            acc = fma(h[2], w[2], acc);
+            h[0] = h[1];
+            h[1] = h[2];
+            h[2] = x;
+        } else {
+            for (uint k = 0u; k < hist_k; ++k) {
+                acc = fma(h[k], w[k], acc);
+            }
+            for (uint k = 0u; k + 1u < hist_k; ++k) {
+                h[k] = h[k + 1u];
+            }
+            h[hist_k - 1u] = x;
+        }
+        qkv_conv_out[idx] = udf_silu_f32(acc);
+    }
+
+    for (uint k = 0u; k < hist_k && k < 7u; ++k) {
+        cs[k] = h[k];
+    }
+}
+
+// 2. V-Tile (32) Shared-Memory Resident Gated DeltaNet Recurrence.
+//    grid = (num_v_heads * (v_dim / 32), num_seqs), tg = (32, 1, 1) (1 simdgroup).
+template <uint KDim>
+inline void udf_gdn_recurrence_vtile32_impl(device const float* qkv_conv,
+                                            device const half* alpha_in,
+                                            device const half* beta_in,
+                                            device const float* ssm_a,
+                                            device const float* dt_bias,
+                                            device float* state_pool,
+                                            device const int* slot_ids,
+                                            device float* attn_out,
+                                            constant GdnRecurrenceParams& p,
+                                            threadgroup float (&s_tile)[KDim][32],
+                                            threadgroup float (&q_s)[KDim],
+                                            threadgroup float (&k_s)[KDim],
+                                            uint2 tgid,
+                                            uint lane) {
+    constexpr uint kVTile = 32u;
+    const uint tiles_per_head = p.v_dim / kVTile;
+    const uint hv = tgid.x / tiles_per_head;
+    const uint tile_idx = tgid.x % tiles_per_head;
+    const uint b = tgid.y;
+    if (hv >= p.num_v_heads || b >= p.num_seqs) {
+        return;
+    }
+
+    const uint j = tile_idx * kVTile + lane;
+    const uint hk = hv % p.num_k_heads;
+    const uint slot = uint(slot_ids[b]);
+
+    device float* s_global = state_pool + ulong(slot) * p.seq_state_stride +
+                             p.layer_ssm_off + ulong(hv) * p.v_dim * KDim;
+    device const float* s_row_g = s_global + ulong(j) * KDim;
+    for (uint i = 0u; i < KDim; ++i) {
+        s_tile[i][lane] = s_row_g[i];
+    }
+
+    const ulong conv_c = ulong(2u * p.num_k_heads * KDim + p.num_v_heads * p.v_dim);
+    const ulong k_base_off = ulong(p.num_k_heads) * KDim;
+    const ulong v_base_off = 2ul * k_base_off;
+    const ulong z_dim = ulong(p.num_v_heads) * p.v_dim;
+    const float q_scale = rsqrt(float(KDim));
+    const float a_val = ssm_a[hv];
+    const float dt_b = dt_bias[hv];
+    const ulong tok_base = ulong(b) * p.seq_len;
+
+    for (uint t = 0u; t < p.seq_len; ++t) {
+        const ulong tok = tok_base + t;
+        device const float* x_t = qkv_conv + tok * conv_c;
+        device const float* q_g = x_t + ulong(hk) * KDim;
+        device const float* k_g = x_t + k_base_off + ulong(hk) * KDim;
+
+        float q_ss = 0.0f;
+        float k_ss = 0.0f;
+        for (uint i = lane; i < KDim; i += 32u) {
+            const float qv = q_g[i];
+            const float kv = k_g[i];
+            q_s[i] = qv;
+            k_s[i] = kv;
+            q_ss = fma(qv, qv, q_ss);
+            k_ss = fma(kv, kv, k_ss);
+        }
+        q_ss = simd_sum(q_ss);
+        k_ss = simd_sum(k_ss);
+        const float q_inv = rsqrt(q_ss + p.rms_eps);
+        const float k_inv = rsqrt(k_ss + p.rms_eps);
+        for (uint i = lane; i < KDim; i += 32u) {
+            q_s[i] *= q_inv;
+            k_s[i] *= k_inv;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float beta_val = udf_sigmoid_f32(float(beta_in[tok * p.num_v_heads + hv]));
+        const float alpha_val = float(alpha_in[tok * p.num_v_heads + hv]);
+        const float decay = exp(udf_softplus_f32(alpha_val + dt_b) * a_val);
+        const float v_j = x_t[v_base_off + ulong(hv) * p.v_dim + j];
+
+        float dot_sk = 0.0f;
+        for (uint i = 0u; i < KDim; ++i) {
+            const float sv = s_tile[i][lane] * decay;
+            s_tile[i][lane] = sv;
+            dot_sk = fma(sv, k_s[i], dot_sk);
+        }
+        const float delta_j = (v_j - dot_sk) * beta_val;
+
+        float dot_sq = 0.0f;
+        for (uint i = 0u; i < KDim; ++i) {
+            const float sv = fma(delta_j, k_s[i], s_tile[i][lane]);
+            s_tile[i][lane] = sv;
+            dot_sq = fma(sv, q_s[i], dot_sq);
+        }
+
+        attn_out[tok * z_dim + ulong(hv) * p.v_dim + j] = dot_sq * q_scale;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* s_row_out = s_global + ulong(j) * KDim;
+    for (uint i = 0u; i < KDim; ++i) {
+        s_row_out[i] = s_tile[i][lane];
+    }
+}
+
+kernel void udf_gdn_recurrence_vtile32_k128(device const float* qkv_conv [[buffer(0)]],
+                                            device const half* alpha_in [[buffer(1)]],
+                                            device const half* beta_in [[buffer(2)]],
+                                            device const float* ssm_a [[buffer(3)]],
+                                            device const float* dt_bias [[buffer(4)]],
+                                            device float* state_pool [[buffer(5)]],
+                                            device const int* slot_ids [[buffer(6)]],
+                                            device float* attn_out [[buffer(7)]],
+                                            constant GdnRecurrenceParams& p [[buffer(8)]],
+                                            uint2 tgid [[threadgroup_position_in_grid]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_tile[128][32];
+    threadgroup float q_s[128];
+    threadgroup float k_s[128];
+    udf_gdn_recurrence_vtile32_impl<128u>(qkv_conv, alpha_in, beta_in, ssm_a, dt_bias,
+                                          state_pool, slot_ids, attn_out, p,
+                                          s_tile, q_s, k_s, tgid, lane);
+}
+
+kernel void udf_gdn_recurrence_vtile32_k64(device const float* qkv_conv [[buffer(0)]],
+                                           device const half* alpha_in [[buffer(1)]],
+                                           device const half* beta_in [[buffer(2)]],
+                                           device const float* ssm_a [[buffer(3)]],
+                                           device const float* dt_bias [[buffer(4)]],
+                                           device float* state_pool [[buffer(5)]],
+                                           device const int* slot_ids [[buffer(6)]],
+                                           device float* attn_out [[buffer(7)]],
+                                           constant GdnRecurrenceParams& p [[buffer(8)]],
+                                           uint2 tgid [[threadgroup_position_in_grid]],
+                                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_tile[64][32];
+    threadgroup float q_s[64];
+    threadgroup float k_s[64];
+    udf_gdn_recurrence_vtile32_impl<64u>(qkv_conv, alpha_in, beta_in, ssm_a, dt_bias,
+                                         state_pool, slot_ids, attn_out, p,
+                                         s_tile, q_s, k_s, tgid, lane);
+}
+
+// 3. Fused Gated RMSNorm: RMSNorm(o, ssm_norm, eps) * SiLU(z)
+//    grid = (num_v_heads, num_tokens), tg = (128, 1, 1)
+kernel void udf_gdn_gated_rmsnorm_f16(device const float* o_in [[buffer(0)]],
+                                      device const float* ssm_norm [[buffer(1)]],
+                                      device const half* z_in [[buffer(2)]],
+                                      device half* out_buf [[buffer(3)]],
+                                      constant GdnGatedNormParams& p [[buffer(4)]],
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    const uint hv = tgid.x;
+    const uint t = tgid.y;
+    if (hv >= p.num_v_heads || t >= p.num_tokens) {
+        return;
+    }
+    const ulong base = (ulong(t) * p.num_v_heads + hv) * p.v_dim;
+
+    float local_ss = 0.0f;
+    for (uint d = tid; d < p.v_dim; d += 128u) {
+        const float v = o_in[base + d];
+        local_ss = fma(v, v, local_ss);
+    }
+    local_ss = simd_sum(local_ss);
+
+    threadgroup float sg_sums[4];
+    if (lane == 0u) {
+        sg_sums[sg_id] = local_ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        const float s = (lane < 4u) ? sg_sums[lane] : 0.0f;
+        const float tot = simd_sum(s);
+        if (lane == 0u) {
+            sg_sums[0] = rsqrt(tot / float(p.v_dim) + p.rms_eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sums[0];
+
+    for (uint d = tid; d < p.v_dim; d += 128u) {
+        const float normed = o_in[base + d] * inv_rms * ssm_norm[d];
+        const float zv = float(z_in[base + d]);
+        out_buf[base + d] = half(normed * udf_silu_f32(zv));
+    }
+}
+
+// 4. Interleaved [Q | gate] de-interleave & output sigmoid gate
+kernel void udf_gdn_deinterleave_q_gate_f16(device const half* q_full [[buffer(0)]],
+                                            device half* q_out [[buffer(1)]],
+                                            device half* gate_out [[buffer(2)]],
+                                            constant GdnQGateParams& p [[buffer(3)]],
+                                            uint2 tgid [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]]) {
+    const uint h = tgid.x;
+    const uint total_heads = p.num_tokens * p.num_q_heads;
+    if (h >= total_heads) {
+        return;
+    }
+    const ulong dst_base = ulong(h) * p.head_dim;
+    const ulong src_base = ulong(h) * 2ul * p.head_dim;
+    for (uint d = tid; d < p.head_dim; d += 128u) {
+        q_out[dst_base + d] = q_full[src_base + d];
+        gate_out[dst_base + d] = q_full[src_base + p.head_dim + d];
+    }
+}
+
+kernel void udf_apply_attn_output_gate_f16(device half* attn_out [[buffer(0)]],
+                                           device const half* gate [[buffer(1)]],
+                                           constant GdnQGateParams& p [[buffer(2)]],
+                                           uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count) {
+        return;
+    }
+    const float g = float(gate[gid]);
+    attn_out[gid] = half(float(attn_out[gid]) * udf_sigmoid_f32(g));
+}
+
+// 5. QK-norm + split-half Partial IMROPE + KV append (supports head_dim=256, rotary_dim <= head_dim).
+kernel void udf_qk_norm_partial_imrope_append_kv_f16(
+    device half* q_buf [[buffer(0)]],
+    device half* k_buf [[buffer(1)]],
+    device const half* v_buf [[buffer(2)]],
+    device const float* q_norm_w [[buffer(3)]],
+    device const float* k_norm_w [[buffer(4)]],
+    device half* kv_cache_k [[buffer(5)]],
+    device half* kv_cache_v [[buffer(6)]],
+    device const int* positions [[buffer(7)]],
+    device const int* token_seq_slots [[buffer(8)]],
+    device const int* block_table [[buffer(9)]],
+    constant QkNormPartialRopeParams& p [[buffer(10)]],
+    device const uint* arena_kv_off256 [[buffer(11)]],
+    device const float* rope_inv_freq [[buffer(12)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]) {
+    const uint h_global = tgid.x;
+    const uint t = tgid.y;
+    const uint total_heads = p.num_q_heads + p.num_kv_heads;
+    if (h_global >= total_heads || t >= p.num_tokens) {
+        return;
+    }
+
+    const bool is_q = h_global < p.num_q_heads;
+    const uint head_idx = is_q ? h_global : (h_global - p.num_q_heads);
+    const uint q_dim = p.num_q_heads * p.head_dim;
+    const uint kv_dim = p.num_kv_heads * p.head_dim;
+    device half* head = is_q
+                            ? (q_buf + ulong(t) * q_dim + ulong(head_idx) * p.head_dim)
+                            : (k_buf + ulong(t) * kv_dim + ulong(head_idx) * p.head_dim);
+
+    const bool use_norm = is_q ? (p.has_q_norm != 0u) : (p.has_k_norm != 0u);
+    device const float* norm_w = is_q ? q_norm_w : k_norm_w;
+    if (use_norm) {
+        float local_ss = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += 128u) {
+            const float x = float(head[d]);
+            local_ss = fma(x, x, local_ss);
+        }
+        const float sg_s = simd_sum(local_ss);
+        threadgroup float sg_sums[4];
+        if (lane == 0u) {
+            sg_sums[sg_id] = sg_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u) {
+            const float v = (lane < 4u) ? sg_sums[lane] : 0.0f;
+            const float tot = simd_sum(v);
+            if (lane == 0u) {
+                sg_sums[0] = rsqrt(tot / float(p.head_dim) + p.rms_eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = sg_sums[0];
+        for (uint d = tid; d < p.head_dim; d += 128u) {
+            head[d] = half(float(head[d]) * inv_rms * norm_w[d]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint rdim = (p.rotary_dim > 0u && p.rotary_dim < p.head_dim) ? p.rotary_dim : p.head_dim;
+    const uint half_rot = rdim / 2u;
+    const float pos_f = float(positions[t]);
+    for (uint d = tid; d < half_rot; d += 128u) {
+        const float freq = p.has_inv_freq != 0u
+                               ? rope_inv_freq[d]
+                               : 1.0f / pow(p.rope_theta, float(2u * d) / float(rdim));
+        const float angle = pos_f * freq;
+        const float c = cos(angle);
+        const float s = sin(angle);
+        const float x0 = float(head[d]);
+        const float x1 = float(head[d + half_rot]);
+        head[d] = half(x0 * c - x1 * s);
+        head[d + half_rot] = half(x1 * c + x0 * s);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!is_q && kv_cache_k != nullptr && kv_cache_v != nullptr && v_buf != nullptr) {
+        const uint pos = uint(positions[t]);
+        const uint seq_slot = uint(token_seq_slots[t]);
+        const uint logical_blk = pos / p.block_size;
+        const uint slot_in_blk = pos % p.block_size;
+        const int phys_blk = block_table[ulong(seq_slot) * p.max_blocks_per_seq + logical_blk];
+        if (phys_blk >= 0) {
+            const ulong in_blk_off = ulong(slot_in_blk) * kv_dim + ulong(head_idx) * p.head_dim;
+            ulong dst_k = 0ul;
+            ulong dst_v = 0ul;
+            if (p.use_arena_kv != 0u) {
+                const ulong blk_half = ulong(arena_kv_off256[phys_blk]) << 7;
+                dst_k = blk_half + in_blk_off;
+                dst_v = blk_half + ulong(p.arena_v_half_elems) + in_blk_off;
+            } else {
+                const ulong base =
+                    (ulong(uint(phys_blk)) * p.block_size + slot_in_blk) * kv_dim +
+                    ulong(head_idx) * p.head_dim;
+                dst_k = base;
+                dst_v = base;
+            }
+            device const half* v_src = v_buf + ulong(t) * kv_dim + ulong(head_idx) * p.head_dim;
+            for (uint d = tid; d < p.head_dim; d += 128u) {
+                kv_cache_k[dst_k + d] = head[d];
+                kv_cache_v[dst_v + d] = v_src[d];
+            }
+        }
+    }
+}

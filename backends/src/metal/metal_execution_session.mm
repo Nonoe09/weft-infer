@@ -7,7 +7,9 @@
 #include "udf/backends/cpu_kernels.hpp"
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
+#include "udf/core/execution_spec.hpp"
 #include "udf/core/paged_kv_layout.hpp"
+#include "udf/core/recurrent_state.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/gguf_quant.hpp"
 #include "udf/core/safetensors.hpp"
@@ -215,6 +217,57 @@ struct SpecResult {
     std::int32_t token;
     std::uint32_t accepted;
     float probability;
+};
+
+struct GdnConv1dParams {
+    std::uint64_t seq_state_stride;
+    std::uint64_t layer_conv_off;
+    std::uint32_t num_seqs;
+    std::uint32_t seq_len;
+    std::uint32_t conv_channels;
+    std::uint32_t conv_k;
+};
+
+struct GdnRecurrenceParams {
+    std::uint64_t seq_state_stride;
+    std::uint64_t layer_ssm_off;
+    std::uint32_t num_seqs;
+    std::uint32_t seq_len;
+    std::uint32_t num_k_heads;
+    std::uint32_t num_v_heads;
+    std::uint32_t v_dim;
+    float rms_eps;
+};
+
+struct GdnGatedNormParams {
+    std::uint32_t num_tokens;
+    std::uint32_t num_v_heads;
+    std::uint32_t v_dim;
+    float rms_eps;
+};
+
+struct GdnQGateParams {
+    std::uint32_t num_tokens;
+    std::uint32_t num_q_heads;
+    std::uint32_t head_dim;
+    std::uint32_t count;
+};
+
+struct QkNormPartialRopeParams {
+    std::uint32_t num_tokens;
+    std::uint32_t num_q_heads;
+    std::uint32_t num_kv_heads;
+    std::uint32_t head_dim;
+    std::uint32_t rotary_dim;
+    std::uint32_t block_size;
+    std::uint32_t max_blocks_per_seq;
+    std::uint32_t has_q_norm;
+    std::uint32_t has_k_norm;
+    std::uint32_t use_arena_kv;
+    std::uint32_t arena_v_half_elems;
+    std::uint32_t has_inv_freq;
+    float rope_theta;
+    float rms_eps;
 };
 
 std::uint16_t f32_to_fp16(float v) noexcept {
@@ -533,7 +586,14 @@ public:
                 make_pso(@"udf_spec_greedy_stats_final", pso_spec_greedy_final_) &&
                 make_pso(@"udf_spec_decide", pso_spec_decide_) &&
                 make_pso(@"udf_spec_greedy_verify_stage1", pso_spec_greedy_s1_) &&
-                make_pso(@"udf_spec_greedy_verify_stage2", pso_spec_greedy_s2_);
+                make_pso(@"udf_spec_greedy_verify_stage2", pso_spec_greedy_s2_) &&
+                make_pso(@"udf_gdn_conv1d_silu_f16", pso_gdn_conv1d_silu_) &&
+                make_pso(@"udf_gdn_recurrence_vtile32_k128", pso_gdn_recurrence_k128_) &&
+                make_pso(@"udf_gdn_recurrence_vtile32_k64", pso_gdn_recurrence_k64_) &&
+                make_pso(@"udf_gdn_gated_rmsnorm_f16", pso_gdn_gated_rmsnorm_) &&
+                make_pso(@"udf_gdn_deinterleave_q_gate_f16", pso_gdn_deinterleave_q_gate_) &&
+                make_pso(@"udf_apply_attn_output_gate_f16", pso_apply_attn_output_gate_) &&
+                make_pso(@"udf_qk_norm_partial_imrope_append_kv_f16", pso_qk_norm_partial_imrope_);
             if (!ok) {
                 return;
             }
@@ -604,12 +664,58 @@ public:
             max_batch_tokens + 16U, std::max<std::uint32_t>(128U, opts_.max_seq_len));
 
         // 1. Pre-plan scratchpad, KV pool, and step metadata shared Metal buffers.
+        exec_spec_ = core::make_default_execution_spec(cfg);
         auto sp_res = core::ActivationScratchpadPlan::build(
             cfg, token_capacity, row_capacity, sizeof(std::uint16_t));
         if (!sp_res.ok()) {
             return sp_res.status();
         }
         scratch_plan_ = sp_res.value();
+
+        if (exec_spec_.num_linear_recurrent_layers() > 0U) {
+            auto lay_res = core::RecurrentStateLayout::from_execution_spec(
+                exec_spec_, core::RecurrentStateLayout::kDefaultAlignmentBytes);
+            if (!lay_res.ok()) {
+                return lay_res.status();
+            }
+            recurrent_layout_ = std::move(lay_res.value());
+            recurrent_max_concurrency_ = max_seqs;
+            recurrent_state_seq_stride_floats_ =
+                static_cast<std::size_t>(recurrent_layout_.total_bytes_per_seq / sizeof(float));
+            const std::size_t pool_bytes =
+                static_cast<std::size_t>(recurrent_layout_.total_pool_bytes(max_seqs));
+            recurrent_state_pool_buf_ = alloc_shared_buffer(pool_bytes);
+            if (!recurrent_state_pool_buf_) {
+                return core::Status::NotSupported("RecurrentStatePool exceeds Metal budget");
+            }
+            std::memset(recurrent_state_pool_buf_.contents, 0, pool_bytes);
+
+            std::uint32_t max_conv_c = 1U, max_z_dim = 1U, max_v_heads = 1U;
+            for (const auto& ls : exec_spec_.layers) {
+                if (ls.attn_kind == core::LayerAttnKind::LinearRecurrent) {
+                    max_conv_c = std::max(max_conv_c, ls.conv_channels);
+                    max_z_dim = std::max(max_z_dim, ls.ssm_num_v_heads * ls.ssm_v_head_dim);
+                    max_v_heads = std::max(max_v_heads, ls.ssm_num_v_heads);
+                }
+            }
+            const std::size_t max_tok = token_capacity;
+            gdn_qkv_buf_ = alloc_shared_buffer(max_tok * max_conv_c * sizeof(std::uint16_t));
+            gdn_qkv_conv_buf_ = alloc_shared_buffer(max_tok * max_conv_c * sizeof(float));
+            gdn_z_buf_ = alloc_shared_buffer(max_tok * max_z_dim * sizeof(std::uint16_t));
+            gdn_alpha_buf_ = alloc_shared_buffer(max_tok * max_v_heads * sizeof(std::uint16_t));
+            gdn_beta_buf_ = alloc_shared_buffer(max_tok * max_v_heads * sizeof(std::uint16_t));
+            gdn_attn_out_buf_ = alloc_shared_buffer(max_tok * max_z_dim * sizeof(float));
+            gdn_gated_out_buf_ = alloc_shared_buffer(max_tok * max_z_dim * sizeof(std::uint16_t));
+            const std::size_t q_dim_max =
+                static_cast<std::size_t>(cfg.num_attention_heads) * cfg.head_dim;
+            attn_gate_buf_ = alloc_shared_buffer(max_tok * q_dim_max * sizeof(std::uint16_t));
+            gdn_q_full_buf_ = alloc_shared_buffer(max_tok * 2ULL * q_dim_max * sizeof(std::uint16_t));
+            if (!gdn_qkv_buf_ || !gdn_qkv_conv_buf_ || !gdn_z_buf_ || !gdn_alpha_buf_ ||
+                !gdn_beta_buf_ || !gdn_attn_out_buf_ || !gdn_gated_out_buf_ ||
+                !attn_gate_buf_ || !gdn_q_full_buf_) {
+                return core::Status::NotSupported("GDN scratch buffers exceed Metal budget");
+            }
+        }
 
         if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
             return core::Status::NotSupported("Q8_0 KV cache requires the CUDA backend");
@@ -1217,26 +1323,60 @@ public:
                 handles_.final_norm_w.byte_size + handles_.lm_head_w.byte_size;
         }
 
+        const core::ModelExecutionSpec gguf_spec = core::make_default_execution_spec(cfg);
         const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
         const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const std::string lp = "model.layers." + std::to_string(l);
+            const auto& lspec = gguf_spec.layers[l];
             auto& lw = handles_.layers[l];
             std::uint64_t b_q = 0, b_k = 0, b_v = 0, b_o = 0;
             if (auto st = load_f32(lp + ".input_layernorm.weight", lw.input_layernorm_w);
                 !st.ok()) return st;
-            if (auto st = load_linear(lp + ".self_attn.q_proj", cfg.hidden_size, q_dim,
-                                      cfg.use_qkv_bias, lw.q_proj, b_q); !st.ok()) return st;
-            if (auto st = load_linear(lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
-                                      cfg.use_qkv_bias, lw.k_proj, b_k); !st.ok()) return st;
-            if (auto st = load_linear(lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
-                                      cfg.use_qkv_bias, lw.v_proj, b_v); !st.ok()) return st;
-            if (cfg.use_qk_norm) {
-                if (auto st = load_f32(lp + ".self_attn.q_norm.weight", lw.q_norm_w); !st.ok()) return st;
-                if (auto st = load_f32(lp + ".self_attn.k_norm.weight", lw.k_norm_w); !st.ok()) return st;
+            if (lspec.attn_kind == core::LayerAttnKind::LinearRecurrent) {
+                const std::uint32_t z_dim = lspec.ssm_num_v_heads * lspec.ssm_v_head_dim;
+                std::uint64_t b_qkv = 0, b_z = 0, b_a = 0, b_b = 0, b_out = 0;
+                if (auto st = load_linear(lp + ".linear_attn.in_proj_qkv", cfg.hidden_size,
+                                          lspec.conv_channels, false, lw.ssm_qkv_proj, b_qkv);
+                    !st.ok()) return st;
+                if (auto st = load_linear(lp + ".linear_attn.in_proj_z", cfg.hidden_size,
+                                          z_dim, false, lw.ssm_gate_proj, b_z);
+                    !st.ok()) return st;
+                if (auto st = load_linear(lp + ".linear_attn.in_proj_a", cfg.hidden_size,
+                                          lspec.ssm_num_v_heads, false, lw.ssm_alpha_proj, b_a);
+                    !st.ok()) return st;
+                if (auto st = load_linear(lp + ".linear_attn.in_proj_b", cfg.hidden_size,
+                                          lspec.ssm_num_v_heads, false, lw.ssm_beta_proj, b_b);
+                    !st.ok()) return st;
+                if (auto st = load_f32(lp + ".linear_attn.conv1d.weight", lw.ssm_conv1d_w);
+                    !st.ok()) return st;
+                if (auto st = load_f32(lp + ".linear_attn.A_log", lw.ssm_a_w);
+                    !st.ok()) return st;
+                if (auto st = load_f32(lp + ".linear_attn.dt_bias", lw.ssm_dt_bias_w);
+                    !st.ok()) return st;
+                if (auto st = load_f32(lp + ".linear_attn.norm.weight", lw.ssm_norm_w);
+                    !st.ok()) return st;
+                if (auto st = load_linear(lp + ".linear_attn.out_proj", z_dim,
+                                          cfg.hidden_size, false, lw.ssm_out_proj, b_out);
+                    !st.ok()) return st;
+                stats_.active_decode_weight_bytes +=
+                    b_qkv + b_z + b_a + b_b + b_out + lw.ssm_conv1d_w.byte_size +
+                    lw.ssm_a_w.byte_size + lw.ssm_dt_bias_w.byte_size + lw.ssm_norm_w.byte_size;
+            } else {
+                const std::uint32_t q_out_dim = lspec.has_attn_output_gate ? (2U * q_dim) : q_dim;
+                if (auto st = load_linear(lp + ".self_attn.q_proj", cfg.hidden_size, q_out_dim,
+                                          cfg.use_qkv_bias, lw.q_proj, b_q); !st.ok()) return st;
+                if (auto st = load_linear(lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
+                                          cfg.use_qkv_bias, lw.k_proj, b_k); !st.ok()) return st;
+                if (auto st = load_linear(lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
+                                          cfg.use_qkv_bias, lw.v_proj, b_v); !st.ok()) return st;
+                if (cfg.use_qk_norm) {
+                    if (auto st = load_f32(lp + ".self_attn.q_norm.weight", lw.q_norm_w); !st.ok()) return st;
+                    if (auto st = load_f32(lp + ".self_attn.k_norm.weight", lw.k_norm_w); !st.ok()) return st;
+                }
+                if (auto st = load_linear(lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
+                                          false, lw.o_proj, b_o); !st.ok()) return st;
             }
-            if (auto st = load_linear(lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
-                                      false, lw.o_proj, b_o); !st.ok()) return st;
             if (auto st = load_f32(lp + ".post_attention_layernorm.weight",
                                    lw.post_attn_layernorm_w); !st.ok()) return st;
             stats_.active_decode_weight_bytes += lw.input_layernorm_w.byte_size +
@@ -3770,9 +3910,325 @@ private:
     }
 
     void unbind_kv_sequence_slot(std::uint32_t seq_slot) noexcept override {
+        reset_recurrent_slot(static_cast<std::int32_t>(seq_slot));
         if (seq_slot < kv_plan_.max_seqs) {
             arena_free_slot_kv(seq_slot);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // v0.3.0 Phase 1D: Hybrid Gated DeltaNet / Partial IMROPE / Q-Gate / State
+    // -------------------------------------------------------------------------
+    std::size_t recurrent_state_bytes_per_seq() const noexcept override {
+        return static_cast<std::size_t>(recurrent_layout_.total_bytes_per_seq);
+    }
+
+    void reset_recurrent_slot(std::int32_t slot_id) noexcept override {
+        if (!recurrent_state_pool_buf_ || slot_id < 0 ||
+            static_cast<std::uint32_t>(slot_id) >= recurrent_max_concurrency_) {
+            return;
+        }
+        flush_active_encoding();
+        const std::size_t bytes =
+            static_cast<std::size_t>(recurrent_layout_.total_bytes_per_seq);
+        auto* dst = static_cast<float*>(recurrent_state_pool_buf_.contents) +
+                    static_cast<std::size_t>(slot_id) * recurrent_state_seq_stride_floats_;
+        std::memset(dst, 0, bytes);
+    }
+
+    core::Status export_recurrent_state(std::int32_t slot_id,
+                                        void* dst_host,
+                                        std::size_t size) const override {
+        const std::size_t bytes = recurrent_state_bytes_per_seq();
+        if (!recurrent_state_pool_buf_ || slot_id < 0 ||
+            static_cast<std::uint32_t>(slot_id) >= recurrent_max_concurrency_ ||
+            !dst_host || size < bytes || bytes == 0U) {
+            return core::Status::InvalidArgument("Invalid Metal export_recurrent_state args");
+        }
+        const_cast<MetalExecutionSession*>(this)->flush_active_encoding();
+        const auto* src = static_cast<const float*>(recurrent_state_pool_buf_.contents) +
+                          static_cast<std::size_t>(slot_id) * recurrent_state_seq_stride_floats_;
+        std::memcpy(dst_host, src, bytes);
+        return core::Status::Ok();
+    }
+
+    core::Status import_recurrent_state(std::int32_t slot_id,
+                                        const void* src_host,
+                                        std::size_t size) override {
+        const std::size_t bytes = recurrent_state_bytes_per_seq();
+        if (!recurrent_state_pool_buf_ || slot_id < 0 ||
+            static_cast<std::uint32_t>(slot_id) >= recurrent_max_concurrency_ ||
+            !src_host || size < bytes || bytes == 0U) {
+            return core::Status::InvalidArgument("Invalid Metal import_recurrent_state args");
+        }
+        flush_active_encoding();
+        auto* dst = static_cast<float*>(recurrent_state_pool_buf_.contents) +
+                    static_cast<std::size_t>(slot_id) * recurrent_state_seq_stride_floats_;
+        std::memcpy(dst, src_host, bytes);
+        return core::Status::Ok();
+    }
+
+    core::Status linear_q_gate_deinterleave(const void* norm_out,
+                                            const core::QuantLinearHandle& q_full_proj,
+                                            void* /*q_full_scratch*/,
+                                            void* q_out,
+                                            void* /*gate_out*/,
+                                            std::uint32_t num_tokens,
+                                            std::uint32_t num_q_heads,
+                                            std::uint32_t head_dim) override {
+        if (!step_active_ || !gdn_q_full_buf_ || !attn_gate_buf_) {
+            return core::Status::NotSupported("Metal linear_q_gate_deinterleave unavailable");
+        }
+        const auto* gw = static_cast<const MetalGgufLinearWeight*>(q_full_proj.impl);
+        if (!gw || !gw->w) {
+            return core::Status::InvalidArgument("Missing Metal gated Q weight");
+        }
+        NSUInteger x_off = 0, q_off = 0;
+        if (!resolve_scratch_offset(norm_out, x_off) || !resolve_scratch_offset(q_out, q_off)) {
+            return core::Status::InvalidArgument("Out-of-bounds Metal gated Q scratch");
+        }
+        GgufLinearParams lp{gw->in_features, gw->out_features, num_tokens,
+                            static_cast<std::uint32_t>(gw->type), gw->has_bias ? 1U : 0U,
+                            static_cast<std::uint32_t>(gw->row_stride_bytes),
+                            gw->block_elems, gw->block_bytes};
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [active_enc_ setComputePipelineState:pso_linear_gguf_];
+        [active_enc_ setBuffer:gw->w offset:gw->w_off atIndex:0];
+        [active_enc_ setBuffer:(gw->bias_f32 ? gw->bias_f32 : dummy_buf_) offset:gw->bias_off atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:x_off atIndex:2];
+        [active_enc_ setBuffer:gdn_q_full_buf_ offset:0 atIndex:3];
+        [active_enc_ setBytes:&lp length:sizeof(lp) atIndex:4];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake((gw->out_features + 3U) / 4U, num_tokens, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        GdnQGateParams qp{num_tokens, num_q_heads, head_dim, num_tokens * num_q_heads * head_dim};
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [active_enc_ setComputePipelineState:pso_gdn_deinterleave_q_gate_];
+        [active_enc_ setBuffer:gdn_q_full_buf_ offset:0 atIndex:0];
+        [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:1];
+        [active_enc_ setBuffer:attn_gate_buf_ offset:0 atIndex:2];
+        [active_enc_ setBytes:&qp length:sizeof(qp) atIndex:3];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(num_tokens * num_q_heads, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status apply_attn_output_gate(void* attn_out,
+                                        const void* /*gate*/,
+                                        std::uint32_t count) override {
+        if (!step_active_ || !attn_gate_buf_) {
+            return core::Status::NotSupported("Metal apply_attn_output_gate unavailable");
+        }
+        NSUInteger out_off = 0;
+        if (!resolve_scratch_offset(attn_out, out_off)) {
+            return core::Status::InvalidArgument("Out-of-bounds Metal attn_out pointer");
+        }
+        GdnQGateParams qp{0U, 0U, 0U, count};
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [active_enc_ setComputePipelineState:pso_apply_attn_output_gate_];
+        [active_enc_ setBuffer:scratch_buf_ offset:out_off atIndex:0];
+        [active_enc_ setBuffer:attn_gate_buf_ offset:0 atIndex:1];
+        [active_enc_ setBytes:&qp length:sizeof(qp) atIndex:2];
+        const NSUInteger tg = 128;
+        [active_enc_ dispatchThreads:MTLSizeMake(count, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(tg, count), 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status qk_norm_rope_and_append_kv_partial(
+        void* q_buf_ptr, void* k_buf_ptr, const void* v_buf_ptr,
+        const core::DeviceSlice& q_norm_w, const core::DeviceSlice& k_norm_w,
+        void* /*kv_cache_k*/, void* /*kv_cache_v*/,
+        const std::int32_t* block_table, const std::int32_t* positions,
+        const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+        std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+        std::uint32_t rotary_dim, bool rope_is_imrope,
+        std::uint32_t block_size, std::uint32_t max_blocks_per_seq,
+        float rope_theta, float rms_eps, const float* rope_inv_freq) override {
+        if (rotary_dim == 0U || rotary_dim >= head_dim) {
+            return qk_norm_rope_and_append_kv(
+                q_buf_ptr, k_buf_ptr, v_buf_ptr, q_norm_w, k_norm_w, nullptr, nullptr,
+                block_table, positions, token_seq_slots, num_tokens, num_q_heads,
+                num_kv_heads, head_dim, block_size, max_blocks_per_seq, rope_theta,
+                rms_eps, rope_inv_freq);
+        }
+        (void)rope_is_imrope;
+        if (!step_active_) {
+            return core::Status::NotSupported("Standalone partial RoPE outside step");
+        }
+        NSUInteger q_off = 0, k_off = 0, v_off = 0;
+        if (!resolve_scratch_offset(q_buf_ptr, q_off) ||
+            !resolve_scratch_offset(k_buf_ptr, k_off) ||
+            !resolve_scratch_offset(v_buf_ptr, v_off)) {
+            return core::Status::InvalidArgument("Out-of-bounds Metal partial RoPE scratch");
+        }
+        auto* meta = reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents);
+        if (!kv_meta_copied_this_step_) {
+            std::memcpy(meta + meta_layout_.positions_off, positions,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            std::memcpy(meta + meta_layout_.token_seq_slots_off, token_seq_slots,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+            std::memcpy(meta + meta_layout_.block_table_off, block_table,
+                        static_cast<std::size_t>(kv_plan_.max_seqs) * max_blocks_per_seq *
+                            sizeof(std::int32_t));
+            kv_meta_copied_this_step_ = true;
+        }
+        const auto qn_ref = lookup_device_slice(q_norm_w);
+        const auto kn_ref = lookup_device_slice(k_norm_w);
+        QkNormPartialRopeParams p{
+            num_tokens, num_q_heads, num_kv_heads, head_dim, rotary_dim,
+            block_size, max_blocks_per_seq,
+            qn_ref.buf ? 1U : 0U, kn_ref.buf ? 1U : 0U,
+            1U, static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes / sizeof(std::uint16_t)),
+            rope_inv_freq ? 1U : 0U, rope_theta, rms_eps};
+        const NSUInteger layer_off256_off =
+            meta_layout_.arena_kv_off256_off +
+            static_cast<NSUInteger>(cur_layer_idx_) * arena_kv_slots_per_layer_ *
+                sizeof(std::uint32_t);
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [active_enc_ setComputePipelineState:pso_qk_norm_partial_imrope_];
+        [active_enc_ setBuffer:scratch_buf_ offset:q_off atIndex:0];
+        [active_enc_ setBuffer:scratch_buf_ offset:k_off atIndex:1];
+        [active_enc_ setBuffer:scratch_buf_ offset:v_off atIndex:2];
+        [active_enc_ setBuffer:(qn_ref.buf ? qn_ref.buf : dummy_buf_) offset:qn_ref.offset atIndex:3];
+        [active_enc_ setBuffer:(kn_ref.buf ? kn_ref.buf : dummy_buf_) offset:kn_ref.offset atIndex:4];
+        [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:5];
+        [active_enc_ setBuffer:arena_buf_ offset:0 atIndex:6];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.positions_off atIndex:7];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_seq_slots_off atIndex:8];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.block_table_off atIndex:9];
+        [active_enc_ setBytes:&p length:sizeof(p) atIndex:10];
+        [active_enc_ setBuffer:step_meta_buf_ offset:layer_off256_off atIndex:11];
+        if (rope_inv_freq) {
+            [active_enc_ setBytes:rope_inv_freq
+                           length:static_cast<NSUInteger>(rotary_dim / 2U) * sizeof(float)
+                          atIndex:12];
+        } else {
+            [active_enc_ setBuffer:dummy_buf_ offset:0 atIndex:12];
+        }
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(num_q_heads + num_kv_heads, num_tokens, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return core::Status::Ok();
+    }
+
+    core::Status gated_deltanet_layer(const void* norm_out,
+                                      void* out_proj,
+                                      const core::LayerWeightHandles& lw,
+                                      const core::LayerSpec& ls,
+                                      const std::int32_t* token_seq_slots,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t /*hidden_size*/,
+                                      float rms_eps) override {
+        if (!step_active_ || !recurrent_state_pool_buf_) {
+            return core::Status::NotSupported("Metal gated_deltanet_layer unavailable");
+        }
+        NSUInteger x_off = 0, out_off = 0;
+        if (!resolve_scratch_offset(norm_out, x_off) ||
+            !resolve_scratch_offset(out_proj, out_off)) {
+            return core::Status::InvalidArgument("Out-of-bounds Metal GDN scratch");
+        }
+        const auto* slot_layout = recurrent_layout_.find_by_slot(ls.state_slot_idx);
+        if (!slot_layout) {
+            return core::Status::InternalError("Missing Metal RecurrentStateLayout slot");
+        }
+        auto* meta = reinterpret_cast<std::uint8_t*>(step_meta_buf_.contents);
+        if (!kv_meta_copied_this_step_) {
+            std::memcpy(meta + meta_layout_.token_seq_slots_off, token_seq_slots,
+                        static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t));
+        }
+
+        auto run_lin = [&](id<MTLBuffer> x_buf, NSUInteger xb_off,
+                           const core::QuantLinearHandle& h,
+                           id<MTLBuffer> y_buf, NSUInteger yb_off) -> core::Status {
+            const auto* gw = static_cast<const MetalGgufLinearWeight*>(h.impl);
+            if (!gw || !gw->w) return core::Status::InvalidArgument("Missing Metal GDN weight");
+            GgufLinearParams lp{gw->in_features, gw->out_features, num_tokens,
+                                static_cast<std::uint32_t>(gw->type), gw->has_bias ? 1U : 0U,
+                                static_cast<std::uint32_t>(gw->row_stride_bytes),
+                                gw->block_elems, gw->block_bytes};
+            [active_enc_ setComputePipelineState:pso_linear_gguf_];
+            [active_enc_ setBuffer:gw->w offset:gw->w_off atIndex:0];
+            [active_enc_ setBuffer:(gw->bias_f32 ? gw->bias_f32 : dummy_buf_) offset:gw->bias_off atIndex:1];
+            [active_enc_ setBuffer:x_buf offset:xb_off atIndex:2];
+            [active_enc_ setBuffer:y_buf offset:yb_off atIndex:3];
+            [active_enc_ setBytes:&lp length:sizeof(lp) atIndex:4];
+            [active_enc_ dispatchThreadgroups:MTLSizeMake((gw->out_features + 3U) / 4U, num_tokens, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return core::Status::Ok();
+        };
+
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (auto st = run_lin(scratch_buf_, x_off, lw.ssm_qkv_proj, gdn_qkv_buf_, 0); !st.ok()) return st;
+        if (auto st = run_lin(scratch_buf_, x_off, lw.ssm_gate_proj, gdn_z_buf_, 0); !st.ok()) return st;
+        if (auto st = run_lin(scratch_buf_, x_off, lw.ssm_alpha_proj, gdn_alpha_buf_, 0); !st.ok()) return st;
+        if (auto st = run_lin(scratch_buf_, x_off, lw.ssm_beta_proj, gdn_beta_buf_, 0); !st.ok()) return st;
+
+        bool same_slot = true;
+        for (std::uint32_t t = 1U; t < num_tokens; ++t) {
+            if (token_seq_slots[t] != token_seq_slots[0]) { same_slot = false; break; }
+        }
+        const std::uint32_t num_seqs = same_slot ? 1U : num_tokens;
+        const std::uint32_t seq_len = same_slot ? num_tokens : 1U;
+
+        const auto conv_w = lookup_device_slice(lw.ssm_conv1d_w);
+        const auto ssm_a = lookup_device_slice(lw.ssm_a_w);
+        const auto dt_b = lookup_device_slice(lw.ssm_dt_bias_w);
+        const auto ssm_n = lookup_device_slice(lw.ssm_norm_w);
+
+        GdnConv1dParams cp{
+            recurrent_state_seq_stride_floats_,
+            static_cast<std::uint64_t>(slot_layout->conv_offset / sizeof(float)),
+            num_seqs, seq_len, ls.conv_channels, ls.conv_kernel_size};
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [active_enc_ setComputePipelineState:pso_gdn_conv1d_silu_];
+        [active_enc_ setBuffer:gdn_qkv_buf_ offset:0 atIndex:0];
+        [active_enc_ setBuffer:conv_w.buf offset:conv_w.offset atIndex:1];
+        [active_enc_ setBuffer:recurrent_state_pool_buf_ offset:0 atIndex:2];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_seq_slots_off atIndex:3];
+        [active_enc_ setBuffer:gdn_qkv_conv_buf_ offset:0 atIndex:4];
+        [active_enc_ setBytes:&cp length:sizeof(cp) atIndex:5];
+        [active_enc_ dispatchThreads:MTLSizeMake(ls.conv_channels, num_seqs, 1)
+               threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256, ls.conv_channels), 1, 1)];
+
+        id<MTLComputePipelineState> rec_pso =
+            (ls.ssm_k_head_dim == 64U) ? pso_gdn_recurrence_k64_ : pso_gdn_recurrence_k128_;
+        GdnRecurrenceParams rp{
+            recurrent_state_seq_stride_floats_,
+            static_cast<std::uint64_t>(slot_layout->ssm_offset / sizeof(float)),
+            num_seqs, seq_len, ls.ssm_num_k_heads, ls.ssm_num_v_heads,
+            ls.ssm_v_head_dim, rms_eps};
+        const std::uint32_t tiles = ls.ssm_num_v_heads * (ls.ssm_v_head_dim / 32U);
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [active_enc_ setComputePipelineState:rec_pso];
+        [active_enc_ setBuffer:gdn_qkv_conv_buf_ offset:0 atIndex:0];
+        [active_enc_ setBuffer:gdn_alpha_buf_ offset:0 atIndex:1];
+        [active_enc_ setBuffer:gdn_beta_buf_ offset:0 atIndex:2];
+        [active_enc_ setBuffer:ssm_a.buf offset:ssm_a.offset atIndex:3];
+        [active_enc_ setBuffer:dt_b.buf offset:dt_b.offset atIndex:4];
+        [active_enc_ setBuffer:recurrent_state_pool_buf_ offset:0 atIndex:5];
+        [active_enc_ setBuffer:step_meta_buf_ offset:meta_layout_.token_seq_slots_off atIndex:6];
+        [active_enc_ setBuffer:gdn_attn_out_buf_ offset:0 atIndex:7];
+        [active_enc_ setBytes:&rp length:sizeof(rp) atIndex:8];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(tiles, num_seqs, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        GdnGatedNormParams np{num_tokens, ls.ssm_num_v_heads, ls.ssm_v_head_dim, rms_eps};
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [active_enc_ setComputePipelineState:pso_gdn_gated_rmsnorm_];
+        [active_enc_ setBuffer:gdn_attn_out_buf_ offset:0 atIndex:0];
+        [active_enc_ setBuffer:ssm_n.buf offset:ssm_n.offset atIndex:1];
+        [active_enc_ setBuffer:gdn_z_buf_ offset:0 atIndex:2];
+        [active_enc_ setBuffer:gdn_gated_out_buf_ offset:0 atIndex:3];
+        [active_enc_ setBytes:&np length:sizeof(np) atIndex:4];
+        [active_enc_ dispatchThreadgroups:MTLSizeMake(ls.ssm_num_v_heads, num_tokens, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [active_enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (auto st = run_lin(gdn_gated_out_buf_, 0, lw.ssm_out_proj, scratch_buf_, out_off); !st.ok()) {
+            return st;
+        }
+        ++cur_layer_idx_;
+        return core::Status::Ok();
     }
 
     void rebind_kv_block(std::uint32_t seq_slot,
@@ -4130,6 +4586,28 @@ private:
     id<MTLComputePipelineState> pso_sample_greedy_s2_ = nil;
     id<MTLComputePipelineState> pso_sample_topk_s1_ = nil;
     id<MTLComputePipelineState> pso_sample_topk_topp_s2_ = nil;
+    id<MTLComputePipelineState> pso_gdn_conv1d_silu_ = nil;
+    id<MTLComputePipelineState> pso_gdn_recurrence_k128_ = nil;
+    id<MTLComputePipelineState> pso_gdn_recurrence_k64_ = nil;
+    id<MTLComputePipelineState> pso_gdn_gated_rmsnorm_ = nil;
+    id<MTLComputePipelineState> pso_gdn_deinterleave_q_gate_ = nil;
+    id<MTLComputePipelineState> pso_apply_attn_output_gate_ = nil;
+    id<MTLComputePipelineState> pso_qk_norm_partial_imrope_ = nil;
+
+    core::ModelExecutionSpec exec_spec_;
+    core::RecurrentStateLayout recurrent_layout_;
+    std::uint32_t recurrent_max_concurrency_ = 0;
+    std::size_t recurrent_state_seq_stride_floats_ = 0;
+    id<MTLBuffer> recurrent_state_pool_buf_ = nil;
+    id<MTLBuffer> gdn_qkv_buf_ = nil;
+    id<MTLBuffer> gdn_qkv_conv_buf_ = nil;
+    id<MTLBuffer> gdn_z_buf_ = nil;
+    id<MTLBuffer> gdn_alpha_buf_ = nil;
+    id<MTLBuffer> gdn_beta_buf_ = nil;
+    id<MTLBuffer> gdn_attn_out_buf_ = nil;
+    id<MTLBuffer> gdn_gated_out_buf_ = nil;
+    id<MTLBuffer> attn_gate_buf_ = nil;
+    id<MTLBuffer> gdn_q_full_buf_ = nil;
 
     core::ModelConfig cfg_;
     core::ModelWeightHandles handles_;
