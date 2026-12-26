@@ -910,7 +910,7 @@ __global__ void paged_attention_f16_vec_kernel(const half* __restrict__ q_buf,
             l_sub = l_sub * a + l_o * b;
         }
     };
-    merge_sub(16);
+    if constexpr (ThreadsPerTok <= 16U) merge_sub(16);
     if constexpr (ThreadsPerTok == 8U) {
         merge_sub(8);
     }
@@ -1237,7 +1237,7 @@ __global__ void paged_attention_f16_split_kernel(const half* __restrict__ q_buf,
             l_sub = l_sub * a + l_o * b;
         }
     };
-    merge_sub(16);
+    if constexpr (ThreadsPerTok <= 16U) merge_sub(16);
     if constexpr (ThreadsPerTok == 8U) merge_sub(8);
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];
@@ -3057,7 +3057,7 @@ __global__ void paged_attention_q8_split_kernel(const half* __restrict__ q_buf,
             l_sub = l_sub * a + l_o * b;
         }
     };
-    merge_sub(16);
+    if constexpr (ThreadsPerTok <= 16U) merge_sub(16);
     if constexpr (ThreadsPerTok == 8U) merge_sub(8);
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];
@@ -4187,7 +4187,7 @@ __global__ void paged_attention_k8v4_split_kernel(
             l_sub = l_sub * a + l_o * b;
         }
     };
-    merge_sub(16);
+    if constexpr (ThreadsPerTok <= 16U) merge_sub(16);
     if constexpr (ThreadsPerTok == 8U) merge_sub(8);
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];
@@ -4519,7 +4519,7 @@ __global__ void paged_attention_q4_split_kernel(
             l_sub = l_sub * a + l_o * b;
         }
     };
-    merge_sub(16);
+    if constexpr (ThreadsPerTok <= 16U) merge_sub(16);
     if constexpr (ThreadsPerTok == 8U) merge_sub(8);
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];

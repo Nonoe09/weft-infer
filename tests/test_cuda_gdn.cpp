@@ -369,7 +369,38 @@ void test_paged_attention_hd256_splitk() {
     cudaMemcpy(d_pos, &pos, sizeof(std::int32_t), cudaMemcpyHostToDevice);
     cudaMemcpy(d_slot, &slot, sizeof(std::int32_t), cudaMemcpyHostToDevice);
 
-    // FP16: split_count=0 (non-split reference) vs split_count=8
+    // Independent CPU causal attention reference for HeadDim=256 (catches kernel self-agreement bugs).
+    std::vector<float> ref_cpu(q_h.size(), 0.0f);
+    for (std::uint32_t qh = 0; qh < kQH; ++qh) {
+        const std::uint32_t kh = qh / (kQH / kKH);
+        float max_s = -1e38f;
+        std::vector<float> scores(kSeqLen, 0.0f);
+        for (std::uint32_t t = 0; t < kSeqLen; ++t) {
+            float dot = 0.0f;
+            for (std::uint32_t d = 0; d < kHD; ++d) {
+                dot += __half2float(q_h[qh * kHD + d]) *
+                       __half2float(k_h[(static_cast<std::size_t>(t) * kKH + kh) * kHD + d]);
+            }
+            scores[t] = dot * inv_sqrt_d;
+            max_s = std::max(max_s, scores[t]);
+        }
+        double denom = 0.0;
+        for (std::uint32_t t = 0; t < kSeqLen; ++t) {
+            scores[t] = std::exp(scores[t] - max_s);
+            denom += scores[t];
+        }
+        const float inv_d = static_cast<float>(1.0 / denom);
+        for (std::uint32_t d = 0; d < kHD; ++d) {
+            double acc = 0.0;
+            for (std::uint32_t t = 0; t < kSeqLen; ++t) {
+                acc += scores[t] *
+                       __half2float(v_h[(static_cast<std::size_t>(t) * kKH + kh) * kHD + d]);
+            }
+            ref_cpu[qh * kHD + d] = static_cast<float>(acc) * inv_d;
+        }
+    }
+
+    // FP16: split_count=0 (non-split reference) vs split_count=8 vs CPU reference
     launch_paged_attention_f16(d_q, d_kk, d_kv, d_bt, d_sl, d_pos, d_slot, d_out_ref,
                                1U, kQH, kKH, kHD, kBlockSize, kNumBlocks, inv_sqrt_d,
                                nullptr, nullptr, 0U, nullptr, nullptr, 0U, false);
@@ -382,11 +413,15 @@ void test_paged_attention_hd256_splitk() {
     cudaMemcpy(out_ref.data(), d_out_ref, out_ref.size() * sizeof(half), cudaMemcpyDeviceToHost);
     cudaMemcpy(out_sk.data(), d_out_sk, out_sk.size() * sizeof(half), cudaMemcpyDeviceToHost);
     float max_diff_f16 = 0.0f;
+    float max_diff_cpu_f16 = 0.0f;
     for (std::size_t i = 0; i < out_ref.size(); ++i) {
         max_diff_f16 = std::max(max_diff_f16, std::fabs(__half2float(out_ref[i]) - __half2float(out_sk[i])));
+        max_diff_cpu_f16 = std::max(max_diff_cpu_f16, std::fabs(__half2float(out_sk[i]) - ref_cpu[i]));
     }
-    std::cout << "[INFO] paged_attention_hd256_splitk_f16 max_abs_diff=" << max_diff_f16 << "\n";
+    std::cout << "[INFO] paged_attention_hd256_splitk_f16 max_abs_diff=" << max_diff_f16
+              << " vs_cpu=" << max_diff_cpu_f16 << "\n";
     assert(max_diff_f16 < 1e-3f);
+    assert(max_diff_cpu_f16 < 1e-3f);
 
     // Q8_0: append raw k/v into contiguous q8 pool via launch_qk_norm_rope_and_append_kv_q8 (no norm/rope)
     // Per-block layout: [K scales | K int8][V scales | V int8]
@@ -435,6 +470,12 @@ void test_paged_attention_hd256_splitk() {
     }
     std::cout << "[INFO] paged_attention_hd256_splitk_q8 max_abs_diff=" << max_diff_q8 << "\n";
     assert(max_diff_q8 < 1e-3f);
+    float max_diff_cpu_q8 = 0.0f;
+    for (std::size_t i = 0; i < out_sk.size(); ++i) {
+        max_diff_cpu_q8 = std::max(max_diff_cpu_q8, std::fabs(__half2float(out_sk[i]) - ref_cpu[i]));
+    }
+    std::cout << "[INFO] paged_attention_hd256_splitk_q8 vs_cpu=" << max_diff_cpu_q8 << "\n";
+    assert(max_diff_cpu_q8 < 5e-3f);
 
     cudaFree(d_q8_base); cudaFree(d_q_dummy); cudaFree(d_k_raw); cudaFree(d_v_raw);
     cudaFree(d_pos_all); cudaFree(d_slot_all);
@@ -443,12 +484,118 @@ void test_paged_attention_hd256_splitk() {
     std::cout << "[PASS] test_paged_attention_hd256_splitk\n";
 }
 
+void test_gdn_prefill_chunked_parity() {
+    constexpr std::uint32_t kConvK = 4U, kNK = 2U, kNV = 4U, kDim = 128U, kT = 48U;
+    constexpr std::uint32_t kConvC = 2U * kNK * kDim + kNV * kDim;
+    constexpr std::uint32_t kZ = kNV * kDim;
+    const std::size_t conv_slot_f = kConvC * (kConvK - 1U);
+    const std::size_t ssm_slot_f = static_cast<std::size_t>(kNV) * kDim * kDim;
+    const std::size_t seq_stride_f = conv_slot_f + ssm_slot_f;
+
+    std::vector<float> qkv_h(kT * kConvC), z_h(kT * kZ), alpha_h(kT * kNV), beta_h(kT * kNV);
+    std::vector<float> conv_w(kConvC * kConvK), ssm_a(kNV), dt_bias(kNV), ssm_norm(kDim);
+    for (std::size_t i = 0; i < qkv_h.size(); ++i) qkv_h[i] = 0.2f * std::sin(static_cast<float>(i) * 0.17f);
+    for (std::size_t i = 0; i < z_h.size(); ++i) z_h[i] = 0.3f * std::cos(static_cast<float>(i) * 0.11f);
+    for (std::size_t i = 0; i < alpha_h.size(); ++i) alpha_h[i] = 0.2f * std::sin(static_cast<float>(i) + 1.0f);
+    for (std::size_t i = 0; i < beta_h.size(); ++i) beta_h[i] = 0.25f * std::cos(static_cast<float>(i) + 2.0f);
+    for (std::size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = 0.15f * std::sin(static_cast<float>(i) * 0.05f);
+    for (std::uint32_t hv = 0; hv < kNV; ++hv) { ssm_a[hv] = -0.05f - 0.03f * hv; dt_bias[hv] = 0.1f * hv; }
+    for (std::uint32_t d = 0; d < kDim; ++d) ssm_norm[d] = 0.9f + 0.002f * d;
+
+    std::vector<std::int32_t> slot_ids = {0};
+    std::vector<float> ref_conv(conv_slot_f, 0.0f), ref_ssm(ssm_slot_f, 0.0f), ref_out;
+    gdn_cpu_ref(1U, kT, kConvK, kNK, kNV, kDim,
+                qkv_h, z_h, alpha_h, beta_h, conv_w, ssm_a, dt_bias, ssm_norm,
+                slot_ids, ref_conv, ref_ssm, ref_out);
+
+    auto to_half = [](const std::vector<float>& src) {
+        std::vector<half> dst(src.size());
+        for (std::size_t i = 0; i < src.size(); ++i) dst[i] = __float2half_rn(src[i]);
+        return dst;
+    };
+    const auto qkv_f16 = to_half(qkv_h), z_f16 = to_half(z_h);
+    const auto alpha_f16 = to_half(alpha_h), beta_f16 = to_half(beta_h);
+
+    half *d_qkv = nullptr, *d_z = nullptr, *d_alpha = nullptr, *d_beta = nullptr, *d_out = nullptr;
+    float *d_conv_w = nullptr, *d_a = nullptr, *d_dt = nullptr, *d_norm = nullptr;
+    float *d_pool = nullptr, *d_qkv_conv = nullptr, *d_attn_out = nullptr;
+    std::int32_t* d_slots = nullptr;
+    assert(cudaMalloc(&d_qkv, qkv_f16.size() * sizeof(half)) == cudaSuccess);
+    assert(cudaMalloc(&d_z, z_f16.size() * sizeof(half)) == cudaSuccess);
+    assert(cudaMalloc(&d_alpha, alpha_f16.size() * sizeof(half)) == cudaSuccess);
+    assert(cudaMalloc(&d_beta, beta_f16.size() * sizeof(half)) == cudaSuccess);
+    assert(cudaMalloc(&d_out, kT * kZ * sizeof(half)) == cudaSuccess);
+    assert(cudaMalloc(&d_conv_w, conv_w.size() * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_a, ssm_a.size() * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_dt, dt_bias.size() * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_norm, ssm_norm.size() * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_pool, seq_stride_f * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_qkv_conv, kT * kConvC * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_attn_out, kT * kZ * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_slots, sizeof(std::int32_t)) == cudaSuccess);
+
+    cudaMemcpy(d_qkv, qkv_f16.data(), qkv_f16.size() * sizeof(half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_z, z_f16.data(), z_f16.size() * sizeof(half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_alpha, alpha_f16.data(), alpha_f16.size() * sizeof(half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_beta, beta_f16.data(), beta_f16.size() * sizeof(half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_conv_w, conv_w.data(), conv_w.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_a, ssm_a.data(), ssm_a.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dt, dt_bias.data(), dt_bias.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_norm, ssm_norm.data(), ssm_norm.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_slots, slot_ids.data(), sizeof(std::int32_t), cudaMemcpyHostToDevice);
+
+    // Run chunked: 16 + 16 + 10 + 4 + 2 = 48 (covers short T=2 tail chunk).
+    cudaMemset(d_pool, 0, seq_stride_f * sizeof(float));
+    const std::uint32_t chunks[] = {16U, 16U, 10U, 4U, 2U};
+    std::uint32_t off = 0U;
+    for (std::uint32_t c : chunks) {
+        launch_gdn_conv1d_silu_f16(d_qkv + static_cast<std::size_t>(off) * kConvC,
+                                   d_conv_w, d_pool, seq_stride_f, 0U, d_slots,
+                                   d_qkv_conv + static_cast<std::size_t>(off) * kConvC,
+                                   1U, c, kConvC, kConvK, nullptr);
+        launch_gdn_recurrence_f16(d_qkv_conv + static_cast<std::size_t>(off) * kConvC,
+                                  d_alpha + static_cast<std::size_t>(off) * kNV,
+                                  d_beta + static_cast<std::size_t>(off) * kNV,
+                                  d_a, d_dt, d_pool, seq_stride_f, conv_slot_f, d_slots,
+                                  d_attn_out + static_cast<std::size_t>(off) * kZ,
+                                  1U, c, kNK, kNV, kDim, kDim, 1e-6f, nullptr);
+        launch_gdn_gated_rmsnorm_f16(d_attn_out + static_cast<std::size_t>(off) * kZ,
+                                     d_norm, d_z + static_cast<std::size_t>(off) * kZ,
+                                     d_out + static_cast<std::size_t>(off) * kZ,
+                                     c, kNV, kDim, 1e-6f, nullptr);
+        off += c;
+    }
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<half> out_chunked(kT * kZ);
+    std::vector<float> pool_chunked(seq_stride_f);
+    cudaMemcpy(out_chunked.data(), d_out, out_chunked.size() * sizeof(half), cudaMemcpyDeviceToHost);
+    cudaMemcpy(pool_chunked.data(), d_pool, pool_chunked.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+    float max_out = 0.0f, max_conv = 0.0f, max_ssm = 0.0f;
+    for (std::size_t i = 0; i < out_chunked.size(); ++i)
+        max_out = std::max(max_out, std::fabs(__half2float(out_chunked[i]) - ref_out[i]));
+    for (std::size_t i = 0; i < conv_slot_f; ++i)
+        max_conv = std::max(max_conv, std::fabs(pool_chunked[i] - ref_conv[i]));
+    for (std::size_t i = 0; i < ssm_slot_f; ++i)
+        max_ssm = std::max(max_ssm, std::fabs(pool_chunked[conv_slot_f + i] - ref_ssm[i]));
+    std::cout << "[INFO] gdn_prefill_chunked_parity max_out=" << max_out
+              << " max_conv=" << max_conv << " max_ssm=" << max_ssm << "\n";
+    assert(max_out < 1e-4f && max_conv < 1e-5f && max_ssm < 1e-5f);
+
+    cudaFree(d_qkv); cudaFree(d_z); cudaFree(d_alpha); cudaFree(d_beta); cudaFree(d_out);
+    cudaFree(d_conv_w); cudaFree(d_a); cudaFree(d_dt); cudaFree(d_norm);
+    cudaFree(d_pool); cudaFree(d_qkv_conv); cudaFree(d_attn_out); cudaFree(d_slots);
+    std::cout << "[PASS] test_gdn_prefill_chunked_parity\n";
+}
+
 } // namespace
 
 int main() {
     run_gdn_case("gdn_decode_B1", 1U, 1U, /*check_snapshot_restore=*/false);
     run_gdn_case("gdn_decode_B4", 4U, 1U, /*check_snapshot_restore=*/false);
     run_gdn_case("gdn_prefill_T32", 1U, 32U, /*check_snapshot_restore=*/true);
+    test_gdn_prefill_chunked_parity();
     test_partial_imrope_and_q_gate_hd256();
     test_paged_attention_hd256_splitk();
     std::cout << "ALL test_cuda_gdn PASSED\n";
