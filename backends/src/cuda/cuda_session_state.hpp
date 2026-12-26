@@ -4,6 +4,7 @@
 // Strictly private to `backends/src/cuda/` (no public API changes, zero virtual dispatch overhead).
 
 #include "cuda_kernels.cuh"
+#include "cuda_gdn_kernels.cuh"
 #include "cuda_vision_kernels.cuh"
 #include "cuda_gguf_kernels.cuh"
 #include "cuda_gguf_hybrid.hpp"
@@ -17,11 +18,13 @@
 #include "udf/backends/execution_context.hpp"
 #include "udf/backends/kv_tier_helper.hpp"
 #include "udf/backends/speculative_distribution.hpp"
+#include "udf/core/execution_spec.hpp"
 #include "udf/core/hetero_planner.hpp"
 #include "udf/core/multi_gpu_planner.hpp"
 #include "udf/core/gguf_model.hpp"
 #include "udf/core/gguf_quant.hpp"
 #include "udf/core/paged_kv_layout.hpp"
+#include "udf/core/recurrent_state.hpp"
 #include "udf/core/safetensors.hpp"
 #include "udf/core/scratchpad.hpp"
 #include "udf/core/vram_arena.hpp"
@@ -326,6 +329,48 @@ public:
     core::Status swap_out_kv_blocks(std::uint32_t seq_slot,
                                     std::uint32_t start_block,
                                     std::uint32_t end_block) override;
+
+    std::size_t recurrent_state_bytes_per_seq() const noexcept override;
+    void reset_recurrent_slot(std::int32_t slot_id) noexcept override;
+    core::Status export_recurrent_state(std::int32_t slot_id,
+                                        void* dst_host,
+                                        std::size_t size) const override;
+    core::Status import_recurrent_state(std::int32_t slot_id,
+                                        const void* src_host,
+                                        std::size_t size) override;
+
+    core::Status gated_deltanet_layer(const void* norm_out,
+                                      void* out_proj,
+                                      const core::LayerWeightHandles& lw,
+                                      const core::LayerSpec& ls,
+                                      const std::int32_t* token_seq_slots,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t hidden_size,
+                                      float rms_eps) override;
+
+    core::Status linear_q_gate_deinterleave(const void* norm_out,
+                                            const core::QuantLinearHandle& q_full_proj,
+                                            void* q_full_scratch,
+                                            void* q_out,
+                                            void* gate_out,
+                                            std::uint32_t num_tokens,
+                                            std::uint32_t num_q_heads,
+                                            std::uint32_t head_dim) override;
+
+    core::Status apply_attn_output_gate(void* attn_out,
+                                          const void* gate,
+                                          std::uint32_t count) override;
+
+    core::Status qk_norm_rope_and_append_kv_partial(
+        void* q_buf, void* k_buf, const void* v_buf,
+        const core::DeviceSlice& q_norm_w, const core::DeviceSlice& k_norm_w,
+        void* kv_cache_k, void* kv_cache_v,
+        const std::int32_t* block_table, const std::int32_t* positions,
+        const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+        std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+        std::uint32_t rotary_dim, bool rope_is_imrope,
+        std::uint32_t block_size, std::uint32_t max_blocks_per_seq,
+        float rope_theta, float rms_eps, const float* rope_inv_freq = nullptr) override;
 
     [[nodiscard]] std::uint32_t kv_layers() const noexcept;
 
@@ -863,6 +908,8 @@ private:
     bool gather_done_this_step_ = false;
 
     core::ModelConfig cfg_;
+    core::ModelExecutionSpec exec_spec_;
+    std::vector<std::uint32_t> kv_layer_map_;
     core::ModelWeightHandles handles_;
     WeightMemoryStats stats_;
     core::ActivationScratchpadPlan scratch_plan_;

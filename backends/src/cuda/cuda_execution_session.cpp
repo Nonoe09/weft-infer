@@ -279,6 +279,7 @@ core::Status CudaExecutionSession::begin_step(std::uint32_t num_tokens, const vo
         hiradix_dirty_this_step_ = false;
         for (auto& s : stages_) {
             s->kv_meta_copied_this_step = false;
+            s->seq_lens_copied_this_step = false;
             s->pending_fuse.reset();
         }
         return core::Status::Ok();
@@ -1439,6 +1440,8 @@ core::Status CudaExecutionSession::embedding_lookup(const core::DeviceSlice& emb
             pending_embed_residual_mirror_ = false;
             for (auto& stg : stages_) {
                 stg->kv_meta_copied_this_step = false;
+            stg->seq_lens_copied_this_step = false;
+                stg->seq_lens_copied_this_step = false;
                 stg->pending_fuse.reset();
             }
             if (auto st = hybrid_->cpu_embed(token_ids, num_tokens, hidden_size); !st.ok()) {
@@ -1473,6 +1476,7 @@ core::Status CudaExecutionSession::embedding_lookup(const core::DeviceSlice& emb
         for (auto& stg : stages_) {
             stg->xq_valid = false;
             stg->kv_meta_copied_this_step = false;
+            stg->seq_lens_copied_this_step = false;
             stg->pending_fuse.reset();
         }
         if (hybrid_active_) {
@@ -2842,6 +2846,7 @@ void CudaExecutionSession::arena_reset_stage_kv(CudaGpuStage& s) noexcept {
         s.host_kv_v_base = nullptr;
         s.host_kv_latched = false;
         s.kv_meta_copied_this_step = false;
+        s.seq_lens_copied_this_step = false;
     }
 
 void CudaExecutionSession::arena_reset_all_kv() noexcept {
@@ -2953,10 +2958,12 @@ void CudaExecutionSession::rollback_kv_sequence(std::uint32_t seq_slot, std::uin
                 seq_lens[seq_slot] = static_cast<std::int32_t>(total_tokens);
             }
             s.kv_meta_copied_this_step = false;
+        s.seq_lens_copied_this_step = false;
         }
     }
 
 void CudaExecutionSession::unbind_kv_sequence_slot(std::uint32_t seq_slot) noexcept {
+        reset_recurrent_slot(static_cast<std::int32_t>(seq_slot));
         if (hiradix_active_) {
             return; // Radix-shared payloads remain tracked by physical block ID.
         }
@@ -2972,6 +2979,91 @@ void CudaExecutionSession::unbind_kv_sequence_slot(std::uint32_t seq_slot) noexc
                 arena_free_slot_kv(*sp, seq_slot);
             }
         }
+    }
+
+std::size_t CudaExecutionSession::recurrent_state_bytes_per_seq() const noexcept {
+        std::size_t total = 0U;
+        for (const auto& sp : stages_) {
+            if (sp && sp->d_recurrent_state_pool) {
+                total += static_cast<std::size_t>(sp->recurrent_layout.total_bytes_per_seq);
+            }
+        }
+        return total;
+    }
+
+void CudaExecutionSession::reset_recurrent_slot(std::int32_t slot_id) noexcept {
+        if (slot_id < 0) return;
+        for (auto& sp : stages_) {
+            if (!sp || !sp->d_recurrent_state_pool ||
+                static_cast<std::uint32_t>(slot_id) >= sp->recurrent_max_concurrency) {
+                continue;
+            }
+            cuda::ScopedCudaDevice dev_guard(sp->device_id);
+            const std::size_t bytes =
+                static_cast<std::size_t>(sp->recurrent_layout.total_bytes_per_seq);
+            float* dst = sp->d_recurrent_state_pool +
+                         static_cast<std::size_t>(slot_id) * sp->recurrent_state_seq_stride_floats;
+            (void)cudaMemsetAsync(dst, 0, bytes, sp->ctx.compute_stream);
+        }
+    }
+
+core::Status CudaExecutionSession::export_recurrent_state(std::int32_t slot_id,
+                                                          void* dst_host,
+                                                          std::size_t size) const {
+        const std::size_t total = recurrent_state_bytes_per_seq();
+        if (slot_id < 0 || !dst_host || size < total || total == 0U) {
+            return core::Status::InvalidArgument("Invalid export_recurrent_state arguments");
+        }
+        auto* out = static_cast<std::uint8_t*>(dst_host);
+        std::size_t off = 0U;
+        for (const auto& sp : stages_) {
+            if (!sp || !sp->d_recurrent_state_pool) continue;
+            if (static_cast<std::uint32_t>(slot_id) >= sp->recurrent_max_concurrency) {
+                return core::Status::InvalidArgument("slot_id out of recurrent pool bounds");
+            }
+            cuda::ScopedCudaDevice dev_guard(sp->device_id);
+            const std::size_t bytes =
+                static_cast<std::size_t>(sp->recurrent_layout.total_bytes_per_seq);
+            const float* src =
+                sp->d_recurrent_state_pool +
+                static_cast<std::size_t>(slot_id) * sp->recurrent_state_seq_stride_floats;
+            if (cudaStreamSynchronize(sp->ctx.compute_stream) != cudaSuccess ||
+                cudaMemcpy(out + off, src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return core::Status::InternalError("CUDA recurrent state D2H export failed");
+            }
+            off += bytes;
+        }
+        return core::Status::Ok();
+    }
+
+core::Status CudaExecutionSession::import_recurrent_state(std::int32_t slot_id,
+                                                          const void* src_host,
+                                                          std::size_t size) {
+        const std::size_t total = recurrent_state_bytes_per_seq();
+        if (slot_id < 0 || !src_host || size < total || total == 0U) {
+            return core::Status::InvalidArgument("Invalid import_recurrent_state arguments");
+        }
+        const auto* in = static_cast<const std::uint8_t*>(src_host);
+        std::size_t off = 0U;
+        for (auto& sp : stages_) {
+            if (!sp || !sp->d_recurrent_state_pool) continue;
+            if (static_cast<std::uint32_t>(slot_id) >= sp->recurrent_max_concurrency) {
+                return core::Status::InvalidArgument("slot_id out of recurrent pool bounds");
+            }
+            cuda::ScopedCudaDevice dev_guard(sp->device_id);
+            const std::size_t bytes =
+                static_cast<std::size_t>(sp->recurrent_layout.total_bytes_per_seq);
+            float* dst =
+                sp->d_recurrent_state_pool +
+                static_cast<std::size_t>(slot_id) * sp->recurrent_state_seq_stride_floats;
+            if (cudaMemcpyAsync(dst, in + off, bytes, cudaMemcpyHostToDevice,
+                                sp->ctx.compute_stream) != cudaSuccess ||
+                cudaStreamSynchronize(sp->ctx.compute_stream) != cudaSuccess) {
+                return core::Status::InternalError("CUDA recurrent state H2D import failed");
+            }
+            off += bytes;
+        }
+        return core::Status::Ok();
     }
 
 void CudaExecutionSession::drop_kv_block_phys(std::int32_t phys_blk) noexcept {

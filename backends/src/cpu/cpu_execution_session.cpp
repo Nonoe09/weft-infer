@@ -2636,6 +2636,29 @@ public:
         return core::Status::Ok();
     }
 
+    core::Status linear_q_gate_deinterleave(const void* norm_out,
+                                            const core::QuantLinearHandle& q_full_proj,
+                                            void* q_full_scratch,
+                                            void* q_out,
+                                            void* gate_out,
+                                            std::uint32_t num_tokens,
+                                            std::uint32_t num_q_heads,
+                                            std::uint32_t head_dim) override {
+        if (auto st = linear_quant(norm_out, q_full_proj, q_full_scratch, num_tokens); !st.ok()) {
+            return st;
+        }
+        const std::size_t head_bytes = static_cast<std::size_t>(head_dim) * sizeof(float);
+        const std::size_t total_heads = static_cast<std::size_t>(num_tokens) * num_q_heads;
+        const auto* src = static_cast<const std::uint8_t*>(q_full_scratch);
+        auto* q_dst = static_cast<std::uint8_t*>(q_out);
+        auto* g_dst = static_cast<std::uint8_t*>(gate_out);
+        for (std::size_t h = 0; h < total_heads; ++h) {
+            std::memcpy(q_dst + h * head_bytes, src + (2ULL * h) * head_bytes, head_bytes);
+            std::memcpy(g_dst + h * head_bytes, src + (2ULL * h + 1ULL) * head_bytes, head_bytes);
+        }
+        return core::Status::Ok();
+    }
+
     core::Status qk_norm_rope_and_append_kv_partial(
         void* q_buf_ptr, void* k_buf_ptr, const void* v_buf_ptr,
         const core::DeviceSlice& q_norm_w, const core::DeviceSlice& k_norm_w,

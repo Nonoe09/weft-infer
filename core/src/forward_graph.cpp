@@ -227,23 +227,12 @@ Status MvpEngine::step(const StepBatchInput& input,
             // 2. Q / K / V projections (optional interleaved [Q | gate] when gated).
             const bool gated_q = ls.has_attn_output_gate && !hybrid_q_full_buf_.empty();
             if (gated_q) {
-                if (auto st = executor_->linear_quant(
-                        norm_out, lw.q_proj, hybrid_q_full_buf_.data(), input.num_tokens);
+                if (auto st = executor_->linear_q_gate_deinterleave(
+                        norm_out, lw.q_proj, hybrid_q_full_buf_.data(), q_buf,
+                        hybrid_gate_buf_.data(), input.num_tokens,
+                        cfg_.num_attention_heads, cfg_.head_dim);
                     !st.ok()) {
                     return st;
-                }
-                const std::size_t elem_b = scratch_plan_.elem_bytes;
-                const std::size_t head_bytes = static_cast<std::size_t>(cfg_.head_dim) * elem_b;
-                const std::size_t total_heads =
-                    static_cast<std::size_t>(input.num_tokens) * cfg_.num_attention_heads;
-                auto* q_dst = static_cast<std::uint8_t*>(q_buf);
-                auto* g_dst = hybrid_gate_buf_.data();
-                const auto* qf_src = hybrid_q_full_buf_.data();
-                for (std::size_t h = 0; h < total_heads; ++h) {
-                    std::memcpy(q_dst + h * head_bytes, qf_src + (2ULL * h) * head_bytes,
-                                head_bytes);
-                    std::memcpy(g_dst + h * head_bytes, qf_src + (2ULL * h + 1ULL) * head_bytes,
-                                head_bytes);
                 }
             } else {
                 if (auto st = executor_->linear_quant(norm_out, lw.q_proj, q_buf, input.num_tokens);

@@ -169,22 +169,36 @@ core::ModelLayoutSpec CudaExecutionSession::build_gguf_layout_spec(const core::M
         }
 
         const bool is_moe = (cfg.arch == core::ModelArchKind::SparseMoE && cfg.num_experts > 0U);
+        spec.execution_spec = core::make_default_execution_spec(cfg);
         spec.layer_total_bytes.assign(cfg.num_hidden_layers, 0ULL);
         spec.layer_expert_bytes.assign(cfg.num_hidden_layers, 0ULL);
         std::uint64_t max_slot_stride = 0ULL;
 
         for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const std::string lp = "model.layers." + std::to_string(l);
+            const auto& ls_spec = spec.execution_spec.layers[l];
             std::uint64_t skel = 0ULL;
             skel += f32_bytes(lp + ".input_layernorm.weight");
-            skel += lin_bytes(lp + ".self_attn.q_proj");
-            skel += lin_bytes(lp + ".self_attn.k_proj");
-            skel += lin_bytes(lp + ".self_attn.v_proj");
-            if (cfg.use_qk_norm) {
-                skel += f32_bytes(lp + ".self_attn.q_norm.weight");
-                skel += f32_bytes(lp + ".self_attn.k_norm.weight");
+            if (ls_spec.attn_kind == core::LayerAttnKind::LinearRecurrent) {
+                skel += lin_bytes(lp + ".linear_attn.in_proj_qkv");
+                skel += lin_bytes(lp + ".linear_attn.in_proj_z");
+                skel += lin_bytes(lp + ".linear_attn.in_proj_a");
+                skel += lin_bytes(lp + ".linear_attn.in_proj_b");
+                skel += f32_bytes(lp + ".linear_attn.conv1d.weight");
+                skel += f32_bytes(lp + ".linear_attn.A_log");
+                skel += f32_bytes(lp + ".linear_attn.dt_bias");
+                skel += f32_bytes(lp + ".linear_attn.norm.weight");
+                skel += lin_bytes(lp + ".linear_attn.out_proj");
+            } else {
+                skel += lin_bytes(lp + ".self_attn.q_proj");
+                skel += lin_bytes(lp + ".self_attn.k_proj");
+                skel += lin_bytes(lp + ".self_attn.v_proj");
+                if (cfg.use_qk_norm) {
+                    skel += f32_bytes(lp + ".self_attn.q_norm.weight");
+                    skel += f32_bytes(lp + ".self_attn.k_norm.weight");
+                }
+                skel += lin_bytes(lp + ".self_attn.o_proj");
             }
-            skel += lin_bytes(lp + ".self_attn.o_proj");
             skel += f32_bytes(lp + ".post_attention_layernorm.weight");
 
             std::uint64_t ex_bytes = 0ULL;
@@ -918,9 +932,18 @@ core::Status CudaExecutionSession::load_gguf_attempt(const core::ModelConfig& cf
 
         const std::uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
         const std::uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        exec_spec_ = core::make_default_execution_spec(cfg);
+        kv_layer_map_.assign(cfg.num_hidden_layers, UINT32_MAX);
+        std::uint32_t next_kv_l = 0U;
+        for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (exec_spec_.layers[l].kv_role == core::KvRole::ProduceAndConsume) {
+                kv_layer_map_[l] = next_kv_l++;
+            }
+        }
         for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const std::string lp = "model.layers." + std::to_string(l);
             auto& lw = handles_.layers[l];
+            const auto& lspec = exec_spec_.layers[l];
             if (hybrid_active_ && l >= hybrid_gpu_layers_) {
                 std::uint64_t host_bytes = 0;
                 if (auto st = hybrid_->load_layer(l, cfg, loader, lw, host_bytes); !st.ok())
@@ -938,18 +961,50 @@ core::Status CudaExecutionSession::load_gguf_attempt(const core::ModelConfig& cf
             std::uint64_t b_q = 0, b_k = 0, b_v = 0, b_o = 0;
             if (auto st = load_f32(ls, lp + ".input_layernorm.weight", lw.input_layernorm_w);
                 !st.ok()) return st;
-            if (auto st = load_linear(ls, lp + ".self_attn.q_proj", cfg.hidden_size, q_dim,
-                                      cfg.use_qkv_bias, lw.q_proj, b_q); !st.ok()) return st;
-            if (auto st = load_linear(ls, lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
-                                      cfg.use_qkv_bias, lw.k_proj, b_k); !st.ok()) return st;
-            if (auto st = load_linear(ls, lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
-                                      cfg.use_qkv_bias, lw.v_proj, b_v); !st.ok()) return st;
-            if (cfg.use_qk_norm) {
-                if (auto st = load_f32(ls, lp + ".self_attn.q_norm.weight", lw.q_norm_w); !st.ok()) return st;
-                if (auto st = load_f32(ls, lp + ".self_attn.k_norm.weight", lw.k_norm_w); !st.ok()) return st;
+            if (lspec.attn_kind == core::LayerAttnKind::LinearRecurrent) {
+                const std::uint32_t z_dim = lspec.ssm_num_v_heads * lspec.ssm_v_head_dim;
+                std::uint64_t b_qkv = 0, b_z = 0, b_a = 0, b_b = 0, b_out = 0;
+                if (auto st = load_linear(ls, lp + ".linear_attn.in_proj_qkv", cfg.hidden_size,
+                                          lspec.conv_channels, false, lw.ssm_qkv_proj, b_qkv);
+                    !st.ok()) return st;
+                if (auto st = load_linear(ls, lp + ".linear_attn.in_proj_z", cfg.hidden_size,
+                                          z_dim, false, lw.ssm_gate_proj, b_z);
+                    !st.ok()) return st;
+                if (auto st = load_linear(ls, lp + ".linear_attn.in_proj_a", cfg.hidden_size,
+                                          lspec.ssm_num_v_heads, false, lw.ssm_alpha_proj, b_a);
+                    !st.ok()) return st;
+                if (auto st = load_linear(ls, lp + ".linear_attn.in_proj_b", cfg.hidden_size,
+                                          lspec.ssm_num_v_heads, false, lw.ssm_beta_proj, b_b);
+                    !st.ok()) return st;
+                if (auto st = load_f32(ls, lp + ".linear_attn.conv1d.weight", lw.ssm_conv1d_w);
+                    !st.ok()) return st;
+                if (auto st = load_f32(ls, lp + ".linear_attn.A_log", lw.ssm_a_w);
+                    !st.ok()) return st;
+                if (auto st = load_f32(ls, lp + ".linear_attn.dt_bias", lw.ssm_dt_bias_w);
+                    !st.ok()) return st;
+                if (auto st = load_f32(ls, lp + ".linear_attn.norm.weight", lw.ssm_norm_w);
+                    !st.ok()) return st;
+                if (auto st = load_linear(ls, lp + ".linear_attn.out_proj", z_dim,
+                                          cfg.hidden_size, false, lw.ssm_out_proj, b_out);
+                    !st.ok()) return st;
+                stats_.active_decode_weight_bytes +=
+                    b_qkv + b_z + b_a + b_b + b_out + lw.ssm_conv1d_w.byte_size +
+                    lw.ssm_a_w.byte_size + lw.ssm_dt_bias_w.byte_size + lw.ssm_norm_w.byte_size;
+            } else {
+                const std::uint32_t q_out_dim = lspec.has_attn_output_gate ? (2U * q_dim) : q_dim;
+                if (auto st = load_linear(ls, lp + ".self_attn.q_proj", cfg.hidden_size, q_out_dim,
+                                          cfg.use_qkv_bias, lw.q_proj, b_q); !st.ok()) return st;
+                if (auto st = load_linear(ls, lp + ".self_attn.k_proj", cfg.hidden_size, kv_dim,
+                                          cfg.use_qkv_bias, lw.k_proj, b_k); !st.ok()) return st;
+                if (auto st = load_linear(ls, lp + ".self_attn.v_proj", cfg.hidden_size, kv_dim,
+                                          cfg.use_qkv_bias, lw.v_proj, b_v); !st.ok()) return st;
+                if (cfg.use_qk_norm) {
+                    if (auto st = load_f32(ls, lp + ".self_attn.q_norm.weight", lw.q_norm_w); !st.ok()) return st;
+                    if (auto st = load_f32(ls, lp + ".self_attn.k_norm.weight", lw.k_norm_w); !st.ok()) return st;
+                }
+                if (auto st = load_linear(ls, lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
+                                          false, lw.o_proj, b_o); !st.ok()) return st;
             }
-            if (auto st = load_linear(ls, lp + ".self_attn.o_proj", q_dim, cfg.hidden_size,
-                                      false, lw.o_proj, b_o); !st.ok()) return st;
             if (auto st = load_f32(ls, lp + ".post_attention_layernorm.weight",
                                    lw.post_attn_layernorm_w); !st.ok()) return st;
             stats_.active_decode_weight_bytes += lw.input_layernorm_w.byte_size +
@@ -1053,6 +1108,80 @@ core::Status CudaExecutionSession::load_gguf_attempt(const core::ModelConfig& cf
             }
         }
         const std::uint32_t max_seqs = std::max<std::uint32_t>(1U, opts_.max_seqs);
+        if (exec_spec_.num_linear_recurrent_layers() > 0U || cfg.has_attn_output_gate) {
+            const std::uint32_t max_tok = std::max<std::uint32_t>(8U, max_batch_tokens);
+            for (auto& sp : stages_) {
+                cuda::ScopedCudaDevice dev_guard(sp->device_id);
+                if (!dev_guard.ok()) continue;
+                sp->gdn_max_tokens = max_tok;
+                if (cfg.has_attn_output_gate) {
+                    const std::size_t q_bytes =
+                        static_cast<std::size_t>(max_tok) * q_dim * sizeof(std::uint16_t);
+                    sp->d_attn_q_full = sp->alloc_device_bytes(q_bytes * 2ULL);
+                    sp->d_attn_gate = sp->alloc_device_bytes(q_bytes);
+                    if (!sp->d_attn_q_full || !sp->d_attn_gate) {
+                        return core::Status::ResourceExhausted(
+                            "Failed to allocate CUDA gated-Q scratch buffers");
+                    }
+                }
+                if (exec_spec_.num_linear_recurrent_layers() > 0U) {
+                    // Build stage-local compact recurrent layout for this GPU stage.
+                    core::ModelExecutionSpec stage_spec;
+                    std::int32_t local_slot = 0;
+                    std::uint32_t max_conv_c = 0U, max_z_dim = 0U, max_v_heads = 0U;
+                    for (std::uint32_t l = sp->layer_start; l < sp->layer_end; ++l) {
+                        auto ls_copy = exec_spec_.layers[l];
+                        if (ls_copy.attn_kind == core::LayerAttnKind::LinearRecurrent) {
+                            ls_copy.state_slot_idx = local_slot++;
+                            max_conv_c = std::max(max_conv_c, ls_copy.conv_channels);
+                            max_z_dim = std::max(max_z_dim, ls_copy.ssm_num_v_heads * ls_copy.ssm_v_head_dim);
+                            max_v_heads = std::max(max_v_heads, ls_copy.ssm_num_v_heads);
+                            stage_spec.layers.push_back(ls_copy);
+                        }
+                    }
+                    if (!stage_spec.layers.empty()) {
+                        auto lay_res = core::RecurrentStateLayout::from_execution_spec(
+                            stage_spec, core::RecurrentStateLayout::kDefaultAlignmentBytes);
+                        if (!lay_res.ok()) {
+                            return lay_res.status();
+                        }
+                        sp->recurrent_layout = std::move(lay_res.value());
+                        sp->recurrent_max_concurrency = max_seqs;
+                        sp->recurrent_state_seq_stride_floats =
+                            static_cast<std::size_t>(sp->recurrent_layout.total_bytes_per_seq / sizeof(float));
+                        sp->recurrent_state_total_bytes =
+                            static_cast<std::size_t>(sp->recurrent_layout.total_pool_bytes(max_seqs));
+                        sp->d_recurrent_state_pool = static_cast<float*>(
+                            sp->alloc_device_bytes(sp->recurrent_state_total_bytes));
+                        if (!sp->d_recurrent_state_pool) {
+                            return core::Status::ResourceExhausted(
+                                "Failed to allocate fixed-address CUDA RecurrentStatePool");
+                        }
+                        cudaMemset(sp->d_recurrent_state_pool, 0, sp->recurrent_state_total_bytes);
+                        sp->d_gdn_qkv = sp->alloc_device_bytes(
+                            static_cast<std::size_t>(max_tok) * max_conv_c * sizeof(std::uint16_t));
+                        sp->d_gdn_qkv_conv = static_cast<float*>(sp->alloc_device_bytes(
+                            static_cast<std::size_t>(max_tok) * max_conv_c * sizeof(float)));
+                        sp->d_gdn_z = sp->alloc_device_bytes(
+                            static_cast<std::size_t>(max_tok) * max_z_dim * sizeof(std::uint16_t));
+                        sp->d_gdn_alpha = sp->alloc_device_bytes(
+                            static_cast<std::size_t>(max_tok) * max_v_heads * sizeof(std::uint16_t));
+                        sp->d_gdn_beta = sp->alloc_device_bytes(
+                            static_cast<std::size_t>(max_tok) * max_v_heads * sizeof(std::uint16_t));
+                        sp->d_gdn_attn_out = static_cast<float*>(sp->alloc_device_bytes(
+                            static_cast<std::size_t>(max_tok) * max_z_dim * sizeof(float)));
+                        sp->d_gdn_gated_out = sp->alloc_device_bytes(
+                            static_cast<std::size_t>(max_tok) * max_z_dim * sizeof(std::uint16_t));
+                        if (!sp->d_gdn_qkv || !sp->d_gdn_qkv_conv || !sp->d_gdn_z ||
+                            !sp->d_gdn_alpha || !sp->d_gdn_beta || !sp->d_gdn_attn_out ||
+                            !sp->d_gdn_gated_out) {
+                            return core::Status::ResourceExhausted(
+                                "Failed to allocate CUDA Gated DeltaNet scratch buffers");
+                        }
+                    }
+                }
+            }
+        }
         for (auto& s : stages_) {
             cuda::ScopedCudaDevice dev_guard(s->device_id);
             if (auto st = s->staging_ring.drain(); !st.ok()) {

@@ -16,6 +16,7 @@ if(UDF_USE_CUDA)
         src/cuda/cuda_gpu_stage.cpp
         src/cuda/cuda_probes.cu
         src/cuda/cuda_kernels.cu
+        src/cuda/cuda_gdn_kernels.cu
         src/cuda/cuda_gguf_kernels.cu
         src/cuda/cuda_vision_kernels.cu
         src/cuda/cuda_vision.cu

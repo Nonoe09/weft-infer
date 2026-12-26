@@ -440,6 +440,7 @@ void CudaGpuStage::reset_device_resources_only() noexcept {
     host_kv_v_base = nullptr;
     host_kv_latched = false;
     kv_meta_copied_this_step = false;
+    seq_lens_copied_this_step = false;
     pending_fuse.reset();
 }
 

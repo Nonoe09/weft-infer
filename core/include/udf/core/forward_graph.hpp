@@ -396,6 +396,20 @@ public:
         return Status::NotSupported("Attention output gate not supported on this backend");
     }
 
+    /// Optional fused interleaved Q+gate projection and split.
+    /// `norm_out` and `q_out` live in the engine scratchpad; `gate_out` is optional
+    /// host scratch on CPU (backends that keep gate state on-device may ignore it).
+    virtual Status linear_q_gate_deinterleave(const void* /*norm_out*/,
+                                              const QuantLinearHandle& /*q_full_proj*/,
+                                              void* /*q_full_scratch*/,
+                                              void* /*q_out*/,
+                                              void* /*gate_out*/,
+                                              std::uint32_t /*num_tokens*/,
+                                              std::uint32_t /*num_q_heads*/,
+                                              std::uint32_t /*head_dim*/) {
+        return Status::NotSupported("Gated Q projection not supported on this backend");
+    }
+
     /// Optional partial-RoPE / IMROPE QK-norm + KV append. Falls back to full-head RoPE
     /// when `rotary_dim == 0` or `rotary_dim == head_dim`.
     virtual Status qk_norm_rope_and_append_kv_partial(

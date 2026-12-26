@@ -109,6 +109,14 @@ if(UDF_USE_CUDA)
     target_include_directories(test_cuda_multi_stage PRIVATE ${CMAKE_SOURCE_DIR}/backends/src/cuda)
     udf_configure_test(test_cuda_multi_stage)
     udf_add_test(cuda_multi_stage test_cuda_multi_stage)
+
+    add_executable(test_cuda_gdn
+        test_cuda_gdn.cpp
+    )
+    target_link_libraries(test_cuda_gdn PRIVATE udf::core udf::pal udf::backends CUDA::cudart)
+    target_include_directories(test_cuda_gdn PRIVATE ${CMAKE_SOURCE_DIR}/backends/src/cuda)
+    udf_configure_test(test_cuda_gdn)
+    udf_add_test(cuda_gdn test_cuda_gdn)
 endif()
 
 add_executable(test_vram_arena

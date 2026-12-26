@@ -652,7 +652,7 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
         }
         auto& s = active_stage();
         cuda::ScopedCudaDevice dev_guard(s.device_id);
-        if (cur_layer_idx_ == s.layer_start) {
+        if (!s.seq_lens_copied_this_step) {
             const std::size_t sl_rows =
                 s.capturing_body ? kv_plan_.max_seqs : kv_max_seq_slots_this_step_;
             const std::size_t sl_b = sl_rows * sizeof(std::int32_t);
@@ -662,6 +662,7 @@ core::Status CudaExecutionSession::paged_attention(const void* q_buf_ptr,
                                 s.meta_host_ptr(s.meta_layout.seq_lens_off), sl_b,
                                 cudaMemcpyHostToDevice, s.ctx.compute_stream);
             }
+            s.seq_lens_copied_this_step = true;
         }
         if (s.replaying_body) {
             ++cur_layer_idx_;
@@ -1109,6 +1110,361 @@ core::Status CudaExecutionSession::gather_rows(const void* src_ptr,
         }
         return core::Status::Ok();
     }
+
+core::Status CudaExecutionSession::linear_q_gate_deinterleave(
+    const void* norm_out,
+    const core::QuantLinearHandle& q_full_proj,
+    void* /*q_full_scratch*/,
+    void* q_out,
+    void* /*gate_out*/,
+    std::uint32_t num_tokens,
+    std::uint32_t num_q_heads,
+    std::uint32_t head_dim) {
+    if (!step_active_) {
+        return core::Status::NotSupported("Standalone linear_q_gate_deinterleave outside step");
+    }
+    auto& s = active_stage();
+    cuda::ScopedCudaDevice dev_guard(s.device_id);
+    if (s.replaying_body || s.replaying_head) {
+        return core::Status::Ok();
+    }
+    s.xq_valid = false;
+    flush_pending_fuse(s);
+
+    std::size_t x_off = 0, q_off = 0;
+    if (!s.resolve_scratch_offset(norm_out, host_scratch_base_, x_off) ||
+        !s.resolve_scratch_offset(q_out, host_scratch_base_, q_off) ||
+        !s.d_attn_q_full || !s.d_attn_gate || num_tokens > s.gdn_max_tokens) {
+        return abort_with(core::Status::InvalidArgument("Invalid CUDA linear_q_gate_deinterleave args"));
+    }
+    const auto* gw = static_cast<const CudaGgufLinearWeight*>(q_full_proj.impl);
+    if (!gw || !gw->d_w) {
+        return abort_with(core::Status::InvalidArgument("Missing CUDA GGUF q_full weight"));
+    }
+    cuda_kernels::CudaGgufLinearParams p{};
+    p.in_features = gw->in_features;
+    p.out_features = gw->out_features;
+    p.batch_rows = num_tokens;
+    p.type = static_cast<std::uint32_t>(gw->type);
+    p.has_bias = gw->has_bias ? 1U : 0U;
+    p.row_stride_bytes = static_cast<std::uint32_t>(gw->row_stride_bytes);
+    p.block_elems = gw->block_elems;
+    p.block_bytes = gw->block_bytes;
+    if (num_tokens <= 8U && s.d_xq != nullptr &&
+        cuda_kernels::gguf_mmvq_supported(p.type)) {
+        cuda_kernels::launch_quantize_x_q8(
+            s.d_scratch + x_off, s.d_xq, num_tokens, gw->in_features, s.ctx.compute_stream);
+        cuda_kernels::launch_linear_gguf_q8(
+            gw->d_w, gw->d_bias, s.d_xq, s.d_attn_q_full, p, s.ctx.compute_stream);
+    } else {
+        cuda_kernels::launch_linear_gguf(
+            gw->d_w, gw->d_bias, s.d_scratch + x_off, s.d_attn_q_full, p, s.ctx.compute_stream);
+    }
+    cuda_kernels::launch_gdn_deinterleave_q_gate_f16(
+        s.d_attn_q_full, s.d_scratch + q_off, s.d_attn_gate,
+        num_tokens, num_q_heads, head_dim, s.ctx.compute_stream);
+    return core::Status::Ok();
+}
+
+core::Status CudaExecutionSession::apply_attn_output_gate(void* attn_out,
+                                                          const void* /*gate*/,
+                                                          std::uint32_t count) {
+    if (!step_active_) {
+        return core::Status::NotSupported("Standalone apply_attn_output_gate outside step");
+    }
+    auto& s = active_stage();
+    cuda::ScopedCudaDevice dev_guard(s.device_id);
+    if (s.replaying_body || s.replaying_head) {
+        return core::Status::Ok();
+    }
+    std::size_t out_off = 0;
+    if (!s.resolve_scratch_offset(attn_out, host_scratch_base_, out_off) || !s.d_attn_gate) {
+        return abort_with(core::Status::InvalidArgument("Invalid CUDA apply_attn_output_gate args"));
+    }
+    cuda_kernels::launch_apply_attn_output_gate_f16(
+        s.d_scratch + out_off, s.d_attn_gate, count, s.ctx.compute_stream);
+    return core::Status::Ok();
+}
+
+core::Status CudaExecutionSession::qk_norm_rope_and_append_kv_partial(
+    void* q_buf_ptr, void* k_buf_ptr, const void* v_buf_ptr,
+    const core::DeviceSlice& q_norm_w, const core::DeviceSlice& k_norm_w,
+    void* kv_cache_k_ptr, void* kv_cache_v_ptr,
+    const std::int32_t* block_table, const std::int32_t* positions,
+    const std::int32_t* token_seq_slots, std::uint32_t num_tokens,
+    std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t rotary_dim, bool rope_is_imrope,
+    std::uint32_t block_size, std::uint32_t max_blocks_per_seq,
+    float rope_theta, float rms_eps, const float* rope_inv_freq) {
+    (void)rope_is_imrope;
+    if (rotary_dim == 0U || rotary_dim >= head_dim) {
+        return qk_norm_rope_and_append_kv(
+            q_buf_ptr, k_buf_ptr, v_buf_ptr, q_norm_w, k_norm_w, kv_cache_k_ptr,
+            kv_cache_v_ptr, block_table, positions, token_seq_slots, num_tokens,
+            num_q_heads, num_kv_heads, head_dim, block_size, max_blocks_per_seq,
+            rope_theta, rms_eps, rope_inv_freq);
+    }
+    if (!step_active_) {
+        return core::Status::NotSupported("Standalone qk_norm_rope_partial outside step");
+    }
+    auto& s = active_stage();
+    cuda::ScopedCudaDevice dev_guard(s.device_id);
+    if (!s.kv_meta_copied_this_step) {
+        if (max_blocks_per_seq > kv_plan_.max_blocks_per_seq) {
+            return abort_with(core::Status::InvalidArgument(
+                "MvpEngine max_blocks_per_seq exceeds CudaSessionOptions::max_seq_len"));
+        }
+        std::uint32_t max_slot = 0;
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            if (token_seq_slots[t] < 0 ||
+                static_cast<std::uint32_t>(token_seq_slots[t]) >= kv_plan_.max_seqs) {
+                return abort_with(core::Status::InvalidArgument("seq_slot out of CUDA bounds"));
+            }
+            max_slot = std::max(max_slot, static_cast<std::uint32_t>(token_seq_slots[t]));
+        }
+        const std::size_t pos_b = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
+        const std::size_t bt_rows = s.capturing_body ? kv_plan_.max_seqs : (max_slot + 1U);
+        const std::size_t bt_b =
+            bt_rows * static_cast<std::size_t>(max_blocks_per_seq) * sizeof(std::int32_t);
+        std::memcpy(s.meta_host_ptr(s.meta_layout.positions_off), positions, pos_b);
+        std::memcpy(s.meta_host_ptr(s.meta_layout.token_seq_slots_off), token_seq_slots, pos_b);
+
+        bool arena_kv_dirty = false;
+        if (auto st = ensure_arena_kv_for_step(s, kv_cache_k_ptr, kv_cache_v_ptr, positions,
+                                               token_seq_slots, block_table, num_tokens,
+                                               block_size, max_blocks_per_seq, arena_kv_dirty);
+            !st.ok()) {
+            return abort_with(st);
+        }
+        if (tiered_kv_.active) {
+            std::memcpy(s.meta_host_ptr(s.meta_layout.block_table_off),
+                        tiered_kv_.append_block_table.data(), bt_b);
+        } else {
+            std::memcpy(s.meta_host_ptr(s.meta_layout.block_table_off), block_table, bt_b);
+        }
+        if (!s.replaying_body) {
+            cudaMemcpyAsync(s.d_meta + s.meta_layout.positions_off,
+                            s.meta_host_ptr(s.meta_layout.positions_off), pos_b,
+                            cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            cudaMemcpyAsync(s.d_meta + s.meta_layout.token_seq_slots_off,
+                            s.meta_host_ptr(s.meta_layout.token_seq_slots_off), pos_b,
+                            cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            cudaMemcpyAsync(s.d_meta + s.meta_layout.block_table_off,
+                            s.meta_host_ptr(s.meta_layout.block_table_off), bt_b,
+                            cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            if (arena_kv_dirty || s.capturing_body) {
+                cudaMemcpyAsync(
+                    s.d_meta + s.meta_layout.arena_kv_off256_off,
+                    s.meta_host_ptr(s.meta_layout.arena_kv_off256_off),
+                    s.arena_kv_handles.size() * sizeof(std::uint32_t),
+                    cudaMemcpyHostToDevice, s.ctx.compute_stream);
+            }
+        }
+        kv_max_seq_slots_this_step_ = max_slot + 1U;
+        s.kv_meta_copied_this_step = true;
+    }
+
+    if (s.replaying_body) {
+        return core::Status::Ok();
+    }
+    flush_pending_fuse(s);
+
+    std::size_t q_off = 0, k_off = 0, v_off = 0;
+    if (!s.resolve_scratch_offset(q_buf_ptr, host_scratch_base_, q_off) ||
+        !s.resolve_scratch_offset(k_buf_ptr, host_scratch_base_, k_off) ||
+        !s.resolve_scratch_offset(v_buf_ptr, host_scratch_base_, v_off)) {
+        return abort_with(core::Status::InvalidArgument("Out-of-bounds q/k/v scratch ptr"));
+    }
+    std::size_t kv_k_off = 0, kv_v_off = 0;
+    if (!resolve_kv_offsets(kv_cache_k_ptr, kv_cache_v_ptr, kv_k_off, kv_v_off)) {
+        return abort_with(core::Status::InvalidArgument("KV cache offset exceeds CUDA pool"));
+    }
+
+    const auto* d_pos = reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.positions_off);
+    const auto* d_slots =
+        reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.token_seq_slots_off);
+    const auto* d_bt =
+        reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.block_table_off);
+
+    cuda_kernels::launch_qk_norm_partial_imrope_f16(
+        s.d_scratch + q_off, s.d_scratch + k_off,
+        static_cast<const float*>(q_norm_w.ptr), static_cast<const float*>(k_norm_w.ptr),
+        d_pos, num_tokens, num_q_heads, num_kv_heads, head_dim, rotary_dim,
+        q_norm_w.ptr != nullptr, k_norm_w.ptr != nullptr, rope_theta, rms_eps,
+        s.ctx.compute_stream);
+
+    const std::size_t local_layer =
+        cur_layer_idx_ >= s.layer_start ? (cur_layer_idx_ - s.layer_start) : 0U;
+    const auto* layer_kv_off256 =
+        reinterpret_cast<const std::uint32_t*>(s.d_meta + s.meta_layout.arena_kv_off256_off) +
+        local_layer * s.arena_kv_slots_per_layer;
+
+    if (opts_.kv_quant == core::KvCacheQuant::Q8_0) {
+        cuda_kernels::launch_append_kv_q8(
+            s.d_scratch + k_off, s.d_scratch + v_off, s.d_arena,
+            d_pos, d_slots, d_bt, num_tokens, num_kv_heads, head_dim,
+            block_size, max_blocks_per_seq, layer_kv_off256,
+            static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes),
+            static_cast<std::uint32_t>(core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
+            s.ctx.compute_stream);
+        return core::Status::Ok();
+    }
+    if (opts_.kv_quant == core::KvCacheQuant::K8V4) {
+        cuda_kernels::launch_append_kv_k8v4(
+            s.d_scratch + k_off, s.d_scratch + v_off, s.d_arena,
+            d_pos, d_slots, d_bt, num_tokens, num_kv_heads, head_dim,
+            block_size, max_blocks_per_seq, layer_kv_off256,
+            static_cast<std::uint32_t>(kv_plan_.k_block_bytes),
+            static_cast<std::uint32_t>(kv_plan_.v_block_bytes),
+            static_cast<std::uint32_t>(core::kv_q8_scale_region_bytes(block_size, num_kv_heads)),
+            s.ctx.compute_stream);
+        return core::Status::Ok();
+    }
+    if (opts_.kv_quant == core::KvCacheQuant::Q4_0) {
+        return abort_with(core::Status::NotSupported(
+            "Partial IMROPE with Q4_0 KV cache is not yet enabled; use fp16/q8_0/k8v4"));
+    }
+    const std::uint32_t v_half_elems =
+        static_cast<std::uint32_t>(kv_plan_.k_or_v_block_bytes >> 1);
+    cuda_kernels::launch_append_kv_f16(
+        s.d_scratch + k_off, s.d_scratch + v_off, s.d_arena, s.d_arena,
+        d_pos, d_slots, d_bt, num_tokens, num_kv_heads, head_dim,
+        block_size, max_blocks_per_seq, layer_kv_off256, v_half_elems,
+        s.ctx.compute_stream);
+    return core::Status::Ok();
+}
+
+core::Status CudaExecutionSession::gated_deltanet_layer(
+    const void* norm_out,
+    void* out_proj,
+    const core::LayerWeightHandles& lw,
+    const core::LayerSpec& ls,
+    const std::int32_t* token_seq_slots,
+    std::uint32_t num_tokens,
+    std::uint32_t /*hidden_size*/,
+    float rms_eps) {
+    if (!step_active_) {
+        return core::Status::NotSupported("Standalone gated_deltanet_layer outside step");
+    }
+    auto& s = active_stage();
+    cuda::ScopedCudaDevice dev_guard(s.device_id);
+    if (s.replaying_body || s.replaying_head) {
+        ++cur_layer_idx_;
+        return core::Status::Ok();
+    }
+    s.xq_valid = false;
+    flush_pending_fuse(s);
+
+    if (!s.d_recurrent_state_pool || num_tokens > s.gdn_max_tokens) {
+        return abort_with(core::Status::InvalidArgument("CUDA Gated DeltaNet pool unavailable"));
+    }
+    std::size_t x_off = 0, out_off = 0;
+    if (!s.resolve_scratch_offset(norm_out, host_scratch_base_, x_off) ||
+        !s.resolve_scratch_offset(out_proj, host_scratch_base_, out_off)) {
+        return abort_with(core::Status::InvalidArgument("Out-of-bounds GDN scratch pointer"));
+    }
+
+    // Locate stage-local compact recurrent state slot index for `cur_layer_idx_`.
+    std::int32_t local_state_slot = 0;
+    for (std::uint32_t l = s.layer_start; l < cur_layer_idx_; ++l) {
+        if (exec_spec_.layers[l].attn_kind == core::LayerAttnKind::LinearRecurrent) {
+            ++local_state_slot;
+        }
+    }
+    const auto* slot_layout = s.recurrent_layout.find_by_slot(local_state_slot);
+    if (!slot_layout) {
+        return abort_with(core::Status::InternalError("Missing stage RecurrentStateLayout slot"));
+    }
+
+    // Ensure device token_seq_slots is populated without marking kv_meta_copied_this_step.
+    if (!s.kv_meta_copied_this_step) {
+        const std::size_t pos_b = static_cast<std::size_t>(num_tokens) * sizeof(std::int32_t);
+        std::memcpy(s.meta_host_ptr(s.meta_layout.token_seq_slots_off), token_seq_slots, pos_b);
+        cudaMemcpyAsync(s.d_meta + s.meta_layout.token_seq_slots_off,
+                        s.meta_host_ptr(s.meta_layout.token_seq_slots_off), pos_b,
+                        cudaMemcpyHostToDevice, s.ctx.compute_stream);
+    }
+    const auto* d_slot_ids =
+        reinterpret_cast<const std::int32_t*>(s.d_meta + s.meta_layout.token_seq_slots_off);
+
+    auto run_gguf_lin = [&](const void* d_x, const core::QuantLinearHandle& h,
+                            void* d_y, bool reuse_xq) -> core::Status {
+        const auto* gw = static_cast<const CudaGgufLinearWeight*>(h.impl);
+        if (!gw || !gw->d_w) {
+            return core::Status::InvalidArgument("Missing CUDA GDN linear weight");
+        }
+        cuda_kernels::CudaGgufLinearParams p{};
+        p.in_features = gw->in_features;
+        p.out_features = gw->out_features;
+        p.batch_rows = num_tokens;
+        p.type = static_cast<std::uint32_t>(gw->type);
+        p.has_bias = gw->has_bias ? 1U : 0U;
+        p.row_stride_bytes = static_cast<std::uint32_t>(gw->row_stride_bytes);
+        p.block_elems = gw->block_elems;
+        p.block_bytes = gw->block_bytes;
+        if (num_tokens <= 8U && s.d_xq != nullptr &&
+            cuda_kernels::gguf_mmvq_supported(p.type)) {
+            if (!reuse_xq) {
+                cuda_kernels::launch_quantize_x_q8(
+                    d_x, s.d_xq, num_tokens, gw->in_features, s.ctx.compute_stream);
+            }
+            cuda_kernels::launch_linear_gguf_q8(
+                gw->d_w, gw->d_bias, s.d_xq, d_y, p, s.ctx.compute_stream);
+        } else {
+            cuda_kernels::launch_linear_gguf(
+                gw->d_w, gw->d_bias, d_x, d_y, p, s.ctx.compute_stream);
+        }
+        return core::Status::Ok();
+    };
+
+    if (auto st = run_gguf_lin(s.d_scratch + x_off, lw.ssm_qkv_proj, s.d_gdn_qkv, false);
+        !st.ok()) return abort_with(st);
+    if (auto st = run_gguf_lin(s.d_scratch + x_off, lw.ssm_gate_proj, s.d_gdn_z, true);
+        !st.ok()) return abort_with(st);
+    if (auto st = run_gguf_lin(s.d_scratch + x_off, lw.ssm_alpha_proj, s.d_gdn_alpha, true);
+        !st.ok()) return abort_with(st);
+    if (auto st = run_gguf_lin(s.d_scratch + x_off, lw.ssm_beta_proj, s.d_gdn_beta, true);
+        !st.ok()) return abort_with(st);
+
+    // Uniform-length batch detection: all slots identical => Prefill (1, T); else Decode (B, 1).
+    bool same_slot = true;
+    for (std::uint32_t t = 1U; t < num_tokens; ++t) {
+        if (token_seq_slots[t] != token_seq_slots[0]) {
+            same_slot = false;
+            break;
+        }
+    }
+    const std::uint32_t num_seqs = same_slot ? 1U : num_tokens;
+    const std::uint32_t seq_len = same_slot ? num_tokens : 1U;
+
+    cuda_kernels::launch_gdn_conv1d_silu_f16(
+        s.d_gdn_qkv, static_cast<const float*>(lw.ssm_conv1d_w.ptr),
+        s.d_recurrent_state_pool, s.recurrent_state_seq_stride_floats,
+        static_cast<std::size_t>(slot_layout->conv_offset / sizeof(float)),
+        d_slot_ids, s.d_gdn_qkv_conv, num_seqs, seq_len,
+        ls.conv_channels, ls.conv_kernel_size, s.ctx.compute_stream);
+
+    cuda_kernels::launch_gdn_recurrence_f16(
+        s.d_gdn_qkv_conv, s.d_gdn_alpha, s.d_gdn_beta,
+        static_cast<const float*>(lw.ssm_a_w.ptr),
+        static_cast<const float*>(lw.ssm_dt_bias_w.ptr),
+        s.d_recurrent_state_pool, s.recurrent_state_seq_stride_floats,
+        static_cast<std::size_t>(slot_layout->ssm_offset / sizeof(float)),
+        d_slot_ids, s.d_gdn_attn_out, num_seqs, seq_len,
+        ls.ssm_num_k_heads, ls.ssm_num_v_heads, ls.ssm_k_head_dim, ls.ssm_v_head_dim,
+        rms_eps, s.ctx.compute_stream);
+
+    cuda_kernels::launch_gdn_gated_rmsnorm_f16(
+        s.d_gdn_attn_out, static_cast<const float*>(lw.ssm_norm_w.ptr),
+        s.d_gdn_z, s.d_gdn_gated_out, num_tokens, ls.ssm_num_v_heads, ls.ssm_v_head_dim,
+        rms_eps, s.ctx.compute_stream);
+
+    if (auto st = run_gguf_lin(s.d_gdn_gated_out, lw.ssm_out_proj, s.d_scratch + out_off, false);
+        !st.ok()) return abort_with(st);
+
+    ++cur_layer_idx_;
+    return core::Status::Ok();
+}
 
 bool CudaExecutionSession::resolve_kv_offsets(const void* k_ptr,
                         const void* v_ptr,

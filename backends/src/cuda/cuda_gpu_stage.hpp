@@ -8,6 +8,7 @@
 #include "udf/core/hetero_planner.hpp"
 #include "udf/core/model_config.hpp"
 #include "udf/core/paged_kv_layout.hpp"
+#include "udf/core/recurrent_state.hpp"
 #include "udf/core/status.hpp"
 #include "udf/core/tensor_layout.hpp"
 #include "udf/core/vram_arena.hpp"
@@ -435,11 +436,29 @@ struct CudaGpuStage {
     std::uint64_t body_graph_replays = 0;
     std::uint64_t head_graph_replays = 0;
 
+    // Fixed-address FP32 RecurrentStatePool & Gated DeltaNet scratch (allocated via alloc_device_bytes).
+    core::RecurrentStateLayout recurrent_layout;
+    float* d_recurrent_state_pool = nullptr;
+    std::size_t recurrent_state_seq_stride_floats = 0;
+    std::size_t recurrent_state_total_bytes = 0;
+    std::uint32_t recurrent_max_concurrency = 0;
+    std::uint32_t gdn_max_tokens = 0;
+    void* d_gdn_qkv = nullptr;
+    float* d_gdn_qkv_conv = nullptr;
+    void* d_gdn_z = nullptr;
+    void* d_gdn_alpha = nullptr;
+    void* d_gdn_beta = nullptr;
+    float* d_gdn_attn_out = nullptr;
+    void* d_gdn_gated_out = nullptr;
+    void* d_attn_q_full = nullptr;
+    void* d_attn_gate = nullptr;
+
     // Per-step stage state.
     const std::uint8_t* host_kv_k_base = nullptr;
     const std::uint8_t* host_kv_v_base = nullptr;
     bool host_kv_latched = false;
     bool kv_meta_copied_this_step = false;
+    bool seq_lens_copied_this_step = false;
     bool capturing_body = false;
     bool replaying_body = false;
     std::uint32_t body_bucket = 0;
