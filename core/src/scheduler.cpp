@@ -558,7 +558,38 @@ bool ContinuousScheduler::try_start_shadow_slot() noexcept {
     sl.all_tokens.assign(job.tokens.begin(), job.tokens.end());
     job.pending = false;
 
-    if (radix_enabled_) {
+    if (state_snapshots_active_) {
+        const HybridPrefixMatch hm = radix_.match_prefix_hybrid(
+            sl.all_tokens.data(), sl.prompt_len, matched_phys_tmp_.data(),
+            static_cast<std::uint32_t>(matched_phys_tmp_.size()),
+            /*require_state_snapshot=*/true, &state_store_);
+        if (hm.matched_blocks > 0U && hm.snapshot_id != kInvalidStateSnapshotId) {
+            const auto view = state_store_.get(hm.snapshot_id);
+            if (view.has_value() &&
+                engine_->attach_shared_prefix_blocks(
+                    s, matched_phys_tmp_.data(), hm.matched_blocks, hm.reused_tokens)
+                    .ok() &&
+                engine_->import_recurrent_state(s, view->data, view->size).ok()) {
+                sl.radix_tail_node = hm.tail_node;
+                sl.promoted_blocks = hm.matched_blocks;
+                sl.prefix_cached_tokens = hm.reused_tokens;
+                sl.prefill_cursor = hm.reused_tokens;
+                sl.trigger_policy.reset(hm.reused_tokens);
+            } else {
+                engine_->release_sequence(s);
+                radix_.detach_sequence(hm.tail_node);
+                engine_->reset_recurrent_slot(s);
+            }
+            if (hm.snapshot_pinned) {
+                (void)state_store_.unpin(hm.snapshot_id);
+            }
+        } else {
+            engine_->reset_recurrent_slot(s);
+        }
+    } else if (has_recurrent_state_) {
+        // Invariant 1: never reuse KV blocks without a matching recurrent state snapshot.
+        engine_->reset_recurrent_slot(s);
+    } else if (radix_enabled_) {
         std::int32_t tail_node = 0;
         const std::uint32_t matched_blks = radix_.match_prefix(
             sl.all_tokens.data(), sl.prompt_len, matched_phys_tmp_.data(),

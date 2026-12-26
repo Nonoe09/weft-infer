@@ -25,19 +25,21 @@ constexpr std::int32_t kVocab = 128;
 class StatefulHybridTestExecutor final : public IKernelExecutor {
 public:
     static constexpr std::uint32_t kStateDim = 8U;
+    static constexpr std::uint32_t kNumStateLayers = 3U;
+    static constexpr std::uint32_t kSeqStateFloats = kNumStateLayers * kStateDim;
     static constexpr std::uint32_t kMaxSlots = 8U;
 
     StatefulHybridTestExecutor()
-        : states_(static_cast<std::size_t>(kMaxSlots) * kStateDim, 0.0f) {}
+        : states_(static_cast<std::size_t>(kMaxSlots) * kSeqStateFloats, 0.0f) {}
 
     std::size_t activation_elem_bytes() const noexcept override { return sizeof(float); }
     std::size_t recurrent_state_bytes_per_seq() const noexcept override {
-        return static_cast<std::size_t>(kStateDim) * sizeof(float);
+        return static_cast<std::size_t>(kSeqStateFloats) * sizeof(float);
     }
     void reset_recurrent_slot(std::int32_t slot_id) noexcept override {
         if (slot_id >= 0 && static_cast<std::uint32_t>(slot_id) < kMaxSlots) {
-            std::fill_n(states_.data() + static_cast<std::size_t>(slot_id) * kStateDim,
-                        kStateDim, 0.0f);
+            std::fill_n(states_.data() + static_cast<std::size_t>(slot_id) * kSeqStateFloats,
+                        kSeqStateFloats, 0.0f);
         }
     }
     Status export_recurrent_state(std::int32_t slot_id,
@@ -48,7 +50,7 @@ public:
             !dst_host || size < bytes) {
             return Status::InvalidArgument("Invalid export_recurrent_state");
         }
-        std::memcpy(dst_host, states_.data() + static_cast<std::size_t>(slot_id) * kStateDim,
+        std::memcpy(dst_host, states_.data() + static_cast<std::size_t>(slot_id) * kSeqStateFloats,
                     bytes);
         return Status::Ok();
     }
@@ -60,7 +62,7 @@ public:
             !src_host || size < bytes) {
             return Status::InvalidArgument("Invalid import_recurrent_state");
         }
-        std::memcpy(states_.data() + static_cast<std::size_t>(slot_id) * kStateDim,
+        std::memcpy(states_.data() + static_cast<std::size_t>(slot_id) * kSeqStateFloats,
                     src_host, bytes);
         return Status::Ok();
     }
@@ -109,15 +111,19 @@ public:
         return Status::Ok();
     }
     Status gated_deltanet_layer(const void* norm_out, void* out_proj,
-                                const LayerWeightHandles&, const LayerSpec&,
+                                const LayerWeightHandles&, const LayerSpec& ls,
                                 const std::int32_t* token_seq_slots,
                                 std::uint32_t num_tokens, std::uint32_t h,
                                 float) override {
         const auto* x = static_cast<const float*>(norm_out);
         auto* y = static_cast<float*>(out_proj);
+        const std::uint32_t lslot = ls.state_slot_idx >= 0
+                                        ? static_cast<std::uint32_t>(ls.state_slot_idx)
+                                        : 0U;
         for (std::uint32_t t = 0; t < num_tokens; ++t) {
             const std::uint32_t slot = static_cast<std::uint32_t>(token_seq_slots[t]);
-            float* s = states_.data() + static_cast<std::size_t>(slot) * kStateDim;
+            float* s = states_.data() + static_cast<std::size_t>(slot) * kSeqStateFloats +
+                       static_cast<std::size_t>(lslot % kNumStateLayers) * kStateDim;
             for (std::uint32_t k = 0; k < kStateDim; ++k) {
                 s[k] = 0.85f * s[k] + 0.15f * x[static_cast<std::size_t>(t) * h + k];
             }
@@ -193,7 +199,8 @@ struct RunOutput {
 
 std::vector<RunOutput> run_requests(const std::vector<ScheduledRequestSpec>& reqs,
                                     bool enable_snapshots,
-                                    SchedulerStats& out_stats) {
+                                    SchedulerStats& out_stats,
+                                    bool enable_shadow_prefill = false) {
     ModelConfig cfg;
     cfg.arch = ModelArchKind::Dense;
     cfg.vocab_size = kVocab;
@@ -226,6 +233,8 @@ std::vector<RunOutput> run_requests(const std::vector<ScheduledRequestSpec>& req
     scfg.enable_state_snapshots = enable_snapshots;
     scfg.state_snapshot_stride = 32U;
     scfg.enable_thinking_kv = true;
+    scfg.enable_shadow_prefill = enable_shadow_prefill;
+    scfg.shadow_reserve_blocks = 0U;
     scfg.think_open_token_id = kThinkOpen;
     scfg.think_close_token_id = kThinkClose;
 
@@ -328,12 +337,42 @@ void test_four_concurrent_branch_exact_parity() {
     std::cout << "[PASS] test_four_concurrent_branch_exact_parity\n";
 }
 
+void test_shadow_prefill_no_kv_corruption() {
+    // Regression test for shadow prefill calling radix_.match_prefix() without restoring
+    // recurrent state on hybrid models, which poisoned promoted KV blocks via dedup_dup.
+    auto p1 = make_seq(37U, 15);
+    ScheduledRequestSpec r1; r1.request_id = 1; r1.prompt_tokens = p1; r1.max_new_tokens = 24;
+    SchedulerStats st_on{}, st_off{};
+    // Run turn 1 alone with shadow prefill enabled to capture exact generated visible tokens.
+    const auto t1_only = run_requests({r1}, true, st_on, /*enable_shadow_prefill=*/true);
+    std::vector<std::int32_t> vis;
+    bool in_think = false;
+    for (std::int32_t t : t1_only[0].tokens) {
+        if (t == kThinkOpen) { in_think = true; continue; }
+        if (t == kThinkClose) { in_think = false; continue; }
+        if (!in_think) vis.push_back(t);
+    }
+    auto p2 = p1;
+    p2.insert(p2.end(), vis.begin(), vis.end());
+    auto follow_up = make_seq(10U, 73);
+    p2.insert(p2.end(), follow_up.begin(), follow_up.end());
+    ScheduledRequestSpec r2; r2.request_id = 2; r2.prompt_tokens = p2; r2.max_new_tokens = 12;
+
+    const auto on = run_requests({r1, r2}, true, st_on, /*enable_shadow_prefill=*/true);
+    const auto off = run_requests({r1, r2}, false, st_off, /*enable_shadow_prefill=*/false);
+    assert(on[1].cached_tokens >= 32U);
+    assert(on[0].tokens == off[0].tokens);
+    assert(on[1].tokens == off[1].tokens);
+    std::cout << "[PASS] test_shadow_prefill_no_kv_corruption (cached=" << on[1].cached_tokens << ")\n";
+}
+
 } // namespace
 
 int main() {
     test_tail_split_snapshot_exact_parity();
     test_think_strip_rollback_exact_parity();
     test_four_concurrent_branch_exact_parity();
+    test_shadow_prefill_no_kv_corruption();
     std::cout << "ALL test_state_hiradix_e2e PASSED\n";
     return 0;
 }
