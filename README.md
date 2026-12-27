@@ -96,8 +96,8 @@ Measured on **NVIDIA GeForce RTX 4090 (24 GB)** cards bridged across NUMA nodes 
 
 | Model / workload | Configuration | Measured result |
 |---|---|---|
-| `Qwen3.5-4B-Q4_K_M` (3:1 hybrid, 39K) | `--gpus 0 --kv-type q8_0 --suite single` (`head_dim=256` Split-K + GDN) | **`173.8`** @ 632 / **`163.4`** @ 4.9K / **`133.4`** @ 19.6K / **`108.1 tok/s`** @ 39.2K (**3.65×** vs `29.6`) |
-| `Qwen3.5-4B-Q4_K_M` (`agent-think-branch`) | `--clients 4 --agent-prefix-tokens 16384 --agent-turns 3 --kv-type q8_0` | Turn 2/3 **`99.1%–99.2%`** cached (`19,264–19,424` tok), **21.9×–26.5×** TTFT speedup, **12/12 exact `sha256` match** (`ON == OFF`) |
+| `Qwen3.5-4B-Q4_K_M` (3:1 hybrid, 39K) | `--gpus 0 --kv-type q8_0 --suite single` (`head_dim=256` Split-K + GDN) | **`178.8`** @ 632 / **`167.6`** @ 4.9K / **`135.9`** @ 19.6K / **`109.5 tok/s`** @ 39.2K (**3.70×** vs `29.6`) |
+| `Qwen3.5-4B-Q4_K_M` (`agent-think-branch`) | `--clients 4 --agent-prefix-tokens 16384 --agent-turns 3 --kv-type q8_0` | Turn 2/3 **`99.1%–99.2%`** cached (`19,264–19,424` tok), **26.6×–27.1×** TTFT speedup (`2.5 s` vs `67.5 s`), **`95.4 agg tok/s`** (**20.6×**), **12/12 exact `sha256` match** |
 | `Qwen3-30B-A3B-Q4_K_M` (4K single) | `--gpus 0` full-VRAM (`q8_0`, 5-kernel Fused MoE + CUDA Graph + `float4` router) | **`212.6–218.9 tok/s`** @ 618 tok / **`190.3–195.6 tok/s`** @ 2,392 tok (**3.9×** vs `v0.2.0` `55.8 tok/s`) |
 | `Qwen3-30B-A3B-Q4_K_M` (32K single 24G) | `--gpus 0 --kv-type q4_0 --max-seq-len 32768` (full-VRAM, `cold_experts=0`) | **`207.1 tok/s`** @ 618 / **`94.7 tok/s`** @ 19K / **`69.6 tok/s`** @ 31.7K |
 | `Qwen3-30B-A3B-Q4_K_M` (32K dual-GPU) | `--gpus 0,1 --kv-type k8v4 --max-seq-len 32768` (Split-K + GQA Prefill) | **`197.9`** @ 618 / **`89.6`** @ 19K (**10.4×**) / **`65.4 tok/s`** @ 31.7K (**12.2×**, TTFT **4.4×** faster) |

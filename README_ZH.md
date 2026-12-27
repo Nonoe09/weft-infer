@@ -96,8 +96,8 @@
 
 | 模型 / 场景 | 配置 | 实测结果 |
 |---|---|---|
-| `Qwen3.5-4B-Q4_K_M`（3:1 混合，39K） | `--gpus 0 --kv-type q8_0 --suite single`（`head_dim=256` Split-K + GDN） | **`173.8`** @ 632 / **`163.4`** @ 4.9K / **`133.4`** @ 19.6K / **`108.1 tok/s`** @ 39.2K（相对 `29.6` **提速 3.65×**） |
-| `Qwen3.5-4B-Q4_K_M`（`agent-think-branch`） | `--clients 4 --agent-prefix-tokens 16384 --agent-turns 3 --kv-type q8_0` | Turn 2/3 **`99.1%–99.2%`** 命中（`19,264–19,424` tok），TTFT **21.9×–26.5×** 加速，**12/12 请求 `sha256` 全一致**（`ON == OFF`） |
+| `Qwen3.5-4B-Q4_K_M`（3:1 混合，39K） | `--gpus 0 --kv-type q8_0 --suite single`（`head_dim=256` Split-K + GDN） | **`178.8`** @ 632 / **`167.6`** @ 4.9K / **`135.9`** @ 19.6K / **`109.5 tok/s`** @ 39.2K（相对 `29.6` **提速 3.70×**） |
+| `Qwen3.5-4B-Q4_K_M`（`agent-think-branch`） | `--clients 4 --agent-prefix-tokens 16384 --agent-turns 3 --kv-type q8_0` | Turn 2/3 **`99.1%–99.2%`** 命中（`19,264–19,424` tok），TTFT **26.6×–27.1×**（`2.5 s` vs `67.5 s`），**`95.4 agg tok/s`**（**20.6×**），**12/12 `sha256` 全一致** |
 | `Qwen3-30B-A3B-Q4_K_M`（4K 单流） | `--gpus 0` 全显存（`q8_0`，5 核 Fused MoE + CUDA Graph + `float4` 路由核） | **`212.6–218.9 tok/s`** @ 618 tok / **`190.3–195.6 tok/s`** @ 2,392 tok（相对 `v0.2.0` `55.8 tok/s` **提速 3.9×**） |
 | `Qwen3-30B-A3B-Q4_K_M`（单卡 24G 32K） | `--gpus 0 --kv-type q4_0 --max-seq-len 32768`（全显存，`cold_experts=0`） | **`207.1 tok/s`** @ 618 / **`94.7 tok/s`** @ 19K / **`69.6 tok/s`** @ 31.7K |
 | `Qwen3-30B-A3B-Q4_K_M`（双卡 32K） | `--gpus 0,1 --kv-type k8v4 --max-seq-len 32768`（Split-K + GQA Prefill） | **`197.9`** @ 618 / **`89.6`** @ 19K（**10.4×**）/ **`65.4 tok/s`** @ 31.7K（**12.2×**，TTFT **4.4×**） |
